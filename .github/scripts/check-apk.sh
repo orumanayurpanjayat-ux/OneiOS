@@ -36,7 +36,17 @@ for l in "$W"/x/assets/oneos/sets/*.sha256; do
 done
 max=$((64 * 1024 * 1024))
 bad=0
-refuse() { echo "check-apk: refused $1: $2" >&2; bad=1; }
+refuse() {
+  local message="check-apk: refused $1: $2"
+  echo "$message" >&2
+  if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    message=${message//'%'/'%25'}
+    message=${message//$'\r'/'%0D'}
+    message=${message//$'\n'/'%0A'}
+    printf '::error title=APK content rejected::%s\n' "$message"
+  fi
+  bad=1
+}
 hex() { od -An -tx1 -j "$2" -N "$3" "$1" | tr -d ' \n'; }
 name_rule() { # <entry> <lower-case name>
   case "$2" in

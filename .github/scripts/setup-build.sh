@@ -6,16 +6,29 @@
 # The revision is the one runtime/package.sh checks.
 set -euo pipefail
 NDK_REVISION=28.2.13676358
-SDK=${ANDROID_SDK_ROOT:-${ANDROID_HOME:?no Android SDK on this runner}}
-if [ ! -f "$SDK/ndk/$NDK_REVISION/source.properties" ]; then
-  manager=$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager | tail -1)
+SDK=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}
+[ -n "$SDK" ] || { echo "::error::no Android SDK on this runner (ANDROID_SDK_ROOT and ANDROID_HOME are unset)" >&2; exit 1; }
+NDK="$SDK/ndk/$NDK_REVISION"
+if [ ! -f "$NDK/source.properties" ]; then
+  manager=$(find "$SDK/cmdline-tools" -type f -name sdkmanager -print 2>/dev/null | sort -V | tail -1 || true)
+  [ -x "$manager" ] || { echo "::error::sdkmanager was not found under $SDK/cmdline-tools" >&2; exit 1; }
+  echo "Installing pinned NDK $NDK_REVISION into $SDK with $manager"
   # `yes` ends with SIGPIPE when the manager has read its answers: not a failure of the install.
   set +o pipefail
-  yes 2>/dev/null | "$manager" --install "ndk;$NDK_REVISION" > /dev/null
+  if yes 2>/dev/null | "$manager" --sdk_root="$SDK" --install "ndk;$NDK_REVISION"; then
+    install_status=0
+  else
+    install_status=$?
+  fi
   set -o pipefail
+  [ "$install_status" -eq 0 ] || { echo "::error::sdkmanager failed to install NDK $NDK_REVISION (exit $install_status)" >&2; exit "$install_status"; }
 fi
-grep -q "Pkg.Revision = $NDK_REVISION" "$SDK/ndk/$NDK_REVISION/source.properties"
-echo "ANDROID_NDK_ROOT=$SDK/ndk/$NDK_REVISION" >> "$GITHUB_ENV"
+if ! grep -Fqx "Pkg.Revision = $NDK_REVISION" "$NDK/source.properties"; then
+  echo "::error::NDK at $NDK does not report the pinned revision $NDK_REVISION" >&2
+  exit 1
+fi
+echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
+echo "Verified NDK $NDK_REVISION at $NDK"
 rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
 rustup default stable
 rustup target add aarch64-linux-android aarch64-unknown-none
