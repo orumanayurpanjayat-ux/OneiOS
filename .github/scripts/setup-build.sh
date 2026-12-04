@@ -35,17 +35,38 @@ if ! grep -Fqx "Pkg.Revision = $NDK_REVISION" "$NDK/source.properties"; then
 fi
 echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
 echo "Verified NDK $NDK_REVISION at $NDK"
-rustup_log=$(mktemp)
-if rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update >"$rustup_log" 2>&1; then
-  cat "$rustup_log"
-else
-  rustup_status=$?
+install_stable_toolchain() {
+  local rustup_log rustup_status rustup_details
+  rustup_log=$(mktemp)
+  if rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update >"$rustup_log" 2>&1; then
+    cat "$rustup_log"
+    rm -f "$rustup_log"
+    return 0
+  else
+    rustup_status=$?
+  fi
+
+  if grep -Fq "could not rename 'component' file" "$rustup_log"; then
+    echo 'Detected a partial stable toolchain cache; removing only stable and retrying once'
+    cat "$rustup_log"
+    rm -f "$rustup_log"
+    rustup toolchain uninstall stable || fail 'rustup could not remove the conflicted stable toolchain cache'
+    rustup_log=$(mktemp)
+    if rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update >"$rustup_log" 2>&1; then
+      cat "$rustup_log"
+      rm -f "$rustup_log"
+      return 0
+    else
+      rustup_status=$?
+    fi
+  fi
+
   rustup_details=$(tail -n 8 "$rustup_log" | tr -d '\r' | tr '\n' ' ' | sed 's/%/%25/g')
   cat "$rustup_log"
   rm -f "$rustup_log"
   fail "rustup toolchain install failed (exit $rustup_status): ${rustup_details:-no diagnostic output}"
-fi
-rm -f "$rustup_log"
+}
+install_stable_toolchain
 rustup default stable || fail 'rustup could not select the stable toolchain'
 rustup target add aarch64-linux-android aarch64-unknown-none || fail 'rustup could not install the required Rust targets'
 if ! command -v qemu-aarch64 > /dev/null; then

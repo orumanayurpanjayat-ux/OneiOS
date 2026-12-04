@@ -134,17 +134,21 @@ jobs:
         with:
           path: /usr/local/lib/android/sdk/ndk/28.2.13676358
           key: ci-ndk-28.2.13676358
-      - name: Cache the Rust toolchain and cargo (the warm builds of the tool and of the runtime ride in their target dirs)
+      - name: Cache Cargo and build outputs (keep the Rust toolchain cache separate)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: |
-            ~/.rustup
             ~/.cargo
             tools/oneios-tool/target
             runtime/target
           key: ci-cargo-${{ runner.os }}-rust-stable-${{ hashFiles('tools/oneios-tool/**/Cargo.lock', 'runtime/Cargo.lock') }}
           restore-keys: |
             ci-cargo-${{ runner.os }}-rust-stable-
+      - name: Cache the Rust toolchain (fresh key avoids the partial-install cache)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: ~/.rustup
+          key: ci-rustup-v2-${{ runner.os }}-stable
       - name: The fork's tree is not in this checkout (app/ stays an empty submodule folder)
         run: |
           set -euo pipefail
