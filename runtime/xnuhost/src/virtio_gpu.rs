@@ -266,6 +266,12 @@ pub trait Board: Send + Sync {
     fn frame(&self) -> Option<Frame>;
     /// The rectangle changed (already copied into the frame).
     fn flush(&self, x: u32, y: u32, w: u32, h: u32);
+    /// The DRM back end: `write(view, rect)` copies the frame's rectangle straight into the panel's next buffer (`view`:
+    /// B,G,R,X 8-bit, the frame's size), which is then put on the panel (display.rs scanout_write). Some(whether the
+    /// copy went); None: no such buffer, the caller copies into the frame and calls flush.
+    fn scanout_write(&self, _damage: [u32; 4], _write: &mut dyn FnMut(&Frame, [u32; 4]) -> bool) -> Option<bool> {
+        None
+    }
     /// Whether a helper that copies frames from guest RAM itself is connected and has the RAM.
     fn direct(&self) -> bool;
     /// Hands the helper a frame (display.rs post); false: not posted, the caller copies it.
@@ -300,6 +306,10 @@ impl Board for Machine {
     }
     fn direct(&self) -> bool {
         crate::display::direct()
+    }
+    fn scanout_write(&self, damage: [u32; 4], write: &mut dyn FnMut(&Frame, [u32; 4]) -> bool) -> Option<bool> {
+        let [x, y, w, h] = damage;
+        crate::display::scanout_write((x, y, w, h), &mut |view, (x, y, w, h)| write(view, [x, y, w, h]))
     }
     fn post(
         &self,
@@ -341,6 +351,9 @@ struct Blob {
     mem: u32,
     size: u64,
     entries: Vec<Entry>,
+    /// True when created by or attached to a non-fast (slow-lane) context, so RESOURCE_UNREF (ctx=0) must wait behind
+    /// pending slow-lane commands instead of unbinding/freeing the BO out from under a queued SUBMIT_3D.
+    slow_used: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -369,14 +382,61 @@ struct Post {
     seq: u64,
 }
 
-/// The copy of each scanout flush, one log line per 10 s while frames come.
+/// The copy of each scanout flush, one log line per 10 s while frames come: `display: 10 s: flushes N, copy mean X us
+/// max Y us (Z MiB)` (also display.rs's DRM copy thread's, the same line).
 #[derive(Default)]
-struct FlushNote {
+pub(crate) struct FlushNote {
     since: u64,
     n: u64,
     sum: u64,
     max: u64,
     total: u64,
+}
+
+impl FlushNote {
+    /// One copy of `bytes` that took `took` us.
+    pub(crate) fn note(&mut self, took: u64, bytes: u64) {
+        let now = time::monotonic_ns() / 1000;
+        if self.since == 0 {
+            self.since = now;
+        }
+        self.n += 1;
+        self.sum += took;
+        self.total += bytes;
+        self.max = self.max.max(took);
+        if now - self.since >= 10_000_000 {
+            logi!(
+                "display: {} s: flushes {}, copy mean {} us max {} us ({} MiB)",
+                (now - self.since) / 1_000_000,
+                self.n,
+                self.sum / self.n,
+                self.max,
+                self.total >> 20
+            );
+            *self = FlushNote { since: now, ..FlushNote::default() };
+        }
+    }
+}
+
+/// A B,G,R,X/A blob scanout's rectangle `r` (x, y, w, h) from the guest's pages (`entries`; rows of `stride` bytes
+/// from byte `offset`; the scanout `width` x `height`) into `dst` (B,G,R,X 8-bit) at the same coordinates, clipped to
+/// both. For display.rs's DRM copy thread. False: a segment is not guest RAM, or the blob is shorter than the rows.
+pub(crate) fn blob_rows_bgrx(
+    entries: &[Entry],
+    offset: u64,
+    stride: u32,
+    (width, height): (u32, u32),
+    r: [u32; 4],
+    dst: &Frame,
+) -> bool {
+    let Ok(offset) = u32::try_from(offset) else { return false };
+    let scan = Scan { width, height, format: FMT_BGRX, stride, offset };
+    let rect = Rect { x: r[0], y: r[1], w: r[2], h: r[3] };
+    let (w, h) = rect.clip(width.min(dst.width), height.min(dst.height));
+    if w == 0 || h == 0 {
+        return true;
+    }
+    Gpu::rows_into(&scan, entries, &Rect { x: rect.x, y: rect.y, w, h }, dst, BGRX8) == RESP_OK_NODATA
 }
 
 /// What the command lanes share (C: everything `cmd` guards).
@@ -524,26 +584,7 @@ impl Core {
     /// us max Y us (Z MiB)`. The device's one thread does it, so the guest's next commands (a frame's submissions, its
     /// blobs) wait behind it.
     fn flush_note(&mut self, took: u64, bytes: u64) {
-        let now = time::monotonic_ns() / 1000;
-        let f = &mut self.flush_note;
-        if f.since == 0 {
-            f.since = now;
-        }
-        f.n += 1;
-        f.sum += took;
-        f.total += bytes;
-        f.max = f.max.max(took);
-        if now - f.since >= 10_000_000 {
-            logi!(
-                "display: {} s: flushes {}, copy mean {} us max {} us ({} MiB)",
-                (now - f.since) / 1_000_000,
-                f.n,
-                f.sum / f.n,
-                f.max,
-                f.total >> 20
-            );
-            *f = FlushNote { since: now, ..FlushNote::default() };
-        }
+        self.flush_note.note(took, bytes);
     }
 }
 
@@ -620,6 +661,9 @@ impl Gpu {
         let same = c.scan.format == FMT_BGRX || c.scan.format == FMT_BGRA;
         // SAFETY: the device's lanes (one at a time, under `core`) are the frame's only writer.
         let px = unsafe { d.bytes_mut() };
+        // Matching scanout layouts need only a byte copy; skip per-pixel conversion on common BGRA/BGRX and RGBA16F.
+        let raw = (c.scan.format == FMT_RGBA16F && dformat == RGBA16F)
+            || ((c.scan.format == FMT_BGRX || c.scan.format == FMT_BGRA) && dformat == BGRX8);
         let mut row = std::mem::take(&mut c.row);
         row.resize(rect.w as usize * 4 + 4, 0);
         let mut status = RESP_OK_NODATA;
@@ -682,19 +726,54 @@ impl Gpu {
             self.frame_shown(c, entries, true);
             return RESP_OK_NODATA;
         }
-        // Rows straight from the guest's pages into the display's buffer, the blob's segments walked once for the whole
-        // rectangle: rows lie at rising offsets. (Each row used to be read into a buffer of its own, the segment list
-        // searched from its start for every row: 3120 rows of a 1440x3120 frame over about 1100 segments of 16 KiB
-        // pages.) A half-float scanout is 8 bytes a pixel in the guest; the display's pixels are d.format's.
-        let mut status = RESP_OK_NODATA;
         let t0 = time::monotonic_ns() / 1000;
-        let (gbpp, dformat) = (format_bpp(c.scan.format) as u64, self.display_format());
+        let gbpp = format_bpp(c.scan.format) as u64;
+        // The DRM back end: the rows go straight into the panel's next buffer (one copy a frame, not two: until
+        // 2026-11-28 into xnuhost's frame, then from it into the buffer, and the flush waited for the flip before it).
+        // The rectangle copied is the damage plus what that buffer missed; clipped to the scanout.
+        let scan = c.scan;
+        let mut copied = 0u64;
+        let mut status = RESP_OK_NODATA;
+        let drm = self.board.scanout_write([rect.x, rect.y, w, hgt], &mut |view, [x, y, rw, rh]| {
+            let r = Rect { x, y, w: rw, h: rh };
+            let (rw, rh) = r.clip(scan.width.min(view.width), scan.height.min(view.height));
+            if rw == 0 || rh == 0 {
+                return true;
+            }
+            copied = rw as u64 * rh as u64 * gbpp;
+            status = Gpu::rows_into(&scan, entries, &Rect { x, y, w: rw, h: rh }, view, BGRX8);
+            status == RESP_OK_NODATA
+        });
+        if drm.is_some() {
+            c.flush_note(time::monotonic_ns() / 1000 - t0, copied);
+            if status == RESP_OK_NODATA {
+                self.frame_shown(c, entries, true); // xnuhost's frame was not written: the guest's pages say
+            }
+            return status;
+        }
+        let status = Gpu::rows_into(&c.scan, entries, &clipped, d, self.display_format());
+        c.flush_note(time::monotonic_ns() / 1000 - t0, w as u64 * hgt as u64 * gbpp);
+        if status == RESP_OK_NODATA {
+            self.frame_shown(c, entries, false); // first: session/ready before the helper is told of the frame
+            self.board.flush(rect.x, rect.y, w, hgt);
+        }
+        status
+    }
+
+    /// The rows of a blob scanout's rectangle `rect` (inside the scanout and `d`) from the guest's pages into `d`, in
+    /// `dformat`, the blob's segments walked once for the whole rectangle: rows lie at rising offsets. (Each row used to
+    /// be read into a buffer of its own, the segment list searched from its start for every row: 3120 rows of a
+    /// 1440x3120 frame over about 1100 segments of 16 KiB pages.) A half-float scanout is 8 bytes a pixel in the guest.
+    fn rows_into(scan: &Scan, entries: &[Entry], rect: &Rect, d: &Frame, dformat: u32) -> u32 {
+        let (w, hgt) = (rect.w, rect.h);
+        let gbpp = format_bpp(scan.format) as u64;
         let dbpp = pixels::bpp(dformat) as usize;
-        // SAFETY: the device's lanes (one at a time, under `core`) are the frame's only writer.
+        // SAFETY: the device's lanes (one at a time, under `core`) are the frame's only writer; a DRM buffer's view is
+        // written only by the writer display.rs gave it to.
         let px = unsafe { d.bytes_mut() };
         let (mut seg, mut seg_start) = (0usize, 0u64); // the blob offset at which entries[seg] begins
-        'rows: for y in 0..hgt {
-            let mut at = c.scan.offset as u64 + (rect.y + y) as u64 * c.scan.stride as u64 + rect.x as u64 * gbpp;
+        for y in 0..hgt {
+            let mut at = scan.offset as u64 + (rect.y + y) as u64 * scan.stride as u64 + rect.x as u64 * gbpp;
             let mut left = w as u64 * gbpp;
             let mut to = (rect.y + y) as usize * d.stride as usize + rect.x as usize * dbpp;
             let mut carry = [0u8; 8]; // a pixel split between two segments
@@ -708,29 +787,34 @@ impl Gpu {
                     seg += 1;
                 }
                 if seg >= entries.len() {
-                    status = RESP_ERR_INVALID_PARAMETER;
-                    break 'rows;
+                    return RESP_ERR_INVALID_PARAMETER;
                 }
                 let inside = at - seg_start;
                 let n = (entries[seg].length as u64 - inside).min(left);
                 let Some(from) = guest(entries[seg].addr + inside, n).filter(|_| n & 3 == 0) else {
-                    status = RESP_ERR_INVALID_PARAMETER;
-                    break 'rows;
+                    return RESP_ERR_INVALID_PARAMETER;
                 };
+                if raw {
+                    px[to..to + n as usize].copy_from_slice(from);
+                    to += n as usize;
+                    at += n;
+                    left -= n;
+                    continue;
+                }
                 let mut off = 0usize;
                 if have != 0 {
                     off = (gbpp as usize - have).min(n as usize);
                     carry[have..have + off].copy_from_slice(&from[..off]);
                     have += off;
                     if have == gbpp as usize {
-                        convert_to(&mut px[to..], dformat, &carry, c.scan.format, 1);
+                        convert_to(&mut px[to..], dformat, &carry, scan.format, 1);
                         to += dbpp;
                         have = 0;
                     }
                 }
                 let whole = (n as usize - off) / gbpp as usize;
                 let rest = n as usize - off - whole * gbpp as usize;
-                convert_to(&mut px[to..], dformat, &from[off..], c.scan.format, whole);
+                convert_to(&mut px[to..], dformat, &from[off..], scan.format, whole);
                 to += whole * dbpp;
                 if rest != 0 {
                     let from_rest = off + whole * gbpp as usize;
@@ -741,12 +825,7 @@ impl Gpu {
                 left -= n;
             }
         }
-        c.flush_note(time::monotonic_ns() / 1000 - t0, w as u64 * hgt as u64 * gbpp);
-        if status == RESP_OK_NODATA {
-            self.frame_shown(c, entries, false); // first: session/ready before the helper is told of the frame
-            self.board.flush(rect.x, rect.y, w, hgt);
-        }
-        status
+        RESP_OK_NODATA
     }
 
     // ---- fences ----------------------------------------------------------------------------------------------------
@@ -891,14 +970,22 @@ impl Gpu {
                 if left < 4 {
                     return Some(RESP_ERR_INVALID_PARAMETER);
                 }
-                if c.ctx_find(h.ctx).is_none() {
+                let Some(ctx_idx) = c.ctx_find(h.ctx) else {
                     return Some(RESP_ERR_INVALID_CONTEXT_ID);
-                }
+                };
                 if c.blob(a(0)).is_none() {
                     return Some(RESP_ERR_INVALID_RESOURCE_ID);
                 }
+                let slow_ctx = !c.ctx[ctx_idx].fast;
                 match b?.attach(h.ctx, a(0), h.kind == CMD_CTX_ATTACH_RESOURCE) {
-                    Ok(()) => RESP_OK_NODATA,
+                    Ok(()) => {
+                        if slow_ctx {
+                            if let Some(bl) = c.blobs.as_mut().and_then(|t| t.get_mut(&a(0))) {
+                                bl.slow_used = true;
+                            }
+                        }
+                        RESP_OK_NODATA
+                    }
                     Err(_) => RESP_ERR_UNSPEC,
                 }
             }
@@ -1056,8 +1143,9 @@ impl Gpu {
         if let (Err(e), true) = (made, host) {
             return if e.0 == libc::ENOMEM { RESP_ERR_OUT_OF_MEMORY } else { RESP_ERR_UNSPEC };
         }
+        let slow_used = host && c.ctx_find(h.ctx).is_some_and(|i| !c.ctx[i].fast);
         if let Some(t) = c.blobs.as_mut() {
-            t.insert(res, Blob { mem, size, entries });
+            t.insert(res, Blob { mem, size, entries, slow_used });
         }
         c.blob_bytes += size;
         c.blobs_made += 1;
@@ -1293,6 +1381,13 @@ impl Gpu {
         c.scanout_resource = 0;
         c.scan.width = 0;
         let Some(blobs) = c.blobs.as_mut() else { return };
+        // Destroy contexts first so KGSL draw contexts detach and drain any in-flight GPU work before guest blobs are
+        // unbound/freed on a device reset.
+        for ctx in c.ctx.drain(..) {
+            if let Some(b) = self.b.as_deref() {
+                b.ctx_destroy(ctx.id);
+            }
+        }
         if let Some(b) = self.b.as_deref() {
             for id in blobs.keys() {
                 b.unref(*id);
@@ -1300,11 +1395,6 @@ impl Gpu {
         }
         blobs.clear();
         c.blob_bytes = 0;
-        for ctx in c.ctx.drain(..) {
-            if let Some(b) = self.b.as_deref() {
-                b.ctx_destroy(ctx.id);
-            }
-        }
         lock(&self.lanes).fences.clear(); // their chains were the old queue's
     }
 
@@ -1407,14 +1497,36 @@ impl Gpu {
         }
     }
 
-    /// Whether a command is the slow lane's: a context's, and not the render server's. Context creation stays in the
-    /// fast lane (it decides the lane of what follows).
-    fn slow_lane(&self, h: &Hdr) -> bool {
-        if h.ctx == 0 || h.kind == CMD_CTX_CREATE {
+    /// Whether a command is the slow lane's: a non-render-server context's command, or a ctx-0 `CMD_RESOURCE_UNREF`
+    /// while slow-lane work is pending for a resource that a slow context created, attached, or may still be creating.
+    /// Routing those unrefs onto the slow lane preserves FIFO order after queued slow `SUBMIT_3D` / `DETACH` without
+    /// stalling the fast lane's own blobs (`backboardd`). Context creation stays in the fast lane (it decides the lane
+    /// of what follows).
+    fn slow_lane(&self, h: &Hdr, chain: &[Viov]) -> bool {
+        if h.kind == CMD_CTX_CREATE {
             return false;
         }
-        let c = lock(&self.core);
-        c.ctx.iter().find(|x| x.id == h.ctx).is_some_and(|x| !x.fast)
+        if h.ctx == 0 {
+            if h.kind != CMD_RESOURCE_UNREF || !self.slow_pending() {
+                return false;
+            }
+            let Some(res_id) = peek_body_u32(chain) else { return false };
+            let c = lock(&self.core);
+            return match c.blob(res_id) {
+                Some(bl) => bl.slow_used,
+                None => c.find(res_id).is_none(), // not a 2D resource: may be a slow CREATE_BLOB still queued
+            };
+        }
+        let mut c = lock(&self.core);
+        let slow = c.ctx.iter().find(|x| x.id == h.ctx).is_some_and(|x| !x.fast);
+        if slow && (h.kind == CMD_CTX_ATTACH_RESOURCE || h.kind == CMD_CTX_DETACH_RESOURCE) {
+            if let Some(res_id) = peek_body_u32(chain) {
+                if let Some(bl) = c.blobs.as_mut().and_then(|t| t.get_mut(&res_id)) {
+                    bl.slow_used = true;
+                }
+            }
+        }
+        slow
     }
 }
 
@@ -1422,6 +1534,12 @@ impl Gpu {
 fn peek_hdr(iov: &[Viov]) -> Option<Hdr> {
     let mut h = [0u8; HDR];
     (virtio::read_chain(iov, 0, &mut h) == HDR).then(|| Hdr::decode(&h))
+}
+
+/// First 32-bit word of a command's body (resource_id for UNREF / ATTACH / DETACH), read without taking the chain.
+fn peek_body_u32(iov: &[Viov]) -> Option<u32> {
+    let mut buf = [0u8; HDR + 4];
+    (virtio::read_chain(iov, 0, &mut buf) == HDR + 4).then(|| le::u32(&buf, HDR))
 }
 
 fn slow_worker(dev: Arc<Virtio<Gpu>>) {
@@ -1484,7 +1602,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
             };
             let Some((head, n)) = popped else { break };
             let chain = &iov[..n];
-            if peek_hdr(chain).is_some_and(|h| g.slow_lane(&h)) {
+            if peek_hdr(chain).is_some_and(|h| g.slow_lane(&h, chain)) {
                 let mut l = lock(&g.lanes);
                 l.slow.push_back(SlowJob { head, gen, iov: chain.to_vec() });
                 l.slow_queued += 1;

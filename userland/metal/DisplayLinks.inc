@@ -21,7 +21,8 @@
 // display-based path, a guess from the class name): each that exists is hooked, marking is the same in all three.
 //
 // Switch: boot argument oneios-dl-full=0 (boot-args-add=oneios-dl-full=0 in the image set's xnuhost.conf) keeps every
-// rate asked (docs/switches.md). A link made before the plug-in loaded is not marked.
+// rate asked (docs/switches.md). For unmarked links made before plug-in load, only SpringBoard's interactive ranges are
+// raised; idle links and other apps keep their requested rates.
 //
 // What it logs (iOS's log, each process that loads the plug-in; lasting, a handful of lines a process):
 //   "OneiOS display links: hooked (made M fps 1 range 1)"   M: the makers hooked, of 3
@@ -45,10 +46,17 @@ static id (*withDisplayOriginal)(id, SEL, id, id, SEL);
 static void (*fpsOriginal)(id, SEL, long);
 static void (*rangeOriginal)(id, SEL, Range);
 static char fullKey, classKey;
-static std::atomic<bool> said{false};
+static std::atomic<bool> said{false}, saidPre{false};
 static std::atomic<unsigned> kept{0};
 
 static bool full(id link) { return link && objc_getAssociatedObject(link, &fullKey) != nil; }
+
+static bool preExistingAnimation(id link, const Range &asked) {
+    if (!link || objc_getAssociatedObject(link, &classKey) != nil) return false;
+    const char *prog = getprogname();
+    if (!prog || strcmp(prog, "SpringBoard")) return false;
+    return asked.maximum >= 120.0f && asked.minimum >= 20.0f && asked.preferred >= 30.0f && asked.preferred < 120.0f;
+}
 
 // Every link made after the plug-in loaded: the target's class (to name a kept link), and the mark when it is the manager's.
 static id mark(id link, id target) {
@@ -95,6 +103,12 @@ static void range(id self, SEL selector, Range asked) {
     if (full(self)) {
         sayFirst(asked);
         asked = Range{0, 0, 0};   // CAFrameRateRangeDefault: the display's own rate
+    } else if (preExistingAnimation(self, asked)) {
+        if (!saidPre.exchange(true)) {
+            os_log(OS_LOG_DEFAULT, "OneiOS display links: %{public}s pre-existing animation link at the panel's rate (asked %.0f..%.0f, %.0f)",
+                   getprogname(), asked.minimum, asked.maximum, asked.preferred);
+        }
+        asked = Range{0, 0, 0};
     } else {
         sayKept(self, asked);
     }

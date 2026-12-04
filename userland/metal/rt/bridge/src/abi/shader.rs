@@ -504,7 +504,7 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
         if c.format == 0 {
             continue;
         }
-        let mut a = ColorAttachmentDescriptor::new(raw::<PixelFormat>(c.format, "color format")?);
+        let mut a = ColorAttachmentDescriptor::new(super::pixel_format(c.format, "color format")?);
         a.write_mask = raw::<ColorWriteMask>(c.write_mask, "write mask")?;
         a.blending_enabled = c.blending != 0;
         a.source_rgb_blend_factor = raw::<BlendFactor>(c.source_rgb, "blend factor")?;
@@ -529,7 +529,10 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
             inputs.attributes.insert(i as u32, VertexAttributeDescriptor::new(raw::<VertexFormat>(a.format, "vertex format")?,
                                                                                 a.offset as u32, a.buffer as u32));
             if let Some(l) = d.layouts.get(a.buffer as usize) {
-                let mut layout = VertexBufferLayoutDescriptor::new(Some(l.stride as u32));
+                // MTLBufferLayoutStrideDynamic is NSUIntegerMax (u64::MAX): pass None so metal2vulkan lowers a dynamic
+                // stride instead of truncating to Some(u32::MAX).
+                let stride = if l.stride == u64::MAX { None } else { Some(l.stride as u32) };
+                let mut layout = VertexBufferLayoutDescriptor::new(stride);
                 layout.step_function = raw::<VertexStepFunction>(l.step_function, "step function")?;
                 layout.step_rate = l.step_rate as u32;
                 inputs.layouts.insert(a.buffer as u32, layout);
@@ -848,8 +851,16 @@ pub extern "C" fn nmb_sampler_new(device: *mut NmbDevice, descriptor: *const Nmb
         let dev = get(device)?;
         let d = get(descriptor)?;
         let mut out = rt::SamplerDescriptor::new();
-        out.min_filter = raw::<SamplerMinMagFilter>(d.min_filter, "min filter")?;
-        out.mag_filter = raw::<SamplerMinMagFilter>(d.mag_filter, "mag filter")?;
+        let filter = |v: u64, what: &str| -> Result<SamplerMinMagFilter, String> {
+            match raw::<SamplerMinMagFilter>(v, what)? {
+                // rt does not implement cubic sampler filters (Gap::CubicSampler); clamp to Linear so
+                // system daemons like iconservicesagent do not crash on a nil sampler.
+                SamplerMinMagFilter::Cubic => Ok(SamplerMinMagFilter::Linear),
+                other => Ok(other),
+            }
+        };
+        out.min_filter = filter(d.min_filter, "min filter")?;
+        out.mag_filter = filter(d.mag_filter, "mag filter")?;
         out.mip_filter = raw::<SamplerMipFilter>(d.mip_filter, "mip filter")?;
         out.s_address_mode = raw::<SamplerAddressMode>(d.s_address, "address mode")?;
         out.t_address_mode = raw::<SamplerAddressMode>(d.t_address, "address mode")?;

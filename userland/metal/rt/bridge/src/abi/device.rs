@@ -2,10 +2,9 @@
 //! The device: Turnip opened with no loader (crate::driver), rt's device on it, the bridge's index grants, its retire gate
 //! and small-buffer pools; the device answers the frontend installs as methods; the counts of its telemetry rows.
 
-use super::{copy_out, e, get, guard, raw, release, boxed};
+use super::{copy_out, e, get, guard, release, boxed};
 use crate::indices::Indices;
 use metal2vulkan_runtime as rt;
-use rt::PixelFormat;
 use std::collections::BTreeSet;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -136,10 +135,13 @@ pub fn open(loader: &str, cache: Option<&str>) -> Result<NmbDevice, String> {
         let name = crate::driver::device_name(&instance, &physical);
         let mut options = rt::DeviceOptions::default();
         options.pipeline_cache_dir = cache.map(Into::into);
-        // rt 0005: Turnip keeps one of Metal's answers at a DONT_CARE store (Droid-VM's gfxprobe dontcare), and storing cost
-        // 37 ms against 9 ms a full-screen pass of 64 blended draws. METAL2VULKAN_DONT_CARE_STORES=0 stores them, for an A/B.
+        // rt 0005, off unless METAL2VULKAN_DONT_CARE_STORES=1 (boot word oneios-dont-care=1, an A/B of the speed only): rt
+        // fixes a store as the rendering begins, and an encoder that ends its rendering early (a memory barrier, an
+        // attachment read's feedback move, a copy of a texture over a buffer: RenderCommandEncoder::interrupt) begins it
+        // again with LOAD. Turnip leaves a DONT_CARE store's tiles unwritten, so the draws before such a split were lost
+        // (read in the code 2026-11-28 as the cause of v0.1.40's garbage band in page transitions). Stored, a split keeps them.
         options.dont_care_stores =
-            name.starts_with("Turnip") && std::env::var("METAL2VULKAN_DONT_CARE_STORES").map_or(true, |v| v != "0");
+            name.starts_with("Turnip") && std::env::var("METAL2VULKAN_DONT_CARE_STORES").is_ok_and(|v| v == "1");
         // rt 0006: the queues' global priority the plug-in asks for (high in the render server, so the compositor's frames do
         // not wait behind an app's), through whichever of the two extensions the device lists.
         options.queue_global_priority = match std::env::var("METAL2VULKAN_QUEUE_PRIORITY").as_deref() {
@@ -153,6 +155,16 @@ pub fn open(loader: &str, cache: Option<&str>) -> Result<NmbDevice, String> {
             options.extensions.push(rt::DeviceExtension::new(c"VK_KHR_global_priority"));
             options.extensions.push(rt::DeviceExtension::new(c"VK_EXT_global_priority"));
         }
+        // rt 0019: the pool's footprint of this process, set before its first device (a later set is refused and changes
+        // nothing): METAL2VULKAN_BLOCK_MIB the unit (1..=64 MiB, default 16), METAL2VULKAN_FREE_RESERVE_MS how long the
+        // idle reserves, the last empty texture block and the staging region are kept (default 0: for the device's life,
+        // made ahead of need). A small client (iconservicesagent, jetsam-killed at 24.6 MB in v0.1.49 holding two idle
+        // 16 MiB reserves) takes a small unit and gives its memory back.
+        let var = |name: &str| std::env::var(name).ok();
+        rt::Footprint::set(rt::Footprint::parse(
+            var("METAL2VULKAN_BLOCK_MIB").as_deref(),
+            var("METAL2VULKAN_FREE_RESERVE_MS").as_deref(),
+        ));
         // A driver may refuse the priority (VK_ERROR_NOT_PERMITTED_KHR: ANV without CAP_SYS_NICE): the device is made
         // at the default one then, as Vulkan asks of an application.
         let device = match rt::Device::new(&physical, options.clone()) {
@@ -407,8 +419,8 @@ pub extern "C" fn nmb_device_scheduler_counts(device: *const NmbDevice, out: *mu
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_device_trim_memory(device: *const NmbDevice, _idle_ms: u32) -> u32 {
-    guard(0, || Ok(get(device)?.pools.trim() as u32))
+pub extern "C" fn nmb_device_trim_memory(device: *const NmbDevice, idle_ms: u32) -> u32 {
+    guard(0, || Ok(get(device)?.pools.trim_idle(idle_ms) as u32))
 }
 
 /// The old runtime's hold-back (Droid-VM 0020) has no counterpart: rt keeps one 16 MiB reserve per class and frees the rest
@@ -429,8 +441,10 @@ pub extern "C" fn nmb_last_warning(out: *mut c_char, size: usize) -> usize {
 /// (dumped on the laptop over the noop DRM shim, 2026-11-24; userland/metal/rt/README.md); `None`: no answer of the device's
 /// (the selector is not installed). The limits the Vulkan device states are read from it.
 const PRIVATE_COUNTS: &[(&str, Option<u64>)] = &[
-    ("gpuCoreCount", None),
-    ("maxVertexAmplificationCount", None),
+    // Adreno 750 shader processors (matches NativeBridgeMetalFrontend.mm's gpuCoreCount for MPSCore).
+    ("gpuCoreCount", Some(8)),
+    // Matches supportsVertexAmplificationCount: (1 | 2 | 4).
+    ("maxVertexAmplificationCount", Some(4)),
     ("deviceLinearTextureAlignmentBytes", Some(16)),
     ("linearTextureAlignmentBytes", Some(16)),
     ("iosurfaceTextureAlignmentBytes", Some(16)),
@@ -448,8 +462,11 @@ const PRIVATE_COUNTS: &[(&str, Option<u64>)] = &[
     ("maxComputeSamplers", Some(16)),
     ("maxTileSamplers", Some(16)),
     ("maxComputeLocalMemorySizes", Some(31)),
-    ("maxComputeThreadgroupMemory", None),
+    // Filled dynamically from VkPhysicalDeviceLimits::max_compute_shared_memory_size below.
+    ("maxComputeThreadgroupMemory", Some(0)),
     ("maxComputeThreadgroupMemoryAlignmentBytes", Some(16)),
+    // Adreno 750 tile/imageblock storage bits (RenderBox / CoreImage inspect this for tile-sized storage queries).
+    ("maxFramebufferStorageBits", Some(512)),
     ("maxPredicatedNestingDepth", Some(4294967295)),
     ("maxRasterizationRateLayerCount", Some(2)),
     ("maxTextureWidth2D", Some(0)),
@@ -462,18 +479,28 @@ const PRIVATE_COUNTS: &[(&str, Option<u64>)] = &[
 /// Apple's private flags (BOOL), as above.
 const PRIVATE_FLAGS: &[(&str, Option<bool>)] = &[
     ("isFramebufferReadSupported", Some(true)),
-    ("isLargeMRTSupported", None),
+    // Filled dynamically from max_color_attachments > 4 below.
+    ("isLargeMRTSupported", Some(false)),
     ("isRGB10A2GammaSupported", Some(true)),
     ("supportsBufferWithAddressRanges", Some(false)),
     ("supportsBufferWithIOSurface", Some(false)),
     ("supportsCommandBufferJump", Some(true)),
-    ("supportsComputeCompressedTextureWrite", None),
-    ("supportsConditionalLoadStore", None),
+    ("supportsComputeCompressedTextureWrite", Some(false)),
+    ("supportsConditionalLoadStore", Some(false)),
     ("supportsDynamicAttributeStride", Some(true)),
+    // true again (rt patch 0012, 2026-11-28): a texture of an extended-range form over a buffer or a surface keeps Apple's
+    // bytes there (`Buffer::new_xr_texture`: its float image is decoded from them and encoded back by a compute pass at the
+    // submissions), so an XR IOSurface that a CPU or another process writes or reads is the encoding Apple's own runtime
+    // leaves. v0.1.45 answered false to every process (the poster extensions' XR surfaces, which backboardd sampled through
+    // RG11B10Float/RGBA16Float, were the S24 Ultra's glitches in transitions). The frontend still withholds it from the
+    // render server, whose framebuffer is 8-bit.
     ("supportsExtendedXR10Formats", Some(true)),
-    ("supportsFloat16BCubicFiltering", Some(true)),
+    ("supportsFloat16BCubicFiltering", Some(false)),
     ("supportsHeapWithAddressRanges", Some(false)),
     ("supportsImageBlocks", Some(false)),
+    // Adreno 750 / Turnip does not implement Apple's lossy texture compression; reporting false keeps QuartzCore/UIKit
+    // off lossy-compressed surfaces when CADeviceIsVirtualized=0.
+    ("supportsLossyCompression", Some(false)),
     ("supportsMemoryOrderAtomics", Some(true)),
     ("supportsNativeHardwareFP16", Some(true)),
     ("supportsNonSquareTileShaders", Some(false)),
@@ -502,6 +529,10 @@ const PUBLIC_ANSWERS: &[(&str, u32)] = &[
     ("supports32BitFloatFiltering", 1),
     ("supportsMemorylessRenderTargets", 1),
     ("supportsSamplerReductionMode", 1),
+    ("supportsYCBCRFormats", 1),
+    ("supportsYCBCRPackedFormats", 1),
+    ("supportsYCBCRFormatsPQ", 1),
+    ("supportsYCBCRFormatsXR", 1),
     ("supportsYCBCRFormats12", 1),
     ("supportsYCBCRPackedFormats12", 1),
     ("supportsSIMDGroup", 1),
@@ -556,6 +587,7 @@ fn device_answer(d: &NmbDevice, selector: &str, arg: u64) -> Result<u64, String>
     let none = || format!("the device has no answer for {selector}");
     if let Some((_, value)) = PRIVATE_COUNTS.iter().find(|(s, _)| *s == selector) {
         return Ok(match selector {
+            "maxComputeThreadgroupMemory" => l.max_compute_shared_memory_size as u64,
             "maxTextureWidth2D" | "maxTextureHeight2D" => l.max_image_dimension2_d as u64,
             "maxTextureLayers" => l.max_image_array_layers as u64,
             "maxTotalComputeThreadsPerThreadgroup" => l.max_compute_work_group_invocations.min(1024) as u64,
@@ -564,7 +596,10 @@ fn device_answer(d: &NmbDevice, selector: &str, arg: u64) -> Result<u64, String>
         });
     }
     if let Some((_, value)) = PRIVATE_FLAGS.iter().find(|(s, _)| *s == selector) {
-        return value.map(u64::from).ok_or_else(none);
+        return Ok(match selector {
+            "isLargeMRTSupported" => u64::from(l.max_color_attachments.min(l.max_fragment_output_attachments) > 4),
+            _ => u64::from(value.ok_or_else(none)?),
+        });
     }
     use ash::vk::{Format, FormatFeatureFlags as F};
     Ok(match selector {
@@ -587,11 +622,17 @@ fn device_answer(d: &NmbDevice, selector: &str, arg: u64) -> Result<u64, String>
         "supportsMemorylessRenderTargets" => 1,
         // The old runtime answered false on the Adreno 750.
         "supportsSamplerReductionMode" => 0,
-        // No YCbCr two-plane formats through this bridge yet (abi::texture).
-        "supportsYCBCRFormats12" | "supportsYCBCRPackedFormats12" => 0,
+        // Two-plane 8-bit and 10-bit YCbCr/RGB formats (4:2:0, 4:2:2, 4:4:4, unpacked and packed,
+        // Converted, sRGB and raw Codes) are converted on the GPU via `Buffer::new_ycbcr_texture`
+        // (rt patch 0011). PQ, XR and 12-bit variants stay 0 so CoreAnimation sticks to 8/10-bit SDR.
+        "supportsYCBCRFormats" | "supportsYCBCRPackedFormats" => 1,
+        "supportsYCBCRFormatsPQ"
+        | "supportsYCBCRFormatsXR"
+        | "supportsYCBCRFormats12"
+        | "supportsYCBCRPackedFormats12" => 0,
         "supportsSIMDGroup" => 1,
         "minimumLinearTextureAlignmentForPixelFormat:" => {
-            d.device.minimum_linear_texture_alignment(raw::<PixelFormat>(arg, "pixel format")?).map_err(e("linear texture alignment"))?
+            linear_texture_alignment(d, super::pixel_format(arg, "pixel format")?, arg)?
         }
         "supportsTextureSampleCount:" => d.device.supports_texture_sample_count(arg.min(64) as u32) as u64,
         // As the old runtime answered: 1, 2 and 4 views, rate maps of 1 and 2 layers, every primitive type and rounding mode.
@@ -660,17 +701,37 @@ pub extern "C" fn nmb_device_family_blockers(device: *const NmbDevice, family: i
     })
 }
 
+/// Linear texture row alignment (16 bytes for every uncompressed non-depth/stencil format).
+/// rt's `minimum_linear_texture_alignment` returns Turnip's VK_IMAGE_TILING_LINEAR pitch rounding (512 bytes), which makes
+/// CoreAnimation in backboardd refuse every framebuffer IOSurface (row bytes 5760 and 5888 are not 512-aligned -> black
+/// screen). rt's `Buffer::new_texture` takes any whole-texel pitch (using its optimal-image over-copy path for every
+/// `import_host_memory` IOSurface regardless), and 16 matches Apple Metal and the old runtime.
+fn linear_texture_alignment(d: &NmbDevice, pf: rt::PixelFormat, asked: u64) -> Result<u64, String> {
+    let info = d.device.pixel_format_info(pf.as_raw() as u64);
+    if !info.describes_a_format() || info.flags & 0x400 != 0 || metal2vulkan::metal::format::is_depth_stencil(pf) {
+        return Err(format!("pixel format {asked} is not linear"));
+    }
+    let _ = d.device.minimum_linear_texture_alignment(pf).map_err(e("linear texture alignment"))?;
+    Ok(16)
+}
+
 /// `requiredLinearTextureBytesPerRowForDescriptor:` (Apple SPI): a row of `width` texels of `format` rounded up to its linear
 /// alignment; 0 for a format no buffer can back.
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_linear_bytes_per_row(device: *const NmbDevice, format: u64, width: u64) -> u64 {
     guard(0, || {
         let d = get(device)?;
-        let pf = raw::<PixelFormat>(format, "pixel format")?;
-        let alignment = d.device.minimum_linear_texture_alignment(pf).map_err(e("linear texture"))?;
-        let info = d.device.pixel_format_info(format);
+        let pf = super::pixel_format(format, "pixel format")?;
+        let alignment = linear_texture_alignment(d, pf, format)?;
+        // An extended-range form's buffer holds Apple's bytes (rt patch 0012), not the RGBA16Float rt holds it in.
+        let xr = super::raw::<rt::PixelFormat>(format, "pixel format").ok().and_then(rt::XrEncoding::of);
+        let info = d.device.pixel_format_info(pf.as_raw() as u64);
         // flags 0x400: a format of blocks; words[0]: the bytes of a texel.
-        let texel = if info.flags & 0x400 != 0 { 0 } else { info.words[0] };
+        let texel = match xr {
+            Some(e) => u64::from(e.texel_bytes()),
+            None if info.flags & 0x400 != 0 => 0,
+            None => info.words[0],
+        };
         if texel == 0 {
             return Err(format!("pixel format {format} has no texel size"));
         }
@@ -718,8 +779,9 @@ pub extern "C" fn m2v_pool_report(_out: *mut u8, _size: usize) -> usize {
 }
 
 /// The GPU memory row's census (userland/metal/CommandPoolRow.inc, the GM and RP lines), in its 16 words, from rt's gauges:
-/// [0] 16 MiB units holding a block, [1] the bytes of rt's allocations, [2] the bytes placed in them (blocks and textures),
-/// [3] idle allocations (counted as units of 16 MiB), [4] their bytes, [5] 0, [6] textures' allocations of their own,
+/// [0] units (16 MiB, or METAL2VULKAN_BLOCK_MIB: rt 0019) holding a block, [1] the bytes of rt's allocations, [2] the bytes placed
+/// in them (blocks and textures),
+/// [3] idle allocations (counted as units of the unit), [4] their bytes, [5] 0, [6] textures' allocations of their own,
 /// [7], [8] 0 (rt keeps no spare image blocks: an idle allocation goes after 250 ms), [9] imports, [10] their bytes, [11] 0,
 /// [12] render encoders ended, [13] their render passes begun (one each and one per split), [14] splits, [15] splits at a
 /// memory barrier (rt 0008). Returns 16 once a device is open, else 0.
@@ -742,7 +804,7 @@ pub unsafe extern "C" fn m2v_memory_census(out: *mut u64, count: usize) -> usize
             g.private_units,
             g.shared_allocation_bytes + g.private_allocation_bytes,
             g.shared_placed_bytes + g.private_placed_bytes + g.texture_block_bytes,
-            idle.div_ceil(16 << 20),
+            idle.div_ceil(rt::MemoryClass::Private.block_len()),
             idle,
             0,
             g.texture_own_bytes,

@@ -215,10 +215,12 @@ jobs:
           addon=out/metal-guest/NativeAdrenoMetal.gpuaddon
           record=out/metal-guest/NativeAdrenoMetal.build.json
           manifest=out/metal-guest/NativeAdrenoMetal.sha256
-          for file in "$bundle/NativeAdrenoMetal" "$bundle/libvulkan_freedreno.dylib" "$bundle/oneios-target" "$addon" "$addon.cdhashes" "$record" "$manifest" out/metal-guest/camera/H9ISP.mediacapture; do
+          runtime=out/metal-guest/NativeAdrenoMetal.runtime
+          for file in "$bundle/NativeAdrenoMetal" "$bundle/libvulkan_freedreno.dylib" "$bundle/oneios-target" "$addon" "$addon.cdhashes" "$record" "$manifest" "$runtime" out/metal-guest/camera/H9ISP.mediacapture; do
             [ -s "$file" ] || { echo "::error::Required Metal artifact is missing or empty: $file"; exit 1; }
           done
           sed 's#out/userland/#out/metal-guest/#g' "$manifest" | sha256sum --check --strict -
+          [ "$(cat "$runtime")" = rt ] || { echo "::error::Metal artifact uses runtime '$(cat "$runtime")'; the S24 Ultra release requires rt"; exit 1; }
           [ "$(cat "$bundle/oneios-target")" = 'iPhone18,2 24A446' ] || { echo "::error::Metal artifact is for a different guest target"; exit 1; }
           grep -Fq '"target": "iPhone18,2 24A446"' "$record" || { echo "::error::Metal build record target does not match"; exit 1; }
           grep -Fq '"arch": "arm64e"' "$record" || { echo "::error::Metal build record does not identify arm64e binaries"; exit 1; }

@@ -81,6 +81,8 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
                 // userland/metal/turnip-submit-split.patch (Droid-VM/UniXNU fb9fb47): a kernel submission ends only where a
                 // command buffer begins, after the idle one.
                 a.push(Value::String("patches/mesa/turnip-submit-split.patch".into()));
+                // userland/metal/turnip-gmem-mutable-swap.patch: prefer safe mutable GMEM attachments on Adreno 750.
+                a.push(Value::String("patches/mesa/turnip-gmem-mutable-swap.patch".into()));
             }
             _ => bail!("{}: no list \"patches\"", pins.display()),
         },

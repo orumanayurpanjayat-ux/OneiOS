@@ -6,13 +6,13 @@
 #   ONEIOS_METAL_TARGET="iPhone18,2 24B156" userland/metal/build.sh   for iOS 27.2.1 (hooks/iPhone18,2-24B156.json), in
 #                               out/userland-24B156 (the default target, iPhone18,2 24A446, is out/userland's)
 #   METAL_RUNTIME=rt userland/metal/build.sh ...            the same with the bridge on metal2vulkan-rt (userland/metal/rt: the
-#                               pin development 6462199fa and its patches, the bridge rewritten on its API), in out/metal-rt and
+#                               pin development 89fb4207967f7a354d3ae96b9d5f09d3ba852ad4 and its patches, the bridge rewritten on its API), in out/metal-rt and
 #                               out/userland-rt unless METAL_WORK and METAL_OUT say otherwise; the default stays 624bab3
 #
 # What is built (docs/gpu.md section 7, docs/userland.md 7.1):
 #   libvulkan_freedreno.dylib   Mesa's Turnip (external/mesa-droidvm cecc0e9 + Droid-VM-UniXNU patches/mesa, the list of
 #                               scripts/data/adreno-compiler-inputs.json, + this folder's trace-turnip-init.patch and
-#                               turnip-idle-bo-cache.patch and turnip-submit-split.patch) with the darwin virtio-gpu backend, a Mach-O dylib
+#                               turnip-idle-bo-cache.patch, turnip-submit-split.patch and turnip-gmem-mutable-swap.patch) with the darwin virtio-gpu backend, a Mach-O dylib
 #   libadreno_metal_bridge.a    metal2vulkan (external/metal2vulkan 624bab3 + NativeMetal bridge/patches + Droid-VM-UniXNU
 #                               patches/metal2vulkan + this folder's m2v-spare-command-pools.patch, m2v-idle-memory.patch and m2v-compile-deadline.patch) behind
 #                               NativeMetal's C ABI; Rust, arm64e-apple-ios, std from source
@@ -108,6 +108,7 @@ stage() {
   cp "$HERE/trace-turnip-init.patch" "$R/patches/mesa/"
   cp "$HERE/turnip-idle-bo-cache.patch" "$R/patches/mesa/"
   cp "$HERE/turnip-submit-split.patch" "$R/patches/mesa/"
+  cp "$HERE/turnip-gmem-mutable-swap.patch" "$R/patches/mesa/"
   cp "$HERE/trace-metal-vulkan-init.patch" "$R/patches/metal2vulkan/"
   cp "$HERE/trace-metal-surfaces.patch" "$R/patches/"
   # Not a trace: spare command pools follow their recent use (docs/gpu.md, "Who keeps a blob"), applied after the trace
@@ -150,6 +151,11 @@ stage() {
   # backboardd's starts), after the idle one, applied once as well.
   if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$HERE/turnip-submit-split.patch" 2>/dev/null; then
     git -C "$R/.cache/mesa-work" apply "$HERE/turnip-submit-split.patch"
+  fi
+  # Adreno 750 GMEM mutable swap keeps the transient render target in GMEM when Turnip can safely do so.
+  # Apply it here as well as recording it in the clean-clone patch list, so resumed build trees receive it too.
+  if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$HERE/turnip-gmem-mutable-swap.patch" 2>/dev/null; then
+    git -C "$R/.cache/mesa-work" apply "$HERE/turnip-gmem-mutable-swap.patch"
   fi
   [ -d "$R/.cache/gpu-reference/metal2vulkan/.git" ] || git clone -q "$EXT/metal2vulkan" "$R/.cache/gpu-reference/metal2vulkan"
   # The staged scripts and sources: what differs from upstream, each said.

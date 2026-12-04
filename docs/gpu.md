@@ -6,6 +6,8 @@ Owner: fable-gpu. Date: 2026-11-10. The Metal path of OneiOS, as Droid-VM runs i
 Metal plug-in runs Turnip, Turnip speaks the drm/msm protocol over virtio-gpu's DRM native context, and the host
 serves that protocol on `/dev/kgsl-3d0` with Droid-VM's `drm2kgsl`.
 
+**Current S24 Ultra work on `main` (2026-12-04; source changes prepared, not built or device-verified):** the default shared-memory display helper reports the panel mode and votes that refresh rate on its Android surface. With `display=drm`, the host selects the largest mode from a built-in panel connector at its highest reported refresh, queues up to three KMS buffers, and copies matching-format scanout damage directly into the next display buffer; Samsung LTPO settings are restored when the KMS session ends. The detected rate is passed to iOS; above 60 Hz xnuhost adds `sheng-vsync-fixed=1`, and the staged kernel reports a fixed interval to CoreAnimation. The Metal Actions workflow selects the `rt` bridge, applies the Adreno 750 GMEM correction, and verifies `NativeAdrenoMetal.runtime=rt` both when building and when packaging a release. The local default `userland/metal/build.sh` still selects the legacy bridge. `oneios-sysmem=1` is an RT-only diagnostic A/B; leave it off for normal rendering. No verified artifact or S24 measurement exists for these changes yet; the RT limitations below still apply.
+
 **State, plainly (2026-11-10; the host side is Rust since 2026-11-23, section 2, and that build has not run on the
 phone).** The host side is written, builds for Android and passes its tests on the PC. On the phone only
 `gpuctl` has run (2026-11-11, runtime 0.1.3, as root from the fork's Hardware checks): KGSL opened, the context and
@@ -1662,13 +1664,16 @@ diff (so does `turnip-submit-split.patch`, 2026-11-25: the add-on after it recom
 that takes on the phone is not measured (no line times it); each app's first opening after the add-on pays for its own
 pipelines, and later boots hit.
 
-**The port to metal2vulkan-rt (2026-11-23, in progress):** [`userland/metal/rt/README.md`](../userland/metal/rt/README.md). Upstream rewrote the runtime
+**The port to metal2vulkan-rt (2026-11-23; now selected by the Metal Actions workflow, not device-verified):** [`userland/metal/rt/README.md`](../userland/metal/rt/README.md). Upstream rewrote the runtime
 (`metal2vulkan-runtime` 0.2); the inventory of our 56 patches on it, the loader-free instance (rt patch 0001, run on
 the laptop through ANV: 1000 of 1000 outputs right), Turnip as an Adreno 750 against rt's floor (above it with rt
 patch 0002; no `VK_EXT_device_generated_commands`, so rt refuses Metal indirect command buffers there) and a census
-of the guest's own metallibs. Since 2026-11-24 `METAL_RUNTIME=rt userland/metal/build.sh` builds the plug-in with the bridge
-rewritten on rt (all 184 functions of NativeMetal's C ABI) and rt patches 0001-0008, in `out/metal-rt`; the default
-build below is still the 624bab3 one, and stays the fallback (docs/switches.md, "The Metal add-on"). Not booted yet.
+of the guest's own metallibs. `METAL_RUNTIME=rt userland/metal/build.sh` builds the plug-in with the bridge rewritten
+on rt (all 184 functions of NativeMetal's C ABI); `userland/metal/rt/build.sh` pins the newer bridge and applies the
+patches through 0021. The repository's `metal-plugin` Actions workflow selects rt and writes the artifact to the
+package's expected path; `release.yml` rejects an artifact whose runtime marker is not `rt`. Local invocations of
+`userland/metal/build.sh` still default to 624bab3. No S24 boot has verified the RT build. RT limitations, including
+the lack of `VK_EXT_device_generated_commands`, remain open.
 
 Built with the toolchain of [building.md](building.md) section 9: Xcode's on macOS, the cross toolchain on Linux. The
 same command on both; every link is against this guest's own iOS 27 stubs (`out/ios27-tbd`).

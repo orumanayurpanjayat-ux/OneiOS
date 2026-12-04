@@ -13,6 +13,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// The largest buffer a slab slot holds.
 const SMALL_MAX: u64 = 32 << 10;
@@ -36,6 +37,17 @@ struct Slab {
     block: rt::Block,
     free: Vec<u32>,
     slots: u32,
+    empty_since: Option<Instant>,
+}
+
+/// Whether an empty slab may be returned to `rt` for a trim asking `idle_ms` ms of idle time.
+/// `idle_ms == 0` (memory pressure) frees every empty slab immediately; otherwise the slab must have
+/// stayed wholly empty for at least `idle_ms` so active between-frame slabs are not thrashed every 2 s.
+fn slab_is_idle_enough(empty_since: Option<Instant>, now: Instant, idle_ms: u32) -> bool {
+    if idle_ms == 0 {
+        return true;
+    }
+    empty_since.is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_millis(idle_ms as u64))
 }
 
 /// The slabs of every (memory class, size class).
@@ -52,12 +64,13 @@ impl SmallPools {
         let pool = &mut pools[class_index(class)][sc];
         if let Some((&id, slab)) = pool.iter_mut().find(|(_, s)| !s.free.is_empty()) {
             let slot = slab.free.pop().expect("a free slot");
+            slab.empty_since = None;
             return Ok((id, slot as u64 * size, size));
         }
         let block = device.take_block(class, SLAB).map_err(e("small buffer slab"))?;
         let slots = (SLAB / size) as u32;
         let id = block.id.get() as u64;
-        let mut slab = Slab { block, free: (1..slots).rev().collect(), slots };
+        let mut slab = Slab { block, free: (1..slots).rev().collect(), slots, empty_since: None };
         slab.free.shrink_to_fit();
         pool.insert(id, slab);
         Ok((id, 0, size))
@@ -77,7 +90,11 @@ impl SmallPools {
         let empty = match pool.get_mut(&id) {
             Some(slab) => {
                 slab.free.push((offset / size) as u32);
-                slab.free.len() as u32 == slab.slots
+                let is_empty = slab.free.len() as u32 == slab.slots;
+                if is_empty {
+                    slab.empty_since = Some(Instant::now());
+                }
+                is_empty
             }
             None => false,
         };
@@ -86,18 +103,27 @@ impl SmallPools {
         }
     }
 
-    /// Gives every empty slab back to rt (memory pressure, the plug-in's idle trim): how many went.
-    pub fn trim(&self) -> usize {
+    /// Gives empty slabs that have been idle for at least `idle_ms` ms back to rt (`0`: every empty slab
+    /// immediately, for memory pressure): how many went.
+    pub fn trim_idle(&self, idle_ms: u32) -> usize {
+        let now = Instant::now();
         let mut pools = self.pools.lock().unwrap_or_else(|p| p.into_inner());
         let mut n = 0;
         for class in pools.iter_mut() {
             for pool in class.iter_mut() {
                 let before = pool.len();
-                pool.retain(|_, s| s.free.len() as u32 != s.slots);
+                pool.retain(|_, s| {
+                    s.free.len() as u32 != s.slots || !slab_is_idle_enough(s.empty_since, now, idle_ms)
+                });
                 n += before - pool.len();
             }
         }
         n
+    }
+
+    /// Gives every empty slab back to rt immediately (memory pressure): how many went.
+    pub fn trim(&self) -> usize {
+        self.trim_idle(0)
     }
 }
 
@@ -186,12 +212,25 @@ struct SendPtr(*mut c_void);
 unsafe impl Send for SendPtr {}
 
 /// # Safety
-/// `pointer` is page aligned, holds `length` bytes and stays mapped until `release` runs (or the buffer is released, without one).
+/// `pointer` lies in mapped host pages holding `length` bytes that stay mapped until `release` runs (or the buffer is released,
+/// without one). The Vulkan host-memory import rounds `[pointer, pointer + length)` out to 4096-byte boundaries, which divides
+/// both Linux's 4 KiB and iOS's 16 KiB pages and stays strictly inside the OS pages `[pointer, pointer + length)` already touches.
 unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, options: u64, release: Option<(NmbRelease, *mut c_void)>)
                   -> *mut NmbBuffer {
     guard(std::ptr::null_mut(), || {
         let d = get(device)?;
-        let base = NonNull::new(pointer as *mut u8).ok_or("null memory")?;
+        if pointer.is_null() {
+            return Err("null memory".into());
+        }
+        if length == 0 {
+            return Err("no-copy buffer: empty".into());
+        }
+        const ALIGN: u64 = 4096;
+        let addr = pointer as u64;
+        let start = addr & !(ALIGN - 1);
+        let offset = addr - start;
+        let import_len = offset.checked_add(length).and_then(|end| end.checked_next_multiple_of(ALIGN)).ok_or("no-copy buffer: length overflow")?;
+        let base = NonNull::new(start as *mut u8).ok_or("null memory")?;
         let release = release.map(|(f, context)| {
             let (context, pointer) = (SendPtr(context), SendPtr(pointer));
             Box::new(move || {
@@ -200,9 +239,9 @@ unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, opt
                 unsafe { f(context.0, pointer.0, length) }
             }) as Box<dyn FnOnce() + Send>
         });
-        // SAFETY: the caller's contract: the pages are mapped readable and writable until the release runs.
-        let (block, _) = unsafe { d.device.import_host_memory(base, length, release) }.map_err(e("no-copy buffer"))?;
-        let buffer = d.device.new_buffer(block.id, 0, length, None).map_err(e("no-copy buffer"))?;
+        // SAFETY: the caller's contract: the OS pages covering `[pointer, pointer + length)` are mapped readable and writable until `release` runs.
+        let (block, _) = unsafe { d.device.import_host_memory(base, import_len, release) }.map_err(e("no-copy buffer"))?;
+        let buffer = d.device.new_buffer(block.id, offset, length, None).map_err(e("no-copy buffer"))?;
         Ok(boxed(NmbBuffer::new(buffer, d as *const NmbDevice, Hold::Block(block), options)))
     })
 }

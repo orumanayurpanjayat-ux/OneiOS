@@ -117,6 +117,8 @@ jobs:
         timeout-minutes: 120
         env:
           ONEIOS_METAL_TARGET: ${{ inputs.target }}
+          METAL_RUNTIME: rt
+          METAL_OUT: out/userland
           JOBS: '6'
         run: |
           set -euo pipefail
@@ -140,6 +142,7 @@ jobs:
             [ -s "$file" ] || { echo "::error::Required Metal build output is missing or empty: $file"; exit 1; }
           done
           [ "$(cat "$bundle/oneios-target")" = "$ONEIOS_METAL_TARGET" ] || { echo "::error::Bundle target does not match $ONEIOS_METAL_TARGET"; exit 1; }
+          [ "$(cat "$runtime")" = rt ] || { echo "::error::Metal workflow produced runtime '$(cat "$runtime")'; expected rt"; exit 1; }
           grep -Fq "\"target\": \"$ONEIOS_METAL_TARGET\"" "$record" || { echo "::error::Build record target does not match $ONEIOS_METAL_TARGET"; exit 1; }
           grep -Fq '"arch": "arm64e"' "$record" || { echo "::error::Build record does not identify arm64e binaries"; exit 1; }
           grep -Fq 'ios macho-check passed' "$record" || { echo "::error::Build record does not confirm the Mach-O check"; exit 1; }
@@ -150,7 +153,7 @@ jobs:
           {
             echo "### Metal plug-in outputs verified"
             echo "- Target: \`$ONEIOS_METAL_TARGET\`"
-            echo "- Bridge runtime: \`$(cat "$runtime")\`"
+            echo "- Bridge runtime: \`$(cat "$runtime")\` (required S24 Ultra runtime)"
             echo "- Bundle, arm64e binaries, Mach-O check, build record, capture plug-in, NGPUADD2 sidecar, and its phone-staging CDHashes are present."
             echo "- SHA-256 manifest: \`out/userland/NativeAdrenoMetal.sha256\`"
           } >> "$GITHUB_STEP_SUMMARY"

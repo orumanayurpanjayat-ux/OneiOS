@@ -1,13 +1,16 @@
 # The Metal bridge on metal2vulkan-rt (port in progress)
 
+> **S24 main build path (2026-12-04):** `.github/workflows/metal-plugin.yml` selects this RT bridge for the `iPhone18,2 24A446` guest, and `.github/workflows/release.yml` rejects an artifact unless its runtime marker is `rt`. `userland/metal/rt/build.sh` now pins `89fb4207967f7a354d3ae96b9d5f09d3ba852ad4` and applies the checked-in patches through 0021. The local default of `userland/metal/build.sh` remains 624bab3. No S24 artifact or runtime rendering has been verified from this change yet; the limitations below still apply.
+
 The owner's decision of 2026-11-23: "We need to refactor our patches on top of the new upstream." The add-on moves
 from metal2vulkan `624bab3` (2026-10-29) to the newest `development` of
 [steelbrain/metal2vulkan](https://github.com/steelbrain/metal2vulkan), where the runtime was rewritten as
 `metal2vulkan-runtime` 0.2 ("rt": one path for every device, no vendor identity, no environment gate). Our work is
-carried as a new, smaller patch set on top. The old add-on (624bab3, `userland/metal/build.sh`) stays the default and
-the fallback until a phone boot of the new one passes (docs/switches.md, the add-on row).
+carried as a new, smaller patch set on top. The old add-on (624bab3, `userland/metal/build.sh`) stays the local default
+and fallback. The S24 Actions workflow selects RT as its build candidate; only an S24 boot can verify that choice.
 
-Pin of this port: `development` **6462199fa** (2026-11-23 02:28 -0800), 9,217 commits after 624bab3.
+Current build pin: `development` **89fb4207967f7a354d3ae96b9d5f09d3ba852ad4**. The original exploration pin was
+`6462199fa` (2026-11-23); the historical patch inventory below describes that earlier snapshot unless noted.
 
 What is here:
 
@@ -90,9 +93,11 @@ kept in `out/`):
 
 The failures:
 
-- QuartzCore's 3 `variable_blur_*_compute` kernels: "unsupported: IdentityDomains (an encoder value the function reads
-  as TextureLevels(...))": rt's identity domains do not lower a texture's level count read by the shader yet
-  (`metal2vulkan/src/lower/select.rs`, `identity_refusal`). An upstream gap; to fix (a patch) or to wait for.
+- QuartzCore's 3 `variable_blur_*_compute` kernels were refused on the earlier `6462199fa` pin as
+  `IdentityDomains` because they read `TextureLevels(...)`. The current `89fb420` source explicitly admits both
+  `TextureLevels` and `TextureLevelBase` in identity domains and lowers the level views in `lower/texture/slot.rs`,
+  so that specific refusal is addressed by the pin update. The kernels still need a fresh build and an S24 runtime
+  capture before wallpaper blur can be called working.
 - `path_blit_vert_lp[fh]` + `path_blit_frag_lp[fh]`: "ColorAttachment { index: 2, metal: NilWithError }": the
   fragment function reads color 2 and the census gives one attachment. This is Droid-VM 0015's case (QuartzCore makes
   these pipelines for passes without that attachment); still needed, to port.
@@ -118,7 +123,7 @@ The stack on 624bab3, as `userland/metal/build.sh` builds it today:
    applies a fixed list) and `trace-metal-vulkan-init.patch` (applied by `ios metal-stage-edit`).
 5. **`m2v-spare-command-pools.patch`** (branch `fix/gpu-blobs` 50873fe, not on `main`).
 
-On the new tip (6462199fa), `git apply --check`: of the 56 patches, 4 apply (NativeMetal 0009, OneiOS 0101, 0102 and
+Historical audit of the 6462199fa tip: `git apply --check` found that of the 56 patches, 4 applied (NativeMetal 0009, OneiOS 0101, 0102 and
 0103's file but not its hunk: 0103 fails), the rest fail; 41 of them change a file that is gone.
 
 Decisions: **upstream** (the new tip does it), **bridge** (the consumer's job in rt's design: the bridge does it),

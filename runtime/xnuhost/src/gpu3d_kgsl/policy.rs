@@ -323,6 +323,8 @@ pub struct Policy {
     pub down_at_bottom: bool,
     pub easy: u32,
     pub down_need: u32,
+    /// Fast frames at TOP since the last heavy frame; lets a one-time governor estimate spike decay after a long run.
+    pub fast_at_top: u32,
     // counters (since the start)
     pub frames: u64,
     pub frames_top: u64,
@@ -345,6 +347,10 @@ pub const FENCE_SLOW_US: u64 = 100_000;
 /// The governor's clock in a burst before one is measured: half the top's (x16). The first frames at the governor teach
 /// the real ratio ([`Policy::gov_x16`]); a frame that (nearly) misses there sends the level back up at once.
 pub const DOWN_GUESS_X16: u32 = 32;
+
+/// After a governor miss, require a sustained fast stretch before reducing the governor-cost estimate again.
+const POST_MISS_DECAY_DELAY: u32 = 256;
+const POST_MISS_DECAY_STEP: u32 = 8;
 
 fn avg(avg: u32, sample: u32) -> u32 {
     if avg != 0 {
@@ -500,10 +506,23 @@ impl Policy {
             // Whether it would fit at the governor's clock (a burst's: not its bottom, which a cold frame meets).
             let cost = if self.down_at_bottom { self.at_bottom(gpu_us) } else { self.at_governor(gpu_us) };
             self.easy = if cost <= fit { self.easy + 1 } else { 0 };
+            let fast_for_guess = (gpu_us as u64 * DOWN_GUESS_X16 as u64 / 16) as u32 <= fit;
+            self.fast_at_top = if fast_for_guess { self.fast_at_top.saturating_add(1) } else { 0 };
+            if !self.down_at_bottom && self.gov_x16 > DOWN_GUESS_X16 && fast_for_guess {
+                let decay = self.misses == 0
+                    || (self.fast_at_top >= POST_MISS_DECAY_DELAY
+                        && (self.fast_at_top - POST_MISS_DECAY_DELAY) % POST_MISS_DECAY_STEP == 0);
+                if decay {
+                    self.gov_x16 = (self.gov_x16 - 1).max(DOWN_GUESS_X16);
+                }
+            }
             if self.level == Level::Top && self.easy >= self.down_need {
                 self.level = Level::Governor;
                 self.downs += 1;
                 self.easy = 0;
+                if self.gov_us > fit {
+                    self.gov_us = 0;
+                }
             }
             return;
         }
@@ -523,7 +542,18 @@ impl Policy {
                 self.ups += 1;
             }
             self.easy = 0;
+            self.fast_at_top = 0;
             self.down_need = if self.down_need < 64 { self.down_need * 4 } else { 64 };
+        }
+    }
+
+    /// Whether frame_done stepped from TOP to the governor; consuming this lets the renderer release the held boost.
+    pub fn take_step_down(&mut self) -> bool {
+        if self.level == Level::Governor && self.told == Level::Top {
+            self.told = Level::Governor;
+            true
+        } else {
+            false
         }
     }
 

@@ -1,4 +1,14 @@
-# S24 Ultra: frame rate, CPU heat and the camera (branch fix/s24-fps-heat-camera)
+# S24 Ultra: GPU acceleration and 120 Hz performance (main)
+
+## Main-branch update (2026-12-04; source changes prepared, not built or device-verified)
+
+- The default `display=shm` helper reports the native panel mode and votes its refresh rate on the Android surface. The optional `display=drm` backend selects the largest mode from a built-in DRM panel connector, queues up to three KMS buffers, copies matching-format scanout damage directly, and restores Samsung LTPO settings when the session ends.
+- The guest receives the detected panel rate. Above 60 Hz, xnuhost adds `sheng-vsync-fixed=1`; the staged kernel reports one fixed interval to CoreAnimation. `DisplayLinks.inc` targets UIKit's in-process animation manager and leaves other processes' link rates alone. This still needs an S24 frame-rate capture.
+- The Metal Actions workflow selects the RT bridge and requires its `rt` marker in the release package. Turnip applies `turnip-gmem-mutable-swap.patch`, which fixes mutable-GMEM channel swaps and edge handling for linear attachments. RT defaults to GMEM/system-memory autotuning; `oneios-sysmem=1` forces system-memory rendering only for an A/B check.
+- The host KGSL edits adjust idle boost decay and release the vCPU boost when no GPU work is pending. The RT bridge has additional texture, format, barrier, and memory-accounting ports. These are source changes only until CI builds the artifact and the S24 is booted.
+- RT still has known feature gaps recorded in [`userland/metal/rt/README.md`](../userland/metal/rt/README.md), including Metal indirect command buffers. A successful package does not prove that wallpaper, blur, or GPU acceleration works in the guest.
+
+The notes below record earlier investigation and evidence; their dates and measurements remain historical.
 
 The owner's goal of 2026-11-25: on the Galaxy S24 Ultra (iOS 27.0.1 24A446) raise Metal compositing to 60 fps, then
 120 (today 40-58 fps on the idle lock screen, 20-32 in launches and Control Center, about 10 fps in app open and close

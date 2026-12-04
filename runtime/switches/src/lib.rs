@@ -589,6 +589,15 @@ pub const SWITCHES: &[Switch] = &[
             "rt add-on only: the render server's GPU queues at the high priority. Off: the driver's default.",
         )
     },
+    Switch {
+        part: "metal",
+        ..text(
+            arg("oneios-sysmem", BOOL, "0", Some("1")),
+            "GPU",
+            "Force system-memory rendering (rt)",
+            "rt add-on only: force Turnip to use system-memory rendering instead of its GMEM/system-memory autotuner. Diagnostic A/B only; the default is autotuning.",
+        )
+    },
 ];
 
 const fn key(name: &'static str, kind: Kind) -> Key {

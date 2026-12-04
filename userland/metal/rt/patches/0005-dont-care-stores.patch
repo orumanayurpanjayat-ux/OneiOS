@@ -1,10 +1,10 @@
-OneiOS rt 0005: DeviceOptions::dont_care_stores: Metal's DontCare and MultisampleResolve stores as DONT_CARE where the consumer measured its driver keep either Metal answer (Turnip: 37 ms -> 9 ms a full-screen pass of 64 blended draws; Droid-VM 0021).
+OneiOS rt 0005: DeviceOptions::dont_care_stores: Metal's DontCare and MultisampleResolve stores as DONT_CARE where the consumer measured its driver keep either Metal answer (Turnip: 37 ms -> 9 ms a full-screen pass of 64 blended draws; Droid-VM 0021). Off by default: not sound where rt splits a pass (a split rendering loads what the DONT_CARE store left unwritten, 2026-11-28), so it is only an A/B.
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 313cbf88c..ec57929c5 100644
+index 86d39da46..97eedf816 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -375,6 +375,8 @@ pub(crate) struct Core {
+@@ -387,6 +387,8 @@ pub(crate) struct Core {
      pub(crate) caches: Caches,
      /// [`DeviceOptions::stage_memory_ceiling`], kept with a memory breach and compared at a make.
      pub(crate) stage_memory_ceiling: u64,
@@ -13,7 +13,7 @@ index 313cbf88c..ec57929c5 100644
      /// The compiled kernels by content, which every compute pipeline state of a content shares.
      pub(crate) kernels: KernelMap,
      /// The runtime's own kernels made so far (`crate::own`).
-@@ -464,6 +466,14 @@ pub struct DeviceOptions {
+@@ -480,6 +482,23 @@ pub struct DeviceOptions {
      /// breach entry that holds no ceiling counts as kept under 0, the default, so on a device
      /// given 0 every memory breach refuses.
      pub stage_memory_ceiling: u64,
@@ -24,11 +24,20 @@ index 313cbf88c..ec57929c5 100644
 +    /// Adreno, by Droid-VM's `gfxprobe dontcare` (Droid-VM 0021 on the old runtime), where
 +    /// `STORE` wrote a 4x attachment's samples to memory from every tile (37 ms against 9 ms a
 +    /// full-screen pass of 64 blended draws). False, the default, stores them.
++    ///
++    /// Not sound where a pass splits: the store is fixed as each rendering begins, and an
++    /// encoder that ends its rendering early (`RenderCommandEncoder::interrupt`: a memory
++    /// barrier after a draw that wrote memory, an attachment read's feedback move or shadow copy,
++    /// a copy of a texture over a buffer, a visibility result's copies) begins it again loading
++    /// what it stored (the `pass` module's documentation). A `DONT_CARE` store leaves a tiler's
++    /// tiles unwritten there, so the next rendering loads stale memory and the draws before the
++    /// split are lost (and a resolving pass resolves stale samples over them). The split is not
++    /// known as the rendering begins, so the consumer sets it only for an A/B of the speed.
 +    pub dont_care_stores: bool,
      /// For the device tests: what the block-maker thread does with the internals asked of it,
      /// from its first work on.
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-@@ -862,6 +872,7 @@ impl Device {
+@@ -911,6 +930,7 @@ impl Device {
              translator,
              caches,
              stage_memory_ceiling: options.stage_memory_ceiling,
@@ -37,10 +46,10 @@ index 313cbf88c..ec57929c5 100644
              own: crate::own::OwnKernels::default(),
              entries: metal2vulkan::pipeline::StageEntries::new(),
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 268346d4b..168f40300 100644
+index dd1d1c88c..7b9640d2b 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
-@@ -1037,9 +1037,13 @@ pub(crate) fn linear_shape(
+@@ -1062,9 +1062,13 @@ pub(crate) fn linear_shape(
  /// ([`Target::info`]).
  ///
  /// Err: [`Gap::RenderPass`] of [`RenderPassKind::StoreAction`].
@@ -54,7 +63,7 @@ index 268346d4b..168f40300 100644
  ) -> Result<(vk::AttachmentLoadOp, vk::AttachmentStoreOp), Error> {
      let load = match load {
          LoadAction::DontCare => vk::AttachmentLoadOp::DONT_CARE,
-@@ -1048,6 +1052,9 @@ pub(crate) fn ops(
+@@ -1073,6 +1077,9 @@ pub(crate) fn ops(
      };
      let gap = |kind| Err(Error::Unsupported(Gap::RenderPass { kind }));
      let store = match store {
@@ -64,7 +73,7 @@ index 268346d4b..168f40300 100644
          StoreAction::DontCare
          | StoreAction::Store
          | StoreAction::Unknown
-@@ -1147,7 +1154,7 @@ fn target(
+@@ -1170,7 +1177,7 @@ fn target(
      clear: vk::ClearValue,
      resolve: Option<Box<Resolve>>,
  ) -> Result<Target, Error> {
@@ -74,10 +83,10 @@ index 268346d4b..168f40300 100644
          vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => vk::ImageLayout::ATTACHMENT_OPTIMAL,
          home => home,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index d761ed9ce..df10582fd 100644
+index 88405a427..fdd4f6100 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -3734,7 +3734,7 @@ fn later_store(action: StoreAction, target: Option<&Target>) -> Result<(), Error
+@@ -4042,7 +4042,7 @@ fn later_store(action: StoreAction, target: Option<&Target>) -> Result<(), Error
      let Some(target) = target else {
          return Ok(());
      };
@@ -86,23 +95,6 @@ index d761ed9ce..df10582fd 100644
      match (resolving(action, true)?, target.resolve.is_some()) {
          (true, false) if action != StoreAction::Unknown => {
              Err(Error::Refused(Refusal::ResolveTexture))
-diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index db4366c93..62029544a 100644
---- a/crates/metal2vulkan-runtime/src/texture.rs
-+++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -4156,6 +4156,12 @@ impl Texture {
-         TextureObject::gpu_resource_id(self)
-     }
- 
-+    /// Its device's [`DeviceOptions::dont_care_stores`](crate::DeviceOptions::dont_care_stores)
-+    /// (rt patch 0005).
-+    pub(crate) fn dont_care_stores(&self) -> bool {
-+        self.device.core().dont_care_stores
-+    }
-+
-     /// `textureType`, `pixelFormat`, `width` and the rest, as made.
-     pub fn descriptor(&self) -> &TextureDescriptor {
-         TextureObject::descriptor(self)
 diff --git a/crates/metal2vulkan-runtime/src/tests/pass.rs b/crates/metal2vulkan-runtime/src/tests/pass.rs
 index 94375e8d0..291ee3cd6 100644
 --- a/crates/metal2vulkan-runtime/src/tests/pass.rs
@@ -137,5 +129,21 @@ index 94375e8d0..291ee3cd6 100644
 +        assert!(made == store_op, "{store:?} with DONT_CARE stores");
 +    }
  }
- 
+
  /// A pass over images that render as linear colour attachments alone (marked) renders where every
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index ef71a2753..176345c24 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4726,5 +4726,11 @@ impl Texture {
+         TextureObject::gpu_resource_id(self)
+     }
++
++    /// Its device's [`DeviceOptions::dont_care_stores`](crate::DeviceOptions::dont_care_stores)
++    /// (rt patch 0005).
++    pub(crate) fn dont_care_stores(&self) -> bool {
++        self.device.core().dont_care_stores
++    }
+     /// `textureType`, `pixelFormat`, `width` and the rest, as made. A view's `usage` is its base
+     /// texture's, which is what the view may be used with, where Metal's `usage` answers only
+     /// `ShaderRead` and `PixelFormatView` of a base of those, `ShaderWrite` and `RenderTarget`,

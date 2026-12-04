@@ -90,8 +90,8 @@ extern "C" void oneios_gpu_pool_row_start(unsigned port) {
         void (*cacheStats)(uint64_t *) = nullptr;
         uint64_t (*cacheTrim)(uint64_t) = nullptr;
         uint64_t shown[6] = {}, memoryShown[16] = {}, passShown[4] = {}, trimmed = 0;
-        for (unsigned minute = 1;; ++minute) {
-            sleep(60);
+        for (unsigned tick = 1;; ++tick) {
+            sleep(30);
             if (!cacheStats) {
                 char path[1024];
                 if (turnip::libraryPath(path, sizeof path))
@@ -101,6 +101,8 @@ extern "C" void oneios_gpu_pool_row_start(unsigned port) {
                     }
             }
             if (cacheTrim && gOneiosBoCacheIdle) trimmed += cacheTrim(30000);
+            if (tick % 2 != 0) continue;
+            const unsigned minute = tick / 2;
             uint64_t now[6] = {};
             if (m2v_command_pool_census(now, 6) != 6) continue;
             const uint64_t moved = now[1] > shown[1] ? now[1] - shown[1] : shown[1] - now[1];
