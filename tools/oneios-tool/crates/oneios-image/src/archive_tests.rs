@@ -108,3 +108,42 @@ fn verify_refuses_what_is_not_the_manifests_set() {
     let not_zstd = tmp.write("text.tar.zst", b"not a zstd stream");
     assert_eq!(refusal(&not_zstd), "ARCHIVE: empty file");
 }
+
+#[test]
+fn archive_pack_keeps_overlay_conf_and_verify_allows_conf_edits_or_removal() {
+    if need_zstd().is_err() {
+        eprintln!("skipped: no zstd");
+        return;
+    }
+    let tmp = Tmp::new("archive-conf");
+    let setdir = fake_set(&tmp, true, true);
+    std::fs::create_dir_all(format!("{setdir}/overlay/userland")).unwrap();
+    std::fs::write(format!("{setdir}/overlay/userland/xnuhost.conf"), b"scale=3\npen=auto\n").unwrap();
+    let profile = profile::load_profile(&tmp.path("test.toml")).unwrap();
+    manifest::make_manifest(&profile, &setdir, None, None, None).unwrap();
+
+    // `pack` includes overlay/userland/xnuhost.conf when present on disk (for OneOS app <= 0.5.104 compat) and verifies.
+    let out = tmp.path("new.tar.zst");
+    pack(&setdir, &out).unwrap();
+    verify_archive(&out).unwrap();
+    let tar = std::process::Command::new("zstd").args(["-dc", &out]).output().unwrap().stdout;
+    let mut archive = ::tar::Archive::new(&tar[..]);
+    let names: Vec<String> = archive.entries().unwrap().map(|e| e.unwrap().path().unwrap().display().to_string()).collect();
+    assert!(names.iter().any(|n| n == "overlay/userland/xnuhost.conf"), "packed archive should include overlay xnuhost.conf: {names:?}");
+
+    // Editing overlay/userland/xnuhost.conf after manifest creation still packs and verifies cleanly.
+    std::fs::write(format!("{setdir}/overlay/userland/xnuhost.conf"), b"scale=3\npen=off\nencoder=auto\n").unwrap();
+    let edited = tmp.path("edited.tar.zst");
+    pack(&setdir, &edited).unwrap();
+    verify_archive(&edited).unwrap();
+
+    // Removing overlay/userland/xnuhost.conf after manifest creation still packs (omitting it) and verifies cleanly.
+    std::fs::remove_file(format!("{setdir}/overlay/userland/xnuhost.conf")).unwrap();
+    let removed = tmp.path("removed.tar.zst");
+    pack(&setdir, &removed).unwrap();
+    verify_archive(&removed).unwrap();
+    let tar = std::process::Command::new("zstd").args(["-dc", &removed]).output().unwrap().stdout;
+    let mut archive = ::tar::Archive::new(&tar[..]);
+    let names: Vec<String> = archive.entries().unwrap().map(|e| e.unwrap().path().unwrap().display().to_string()).collect();
+    assert!(!names.iter().any(|n| n.ends_with("xnuhost.conf")), "removed xnuhost.conf must not be packed: {names:?}");
+}

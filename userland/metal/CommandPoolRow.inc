@@ -20,11 +20,14 @@
 // blobs were mostly 5-18 blobs of 32 MiB and more each, and nothing said whether they were pooled blocks with little
 // placed in them, dedicated images, or spares of images gone. metal2vulkan's census (userland/metal/m2v-idle-memory.patch,
 // m2v_memory_census, as of its last idle trim, every 2 s) says it:
-//   oneios-gpu-text: backboardd[64] GM p 7/448M u 210M e 2/128M d 11/400M s 3/150M bo -78M
+//   oneios-gpu-text: backboardd[64] GM p 7/448M u 210M e 2/128M d 11/400M s 3/150M bo -78M tuc 78M
 // p: pooled blocks with a placement / their MiB; u: the MiB placed in them; e: kept empty pooled blocks / MiB; d: dedicated
 // blocks / MiB (a placement past half a block, an image apart); s: spare dedicated image blocks / MiB (an image gone,
-// kept 10 s for the next of its size); bo: MiB of Turnip's cached BOs the idle trim gave back since the last row. Every
-// 60 s, only when a figure moved by 8 MiB or more (or the trim gave some back).
+// kept 10 s for the next of its size); bo: MiB of Turnip's cached BOs the idle trim gave back since the last row; tuc:
+// Turnip's cache of freed BOs now, as on the CP row (2026-11-29: on rt m2v_command_pool_census gives 0 words, so no CP
+// row was ever sent and tuc was nowhere). Every 60 s, only when a figure, tuc among them, moved by 8 MiB or more (or the
+// trim gave some back). streamText sends 63 characters at most: a row longer than that (figures of 4-5 digits) goes as
+// two, "GM p .. u .. e .. d .." and "GM s .. bo .. tuc ..", so the tail is never cut.
 //
 // The render pass row, every 5 minutes where render encoders ended (the same census, its last four words): on a tiler
 // each render pass instance loads and stores its attachments' tiles, so a pass split into several costs a store and a
@@ -34,7 +37,7 @@
 // enc: render encoders ended; inst: their render pass instances begun; split: the splits of their passes (inst - enc is
 // about split, plus resolve-only instances); barrier: the splits at a memory barrier of the program's.
 //
-// The idle trim of Turnip's BO cache (userland/metal/turnip-idle-bo-cache.patch): every 60 s, the cached BOs no allocation
+// The idle trim of Turnip's BO cache (userland/metal/turnip-idle-bo-cache.patch): every 30 s, the cached BOs no allocation
 // took for 30 s go back to the host (tu_darwin_bo_cache_trim_idle). The cache went back only past its budgets (96 + 16
 // MiB in the render server, 16 + 8 elsewhere) or at a memory pressure rise, so a still render server kept it full (tuc
 // 78M at a still screen, mac-int). A busy process takes its BOs back within seconds, so the trim reaches only a still one.
@@ -89,7 +92,10 @@ extern "C" void oneios_gpu_pool_row_start(unsigned port) {
         pthread_setname_np("pool-reporter");
         void (*cacheStats)(uint64_t *) = nullptr;
         uint64_t (*cacheTrim)(uint64_t) = nullptr;
-        uint64_t shown[6] = {}, memoryShown[16] = {}, passShown[4] = {}, trimmed = 0;
+        uint64_t shown[6] = {}, memoryShown[16] = {}, passShown[4] = {}, trimmed = 0, tucShown = 0;
+        // Trim idle Turnip BOs every 30 s (30 s idle age, matching v0.1.44's idle window so reading pauses keep hot
+        // BOs cached while post-boot bursts still return freed udmabufs within 30-60 s); log CP/GM rows every 60 s
+        // and RP rows every 5 minutes.
         for (unsigned tick = 1;; ++tick) {
             sleep(30);
             if (!cacheStats) {
@@ -104,18 +110,19 @@ extern "C" void oneios_gpu_pool_row_start(unsigned port) {
             if (tick % 2 != 0) continue;
             const unsigned minute = tick / 2;
             uint64_t now[6] = {};
-            if (m2v_command_pool_census(now, 6) != 6) continue;
-            const uint64_t moved = now[1] > shown[1] ? now[1] - shown[1] : shown[1] - now[1];
-            if (moved >= 32 || now[2] != shown[2] || now[4] != shown[4]) {
-                uint64_t cache[8] = {};
-                if (cacheStats) cacheStats(cache);
-                char row[64];
-                snprintf(row, sizeof row, "CP %llu/%llu cut +%llu/%llu idle +%llu/%llu tuc %lluM", (unsigned long long)now[0],
-                         (unsigned long long)now[1], (unsigned long long)(now[2] - shown[2]), (unsigned long long)(now[3] - shown[3]),
-                         (unsigned long long)(now[4] - shown[4]), (unsigned long long)(now[5] - shown[5]),
-                         (unsigned long long)(cache[5] >> 20));
-                streamText(*gpu, row);
-                memcpy(shown, now, sizeof shown);
+            if (m2v_command_pool_census(now, 6) == 6) {
+                const uint64_t moved = now[1] > shown[1] ? now[1] - shown[1] : shown[1] - now[1];
+                if (moved >= 32 || now[2] != shown[2] || now[4] != shown[4]) {
+                    uint64_t cache[8] = {};
+                    if (cacheStats) cacheStats(cache);
+                    char row[64];
+                    snprintf(row, sizeof row, "CP %llu/%llu cut +%llu/%llu idle +%llu/%llu tuc %lluM", (unsigned long long)now[0],
+                             (unsigned long long)now[1], (unsigned long long)(now[2] - shown[2]), (unsigned long long)(now[3] - shown[3]),
+                             (unsigned long long)(now[4] - shown[4]), (unsigned long long)(now[5] - shown[5]),
+                             (unsigned long long)(cache[5] >> 20));
+                    streamText(*gpu, row);
+                    memcpy(shown, now, sizeof shown);
+                }
             }
             uint64_t memory[16] = {};
             if (!&m2v_memory_census || m2v_memory_census(memory, 16) != 16) continue;
@@ -135,14 +142,29 @@ extern "C" void oneios_gpu_pool_row_start(unsigned port) {
                 const uint64_t a = memory[at], b = memoryShown[at];
                 if ((a > b ? a - b : b - a) >= (8 << 20)) movedBytes = true;
             }
+            // Turnip's cache of freed BOs (tuc): the CP row carries it only where metal2vulkan counts its pools, and on
+            // rt m2v_command_pool_census gives 0 words, so the GM row carries it too; a move of 8 MiB is a row as well.
+            uint64_t cache[8] = {};
+            if (cacheStats) cacheStats(cache);
+            if ((cache[5] > tucShown ? cache[5] - tucShown : tucShown - cache[5]) >= (8 << 20)) movedBytes = true;
             if (!movedBytes) continue;
-            char row[64];
-            snprintf(row, sizeof row, "GM p %llu/%lluM u %lluM e %llu/%lluM d %llu/%lluM s %llu/%lluM bo -%lluM",
-                     (unsigned long long)memory[0], oneiosMiB(memory[1]), oneiosMiB(memory[2]), (unsigned long long)memory[3],
-                     oneiosMiB(memory[4]), (unsigned long long)memory[5], oneiosMiB(memory[6]), (unsigned long long)memory[7],
-                     oneiosMiB(memory[8]), oneiosMiB(trimmed));
-            streamText(*gpu, row);
+            // streamText sends at most 63 characters; a longer row (figures of 4-5 digits) would lose its tail, tuc
+            // first. Then the head (p u e d) goes alone and the tail (s bo tuc) as a second "GM s ..." row.
+            char head[64], tail[64], row[160];
+            snprintf(head, sizeof head, "GM p %llu/%lluM u %lluM e %llu/%lluM d %llu/%lluM", (unsigned long long)memory[0],
+                     oneiosMiB(memory[1]), oneiosMiB(memory[2]), (unsigned long long)memory[3], oneiosMiB(memory[4]),
+                     (unsigned long long)memory[5], oneiosMiB(memory[6]));
+            snprintf(tail, sizeof tail, "s %llu/%lluM bo -%lluM tuc %lluM", (unsigned long long)memory[7],
+                     oneiosMiB(memory[8]), oneiosMiB(trimmed), (unsigned long long)(cache[5] >> 20));
+            if ((size_t)snprintf(row, sizeof row, "%s %s", head, tail) <= 63) {
+                streamText(*gpu, row);
+            } else {
+                streamText(*gpu, head);
+                snprintf(row, sizeof row, "GM %s", tail);
+                streamText(*gpu, row);
+            }
             memcpy(memoryShown, memory, sizeof memoryShown);
+            tucShown = cache[5];
             trimmed = 0;
         }
     }).detach();

@@ -17,8 +17,10 @@
 #![no_std]
 #![no_main]
 
+mod fp16;
+
 use core::arch::{asm, global_asm};
-use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
+use core::ptr::{addr_of, addr_of_mut, read_volatile};
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 use xnuhost_abi::*;
 
@@ -97,28 +99,6 @@ macro_rules! sys {
     }};
 }
 
-/// A copy the compiler does not turn into a memcpy call (the blob has none): by 8-byte words when both ends and the
-/// length allow it (every register block of a trap: x0-x30 and V0-V31 of the signal frame and the trap page, the esr),
-/// else by bytes. Each trap copies about 1.5 KiB in and out; byte by byte (stub.c's copy, the Rust port's first
-/// version) that was some 9000 instructions per trap, about 60% of the handler's (2026-11-23).
-///
-/// # Safety
-/// `from` and `to` are valid for `n` bytes.
-unsafe fn copy(to: *mut u8, from: *const u8, n: usize) {
-    if (to as usize | from as usize | n) & 7 == 0 {
-        let (to, from) = (to as *mut u64, from as *const u64);
-        for i in 0..n / 8 {
-            // SAFETY: the caller's ranges, 8-byte aligned (checked above).
-            unsafe { write_volatile(to.add(i), read_volatile(from.add(i))) };
-        }
-        return;
-    }
-    for i in 0..n {
-        // SAFETY: the caller's ranges.
-        unsafe { write_volatile(to.add(i), read_volatile(from.add(i))) };
-    }
-}
-
 /// The futex word at `p` as an atomic.
 ///
 /// # Safety
@@ -154,9 +134,9 @@ fn counter() -> u64 {
     v
 }
 
-/// xnuhost-abi's stub.rs, the hand-off: store the word, then wake the other side only if it said it sleeps.
-fn post(w: &AtomicU32, sleeping: &AtomicU32) {
-    w.store(1, Ordering::Release);
+/// xnuhost-abi's stub.rs, the hand-off: store `event` on the futex word, then wake the other side only if it said it sleeps.
+fn post(w: &AtomicU32, sleeping: &AtomicU32, event: u32) {
+    w.store(event, Ordering::Release);
     fence(Ordering::SeqCst);
     if sleeping.load(Ordering::Relaxed) != 0 {
         futex_wake(w);
@@ -275,6 +255,632 @@ fn config() -> *mut XsConfig {
     unsafe { (addr_of!(__xs_start) as *mut u8).add(XS_CONFIG_OFF as usize) as *mut XsConfig }
 }
 
+// ---- in-stub ARMv8.0 PAC / LSE / RCpc fast path (only active when XsConfig.non_pac_emu != 0) ----
+
+#[inline(always)]
+const fn strip_pac(va: u64) -> u64 {
+    if (va & (1u64 << 55)) != 0 {
+        va | 0xffff_0000_0000_0000
+    } else {
+        va & 0x0000_ffff_ffff_ffff
+    }
+}
+
+#[inline(always)]
+const fn check_user_addr(va: u64, bytes: u64, align: bool, va_limit: u64) -> Option<u64> {
+    let addr = va & 0x00ff_ffff_ffff_ffff;
+    if align && (addr & (bytes - 1)) != 0 {
+        return None;
+    }
+    if (addr & (1u64 << 55)) != 0 {
+        return None;
+    }
+    let Some(end) = addr.checked_add(bytes) else {
+        return None;
+    };
+    if va_limit != 0 && (addr >= va_limit || end > va_limit) {
+        return None;
+    }
+    Some(addr)
+}
+
+#[inline(always)]
+unsafe fn reg_r(mc: *const KSigcontext, r: u32) -> u64 {
+    let r = r & 31;
+    if r == 31 {
+        0
+    } else {
+        // SAFETY: `r < 31`, matching `KSigcontext.regs: [u64; 31]` without bounds-check panic paths.
+        unsafe { *addr_of!((*mc).regs).cast::<u64>().add(r as usize) }
+    }
+}
+
+#[inline(always)]
+unsafe fn reg_w(mc: *mut KSigcontext, r: u32, v: u64) {
+    let r = r & 31;
+    if r != 31 {
+        // SAFETY: `r < 31`, matching `KSigcontext.regs: [u64; 31]` without bounds-check panic paths.
+        unsafe { *addr_of_mut!((*mc).regs).cast::<u64>().add(r as usize) = v };
+    }
+}
+
+#[inline(always)]
+unsafe fn reg_sp_r(mc: *const KSigcontext, r: u32) -> u64 {
+    let r = r & 31;
+    if r == 31 {
+        // SAFETY: `mc` is the live signal context.
+        unsafe { (*mc).sp }
+    } else {
+        // SAFETY: `r < 31`, matching `KSigcontext.regs: [u64; 31]`.
+        unsafe { *addr_of!((*mc).regs).cast::<u64>().add(r as usize) }
+    }
+}
+
+#[inline(always)]
+unsafe fn reg_sp_w(mc: *mut KSigcontext, r: u32, v: u64) {
+    let r = r & 31;
+    if r == 31 {
+        // SAFETY: `mc` is the live signal context.
+        unsafe { (*mc).sp = v };
+    } else {
+        // SAFETY: `r < 31`, matching `KSigcontext.regs: [u64; 31]`.
+        unsafe { *addr_of_mut!((*mc).regs).cast::<u64>().add(r as usize) = v };
+    }
+}
+
+#[inline(always)]
+unsafe fn guarded_ldr_u64(fp: *mut u64, addr: u64) -> (u64, u64) {
+    let fault: u64;
+    let val: u64;
+    // SAFETY: arms `fp` (`emu_fault_pc`) before reading `addr`; a nested SIGSEGV/SIGBUS redirects PC to `9:` with x0=1.
+    unsafe {
+        asm!(
+            "adr x9, 9f",
+            "str x9, [x1]",
+            "ldr x2, [x2]",
+            "mov x0, #0",
+            "9:",
+            "str xzr, [x1]",
+            in("x1") fp,
+            inout("x2") addr => val,
+            out("x0") fault,
+            out("x9") _,
+            options(nostack, preserves_flags),
+        );
+    }
+    (fault, val)
+}
+
+macro_rules! guarded_ldar_op {
+    ($fp:expr, $addr:expr, $insn:literal) => {{
+        let fault: u64;
+        let val: u64;
+        // SAFETY: arms `fp` (`emu_fault_pc`) before an ARMv8.0 load-acquire; nested SIGSEGV/SIGBUS jumps to `9:` with x0=1.
+        unsafe {
+            asm!(
+                "adr x9, 9f",
+                "str x9, [x1]",
+                $insn,
+                "mov x0, #0",
+                "9:",
+                "str xzr, [x1]",
+                in("x1") $fp,
+                inout("x2") $addr => val,
+                out("x0") fault,
+                out("x9") _,
+                options(nostack, preserves_flags),
+            );
+        }
+        (fault, val)
+    }};
+}
+
+unsafe fn guarded_ldar(fp: *mut u64, addr: u64, size: u32) -> (u64, u64) {
+    match size {
+        0 => guarded_ldar_op!(fp, addr, "ldarb w2, [x2]"),
+        1 => guarded_ldar_op!(fp, addr, "ldarh w2, [x2]"),
+        2 => guarded_ldar_op!(fp, addr, "ldar w2, [x2]"),
+        _ => guarded_ldar_op!(fp, addr, "ldar x2, [x2]"),
+    }
+}
+
+macro_rules! guarded_cas_op {
+    ($fp:expr, $addr:expr, $cmp:expr, $new:expr, $ldaxr:literal, $cmp_op:literal, $stlxr:literal) => {{
+        let fault: u64;
+        let old: u64;
+        // SAFETY: arms `fp` before ARMv8.0 LL/SC CAS; nested SIGSEGV/SIGBUS (unmapped or COW page) jumps to `9:` with x0=1.
+        unsafe {
+            asm!(
+                "adr x9, 9f",
+                "str x9, [x1]",
+                "1:",
+                $ldaxr,
+                $cmp_op,
+                "b.ne 2f",
+                $stlxr,
+                "cbnz w9, 1b",
+                "dmb ish",
+                "b 3f",
+                "2:",
+                "clrex",
+                "3:",
+                "mov x0, #0",
+                "9:",
+                "str xzr, [x1]",
+                in("x1") $fp,
+                in("x2") $addr,
+                in("x3") $cmp,
+                in("x4") $new,
+                out("x5") old,
+                out("x0") fault,
+                out("x9") _,
+                options(nostack),
+            );
+        }
+        (fault, old)
+    }};
+}
+
+unsafe fn guarded_cas(fp: *mut u64, addr: u64, cmp: u64, new: u64, size: u32) -> (u64, u64) {
+    match size {
+        0 => guarded_cas_op!(fp, addr, cmp & 0xff, new & 0xff, "ldaxrb w5, [x2]", "cmp w5, w3", "stlxrb w9, w4, [x2]"),
+        1 => guarded_cas_op!(
+            fp,
+            addr,
+            cmp & 0xffff,
+            new & 0xffff,
+            "ldaxrh w5, [x2]",
+            "cmp w5, w3",
+            "stlxrh w9, w4, [x2]"
+        ),
+        2 => guarded_cas_op!(fp, addr, cmp, new, "ldaxr w5, [x2]", "cmp w5, w3", "stlxr w9, w4, [x2]"),
+        _ => guarded_cas_op!(fp, addr, cmp, new, "ldaxr x5, [x2]", "cmp x5, x3", "stlxr w9, x4, [x2]"),
+    }
+}
+
+unsafe fn guarded_casp64(fp: *mut u64, addr: u64, cmp0: u64, cmp1: u64, new0: u64, new1: u64) -> (u64, u64, u64) {
+    let fault: u64;
+    let old0: u64;
+    let old1: u64;
+    // SAFETY: arms `fp` before 128-bit ARMv8.0 ldaxp/stlxp CASP; nested SIGSEGV/SIGBUS jumps to `9:` with x0=1.
+    unsafe {
+        asm!(
+            "adr x9, 9f",
+            "str x9, [x1]",
+            "1:",
+            "ldaxp x6, x7, [x2]",
+            "cmp x6, x3",
+            "ccmp x7, x4, #0, eq",
+            "b.ne 2f",
+            "stlxp w9, x5, x8, [x2]",
+            "cbnz w9, 1b",
+            "dmb ish",
+            "b 3f",
+            "2:",
+            "clrex",
+            "3:",
+            "mov x0, #0",
+            "9:",
+            "str xzr, [x1]",
+            in("x1") fp,
+            in("x2") addr,
+            in("x3") cmp0,
+            in("x4") cmp1,
+            in("x5") new0,
+            in("x8") new1,
+            out("x6") old0,
+            out("x7") old1,
+            out("x0") fault,
+            out("x9") _,
+            options(nostack),
+        );
+    }
+    (fault, old0, old1)
+}
+
+macro_rules! guarded_rmw_op {
+    (
+        $fp:expr,
+        $addr:expr,
+        $arg:expr,
+        $op:expr,
+        $ldaxr:literal,
+        $add:literal,
+        $orr:literal,
+        $bic:literal,
+        $eor:literal,
+        $mov:literal,
+        $scmp:literal,
+        $ucmp:literal,
+        $csel_gt:literal,
+        $csel_lt:literal,
+        $csel_hi:literal,
+        $csel_lo:literal,
+        $stlxr:literal
+    ) => {{
+        let fault: u64;
+        let old: u64;
+        // SAFETY: arms `fp` before ARMv8.0 LL/SC RMW; nested SIGSEGV/SIGBUS jumps to `9:` with x0=1.
+        unsafe {
+            asm!(
+                "adr x9, 9f",
+                "str x9, [x1]",
+                "1:",
+                $ldaxr,
+                "cbnz w4, 10f",
+                $add,
+                "b 20f",
+                "10:",
+                "cmp w4, #3",
+                "b.hi 14f",
+                "cmp w4, #1",
+                "b.eq 11f",
+                "cmp w4, #2",
+                "b.eq 12f",
+                $orr,
+                "b 20f",
+                "11:",
+                $bic,
+                "b 20f",
+                "12:",
+                $eor,
+                "b 20f",
+                "14:",
+                "cmp w4, #8",
+                "b.ne 15f",
+                $mov,
+                "b 20f",
+                "15:",
+                "cmp w4, #6",
+                "b.hs 17f",
+                "cmp w4, #4",
+                "b.ne 16f",
+                $scmp,
+                $csel_gt,
+                "b 20f",
+                "16:",
+                $scmp,
+                $csel_lt,
+                "b 20f",
+                "17:",
+                "cmp w4, #6",
+                "b.ne 18f",
+                $ucmp,
+                $csel_hi,
+                "b 20f",
+                "18:",
+                $ucmp,
+                $csel_lo,
+                "20:",
+                $stlxr,
+                "cbnz w9, 1b",
+                "dmb ish",
+                "mov x0, #0",
+                "9:",
+                "str xzr, [x1]",
+                in("x1") $fp,
+                in("x2") $addr,
+                in("x3") $arg,
+                in("x4") $op as u64,
+                out("x5") old,
+                out("x0") fault,
+                out("x6") _,
+                out("x7") _,
+                out("x8") _,
+                out("x9") _,
+                options(nostack),
+            );
+        }
+        (fault, old)
+    }};
+}
+
+unsafe fn guarded_rmw(fp: *mut u64, addr: u64, arg: u64, op: u32, size: u32) -> (u64, u64) {
+    match size {
+        0 => guarded_rmw_op!(
+            fp,
+            addr,
+            arg & 0xff,
+            op,
+            "ldaxrb w5, [x2]",
+            "add w6, w5, w3",
+            "orr w6, w5, w3",
+            "bic w6, w5, w3",
+            "eor w6, w5, w3",
+            "mov w6, w3",
+            "sxtb w7, w5\nsxtb w8, w3\ncmp w7, w8",
+            "cmp w5, w3",
+            "csel w6, w5, w3, gt",
+            "csel w6, w5, w3, lt",
+            "csel w6, w5, w3, hi",
+            "csel w6, w5, w3, lo",
+            "stlxrb w9, w6, [x2]"
+        ),
+        1 => guarded_rmw_op!(
+            fp,
+            addr,
+            arg & 0xffff,
+            op,
+            "ldaxrh w5, [x2]",
+            "add w6, w5, w3",
+            "orr w6, w5, w3",
+            "bic w6, w5, w3",
+            "eor w6, w5, w3",
+            "mov w6, w3",
+            "sxth w7, w5\nsxth w8, w3\ncmp w7, w8",
+            "cmp w5, w3",
+            "csel w6, w5, w3, gt",
+            "csel w6, w5, w3, lt",
+            "csel w6, w5, w3, hi",
+            "csel w6, w5, w3, lo",
+            "stlxrh w9, w6, [x2]"
+        ),
+        2 => guarded_rmw_op!(
+            fp,
+            addr,
+            arg,
+            op,
+            "ldaxr w5, [x2]",
+            "add w6, w5, w3",
+            "orr w6, w5, w3",
+            "bic w6, w5, w3",
+            "eor w6, w5, w3",
+            "mov w6, w3",
+            "cmp w5, w3",
+            "cmp w5, w3",
+            "csel w6, w5, w3, gt",
+            "csel w6, w5, w3, lt",
+            "csel w6, w5, w3, hi",
+            "csel w6, w5, w3, lo",
+            "stlxr w9, w6, [x2]"
+        ),
+        _ => guarded_rmw_op!(
+            fp,
+            addr,
+            arg,
+            op,
+            "ldaxr x5, [x2]",
+            "add x6, x5, x3",
+            "orr x6, x5, x3",
+            "bic x6, x5, x3",
+            "eor x6, x5, x3",
+            "mov x6, x3",
+            "cmp x5, x3",
+            "cmp x5, x3",
+            "csel x6, x5, x3, gt",
+            "csel x6, x5, x3, lt",
+            "csel x6, x5, x3, hi",
+            "csel x6, x5, x3, lo",
+            "stlxr w9, x6, [x2]"
+        ),
+    }
+}
+
+const STUB_EMU_NONE: u8 = 0;
+const STUB_EMU_PAC: u8 = 1;
+const STUB_EMU_LSE: u8 = 2;
+const STUB_EMU_RCPC: u8 = 3;
+const STUB_EMU_FP16: u8 = 4;
+
+/// Fast-path ARMv8.3 PAC, ARMv8.1 LSE, ARMv8.3 RCpc `LDAPR`, scalar FEAT_FP16, and ARMv8.3 `FJCVTZS` emulation
+/// directly inside the task's `xs_handler`, eliminating the ~40 us futex + `process_vm_readv/writev` round-trip to
+/// `xnuhost` for every mapped userland trap.
+/// Returns a non-zero `STUB_EMU_*` class when `(*mc)` was updated; returns `STUB_EMU_NONE` (leaving `(*mc)` untouched)
+/// on any fault, alignment error, bounds check failure, or unhandled opcode so the regular `XH_TRAP_ILLEGAL` ->
+/// `xnuhost` path runs cleanly.
+unsafe fn emulate_in_stub(mc: *mut KSigcontext, fp: *mut u64, va_limit: u64, insn: u32) -> u8 {
+    // SAFETY: `mc` is the live signal context, `fp` points to `(*tp).emu_fault_pc`.
+    unsafe {
+        // 1. ARMv8.1 LSE Compare-and-Swap: CASB / CASH / CAS (hottest in libdispatch / libobjc / libmalloc)
+        if insn & 0x3fa0_7c00 == 0x08a0_7c00 {
+            let size = (insn >> 30) & 3;
+            let rs = (insn >> 16) & 31;
+            let rn = (insn >> 5) & 31;
+            let rt = insn & 31;
+            let Some(addr) = check_user_addr(reg_sp_r(mc, rn), 1u64 << size, true, va_limit) else {
+                return STUB_EMU_NONE;
+            };
+            let (fault, old) = guarded_cas(fp, addr, reg_r(mc, rs), reg_r(mc, rt), size);
+            if fault != 0 {
+                return STUB_EMU_NONE;
+            }
+            reg_w(mc, rs, old);
+            (*mc).pc = (*mc).pc.wrapping_add(4);
+            return STUB_EMU_LSE;
+        }
+
+        // 2. ARMv8.1 LSE Atomic Memory Operations: LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/SWP
+        if insn & 0x3f20_0c00 == 0x3820_0000 {
+            let op = (insn >> 12) & 0xf;
+            if op <= 8 {
+                let size = (insn >> 30) & 3;
+                let rs = (insn >> 16) & 31;
+                let rn = (insn >> 5) & 31;
+                let rt = insn & 31;
+                let Some(addr) = check_user_addr(reg_sp_r(mc, rn), 1u64 << size, true, va_limit) else {
+                    return STUB_EMU_NONE;
+                };
+                let (fault, old) = guarded_rmw(fp, addr, reg_r(mc, rs), op, size);
+                if fault != 0 {
+                    return STUB_EMU_NONE;
+                }
+                reg_w(mc, rt, old);
+                (*mc).pc = (*mc).pc.wrapping_add(4);
+                return STUB_EMU_LSE;
+            }
+        }
+
+        // 3. Authenticated loads: LDRAA / LDRAB Xt, [Xn, #simm]!
+        if insn & 0xff20_0400 == 0xf820_0400 {
+            let s = (insn >> 22) & 1;
+            let imm9 = (insn >> 12) & 0x1ff;
+            let raw10 = (s << 9) | imm9;
+            let simm10 = ((raw10 as i32) << 22) >> 22;
+            let offset = (simm10 as i64) * 8;
+            let writeback = (insn & (1 << 11)) != 0;
+            let rn = (insn >> 5) & 31;
+            let rt = insn & 31;
+            let eff_va = strip_pac(reg_sp_r(mc, rn)).wrapping_add(offset as u64);
+            let Some(addr) = check_user_addr(eff_va, 8, false, va_limit) else {
+                return STUB_EMU_NONE;
+            };
+            let (fault, val) = guarded_ldr_u64(fp, addr);
+            if fault != 0 {
+                return STUB_EMU_NONE;
+            }
+            if writeback {
+                reg_sp_w(mc, rn, eff_va);
+            }
+            reg_w(mc, rt, val);
+            (*mc).pc = (*mc).pc.wrapping_add(4);
+            return STUB_EMU_PAC;
+        }
+
+        // 4. ARMv8.1 LSE Compare-and-Swap Pair: CASP / CASPA / CASPL / CASPAL
+        if insn & 0xbfa0_7c00 == 0x0820_7c00 {
+            let is_64 = (insn & (1 << 30)) != 0;
+            let rs = (insn >> 16) & 31;
+            let rn = (insn >> 5) & 31;
+            let rt = insn & 31;
+            if (rs & 1) != 0 || (rt & 1) != 0 {
+                return STUB_EMU_NONE;
+            }
+            let bytes = if is_64 { 16u64 } else { 8u64 };
+            let Some(addr) = check_user_addr(reg_sp_r(mc, rn), bytes, true, va_limit) else {
+                return STUB_EMU_NONE;
+            };
+            if !is_64 {
+                let cmp = (reg_r(mc, rs) & 0xffff_ffff) | ((reg_r(mc, rs + 1) & 0xffff_ffff) << 32);
+                let new = (reg_r(mc, rt) & 0xffff_ffff) | ((reg_r(mc, rt + 1) & 0xffff_ffff) << 32);
+                let (fault, old) = guarded_cas(fp, addr, cmp, new, 3);
+                if fault != 0 {
+                    return STUB_EMU_NONE;
+                }
+                reg_w(mc, rs, old & 0xffff_ffff);
+                reg_w(mc, rs + 1, old >> 32);
+            } else {
+                let (fault, old0, old1) =
+                    guarded_casp64(fp, addr, reg_r(mc, rs), reg_r(mc, rs + 1), reg_r(mc, rt), reg_r(mc, rt + 1));
+                if fault != 0 {
+                    return STUB_EMU_NONE;
+                }
+                reg_w(mc, rs, old0);
+                reg_w(mc, rs + 1, old1);
+            }
+            (*mc).pc = (*mc).pc.wrapping_add(4);
+            return STUB_EMU_LSE;
+        }
+
+        // 5. ARMv8.3 RCpc Load-Acquire: LDAPR / LDAPRB / LDAPRH
+        if insn & 0x3fff_fc00 == 0x38bf_c000 {
+            let size = (insn >> 30) & 3;
+            let rn = (insn >> 5) & 31;
+            let rt = insn & 31;
+            let Some(addr) = check_user_addr(reg_sp_r(mc, rn), 1u64 << size, true, va_limit) else {
+                return STUB_EMU_NONE;
+            };
+            let (fault, val) = guarded_ldar(fp, addr, size);
+            if fault != 0 {
+                return STUB_EMU_NONE;
+            }
+            reg_w(mc, rt, val);
+            (*mc).pc = (*mc).pc.wrapping_add(4);
+            return STUB_EMU_RCPC;
+        }
+
+        // 6. Hint-space PAC instructions
+        if insn & 0xffff_f01f == 0xd503_201f {
+            let imm = (insn >> 5) & 0x7f;
+            match imm {
+                8 | 10 | 24 | 25 | 26 | 27 => {
+                    (*mc).pc = (*mc).pc.wrapping_add(4);
+                    return STUB_EMU_PAC;
+                }
+                7 | 28 | 29 | 30 | 31 => {
+                    let lr = strip_pac(reg_r(mc, 30));
+                    reg_w(mc, 30, lr);
+                    (*mc).pc = (*mc).pc.wrapping_add(4);
+                    return STUB_EMU_PAC;
+                }
+                12 | 14 => {
+                    let x17 = strip_pac(reg_r(mc, 17));
+                    reg_w(mc, 17, x17);
+                    (*mc).pc = (*mc).pc.wrapping_add(4);
+                    return STUB_EMU_PAC;
+                }
+                _ => return STUB_EMU_NONE,
+            }
+        }
+
+        // 7. Data-processing (1 source) PAC instructions: 0xdac1_0000
+        if insn & 0xffff_0000 == 0xdac1_0000 {
+            let opcode = (insn >> 10) & 0x3f;
+            let rn = (insn >> 5) & 31;
+            let rd = insn & 31;
+            if opcode <= 17 && (opcode < 8 || rn == 31) {
+                let stripped = strip_pac(reg_r(mc, rd));
+                reg_w(mc, rd, stripped);
+                (*mc).pc = (*mc).pc.wrapping_add(4);
+                return STUB_EMU_PAC;
+            }
+            return STUB_EMU_NONE;
+        }
+
+        // 8. PACGA Xd, Xn, Xm
+        if insn & 0xffe0_fc00 == 0x9ac0_3000 {
+            reg_w(mc, insn & 31, 0);
+            (*mc).pc = (*mc).pc.wrapping_add(4);
+            return STUB_EMU_PAC;
+        }
+
+        // 9. Authenticated branches & returns: RETAA/RETAB, BRAA*/BLRAA*
+        if insn == 0xd65f_0bff || insn == 0xd65f_0fff {
+            (*mc).pc = strip_pac(reg_r(mc, 30));
+            return STUB_EMU_PAC;
+        }
+        if insn & 0xffff_f81f == 0xd61f_081f || insn & 0xffff_f800 == 0xd71f_0800 {
+            let rn = (insn >> 5) & 31;
+            (*mc).pc = strip_pac(reg_r(mc, rn));
+            return STUB_EMU_PAC;
+        }
+        if insn & 0xffff_f81f == 0xd63f_081f || insn & 0xffff_f800 == 0xd73f_0800 {
+            let rn = (insn >> 5) & 31;
+            let target = strip_pac(reg_r(mc, rn));
+            reg_w(mc, 30, (*mc).pc.wrapping_add(4));
+            (*mc).pc = target;
+            return STUB_EMU_PAC;
+        }
+
+        // 10. Scalar FEAT_FP16 + ARMv8.3 FJCVTZS (pure integer arithmetic; no hardware FP/SIMD registers touched).
+        if fp16::is_candidate(insn) {
+            if !find_record(mc, SVE_MAGIC).is_null() {
+                return STUB_EMU_NONE;
+            }
+            let fp_rec = find_record(mc, FPSIMD_MAGIC);
+            if fp_rec.is_null() {
+                return STUB_EMU_NONE;
+            }
+            let base = addr_of!((*mc).reserved) as usize;
+            let fp_addr = fp_rec as usize;
+            let off = fp_addr.wrapping_sub(base);
+            let rec_size = (fp_rec.add(4) as *const u32).read() as usize;
+            if (fp_addr & 7) != 0 || rec_size < 16 + 32 * 16 || off > 4096 - (16 + 32 * 16) {
+                return STUB_EMU_NONE;
+            }
+            let regs = &mut *addr_of_mut!((*mc).regs);
+            let pstate = &mut *addr_of_mut!((*mc).pstate);
+            let fpsr = &mut *(fp_rec.add(8) as *mut u32);
+            let fpcr = (fp_rec.add(12) as *const u32).read();
+            let v = &mut *(fp_rec.add(16) as *mut [[u64; 2]; 32]);
+            if fp16::emulate_scalar_fp16_or_fjcvtzs(regs, v, pstate, fpsr, fpcr, insn) {
+                (*mc).pc = (*mc).pc.wrapping_add(4);
+                return STUB_EMU_FP16;
+            }
+        }
+    }
+    STUB_EMU_NONE
+}
+
 /// Every signal of an iOS thread. It runs on the thread's own signal stack, which is inside its area.
 ///
 /// # Safety
@@ -289,26 +895,75 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
     // SAFETY: tp is the thread's trap page (its area's first page, shared with xnuhost), uc the kernel's frame.
     unsafe {
         let mc = addr_of_mut!((*uc).mc);
+        // Nested SIGSEGV/SIGBUS recovery for `emulate_in_stub` guarded memory accesses: jump to the landing pad
+        // with x0 = 1 so the outer SIGILL handler falls through to xnuhost (`XH_TRAP_ILLEGAL` -> `XH_TRAP_FAULT`).
+        if (signo == SIGSEGV || signo == SIGBUS) && (*tp).emu_fault_pc != 0 {
+            (*mc).pc = (*tp).emu_fault_pc;
+            (*mc).regs[0] = 1;
+            (*tp).emu_fault_pc = 0;
+            return;
+        }
+        // Fast-path MACH_ARM_TRAP_ABSTIME (-3) and MACH_ARM_TRAP_CONTTIME (-4) when XNU runs with a scaled
+        // virtual timebase (droidvm-timebase-hz=24000000 over a 19.2 MHz counter): USER_TIMEBASE_NONE sends every
+        // userspace mach_absolute_time()/mach_continuous_time() through svc #0x80. Hosted XNU never sleeps
+        // (cpu_base_timebase == 0, mach_absolutetime_asleep == 0), so returning timebase_from_counter(CNTVCT_EL0)
+        // here matches handle_mach_absolute_time_trap/handle_mach_continuous_time_trap exactly without a vCPU
+        // round-trip. Apple's libsystem_kernel loads the trap number with 32-bit `movn w16, #2/#3` (zero-extending
+        // to 0xffff_fffd / 0xffff_fffc), so match `(int32_t)x16` exactly as XNU's `handle_svc` does.
+        if signo == SIGSYS && (*tp).booted != 0 {
+            let num = (*config).timebase_num as u64;
+            let den = (*config).timebase_den as u64;
+            let x16 = (*mc).regs[16] as i32 as i64;
+            if num != den
+                && den != 0
+                && (x16 == -3 || x16 == -4)
+                && read_volatile((*mc).pc.wrapping_sub(4) as *const u32) == 0xd400_1001
+            {
+                let c = counter();
+                (*mc).regs[0] = (c / den).wrapping_mul(num).wrapping_add((c % den).wrapping_mul(num) / den);
+                return;
+            }
+        }
+        // Fast-path ARMv8.3 PAC / ARMv8.1 LSE / ARMv8.3 RCpc / scalar FEAT_FP16 / FJCVTZS SIGILL traps directly inside
+        // the task process (~2 us vs ~40 us cross-process futex + process_vm round-trip). Zero overhead when
+        // `non_pac_emu == 0`.
+        if signo == SIGILL && (*tp).booted != 0 && (*config).non_pac_emu != 0 {
+            let orig_pc = (*mc).pc;
+            let insn = read_volatile(orig_pc as *const u32);
+            let kind = emulate_in_stub(mc, addr_of_mut!((*tp).emu_fault_pc), (*config).base, insn);
+            if kind != STUB_EMU_NONE {
+                match kind {
+                    STUB_EMU_PAC => (*tp).emu_stub_pac = (*tp).emu_stub_pac.wrapping_add(1),
+                    STUB_EMU_LSE => (*tp).emu_stub_lse = (*tp).emu_stub_lse.wrapping_add(1),
+                    STUB_EMU_RCPC => (*tp).emu_stub_rcpc = (*tp).emu_stub_rcpc.wrapping_add(1),
+                    STUB_EMU_FP16 => (*tp).emu_stub_fp16 = (*tp).emu_stub_fp16.wrapping_add(1),
+                    _ => {}
+                }
+                (*tp).emu_stub_last_pc = orig_pc;
+                (*tp).emu_stub_last_insn = insn;
+                return;
+            }
+        }
         let st = addr_of_mut!((*tp).state);
         let trap = addr_of_mut!((*tp).trap);
 
         (*tp).t_enter = counter();
-        copy(addr_of_mut!((*st).x) as *mut u8, addr_of!((*mc).regs) as *const u8, 31 * 8);
+        copy_state(addr_of_mut!((*st).x) as *mut u8, addr_of!((*mc).regs) as *const u8, 31 * 8);
         (*st).sp = (*mc).sp;
         (*st).pc = (*mc).pc;
         (*st).pstate = (*mc).pstate;
         asm!("mrs {}, tpidr_el0", out(reg)(*st).tsd, options(nomem, nostack, preserves_flags));
         let fp = find_record(mc, FPSIMD_MAGIC);
         if !fp.is_null() {
-            copy(addr_of_mut!((*st).fpsr) as *mut u8, fp.add(8), 4);
-            copy(addr_of_mut!((*st).fpcr) as *mut u8, fp.add(12), 4);
-            copy(addr_of_mut!((*st).v) as *mut u8, fp.add(16), 32 * 16);
+            copy_state(addr_of_mut!((*st).fpsr) as *mut u8, fp.add(8), 4);
+            copy_state(addr_of_mut!((*st).fpcr) as *mut u8, fp.add(12), 4);
+            copy_state(addr_of_mut!((*st).v) as *mut u8, fp.add(16), 32 * 16);
         }
         let esr = find_record(mc, ESR_MAGIC);
         (*trap).signo = signo as u32;
         (*trap).esr = 0;
         if !esr.is_null() {
-            copy(addr_of_mut!((*trap).esr) as *mut u8, esr.add(8), 8);
+            copy_state(addr_of_mut!((*trap).esr) as *mut u8, esr.add(8), 8);
         }
         (*trap).far = 0;
         (*trap).svc = 0;
@@ -357,9 +1012,9 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
         let host_sleeping = word(addr_of_mut!((*tp).host_sleeping));
         to_task.store(0, Ordering::Release);
         if (*trap).kind == XH_TRAP_BOOT {
-            wake(to_host); // thread_create waits for this one in a timed futex
+            wake(to_host); // thread_create waits for this one in a timed futex (XS_HOST_TRAPPED == 1)
         } else {
-            post(to_host, host_sleeping);
+            post(to_host, host_sleeping, XS_HOST_TRAPPED);
         }
         (*tp).slept = await_word(to_task, word(addr_of_mut!((*tp).task_sleeping)), (*tp).spin_ticks);
         (*tp).t_woken = counter();
@@ -369,7 +1024,8 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
 
         // Maps, and unmaps given while none of the task's threads ran, that the kernel gave for this task since its
         // last order (task.rs, map-defer): carried out here, in their order, before the thread runs again, while
-        // xnuhost holds the task's order lock; then to_host is woken for them.
+        // xnuhost holds the task's order lock; then XS_HOST_OPS_ACK is published on to_host so a host FUTEX_WAIT
+        // cannot miss the wakeup.
         let nops = (*tp).nops;
         if nops != 0 {
             let ops = (tp as *mut u8).add(XS_OPS_OFF as usize) as *mut XsOp;
@@ -392,24 +1048,21 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
             }
             (*tp).nops = 0;
             word(addr_of_mut!((*tp).ops_done)).store(1, Ordering::Release);
-            fence(Ordering::SeqCst);
-            if host_sleeping.load(Ordering::Relaxed) != 0 {
-                futex_wake(to_host);
-            }
+            post(to_host, host_sleeping, XS_HOST_OPS_ACK);
         }
 
         if (*tp).pac_set != 0 {
             (*tp).pac_set = 0;
             sys!(NR_PRCTL, PR_PAC_SET_ENABLED_KEYS, 0xf, (*tp).pac_enabled & 0xf, 0, 0);
         }
-        copy(addr_of_mut!((*mc).regs) as *mut u8, addr_of!((*st).x) as *const u8, 31 * 8);
+        copy_state(addr_of_mut!((*mc).regs) as *mut u8, addr_of!((*st).x) as *const u8, 31 * 8);
         (*mc).sp = (*st).sp;
         (*mc).pc = (*st).pc;
         (*mc).pstate = (*st).pstate & 0xf000_0000; // NZCV; EL0t, interrupts unmasked
         if !fp.is_null() {
-            copy(fp.add(8), addr_of!((*st).fpsr) as *const u8, 4);
-            copy(fp.add(12), addr_of!((*st).fpcr) as *const u8, 4);
-            copy(fp.add(16), addr_of!((*st).v) as *const u8, 32 * 16);
+            copy_state(fp.add(8), addr_of!((*st).fpsr) as *const u8, 4);
+            copy_state(fp.add(12), addr_of!((*st).fpcr) as *const u8, 4);
+            copy_state(fp.add(16), addr_of!((*st).v) as *const u8, 32 * 16);
         }
         // A thread with live SVE state (none of iOS's code has any, but the host's may) is restored from the SVE
         // record instead: V[n] is the low 128 bits of Z[n]. Record: head, u16 vl, ..., then Z0..Z31.
@@ -419,7 +1072,7 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
             let vl = (sve.add(8) as *const u16).read() as usize;
             if vl >= 16 && size >= 16 + 32 * vl {
                 for n in 0..32 {
-                    copy(sve.add(16 + n * vl), (addr_of!((*st).v) as *const u8).add(n * 16), 16);
+                    copy_state(sve.add(16 + n * vl), (addr_of!((*st).v) as *const u8).add(n * 16), 16);
                 }
             }
         }
@@ -588,11 +1241,18 @@ extern "C" fn xs_main() -> ! {
         restorer: xs_restorer as *const () as usize,
         mask: !0, // no nesting: a second signal waits for sigreturn
     };
+    let sigill_action = Action {
+        // Allow synchronous SIGSEGV/SIGBUS inside `emulate_in_stub` to nest into `xs_handler`'s `emu_fault_pc`
+        // landing pad; all other signals remain masked until sigreturn.
+        mask: !(1u64 << ((SIGSEGV - 1) as u32)) & !(1u64 << ((SIGBUS - 1) as u32)),
+        ..action
+    };
     for signal in [SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, kick as i32] {
         if r < 0 {
             break;
         }
-        r = sys!(NR_RT_SIGACTION, signal, &action as *const Action, 0, 8);
+        let act = if signal == SIGILL { &sigill_action } else { &action };
+        r = sys!(NR_RT_SIGACTION, signal, act as *const Action, 0, 8);
     }
     if r >= 0 && uid >= 0 {
         r = sys!(NR_SETRESGID, uid, uid, uid);

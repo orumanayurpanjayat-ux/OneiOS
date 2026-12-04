@@ -58,6 +58,8 @@ labels = [
   "com.apple.navd",
   # PosterBoard's wallpaper gallery is empty without it
   "com.apple.duetexpertd",
+  # MobileMail retries its connection to it without end when it is missing
+  "com.apple.email.maild",
 ]
 
 [keep.reasons]
@@ -72,6 +74,7 @@ labels = [
 "com.apple.analyticsd" = "without it backboardd spun at 217% CPU after a brightness change: CoreAnalytics::Client::retryXpcMessageHelper_sync makes a new connection for each retry of a synchronous send (__kernelrpc_mach_port_construct_trap in a loop) and the brightness never reached the panel (phone, 2026-11-12, oneios-ubt). vphone's base27 disables it; here the lookups found no service and the clients spun"
 "com.apple.navd" = "without it GeneralMapsWidget (MNNavigationServiceRemoteProxy) reconnects to com.apple.navigationService with no back-off: about 28000 `failed to do a bootstrap look-up: xpc_error=No such process` in the typing boot of 2026-11-22, the widget at 54-103% of a core with geod 30-46% and launchd 13-24% beside it, while Settings was typing (phone, xnuhost-s6.log). vphone's base27 disables it. A Data store made from an older seed gets it enabled by the kernel (hosted 0083, through 0044's list)"
 "com.apple.duetexpertd" = "PosterBoard's Add New Wallpaper gallery asks ATXFaceSuggestionClient (com.apple.proactive.FaceSuggestions.xpc, its service) for the gallery; without it launchd answers No such process, PosterBoard logs `_pushFaceGalleryConfigurationUpdate: no gallery received? Erroring out` and the gallery loads forever (phone, 2026-11-23 07:38 UTC, boot-rust). vphone's base27 disables it. A Data store made from an older seed gets it enabled by the kernel (hosted 0092)"
+"com.apple.email.maild" = "Mail's daemon: with it disabled MobileMail's EMRemoteConnection retried without end (164,779 + 138,314 log lines in one session; MobileMail took 1.1-2.6 s of CPU in the hitches around its close: YumikoHayamato/OneiOS take18, 2026-11-27, ported from e7de2a94). vphone's base27 disables it. A Data store made from an older seed gets it enabled by the kernel (hosted 0092)"
 "com.apple.security.cryptexd" = "needs /chosen/manifest-properties in the device tree, or it restarts every 10 s (iOSPlus10 notes 5167-5175)"
 
 # ---- idle -------------------------------------------------------------------------------------------------
@@ -116,7 +119,7 @@ labels = [
   "com.apple.batteryintelligenced", "com.apple.biomesyncd", "com.apple.bookassetd", "com.apple.callintelligenced",
   "com.apple.carkitd", "com.apple.cdpd", "com.apple.cmfsyncagent", "com.apple.coreidvd",
   "com.apple.corespeechd",
-  "com.apple.email.maild", "com.apple.eyereliefd", "com.apple.familycircled",
+  "com.apple.eyereliefd", "com.apple.familycircled",
   "com.apple.findmy.findmybeaconingd", "com.apple.findmy.findmylocated", "com.apple.finhealthd",
   "com.apple.fitnesscoachingd", "com.apple.fitnessintelligenced", "com.apple.gamed",
   "com.apple.homed", "com.apple.homeeventsd", "com.apple.hybridsearchd",
@@ -207,3 +210,23 @@ labels = [
   "com.apple.biometrickitd.pearl", "com.apple.cloudpaird", "com.apple.sirittsd", "com.apple.PerfPowerServices",
   "com.apple.biomed",
 ]
+
+# ---- jetsam memory floors: Metal-using system daemons and XPC services -------------------------------------
+# NativeAdrenoMetal + Turnip + metal2vulkan-rt carry a >16 MiB GPU slab baseline, which trips iOS's stock 15 MB
+# per-process daemon jetsam limit (JETSAM_REASON_MEMORY_PERPROCESSLIMIT). Raised via the Supplemental cryptex
+# jetsam overlay on a sealed root (/private/preboot/Cryptexes/Supplemental/System/Library/JetsamProperties/
+# com.apple.jetsamproperties.cryptex.plist, merged by iOS 27 launchd; /private/var/oneios/preboot is union-bound
+# over /private/preboot by hosted 0004) and in-place in com.apple.jetsamproperties.*.plist on a rw root.
+[[jetsam]]
+label = "com.apple.iconservices.iconservicesagent"
+kinds = ["Daemon"]
+active_soft_mb = 128
+inactive_hard_mb = 128
+source = "phone v0.1.44/v0.1.46 ioslog (2026-11-28): iconservicesagent loads NativeAdrenoMetal + libvulkan_freedreno.dylib (124 MiB GPU blobs) and was killed by memorystatus per-process-limit at 26742-28526 KB (JETSAM_REASON_MEMORY_PERPROCESSLIMIT) while rendering Home Screen icons"
+
+[[jetsam]]
+label = "com.apple.MapKit.SnapshotService"
+kinds = ["Daemon", "XPCService"]
+active_soft_mb = 128
+inactive_hard_mb = 128
+source = "phone v0.1.44/v0.1.46 ioslog (2026-11-28): com.apple.MapKit.SnapshotService was killed by memorystatus per-process-limit at 15959-16799 KB (type:daemon, JETSAM_REASON_MEMORY_PERPROCESSLIMIT) under Metal/RenderBox snapshot load"

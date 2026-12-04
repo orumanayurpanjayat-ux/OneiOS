@@ -50,6 +50,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "oneios-gunyah"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "onebridges",
+ "oneios-switches",
+ "xh-core",
+]
+
+[[package]]
 name = "oneios-package-tools"
 version = "0.1.0"
 dependencies = [

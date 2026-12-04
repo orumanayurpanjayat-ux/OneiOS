@@ -40,8 +40,9 @@ start() {
   $ADB shell "su -c 'mkdir -p $STAGE/logs; [ -f $PIDFILE ] && kill \$(cat $PIDFILE) 2>/dev/null; rm -f $PIDFILE
     nohup $BB nc -lk -p $PHONE_PORT -e $BB nc $GUEST_IP $GUEST_PORT \
       </dev/null >>$LOG 2>&1 & echo \$! > $PIDFILE'" || die "could not start relay on phone"
-  sleep 0.5
   $ADB forward "tcp:$LOCAL_PORT" "tcp:$PHONE_PORT" || die "adb forward failed"
+  $ADB shell "su -c '[ -f $PIDFILE ] && kill -0 \$(cat $PIDFILE) 2>/dev/null'" \
+    || die "relay exited immediately (see $LOG)"
   echo "ssh-forward: adb localhost:$LOCAL_PORT -> phone:$PHONE_PORT -> guest $GUEST_IP:$GUEST_PORT"
   echo "  ssh -i ~/.ssh/id_rsa -p $LOCAL_PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@127.0.0.1"
 }

@@ -220,7 +220,7 @@ tx_frame(uint8_t *p, uint32_t n)
 	unsigned len;
 
 	if (p[0] == 1) {
-		(void)obt_fix_command(p, n);
+		(void)obt_fix_command(&t.shim, p, n);
 		len = obt_local_answer(&t.shim, p, n, ev);
 		/* bluetoothd's first commands, and which of them this driver answers itself (Broadcom's vendor commands) */
 		if (t.said_tx < OBT_SAY_PACKETS && n >= 4) {

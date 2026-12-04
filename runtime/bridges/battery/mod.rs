@@ -203,13 +203,13 @@ fn read_number(dir: &str, supply: &str, name: &str) -> Option<i64> {
     read_text(dir, supply, name, 39).filter(|t| !t.is_empty()).and_then(|t| parse_c_int(&t))
 }
 
-/// dir/battery/{capacity,status,...} and dir/<supply>/online for each of `supplies`. None when there is no readable
+/// dir/<battery>/{capacity,status,...} and dir/<supply>/online for each of `supplies`. None when there is no readable
 /// capacity.
-pub fn read_raw(dir: &str, supplies: &[impl AsRef<str>]) -> Option<Raw> {
-    let num = |name: &str| read_number(dir, "battery", name);
+pub fn read_raw_for(dir: &str, battery: &str, supplies: &[impl AsRef<str>]) -> Option<Raw> {
+    let num = |name: &str| read_number(dir, battery, name);
     let capacity = Some(num("capacity")?);
     Some(Raw {
-        status: read_text(dir, "battery", "status", 23).unwrap_or_default(),
+        status: read_text(dir, battery, "status", 23).unwrap_or_default(),
         capacity,
         present: num("present"),
         temp: num("temp"),
@@ -220,4 +220,19 @@ pub fn read_raw(dir: &str, supplies: &[impl AsRef<str>]) -> Option<Raw> {
         cycles: num("cycle_count").or_else(|| num("battery_cycle")), // Samsung's name
         plugged: supplies.iter().any(|s| read_number(dir, s.as_ref(), "online").is_some_and(|online| online > 0)),
     })
+}
+
+/// dir/battery/{capacity,status,...} and dir/<supply>/online for each of `supplies`. None when there is no readable
+/// capacity.
+pub fn read_raw(dir: &str, supplies: &[impl AsRef<str>]) -> Option<Raw> {
+    read_raw_for(dir, "battery", supplies)
+}
+
+/// Generic Project Treble power_supply discovery and read: locates the primary battery node (by `"battery"`, known
+/// fuel-gauge names, or `type == "Battery"`) and charger `online` supplies (by `type`, excluding OTG/reverse/dc).
+pub fn read_raw_treble(dir: &str) -> Option<(String, Vec<String>, Raw)> {
+    let ps = crate::hw::treble::discover_power_supplies(std::path::Path::new(dir));
+    let battery = ps.battery?;
+    let raw = read_raw_for(dir, &battery, &ps.chargers)?;
+    Some((battery, ps.chargers, raw))
 }

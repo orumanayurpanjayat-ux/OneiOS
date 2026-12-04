@@ -449,6 +449,7 @@ struct Session {
     sensors: Option<std::sync::Arc<onebridges::sensors::Hub>>,
     memory: memory::MemoryWatch,
     bridges: bridges::Bridges,
+    gpu: Option<crate::virtio_gpu::GpuDev>,
     usb: UsbWatch,
     usb_source: Option<Box<dyn PropSource + Send>>,
     usb_last: Option<u64>,
@@ -590,10 +591,51 @@ fn set_switches(config: &Config) {
     crate::cpu::UCLAMP_ALL.store(config.uclamp_rule == crate::config::UclampRule::All, Ordering::Relaxed);
     crate::cpu::TIMER_COALESCE.store(config.timer_coalesce, Ordering::Relaxed);
     crate::gpu3d_kgsl::DOWN_AT_BOTTOM.store(config.gpu_down == GpuDown::Bottom, Ordering::Relaxed);
+    crate::gpu3d_kgsl::UI_RB.store(config.gpu_kgsl_ui_rb, Ordering::Relaxed);
+    crate::gpu3d_kgsl::OFF_LEVEL.store(config.gpu_off_level, Ordering::Relaxed);
+    crate::gpu3d_kgsl::ANIM_HOLD_MS.store(u64::from(config.gpu_anim_hold_ms), Ordering::Relaxed);
 }
 
 fn hostcalls_vector() -> u64 {
     crate::hostcalls::vector().map_or(0, |v| v as *const _ as u64)
+}
+
+fn ro_bind(paths: &[String]) -> i32 {
+    if paths.is_empty() {
+        eprintln!("xnuhost: --ro-bind requires at least one path");
+        return 2;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        for p in paths {
+            let Ok(cpath) = std::ffi::CString::new(p.as_str()) else {
+                eprintln!("xnuhost: --ro-bind: NUL in path '{p}'");
+                return 2;
+            };
+            // SAFETY: cpath is a valid NUL-terminated C string; fstype and data are NULL for MS_BIND | MS_REMOUNT | MS_RDONLY.
+            let rc = unsafe {
+                libc::mount(
+                    cpath.as_ptr(),
+                    cpath.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+                    std::ptr::null(),
+                )
+            };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("xnuhost: --ro-bind {p}: {err}");
+                return 1;
+            }
+        }
+        0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = paths;
+        eprintln!("xnuhost: --ro-bind: supported only on Linux/Android");
+        2
+    }
 }
 
 /// The program (main.c's main): the exit code.
@@ -602,6 +644,11 @@ pub fn main() -> i32 {
     // --prop-wait: the OneOS stop loop's wait on Android's properties (propwait.rs), before anything of a session.
     if argv.get(1).map(String::as_str) == Some("--prop-wait") {
         return crate::propwait::main(&argv[2..]);
+    }
+    // --ro-bind PATH...: remount existing bind mounts read-only via mount(2) directly (BusyBox 1.36 on KernelSU/S25/S26
+    // fails to match single-file bind mounts in /proc/mounts; burugou05-wq/OneiOS e85405f1).
+    if argv.get(1).map(String::as_str) == Some("--ro-bind") {
+        return ro_bind(&argv[2..]);
     }
     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
     {
@@ -640,6 +687,9 @@ pub fn main() -> i32 {
     let _ = SESSION_DIR.set(config.session.clone());
     READY_WAIT.store(config.ready_content_wait, Ordering::Relaxed);
     logi!("xnuhost: session ABI {}, mode {}, pid {}", config.session_abi, config.mode, std::process::id());
+    for warning in &config.conf_warnings {
+        loge!("config: warning: {}", warning);
+    }
     // Which runtime, kernel, image and app made this log (docs/booter.md 2.9b); again in the stop summary.
     let app = std::env::var(crate::imageset::APP_VERSION_ENV).ok();
     logi!(
@@ -675,6 +725,34 @@ pub fn main() -> i32 {
     memory::ram_choice_log(&config);
     s.usb_tick(&config, true, "");
 
+    // iOS 27's CoreAudio (audiomxd / mediaplaybackd) and libswift_Concurrency assume Apple's 24 MHz timebase;
+    // on a 19.2 MHz Qualcomm counter, audio clock ran at 0.8000x (ratio -0.20) with thousands of HALS_IOThread
+    // deadline errors. Pass droidvm-timebase-hz=24000000 and arm the stub's SIGSYS fast-path before task::init.
+    let host_hz = cpu::counter_hz();
+    if config::timebase_boot_arg(&mut config.boot_args, config::BOOT_ARGS_SIZE, host_hz).is_err() {
+        loge!("no room in the boot arguments for droidvm-timebase-hz");
+        return EXIT_SETUP;
+    }
+    let (tb_num, tb_den, guest_hz) = config::timebase_scale(&config.boot_args, host_hz);
+    cpu::set_timebase_scale(tb_num, tb_den);
+    if tb_num != tb_den {
+        logi!(
+            "timebase: {} Hz host -> {} Hz guest ({}/{}; droidvm-timebase-hz={}, stub fast-path on)",
+            host_hz,
+            guest_hz,
+            tb_num,
+            tb_den,
+            guest_hz
+        );
+    }
+
+    // Arm ARMv8.0 software PAC/LSE/RCpc emulation BEFORE task::init() forks the task factory so the stub's
+    // config page (`XsConfig.non_pac_emu`) inherits the active state and enables the in-stub SIGILL fast path.
+    let has_hw_pac = crate::hostcalls::info().features & xnuhost_abi::XH_FEATURE_PAC != 0;
+    let emu_active = crate::arm64_emu::resolve_active(config.non_pac_emu, has_hw_pac);
+    crate::arm64_emu::set_active(emu_active);
+    xh_core::insn::TEXT_FIXUP_NON_PAC.store(emu_active, Ordering::Relaxed);
+
     // Order matters: the RAM memfd and the task factory come first, while this process is still single-threaded and
     // has nothing of the guest mapped.
     mem::map_limit();
@@ -703,6 +781,39 @@ pub fn main() -> i32 {
     }
     let Ok(fb) = display::init(&config) else { return EXIT_SETUP };
     s.fb = fb;
+    // Android may still be reclaiming stopped services when finish_with ran (e.g. Galaxy S25+ issue #100: MemAvailable
+    // rose +2964 MiB in the 900 ms before display::init finished). Refresh ram=auto once here before mem::map so the
+    // guest gets the freed RAM; only grows, never shrinks, and never touches an explicit ram=SIZE.
+    let before_refresh = (
+        config.ram_bytes,
+        config.ram_auto_total,
+        config.ram_auto_available,
+        config.ram_auto_bound,
+        config.ram_fit,
+        config.ram_fit_available,
+        config.ram_lock_fit,
+    );
+    if let Some((old_avail, new_avail, old_ram, new_ram)) = config.refresh_ram_auto() {
+        if mem::grow(new_ram).is_ok() {
+            logi!(
+                "memory: ram=auto refreshed after display connect: host MemAvailable {} -> {} MiB; guest RAM {} -> {} MiB",
+                old_avail >> 20,
+                new_avail >> 20,
+                old_ram >> 20,
+                new_ram >> 20
+            );
+        } else {
+            (
+                config.ram_bytes,
+                config.ram_auto_total,
+                config.ram_auto_available,
+                config.ram_auto_bound,
+                config.ram_fit,
+                config.ram_fit_available,
+                config.ram_lock_fit,
+            ) = before_refresh;
+        }
+    }
     // The display driver's scale, refresh rate and fixed-rate flag go on the kernel's command line (a value given
     // there stays).
     if config::display_boot_args(
@@ -711,6 +822,7 @@ pub fn main() -> i32 {
         config.scale,
         s.fb.2,
         config.display_format,
+        config.display_ack_send,
     )
     .is_err()
     {
@@ -723,6 +835,21 @@ pub fn main() -> i32 {
     // one), and 0x350 is a field of the chip object it then reads through a null pointer.
     if config::boot_args_hides_vmm_from(&config.boot_args, "bluetoothd") {
         loge!("boot arguments: owner-hide-vmm names bluetoothd: it crashes in a loop that way (docs/hardware.md 4); take it out");
+    }
+    // Batch 12 (SM-S928B, 2026-12-03): hiding the VM from audiomxd makes it skip HapticServerManager /
+    // com.apple.audio.hapticd startup right after reading kern.hv_vmm_present -> 0, leaving CoreHaptics clients
+    // (SpringBoard, MobileSafari, Spotlight, Camera) in 1 s synchronous XPC timeouts (1,104 timeouts vs 0 in Batch 11).
+    if config::boot_args_hides_vmm_from(&config.boot_args, "audiomxd") {
+        loge!(
+            "boot arguments: owner-hide-vmm names audiomxd: audiomxd skips HapticServerManager/com.apple.audio.hapticd \
+             outside a VM, causing CoreHaptics XPC timeouts and UI hangs; take it out"
+        );
+    }
+    if config::boot_args_hides_vmm_from(&config.boot_args, "mediaplaybackd") {
+        loge!(
+            "boot arguments: owner-hide-vmm names mediaplaybackd: Safari picks a Buffered AirPlay PTP media clock \
+             instead of the local speaker and stalls playback (Batch 12); take it out"
+        );
     }
     // bt-transport-override=N replaces the transport-encoding bluetoothd reads. Since 2026-11-23 the guest's Bluetooth
     // driver gives it 10 (in a VM its power init passes only with 10) and the kernel adds BT_HCI_TRANSPORT=H4:POSIX to
@@ -751,6 +878,7 @@ pub fn main() -> i32 {
         return EXIT_SETUP;
     }
     let _ = ARGV.set(argv);
+    *xh_core::thread::lock(&GPU) = s.gpu.take();
     *xh_core::thread::lock(&BRIDGES) = Some(std::mem::take(&mut s.bridges));
     *xh_core::thread::lock(&SESSION) = Some(s);
     run(config)
@@ -760,6 +888,9 @@ pub fn main() -> i32 {
 /// The main loop holds it only around its own ticks, so a stop path on the stop watch finds it free unless the main
 /// thread is blocked in one of those.
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+/// The virtio-gpu device, apart from `SESSION` so the stop path can always drop GPU clock holds, stop the 3D worker
+/// threads, and destroy KGSL draw contexts even when the main thread holds `SESSION`.
+static GPU: Mutex<Option<crate::virtio_gpu::GpuDev>> = Mutex::new(None);
 /// The bridges, apart from the rest of the session: the stop path closes them (the motor, the backlight, the network
 /// as One UI had them) even while the main thread is blocked in a memory or USB report or the console's copy.
 static BRIDGES: Mutex<Option<bridges::Bridges>> = Mutex::new(None);
@@ -864,6 +995,8 @@ fn end_session() -> i32 {
             unsafe { libc::pause() };
         }
     }
+    // Drop KGSL top-level clock holds and vCPU GPU boosts immediately (non-blocking) before any slow teardown step.
+    crate::gpu3d_kgsl::quiesce();
     let ret = *xh_core::thread::lock(&RET);
     let mut request = stop_request().unwrap_or_default();
     // A return was asked: a guest-initiated restart in the window is iOS finishing its shutdown, not a reboot to re-run
@@ -939,6 +1072,12 @@ fn end_session() -> i32 {
         }
     }
     step(Step::StopTasksBridges);
+    // Halt vCPUs, disarm POSIX timers, stop virtio-gpu workers, and tear down KGSL contexts BEFORE closing bridges
+    // or syncing disks so neither vCPUs nor GPU workers keep pinning the SoC during shutdown.
+    cpu::stop_all();
+    if let Some(gpu) = xh_core::thread::lock(&GPU).take() {
+        crate::virtio_gpu::shutdown(&gpu);
+    }
     oneencoder::backend_helper::stop(); // the encoder helper, also one that hangs in MediaCodec
     task::shutdown();
     if let Some(mut b) = xh_core::thread::lock(&BRIDGES).take() {

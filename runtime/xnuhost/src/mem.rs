@@ -150,6 +150,36 @@ pub fn create(size: u64) -> Result<(), SetupFailed> {
     Ok(())
 }
 
+/// Grows the RAM memfd before [`map`] (e.g. when `ram=auto` refreshes after `display::init` once Android finishes
+/// stopping). Never shrinks: `F_SEAL_SHRINK` is set at [`create`], and Linux permits growing a shrink-sealed memfd
+/// via `ftruncate`.
+pub fn grow(new_size: u64) -> Result<(), SetupFailed> {
+    if MEM.host.load(Relaxed) != 0 {
+        loge!("RAM: cannot grow after mem::map");
+        return Err(SetupFailed);
+    }
+    let fd = MEM.fd.load(Relaxed);
+    if fd < 0 {
+        loge!("RAM: cannot grow before mem::create");
+        return Err(SetupFailed);
+    }
+    let current = MEM.size.load(Relaxed);
+    if new_size <= current {
+        return Ok(());
+    }
+    let Some(total) = new_size.checked_add(HEAD_ROOM).and_then(|v| libc::off_t::try_from(v).ok()) else {
+        loge!("RAM grow to {} MiB: size overflow", new_size >> 20);
+        return Err(SetupFailed);
+    };
+    // SAFETY: our RAM memfd descriptor, sealed with F_SEAL_SHRINK only (growing via ftruncate is permitted).
+    if unsafe { libc::ftruncate(fd, total) } != 0 {
+        loge!("RAM grow to {} MiB: {}", new_size >> 20, strerror(errno()));
+        return Err(SetupFailed);
+    }
+    MEM.size.store(new_size, Relaxed);
+    Ok(())
+}
+
 /// Maps the window at an address congruent to `low21` modulo 2 MiB; that address is also its physical address
 /// (phys == host). The file from offset 0 is mapped at the 2 MiB boundary below it. huge: madvise(MADV_HUGEPAGE) on
 /// that mapping (shmem THP, ramfix::huge_choose). Installs the devices' RAM hook.
@@ -392,5 +422,36 @@ pub(crate) mod tests {
         assert_eq!(ram(0x8000_0000, 0x4000).map(|p| p.as_ptr()), Some(buf.as_mut_ptr()));
         assert!(ram(0x8000_3fff, 1).is_some() && ram(0x8000_3fff, 2).is_none());
         assert!(ram(0x7fff_ffff, 1).is_none() && ram(0x8000_4000, 0).is_some() && ram(0x8000_4001, 0).is_none());
+    }
+
+    #[test]
+    fn grow_sealed_memfd() {
+        let _m = crate::cpu::tests::machine();
+        let initial = 4 << 20;
+        let larger = 8 << 20;
+        assert!(create(initial).is_ok());
+        let fd = state().fd;
+        assert!(fd >= 0 && state().size == initial);
+        let file_size = |fd: i32| -> u64 {
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: valid fd and writable stat buffer.
+            assert_eq!(unsafe { libc::fstat(fd, st.as_mut_ptr()) }, 0);
+            // SAFETY: fstat succeeded.
+            unsafe { st.assume_init() }.st_size as u64
+        };
+        assert_eq!(file_size(fd), initial + HEAD_ROOM);
+        // Growing under F_SEAL_SHRINK succeeds and updates both memfd length and MEM.size.
+        assert!(grow(larger).is_ok());
+        assert_eq!(state().size, larger);
+        assert_eq!(file_size(fd), larger + HEAD_ROOM);
+        // Never shrinks: smaller or equal target is a no-op.
+        assert!(grow(initial).is_ok());
+        assert_eq!(state().size, larger);
+        assert_eq!(file_size(fd), larger + HEAD_ROOM);
+        // Clean up global MEM state for subsequent tests.
+        MEM.fd.store(-1, Relaxed);
+        MEM.size.store(0, Relaxed);
+        // SAFETY: closing our test memfd.
+        unsafe { libc::close(fd) };
     }
 }

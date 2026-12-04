@@ -49,10 +49,14 @@ Only the sensors differ: the levels, the hysteresis, xnuhost's step and the load
 - **treble**: the thermal HAL `android.hardware.thermal.IThermal/default` by name from servicemanager (`hal/`),
   one `getTemperatures()` (code 3 of the frozen `IThermal.aidl`) per reading. `thermal::from_hal`: cpu and gpu the
   hottest of their `TemperatureType`, soc the hottest of CPU, GPU and SOC (its name in `soc_zone`), battery, and the
-  case = the hottest SKIN (the HAL's own skin sensor, where samsung takes Samsung's `lrp`). ddr, xo, ap and lrp are
-  unknown. Values below -40 C or above 200 C (an off sensor) are skipped.
-- Not registered, or no temperature at the open: `hw: thermal: treble: missing: ...; the bridge stays off`, or the
-  files with `hw-backend-fallback=1`. A HAL that stops answering: one line, the readings unknown until it answers
+  case = the hottest SKIN (the HAL's own skin sensor, where samsung takes Samsung's `lrp`). A type the HAL leaves out
+  keeps the files' reading for skin (`lrp`/`ap`, or a generic Treble skin thermal zone on non-Samsung devices) and
+  battery, and the open line says which answered (`(lrp)`, `(ap thermistor)`, or `(skin zone)` in place of `(SKIN)`).
+  ddr, xo, ap and lrp are unknown unless supplemented. Values below -40 C or above 200 C (an off sensor) are skipped.
+- Not registered, or no temperature at the open: `hw: thermal: treble: missing: ...; the bridge stays off`, or with
+  `hw-backend-fallback=1` the Samsung files on Samsung hosts and multi-SoC `TrebleZones` (`hw::treble::classify_thermal_zone`,
+  covering Qualcomm, Exynos, MediaTek, Google Tensor, and generic Linux thermal zones with kernel `trip_point_*` medians)
+  on non-Samsung hosts (`docs/treble.md`). A HAL that stops answering: one line, the readings unknown until it answers
   (each reading then counts as a missing file does).
 
 `thermalctl` (no argument) reads `ONEIOS_HW_BACKEND`, `ONEIOS_HW_BACKEND_THERMAL`, `ONEIOS_HW_FALLBACK` and prints
@@ -166,6 +170,19 @@ line names the P vCPUs' mask (`0x63` at step 2 now). Tests: `cargo test -p onebr
 pin at steps 0-2). Not run on the phone. Only xnuhost's own threads and its tasks' are changed: they end with the session, nothing outside
 the process is written, so a SIGKILL leaves nothing to restore. No cpufreq or devfreq node, nothing under `/sys/power`.
 `ONEIOS_THERMAL_CAP=0` in xnuhost's environment: the level is still sent to iOS, the step stays 0.
+
+**The cap's dwell (`thermal-cap-dwell-ms`, 2026-12-03):** the S24 Ultra rides its 48-50 C SLEEPING threshold under a
+load that does not end: the step in at 50.0 C pins the vCPUs to the E cores and the slow P domain (SoC 95 -> 61 C in
+one poll), out again under 48.0 C (the hysteresis), the workload crowded back on the cores it lost and the case at
+50.0 C within 30-60 s — 15 SLEEPING-in and 12 out across the 2026-12-03 sessions, periods of 60-90 s. Each toggle
+goes through `thermal_step`: `CpuPlan::cap`, a bump of the place epoch, and a `sched_setaffinity` per vCPU, and the
+crowding the step is meant to relieve is itself reload each time it flips. `thermal-cap-dwell-ms=MILLISECONDS` (also
+`ONEIOS_THERMAL_CAP_DWELL_MS`; 0, the default: today's behaviour) holds the last applied step until it has stood
+`MILLISECONDS` — a raise applies at once, a drop waits; iOS still sees every level at once (only the host's own step
+is held, `dwell_cap` in `mod.rs`, applied in `session.rs`'s worker before the two listeners). 120000-180000 (4-6
+polls at the 5 s poll) is the starting point for an A/B. The open line names it (`; the cap's dwell N ms
+(thermal-cap-dwell-ms)`). Tests: `cargo test -p onebridges thermal::tests::dwell_cap_zero_is_today` and
+`...::dwell_cap_holds_a_drop_until_it_has_stood`. Not run on the phone.
 
 Log lines (xnuhost's log): `thermal: on: 29 zones; case 31.9 C (lrp), SoC 37.4 C (cpu-2-1-1), battery 29.2 C; nominal;
 read every 5000 ms`, then `thermal: heavy (was moderate; by case): ...` at each new level and `thermal: step 2 (sleeping): P

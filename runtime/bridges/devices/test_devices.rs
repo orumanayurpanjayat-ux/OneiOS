@@ -559,6 +559,81 @@ fn net_device() {
     assert!(g.reap(0).is_none() && t0.elapsed() >= Duration::from_millis(40));
     drop(g);
     drop(dev);
+
+    // Jumbo 0x88b5 AWDL control frames (up to OW_AWDL_FRAME_MAX = 1638 B) pass both TX and RX, while
+    // OW_AWDL_FRAME_MAX + 1 and non-control Ethernet frames > 1514 B are dropped.
+    assert_awdl_jumbo_control_frames();
+}
+
+fn assert_awdl_jumbo_control_frames() {
+    use crate::wifi::proto::OW_AWDL_FRAME_MAX;
+
+    let tx_seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    struct CaptureBackend(Arc<Mutex<Vec<Vec<u8>>>>);
+    impl NetBackend for CaptureBackend {
+        fn send(&self, frame: &[u8]) -> Result<(), i32> {
+            self.0.lock().unwrap().push(frame.to_vec());
+            Ok(())
+        }
+    }
+
+    let c = NetConfig { guest_mac: [0x02, 0xd7, 0x01, 0x02, 0x03, 0x04], ..NetConfig::default() };
+    let guest_rx_slot: Arc<Mutex<Option<RxFn>>> = Arc::default();
+    let open: crate::net::NetOpen = {
+        let tx_seen = Arc::clone(&tx_seen);
+        let guest_rx_slot = Arc::clone(&guest_rx_slot);
+        Box::new(move |_c, rx| {
+            *guest_rx_slot.lock().unwrap() = Some(rx);
+            Some(Box::new(CaptureBackend(tx_seen)) as Box<dyn NetBackend>)
+        })
+    };
+    let dev = virtio_net::create(0, 41, &c, Some(open)).unwrap();
+    let guest_rx = guest_rx_slot.lock().unwrap().take().unwrap();
+    let mut g = Guest::up(dev.clone(), 2, 1 << 5);
+
+    // Jumbo 0x88b5 control frame (1638 B = OW_AWDL_FRAME_MAX) passes both TX and RX.
+    let mut jumbo_ctl = vec![0xab; OW_AWDL_FRAME_MAX];
+    jumbo_ctl[12] = 0x88;
+    jumbo_ctl[13] = 0xb5;
+    let tx_buf: Vec<u8> = [0u8; 12].into_iter().chain(jumbo_ctl.iter().copied()).collect();
+    g.ram.write(g.at(3), &tx_buf);
+    g.post1(1, 3, tx_buf.len() as u32, false);
+    assert_eq!(g.reap(1), Some(0));
+    assert_eq!(tx_seen.lock().unwrap().len(), 1);
+    assert_eq!(tx_seen.lock().unwrap()[0].len(), OW_AWDL_FRAME_MAX);
+
+    g.post1(0, 1, 2048, true);
+    assert!(guest_rx(&jumbo_ctl));
+    assert_eq!(g.reap(0), Some((12 + OW_AWDL_FRAME_MAX) as u32));
+
+    // Control frame 1 byte over OW_AWDL_FRAME_MAX is dropped on both TX and RX.
+    let mut too_big_ctl = vec![0xcd; OW_AWDL_FRAME_MAX + 1];
+    too_big_ctl[12] = 0x88;
+    too_big_ctl[13] = 0xb5;
+    let tx_buf: Vec<u8> = [0u8; 12].into_iter().chain(too_big_ctl.iter().copied()).collect();
+    g.ram.write(g.at(3), &tx_buf);
+    g.post1(1, 3, tx_buf.len() as u32, false);
+    assert_eq!(g.reap(1), Some(0));
+    assert_eq!(tx_seen.lock().unwrap().len(), 1);
+
+    g.post1(0, 2, 2048, true);
+    assert!(!guest_rx(&too_big_ctl));
+    assert_eq!(g.reap(0), None);
+
+    // Regular non-control Ethernet frame > 1514 B is still dropped on both TX and RX.
+    let mut big_eth = vec![0xef; 1515];
+    big_eth[12] = 0x08;
+    big_eth[13] = 0x00;
+    let tx_buf: Vec<u8> = [0u8; 12].into_iter().chain(big_eth.iter().copied()).collect();
+    g.ram.write(g.at(3), &tx_buf);
+    g.post1(1, 3, tx_buf.len() as u32, false);
+    assert_eq!(g.reap(1), Some(0));
+    assert_eq!(tx_seen.lock().unwrap().len(), 1);
+    assert!(!guest_rx(&big_eth));
+    assert_eq!(g.reap(0), None);
+
+    drop(g);
+    drop(dev);
 }
 
 #[derive(Default)]

@@ -24,6 +24,7 @@ mod fixtures;
 mod hashes;
 pub mod im4p;
 mod manifest;
+pub use manifest::is_session_config;
 mod profile;
 mod py;
 mod seed;

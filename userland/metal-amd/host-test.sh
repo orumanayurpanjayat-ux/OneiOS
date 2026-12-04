@@ -13,6 +13,10 @@
 #              context (amdgpu_virtio*.c, with HAVE_VDRM_DARWIN) compiled for Linux, the IOKit calls a fake of the guest
 #              kernel's user client that keeps and checks every record (open type, tunnel, capset 6, context, the K2
 #              blob rules, fences on their rings, syncobj waits, closes)
+# 4. screen    tests/radeonsi_screen_test.c: oneios_radeonsi_screen_create() over the Darwin vdrm backend and Mesa's
+#              full radeonsi + amdgpu_winsys + addrlib + ACO stack, driven by a fake IOKit host returning the exact
+#              Galaxy A56 (SM-A566E, Xclipse 540, DRM 3.49.0, family 147, 0x73a0, GB_ADDR_CONFIG 0x142, 0 SDMA) values,
+#              plus failure cases proving Mesa stderr capture into why and os_log.
 # One line each at the end (pass or FAIL); the exit status is the number of FAILs. Needs: the Linux libdrm (2.4.133 or
 # newer, with libdrm_amdgpu), meson, ninja, bison, flex, python3 with mako and PyYAML (Mesa's build), cc.
 set -u
@@ -82,12 +86,55 @@ vdrm() {
   "$t/vdrm_darwin_test"
 }
 
+screen() {
+  # End-to-end radeonsi screen test over the Darwin vdrm backend with exact Galaxy A56 (SM-A566E) Xclipse 540
+  # hardware values (DRM 3.49.0, device 0x73a0, rev 0, family 147, GB_ADDR_CONFIG 0x142, GFXx4 COMPUTEx3, 0 SDMA),
+  # plus stderr capture into why + os_log on failure.
+  obj=src/gallium/targets/oneios-radeonsi/liboneios_radeonsi.so.p/oneios_radeonsi.c.o
+  cmd=$(cd "$BUILD" && ninja -t commands "$obj" | tail -1)
+  flags=$(printf '%s\n' "$cmd" | tr ' ' '\n' | grep -E '^-(I|D|std=|f)' | grep -v -e '-fdiagnostics' -e '-fvisibility' | sed "s|^-I\([^/]\)|-I$BUILD/\1|")
+  t=$OUT/screen-test
+  mkdir -p "$t"
+  # Recompile only the Darwin-gated C units with -DHAVE_VDRM_DARWIN and link them ahead of Mesa's static libraries
+  # (extracted from liboneios_radeonsi.so's own link line so we always match Mesa's build).
+  link_cmd=$(cd "$BUILD" && ninja -t commands src/gallium/targets/oneios-radeonsi/liboneios_radeonsi.so | tail -1)
+  libs=$(printf '%s\n' "$link_cmd" | tr ' ' '\n' | grep -E '^(src/.*\.a|/.*\.so(\.[0-9]+)*|-l.*|-pthread)$' | grep -v -E 'libdrm\.so|^-ldrm$' | sed "s|^src/|$BUILD/src/|")
+  objs=""
+  : > "$t/build.log"
+  for src in \
+    "$HERE/tests/radeonsi_screen_test.c" \
+    "$SRC/src/oneios/oneios_drm.c" \
+    "$SRC/src/gallium/targets/oneios-radeonsi/oneios_radeonsi.c" \
+    "$SRC/src/virtio/vdrm/vdrm.c" \
+    "$SRC/src/virtio/vdrm/vdrm_darwin.c" \
+    "$SRC/src/amd/common/virtio/amdgpu_virtio.c" \
+    "$SRC/src/amd/common/virtio/amdgpu_virtio_bo.c" \
+    "$SRC/src/amd/common/virtio/amdgpu_virtio_device.c" \
+    "$SRC/src/gallium/winsys/amdgpu/drm/amdgpu_winsys.c"
+  do
+    o="$t/$(basename "$src").o"
+    # shellcheck disable=SC2086
+    cc -c -o "$o" -g -O1 -Wall -Wno-unused-parameter -Werror=implicit-function-declaration \
+      $flags -DHAVE_VDRM_DARWIN -DHAVE_AMDGPU_VIRTIO -DENABLE_DRM_AMDGPU \
+      -I"$HERE/tests/fake-iokit" -I"$SRC/src/oneios" -I"$SRC/src" -I"$SRC/src/amd/common" -I"$SRC/src/virtio" \
+      -I"$SRC/src/gallium/targets/oneios-radeonsi" -I"$SRC/src/gallium/winsys/amdgpu/drm" \
+      "$src" >> "$t/build.log" 2>&1 || { head -40 "$t/build.log"; return 1; }
+    objs="$objs $o"
+  done
+  # shellcheck disable=SC2086
+  c++ -o "$t/radeonsi_screen_test" -Wl,--allow-multiple-definition $objs \
+    -Wl,--start-group $libs -Wl,--end-group \
+    $(pkg-config --libs libdrm_amdgpu) -lpthread -lm -ldl >> "$t/build.log" 2>&1 || { head -40 "$t/build.log"; return 1; }
+  "$t/radeonsi_screen_test"
+}
+
 echo "== patches"; if patches; then result patches pass; else result patches FAIL; fi
 if [ "${fails}" = 0 ]; then
   echo "== linux"; if linux; then result linux pass; else result linux FAIL; fi
   echo "== vdrm"; if vdrm; then result vdrm pass; else result vdrm FAIL; fi
+  echo "== screen"; if screen; then result screen pass; else result screen FAIL; fi
 else
-  result linux skipped; result vdrm skipped
+  result linux skipped; result vdrm skipped; result screen skipped
 fi
 printf '%s' "$results"
 exit "$fails"

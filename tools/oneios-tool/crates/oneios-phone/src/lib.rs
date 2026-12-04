@@ -9,6 +9,8 @@ pub mod adb;
 pub mod app;
 pub mod cpu;
 pub mod cycle;
+pub mod devices;
+pub mod hw;
 pub mod host;
 pub mod kb;
 pub mod local;
@@ -21,6 +23,8 @@ pub mod qrtr;
 pub mod session;
 pub mod sparse;
 pub mod wifi;
+
+pub use devices::{devices_main, DevicesCli};
 
 use adb::Adb;
 
@@ -94,6 +98,15 @@ pub enum Command {
         /// Where the trace goes (default oneios-cpu.pftrace)
         #[arg(long, value_name = "FILE")]
         out: Option<String>,
+    },
+    /// The hardware as the phone's kernel was given it, read only, the first facts of a new port: the device tree
+    /// (/sys/firmware/fdt), /proc's cmdline, cpuinfo, meminfo, iomem, partitions, interrupts, the CPUs' MIDR, the
+    /// panel's connector, the partitions' names and the kernel's configuration, into DIR. Named files only; refused
+    /// during a session
+    Hw {
+        /// The folder for the files (fdt.dtb, iomem.txt, ..., hw.txt)
+        #[arg(long, value_name = "DIR", default_value = "phone-hw")]
+        out: String,
     },
     /// The staged runtime's wifictl as root beside One UI (docs/hardware.md 4a): `p2p` (read only: every radio, Google's
     /// Wonder radio, the verdicts for AirDrop) and `wonder` (a session on Wonder's raw 802.11 path beside wlan0, AWDL's
@@ -169,6 +182,12 @@ pub enum Command {
         #[arg(long)]
         stage: bool,
     },
+    /// Read or edit the separate mutable session config on the phone (STAGE/config/xnuhost.conf), outside `image/`
+    /// and `manifest.json`: never touches image verification or requires `phone manifest --stage`
+    Conf {
+        #[command(subcommand)]
+        command: ConfCommand,
+    },
     /// Stage a boot addon (`ios addon`'s: the Metal plug-in, the capture plug-in) as image/kernel.kc.gpuaddon with the
     /// phone's owner-trust.json plus its CDHashes and a manifest for both: the kernel writes it into the Data store at the
     /// next boot (hosted 0031, 0090), no new seed. --remove: no addon at the next boot
@@ -236,6 +255,32 @@ pub enum Command {
 }
 
 #[derive(clap::Subcommand)]
+pub enum ConfCommand {
+    /// Print STAGE/config/xnuhost.conf (read-only; works beside an open session)
+    Show,
+    /// Validate and stage a local xnuhost.conf file to STAGE/config/xnuhost.conf
+    Push {
+        /// Local xnuhost.conf file
+        file: String,
+        /// Push even if the switch catalog reports errors
+        #[arg(long)]
+        force: bool,
+    },
+    /// Set one or more NAME=VALUE settings in STAGE/config/xnuhost.conf
+    Set {
+        #[arg(required = true, value_name = "NAME=VALUE")]
+        pairs: Vec<String>,
+    },
+    /// Remove one or more settings from STAGE/config/xnuhost.conf
+    Unset {
+        #[arg(required = true, value_name = "NAME")]
+        names: Vec<String>,
+    },
+    /// Remove STAGE/config/xnuhost.conf so image/host defaults apply
+    Clear,
+}
+
+#[derive(clap::Subcommand)]
 pub enum TouchCommand {
     /// Read the node: 1 is on, 0 is off (the IC sleeps after iOS's brightness was 0)
     Status,
@@ -281,7 +326,7 @@ pub enum BacklightCommand {
 
 #[derive(clap::Args)]
 pub struct LogArgs {
-    /// Which log: xnuhost (default), switch, return, outcome, display, watchdog, usb, or logs/xnuhost-<epoch>.log
+    /// Which log: xnuhost (default, session/ or Treble logs/), treble-init, switch, return, outcome, display, watchdog, usb, or logs/xnuhost-<epoch>.log
     #[arg(long, default_value = "xnuhost")]
     file: String,
     /// The named logs with their sizes, and the earlier sessions' (the fork's `oneios_root.sh logs`)
@@ -375,6 +420,7 @@ pub fn main(cli: Cli) -> i32 {
         Command::Pen { command: TouchCommand::Status } => Adb::connect(serial).and_then(|adb| session::pen_status(&adb)),
         Command::Pen { command: TouchCommand::Wake } => Adb::connect(serial).and_then(|adb| session::pen_wake(&adb)),
         Command::Cpu { trace, out } => Adb::connect(serial).and_then(|adb| cpu::cpu(&adb, trace, out.as_deref())),
+        Command::Hw { out } => Adb::connect(serial).and_then(|adb| hw::hw(&adb, &out)),
         Command::Wifi { command: WifiCommand::P2p { station, save } } => Adb::connect(serial).and_then(|adb| wifi::p2p(&adb, &station, &save)),
         Command::Wifi { command: WifiCommand::Wonder { seconds, freq, country, save } } => {
             Adb::connect(serial).and_then(|adb| wifi::wonder(&adb, &wifi::Wonder { seconds, freq, country, save }))
@@ -397,6 +443,25 @@ pub fn main(cli: Cli) -> i32 {
             phone::image_check(&adb).map(|n| println!("image: manifest.json and the {n} files it lists agree"))
         }),
         Command::Manifest { dir, out, stage } => Adb::connect(serial).and_then(|adb| phone::manifest_cmd(&adb, &dir, out.as_deref(), stage)),
+        Command::Conf { command } => Adb::connect(serial).and_then(|adb| match command {
+            ConfCommand::Show => phone::conf_show(&adb),
+            ConfCommand::Push { file, force } => phone::conf_push(&adb, &file, force),
+            ConfCommand::Set { pairs } => {
+                let mut changes = Vec::with_capacity(pairs.len());
+                for pair in pairs {
+                    let Some((k, v)) = pair.split_once('=') else {
+                        anyhow::bail!("{pair:?} is not NAME=VALUE");
+                    };
+                    changes.push((k.to_string(), Some(v.to_string())));
+                }
+                phone::conf_edit(&adb, &changes)
+            }
+            ConfCommand::Unset { names } => {
+                let changes: Vec<_> = names.into_iter().map(|n| (n, None)).collect();
+                phone::conf_edit(&adb, &changes)
+            }
+            ConfCommand::Clear => phone::conf_clear(&adb),
+        }),
         Command::Addon { file, cdhashes, remove } => Adb::connect(serial).and_then(|adb| match (remove, file) {
             (true, _) => phone::addon_remove(&adb),
             (false, Some(f)) => phone::addon_cmd(&adb, &f, cdhashes.as_deref()),

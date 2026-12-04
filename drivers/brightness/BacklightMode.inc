@@ -121,3 +121,9 @@ __attribute__((constructor)) static void oneiosBacklightSync() {
                class_getName(found));
     }
 }
+
+// No hook for CBBrightnessBroadcaster (read in 24A446, 2026-11-29; drivers/brightness/README.md "Auto-brightness and
+// iOS's sliders"): "CBBrightnessBroadcaster init failed; UIBacklightLevelChangedNotification takeover disabled" is a real
+// iPhone18,2's line too (its init asks MGIsDeviceOfType for another product's /product product-id). backboardd then posts
+// UIBacklightLevelChangedNotification itself on every BrightnessSystem change (BKDisplayBrightnessController,
+// "brightness change:X reason:BrightnessSystemDidChange" in iOS's log), which UIScreen and Control Center's slider read.

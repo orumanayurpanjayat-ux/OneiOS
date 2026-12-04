@@ -28,7 +28,8 @@
 //!   again), so a reused connection that goes silent, which is what a phone's network does, would block its thread
 //!   for good and a cancel would not be seen. A new connection has the agent's read timeout on its socket. The
 //!   pieces are large so that this costs little (`piece_size`: a 32nd of the file per connection of eight, 8 to
-//!   256 MiB): a drop loses nothing, whatever the piece's size, because a piece goes on from its byte;
+//!   256 MiB, or a lower cap set by `ONEIOS_FETCH_RANGE_MIB`): a drop loses nothing, whatever the piece's size,
+//!   because a piece goes on from its byte;
 //! - a read that is blocked cannot be ended from another thread (ureq does not hand out the socket): a pause is
 //!   said at once and the thread ends its read within `STALL`; a cancel waits that long for it.
 //!
@@ -375,11 +376,22 @@ impl Ranges {
     }
 }
 
-/// The size of a transfer's pieces: a 4th of each connection's share, 8 to 256 MiB in whole MiB. Each piece is one
-/// request on a new connection (the module comment), so the pieces are few; four per connection so that a slow
-/// connection holds up only its own piece.
+/// The size of a transfer's pieces: a 4th of each connection's share, 8 MiB to the cap (`range_cap_mib`, 256 MiB by
+/// default) in whole MiB. Each piece is one request on a new connection (the module comment), so the pieces are few;
+/// four per connection so that a slow connection holds up only its own piece.
 fn piece_size(length: u64, connections: usize) -> u64 {
-    (length / (4 * connections.max(1) as u64)).clamp(8 << 20, 256 << 20).next_multiple_of(1 << 20)
+    piece_size_capped(length, connections, range_cap_mib(std::env::var("ONEIOS_FETCH_RANGE_MIB").ok().as_deref()))
+}
+
+fn piece_size_capped(length: u64, connections: usize, cap_mib: u64) -> u64 {
+    (length / (4 * connections.max(1) as u64)).clamp(8 << 20, cap_mib << 20).next_multiple_of(1 << 20)
+}
+
+/// `ONEIOS_FETCH_RANGE_MIB`: the largest piece (one range request) in MiB, 8 to 256; unset or out of that range, 256.
+/// Some connections deliver short ranges reliably but throttle long responses (Clysmic590/OneIOS-s25plus,
+/// patches/s25-plus-metal-runtime.patch). A transfer that resumes keeps the piece size its state file records.
+fn range_cap_mib(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| (8..=256).contains(n)).unwrap_or(256)
 }
 
 // ---------------------------------------------------------------- the state file

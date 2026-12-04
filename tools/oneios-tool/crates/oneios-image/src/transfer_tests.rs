@@ -64,11 +64,27 @@ fn the_wait_doubles_from_a_second_to_a_minute_less_a_random_part() {
 #[test]
 fn the_pieces_are_few_and_large() {
     let mib = 1u64 << 20;
-    assert_eq!(piece_size(5 * mib, 8), 8 * mib, "never under 8 MiB");
-    assert_eq!(piece_size(1024 * mib, 8), 32 * mib, "1 GiB by 8 connections: 32 pieces");
-    assert_eq!(piece_size(1024 * mib, 1), 256 * mib);
-    assert_eq!(piece_size(100_000 * mib, 8), 256 * mib, "never over 256 MiB");
-    assert_eq!(piece_size(1000 * mib + 1, 4) % mib, 0, "whole MiB");
+    assert_eq!(piece_size_capped(5 * mib, 8, 256), 8 * mib, "never under 8 MiB");
+    assert_eq!(piece_size_capped(1024 * mib, 8, 256), 32 * mib, "1 GiB by 8 connections: 32 pieces");
+    assert_eq!(piece_size_capped(1024 * mib, 1, 256), 256 * mib);
+    assert_eq!(piece_size_capped(100_000 * mib, 8, 256), 256 * mib, "never over 256 MiB");
+    assert_eq!(piece_size_capped(1000 * mib + 1, 4, 256) % mib, 0, "whole MiB");
+}
+
+#[test]
+fn the_range_cap_is_8_to_256_mib() {
+    let mib = 1u64 << 20;
+    // ONEIOS_FETCH_RANGE_MIB, read here as its value (not set in the environment: the tests run in parallel)
+    assert_eq!(range_cap_mib(None), 256);
+    assert_eq!(range_cap_mib(Some("64")), 64);
+    assert_eq!(range_cap_mib(Some(" 8 ")), 8);
+    for bad in ["7", "257", "0", "-1", "lots", ""] {
+        assert_eq!(range_cap_mib(Some(bad)), 256, "{bad}");
+    }
+    assert_eq!(piece_size_capped(100_000 * mib, 8, 64), 64 * mib, "never over the cap");
+    assert_eq!(piece_size_capped(1024 * mib, 8, 16), 16 * mib);
+    assert_eq!(piece_size_capped(5 * mib, 8, 16), 8 * mib, "never under 8 MiB");
+    assert_eq!(piece_size_capped(1024 * mib, 8, 256), 32 * mib, "the default cap: as before");
 }
 
 #[test]

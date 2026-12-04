@@ -13,7 +13,9 @@
 //! servicemanager, a second device of the same binderfs, ONEIOS_BINDER): probe, open (initialize with our callback
 //! object, its descriptor and version asked, initializationComplete), commands answered through hciEventReceived
 //! before they return, ACL (one past 4 KiB), ISO and SCO echoed, close; a HAL that refuses the 'SYST' token (the
-//! 'VNDR' retry); neither HAL (the line naming both); an AIDL HAL that dies.
+//! 'VNDR' retry); neither HAL (the line naming both); an AIDL HAL that dies. Every AIDL open closes the HAL first
+//! (taking it over from a client it may still hold); a HAL whose first initialize answers ALREADY_INITIALIZED (one
+//! close and initialize more, then on) and one that always does (one retry per open, then failed, never a loop).
 //! Not tested here: the real libhwbinder, SELinux, the QTI HAL itself. That is `bridgectl bt` on the phone.
 //! C: tests/test_hidl_binder.c.
 
@@ -538,8 +540,12 @@ enum AidlMode {
     Ok,
     Vndr, // refuses a 'SYST' token (a HAL on the vendor copy of libbinder): the client tries 'VNDR'
     Absent,
+    Stale, // its first initialize answered ALREADY_INITIALIZED (Android's client not yet seen dead), then SUCCESS
+    Busy,  // every initialize answered ALREADY_INITIALIZED (a real fault: the client retries once, then fails)
 }
 const OBJ_HCI: u64 = 1;
+/// The fake AIDL HAL's initialize calls so far (in its own process).
+static AINITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 static AFAKE: OnceLock<Connection> = OnceLock::new();
 static AMODE: OnceLock<AidlMode> = OnceLock::new();
@@ -609,7 +615,13 @@ fn aidl_incoming(object: u64, code: u32, r: &mut Reader<'_>) -> Result<Parcel, i
                 JOBS.lock().unwrap().cb_handle = Some(h);
                 post(aidl::INTERFACE, &[]);
                 post(aidl::GET_VERSION, &[]);
-                post(ap::CB_INIT_COMPLETE, &[]);
+                let n = AINITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let status = match mode {
+                    AidlMode::Busy => 1,
+                    AidlMode::Stale if n == 0 => 1,
+                    _ => 0,
+                };
+                post(ap::CB_INIT_COMPLETE, &[status]); // Status: SUCCESS 0, ALREADY_INITIALIZED 1
             }
             alog(&format!("initialize {}", if header == HEADER_VNDR { "VNDR" } else { "SYST" }));
         }
@@ -635,7 +647,12 @@ fn aidl_incoming(object: u64, code: u32, r: &mut Reader<'_>) -> Result<Parcel, i
             alog(&format!("{name} {}", data.len()));
             post(back, data); // echoed
         }
-        ap::HCI_CLOSE => alog("close"),
+        ap::HCI_CLOSE => {
+            // its callbacks so far answered first (and logged: the counts are read after the client's last close)
+            let posted = JOBS.lock().unwrap().posted;
+            wait_job(posted);
+            alog("close");
+        }
         _ => {
             scheck!(false); // an unknown HAL code
             return Err(aidl::UNKNOWN_TRANSACTION);
@@ -663,7 +680,7 @@ fn aidl_reader() {
                 .is_ok_and(|v| v == ap::VERSION),
             ap::CB_INIT_COMPLETE => {
                 let mut p = Parcel::with_token(ap::CALLBACKS);
-                p.put_i32(0); // Status.SUCCESS
+                p.put_i32(job.data.first().map_or(0, |s| i32::from(*s))); // the Status initialize chose
                 conn.call_void(cb, job.code, &p).is_ok()
             }
             code => {
@@ -878,9 +895,9 @@ fn aidl_session(binder: &str, mode: AidlMode) {
     check!(log.has("bluetooth: HAL initialisation complete: the controller is on (status 0)"));
     check!(log.has("bluetooth: first packet from the controller (H4 type 4, 6 bytes)"));
     check!(log.has("bluetooth: HAL closed (6 packets from the controller, 0 dropped: queue full)"));
-    check!(
-        mode != AidlMode::Vndr || log.has("bluetooth: the AIDL HAL refused initialize with the system token header")
-    );
+    // the close before initialize took the HAL over, with the header it takes; initialize then used that header
+    check!(log.has(&format!("bluetooth: AIDL ownership: any previous client's session closed (token header {header})")));
+    check!(!log.has("bluetooth: the AIDL HAL refused initialize with the system token header"));
     check!(!log.lines().iter().any(|(level, _)| *level == onebridges::log::Level::Error));
     // What the HAL was asked, in order: the probe's and the open's lookups, initialize, the packets, close (the
     // client's calls are one at a time). Its callbacks come from its own thread, so they are counted, not ordered.
@@ -890,9 +907,10 @@ fn aidl_session(binder: &str, mode: AidlMode) {
         "getService android.hardware.bluetooth.IBluetoothHci/default",
     ];
     if mode == AidlMode::Vndr {
-        want.push("refused a SYST token");
+        want.push("refused a SYST token"); // the close before initialize, with 'SYST'
     }
     want.extend([
+        "close", // the close before initialize (taking the HAL over from a client it may still hold)
         if mode == AidlMode::Vndr { "initialize VNDR" } else { "initialize SYST" },
         "command 0x0c03",
         "command 0x1009",
@@ -911,6 +929,71 @@ fn aidl_session(binder: &str, mode: AidlMode) {
     check!(answered("0x2") == 2); // hciEventReceived, each before its command returned
     check!(answered("0x1") == 2 && answered("0x4") == 1 && answered("0x5") == 1); // ACL, ISO, SCO echoed
     check!(!seen.contains("NO"));
+    if failures != common::FAILURES.load(std::sync::atomic::Ordering::Relaxed) {
+        println!("  the HAL saw:\n{seen}");
+    }
+    common::kill(hal);
+    show(&log);
+}
+
+/// An AIDL HAL that answers initialize with ALREADY_INITIALIZED (SuperManzDev/OneiOS 63272210): `Stale` once (it
+/// still held Android's client), and the client closes, opens again and is on; `Busy` every time (a real fault), and
+/// the client retries once, then fails, never in a loop, and a later open of the guest's gets its one retry again.
+fn aidl_already_initialized(binder: &str, mode: AidlMode) {
+    println!("AIDL HAL ({mode:?}): initializationComplete ALREADY_INITIALIZED");
+    let failures = common::FAILURES.load(std::sync::atomic::Ordering::Relaxed);
+    let log = Capture::start();
+    let hal = start_aidl_hal(binder, mode);
+    check!(hal > 0);
+    check!(hci_hidl::probe() == hci_hidl::PROBE_AIDL);
+    let c = Arc::new(Client::default());
+    let Some(h) = c.open() else {
+        check!(false);
+        show(&log);
+        return;
+    };
+    const RETRY: &str =
+        "bluetooth: HAL still had the previous AIDL client (status 1, ALREADY_INITIALIZED): closing it \
+                         and initialising once more";
+    const FAILED: &str = "bluetooth: HAL initialisation failed (status 1)";
+    // the guest's opens: one for Stale, two for Busy (the second gets its own retry)
+    let opens = if mode == AidlMode::Stale { 1 } else { 2 };
+    for _ in 0..opens {
+        check!(h.open().is_ok());
+        if mode == AidlMode::Stale {
+            check!(c.wait(3000, |g| g.state == Some(HciState::On)));
+            check!(h.send(1, &RESET).is_ok());
+            check!(c.wait(3000, |g| g.packets.len() == 1));
+        } else {
+            check!(c.wait(3000, |g| g.state == Some(HciState::Failed)));
+        }
+        h.close();
+    }
+    drop(h); // joins the caller thread: every call it was to make is made by then
+    let one_open = ["getService android.hardware.bluetooth.IBluetoothHci/default", "close", "initialize SYST"];
+    let mut want = vec!["getService android.hardware.bluetooth.IBluetoothHci/default"]; // the probe
+    for _ in 0..opens {
+        want.extend(one_open); // the guest's open: the close before initialize, initialize: ALREADY_INITIALIZED
+        want.push("close"); // the retry: the old session closed
+        want.extend(one_open); // and opened again: once
+        if mode == AidlMode::Stale {
+            want.push("command 0x0c03");
+        }
+        want.push("close"); // the guest's close
+    }
+    let seen = alog_take();
+    let asked: Vec<&str> = seen.lines().filter(|l| !l.starts_with("callback ")).collect();
+    check!(asked == want);
+    check!(seen.matches("callback 0x3: yes\n").count() == 2 * opens); // initializationComplete: two each open
+    let count = |line: &str| log.lines().iter().filter(|(_, l)| l == line).count();
+    check!(count(RETRY) == opens);
+    if mode == AidlMode::Stale {
+        check!(log.has("bluetooth: HAL initialisation complete: the controller is on (status 0)"));
+        check!(count(FAILED) == 0);
+        check!(!log.lines().iter().any(|(level, _)| *level == onebridges::log::Level::Error));
+    } else {
+        check!(count(FAILED) == opens); // each open: one retry, then failed
+    }
     if failures != common::FAILURES.load(std::sync::atomic::Ordering::Relaxed) {
         println!("  the HAL saw:\n{seen}");
     }
@@ -1021,6 +1104,8 @@ fn main() {
     } else {
         aidl_session(&binder, AidlMode::Ok);
         aidl_session(&binder, AidlMode::Vndr);
+        aidl_already_initialized(&binder, AidlMode::Stale);
+        aidl_already_initialized(&binder, AidlMode::Busy);
         aidl_absent_and_death(&binder);
     }
     let _ = std::fs::remove_file(ALOG.get().unwrap());

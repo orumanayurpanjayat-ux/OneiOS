@@ -9,9 +9,9 @@ use std::path::PathBuf;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// Refuse Apple files and anything the OneOS fork's unpacker rejects (exit 3)
+    /// Refuse Apple files, Linux kernel modules (.ko), and anything the OneOS fork's unpacker rejects (exit 3)
     Check { stage: PathBuf },
-    /// Write STAGE/runtime.json (after the same check)
+    /// Write STAGE/runtime.json (after the same check; emits optional "gunyah_runner" when bin/oneios-gunyah is staged)
     Manifest {
         stage: PathBuf,
         version: String,

@@ -210,6 +210,17 @@ pub const SWITCHES: &[Switch] = &[
         "A vCPU's host timer is armed again only when the guest's deadline comes earlier, which saves a system call \
          per timer change. Off: every new deadline and cancel is a timer_settime, as before.",
     ),
+    Switch {
+        line: false,
+        ..text(
+            conf("non-pac-emu", Kind::Choice(&["auto", "0", "1"]), "auto", Some("0")),
+            "CPU",
+            "Software PAC/LSE/RCpc emulation",
+            "auto: emulate ARMv8.3 PAC, ARMv8.1 LSE atomics and ARMv8.3 LDAPR on SIGILL only when the host lacks \
+             hardware PAC (inactive and zero overhead on S24 Ultra). 1: force emulation and allow arm64e kernels on \
+             non-PAC hosts. 0: off.",
+        )
+    },
     text(
         conf("ram-fit-terms", Kind::Choice(&["tasks", "old"]), "tasks", Some("old")),
         "Memory",
@@ -243,6 +254,20 @@ pub const SWITCHES: &[Switch] = &[
         "GPU clock comes down",
         "governor: the GPU leaves its top level when a frame fits at the governor's clock, which saves heat. bottom: \
          only when it would fit at the lowest clock (before: on the S24 Ultra it stayed at the top).",
+    ),
+    text(
+        conf("gpu-kgsl-ui-rb", BOOL, "0", Some("1")),
+        "GPU",
+        "Skip Android UI GPU ringbuffer",
+        "0: the render server and front app run at KGSL priority 8 (out of Android's 4-7 UI ringbuffer, avoiding tile-memory \
+         collisions with One UI). 1: priority 4 (in the UI ringbuffer, as before).",
+    ),
+    text(
+        conf("gpu-off-level", BOOL, "1", Some("0")),
+        "GPU",
+        "Lowest GPU level when iOS display is off",
+        "1: hold KGSL at its lowest clock while iOS's display is off so standby wakes do not boost the GPU. 0: leave the \
+         render server at the governor's choice (as before).",
     ),
     text(
         conf("gpu-blob-entries", Kind::Int { min: 16384, max: 65532 }, "65532", Some("16384")),
@@ -316,6 +341,19 @@ pub const SWITCHES: &[Switch] = &[
              (falls back by itself where the phone lacks them). window: through the layer's window, as before.",
         )
     },
+    Switch {
+        part: "display",
+        ..text(
+            conf("display-ack", Kind::Choice(&["done", "send"]), "done", Some("send")),
+            "Display",
+            "When a frame is answered",
+            "done: the guest's frame is answered after the display helper (shm) or copy thread (drm) finishes copying \
+             it (1.3-5.7 ms of the 8.33 ms 120 Hz beat). send: while the helper has under 3 frames out unconfirmed or \
+             the drm copy mailbox is empty, it is answered at enqueue so the copy runs beside the guest's next frame \
+             (falling behind takes the done way back); the guest's vsync tick also stays on its absolute 1/hz grid \
+             (sheng-vsync-grid=1). The 120 fps A/B switch.",
+        )
+    },
     text(
         conf("decoder", Kind::Choice(&["auto", "off"]), "auto", Some("off")),
         "Video",
@@ -356,6 +394,98 @@ pub const SWITCHES: &[Switch] = &[
             "Sensors",
             "Which light sensor",
             "Which of the hub's light sensors: auto takes the first that is not a rear one; N takes that one.",
+        )
+    },
+    text(
+        conf(
+            "memory-class",
+            Kind::Choice(&["off", "auto", "0", "1", "2", "3", "4", "6", "8", "9", "12", "15", "16"]),
+            "off",
+            None,
+        ),
+        "Memory",
+        "CoreUI memory class",
+        "Writes /product device-perf-memory-class for CoreUI cache sizing (auto picks the tier for the guest RAM, or \
+         pick a CoreUI class ID). off: unchanged.",
+    ),
+    text(
+        conf("brightness-hold-off", BOOL, "0", None),
+        "Display",
+        "Hold brightness while display off",
+        "1: hold non-zero brightness writes while iOS's display is off and apply them on wake instead of lighting a \
+         locked panel. 0: write immediately, as before.",
+    ),
+    text(
+        conf("haptic-min-intensity", Kind::Int { min: 0, max: 1000 }, "0", None),
+        "Input",
+        "Haptics minimum intensity",
+        "Drop vibration requests weaker than N of 1000 (stops still pass). 0: play every request, as before.",
+    ),
+    Switch {
+        phone: Phone::NotBooted,
+        warning: Some(
+            "Experimental opt-in: native EL1 VM execution uses /dev/kvm (primary on unlocked Android/Linux) or \
+             /dev/gunyah (Snapdragon workaround); locked Galaxy S24 Ultra firmware refuses unsigned QTVM images \
+             (docs/gunyah.md).",
+        ),
+        line: false,
+        ..text(
+            conf("vm-backend", Kind::Choice(&["xnuhost", "auto", "kvm", "gunyah"]), "xnuhost", None),
+            "VM",
+            "VM execution backend",
+            "xnuhost: hosted XNU process (default; required on locked S24 Ultra). auto: prefer /dev/kvm, else \
+             /dev/gunyah, else fall back to xnuhost. kvm: require /dev/kvm with crosvm and Project Treble HALs. \
+             gunyah: require /dev/gunyah on unlocked/permissive Snapdragon devices.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "gunyah",
+        line: false,
+        ..text(
+            conf("gunyah-mem-mib", Kind::Int { min: 0, max: 65536 }, "0", None),
+            "VM",
+            "Gunyah guest RAM (MiB)",
+            "Guest memory for the opt-in Gunyah VM in MiB. 0: auto-size from available 2 MiB hugepages minus \
+             ram-session-reserve.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "gunyah",
+        line: false,
+        ..text(
+            conf("gunyah-vcpus", Kind::Int { min: 0, max: 8 }, "0", None),
+            "VM",
+            "Gunyah guest vCPUs",
+            "Number of vCPUs for the opt-in Gunyah VM (0..8). 0: auto-select from the host CPU topology.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "gunyah",
+        line: false,
+        ..text(
+            conf("gunyah-crosvm", Kind::Text { max_len: 512 }, "", None),
+            "VM",
+            "Gunyah crosvm binary path",
+            "Optional path to the crosvm binary used by the opt-in Gunyah runner. Empty: auto-discover.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "gunyah",
+        warning: Some(
+            "Bypasses Gunyah host probe safety gates for experimental unlocked-kernel testing; may panic or reset a \
+             locked Snapdragon device.",
+        ),
+        line: false,
+        ..text(
+            conf("gunyah-force", BOOL, "0", None),
+            "VM",
+            "Force Gunyah VM start",
+            "1: bypass host probe checks when testing Gunyah on an experimental unlocked kernel. 0: respect probe \
+             verdict (default).",
         )
     },
     Switch {
@@ -521,13 +651,12 @@ pub const SWITCHES: &[Switch] = &[
         )
     },
     Switch {
-        auto: Some("xnuhost adds 1 above 60 Hz unless the boot arguments name sheng-vsync-fixed"),
+        auto: Some("1 (above 60 Hz, xnuhost passes sheng-vsync-fixed=1; 0 opts into sheng-vsync-min's range)"),
         ..text(
             arg("sheng-vsync-fixed", BOOL, "1", Some("0")),
             "Display",
             "Keep animations at panel rate",
-            "1: above 60 Hz, report one fixed panel rate so CoreAnimation cannot select 30 Hz from the 24..120 Hz range. \
-             0: keep the variable range for an A/B comparison.",
+            "1: one fixed panel rate (120 Hz on S24 Ultra, avoiding CoreAnimation's 100+ ms VRR deadline hold while Samsung LTPO LFD still drops idle panel refresh). 0: the variable range (sheng-vsync-min..the panel's rate, 60..120 Hz).",
         )
     },
     Switch {
@@ -574,10 +703,12 @@ pub const SWITCHES: &[Switch] = &[
     Switch {
         part: "metal",
         ..text(
-            arg("oneios-dont-care", BOOL, "1", Some("0")),
+            arg("oneios-dont-care", BOOL, "0", Some("1")),
             "GPU",
             "DontCare stores (rt add-on)",
-            "rt add-on only: Metal's DontCare stores are Vulkan DONT_CARE on Turnip, a faster pass. Off: they store.",
+            "rt add-on only: 0: Metal's DontCare stores store, so a render pass the runtime splits keeps what it drew. \
+             1: they are Vulkan DONT_CARE on Turnip, a faster pass, but a split pass loses its first draws (garbage \
+             on screen); for an A/B only.",
         )
     },
     Switch {
@@ -590,14 +721,109 @@ pub const SWITCHES: &[Switch] = &[
         )
     },
     Switch {
-        part: "metal",
+        phone: Phone::Tested,
         ..text(
-            arg("oneios-sysmem", BOOL, "0", Some("1")),
-            "GPU",
-            "Force system-memory rendering (rt)",
-            "rt add-on only: force Turnip to use system-memory rendering instead of its GMEM/system-memory autotuner. Diagnostic A/B only; the default is autotuning.",
+            arg("oneios-complete-on-post", BOOL, "0", Some("1")),
+            "Display",
+            "Retire display swaps on post",
+            "0: the guest display waits for the host scanout copy before retiring a swap, preventing mid-screen \
+             overwrite glitches. 1: retire immediately on post, as before.",
         )
     },
+    text(
+        arg("oneios-audio-zero-step", Kind::Int { min: 0, max: 127 }, "0", None),
+        "Audio",
+        "Speaker mute step floor",
+        "Silence speaker volume steps 0..N to gain 0 (e.g. 12 silences slider 0 on routes that stop at -58 dB). 0: \
+         only step 0 is silent.",
+    ),
+    text(
+        arg("oneios-gpu-role", BOOL, "0", None),
+        "GPU",
+        "RunningBoard GPU role client",
+        "1: answer runningboardd's IOGPUDeviceSetAppGPURole (sel 33) with a role-only client instead of failing with a \
+         nil IOGPU ref; GPU scheduling is unchanged. 0: off.",
+    ),
+    text(
+        arg("oneios-display-trim-layers", BOOL, "0", None),
+        "Display",
+        "Trim empty display swap layers",
+        "1: drop empty disabled layers at or past MaxNumLayers from swap_submit to eliminate per-swap 'SID: 0x0 not \
+         found' errors. 0: off.",
+    ),
+    Switch {
+        part: "metal",
+        ..text(
+            arg("oneios-screenrec", BOOL, "0", None),
+            "Display",
+            "Screen recording CPU scaler",
+            "1: install backboardd's CPU IOSurfaceAccelerator stand-in so Control Center Screen Recording captures \
+             frames (24A446/24B156). 0: off, nothing is patched.",
+        )
+    },
+    Switch {
+        part: "metal",
+        ..text(
+            arg("oneios-prewarm", BOOL, "0", None),
+            "GPU",
+            "Render pipeline prewarm",
+            "1: keep backboardd render pipeline states, journal descriptors to prewarm2.log, and replay on a utility \
+             queue 20 s after the first pipeline. 0: off.",
+        )
+    },
+    Switch {
+        part: "metal",
+        ..text(
+            arg("oneios-prewarm-archive", BOOL, "0", None),
+            "GPU",
+            "Async binary-archive compile",
+            "1: answer MTLPipelineOptionFailOnBinaryArchiveMiss from kept states or compile asynchronously on \
+             QOS_CLASS_UTILITY. 0: off.",
+        )
+    },
+    Switch {
+        part: "metal",
+        ..text(
+            arg("oneios-client-cache", Kind::Choice(&["persistent", "temp"]), "persistent", Some("temp")),
+            "GPU",
+            "App shader cache location",
+            "persistent: use $HOME/Library/Caches/<app>/m2v as a persistent shader cache fallback for sandboxed apps. \
+             temp: use only confstr cache/temp directories.",
+        )
+    },
+    text(
+        arg("oneios-hid-lock-key-delay", Kind::Int { min: 0, max: 1000 }, "0", Some("150")),
+        "Input",
+        "Power key lock delay (ms)",
+        "LockKeyDelay published on the buttons HID service in ms. 0: immediate power-key delivery to SpringBoard. \
+         150: iOS's default keyboard filter hold.",
+    ),
+    text(
+        arg("oneios-awdl", BOOL, "1", Some("0")),
+        "Wi-Fi",
+        "AWDL interface (awdl0)",
+        "1: bring up the guest awdl0 interface when the host Wonder bridge reports AWDL capability. 0: disable awdl0 \
+         at boot.",
+    ),
+    text(
+        arg("oneios-protect-runs", BOOL, "0", None),
+        "Memory",
+        "Sparse pmap_protect run flushes",
+        "1: flush only changed page runs (up to 8 runs) in user pmap_protect instead of the full range (hosted 0080). \
+         0: off.",
+    ),
+    text(
+        arg("oneios-errno-summary", BOOL, "0", None),
+        "Diagnostics",
+        "BSD errno summary table",
+        "1: collect a bounded per-boot BSD syscall errno summary table in the kernel log (hosted 0034). 0: off.",
+    ),
+    text(
+        arg("oneios-cpu-diag", BOOL, "0", None),
+        "Diagnostics",
+        "Kernel CPU & madvise diagnostics",
+        "1: aggregate madvise and Mach timeout diagnostics in the kernel log (hosted 0114). 0: off.",
+    ),
 ];
 
 const fn key(name: &'static str, kind: Kind) -> Key {
@@ -669,12 +895,15 @@ pub const KEYS: &[Key] = &[
     key("panel-fallback", Kind::Text { max_len: 0 }),
     key("scale", Kind::Choice(&["2", "3"])),
     flag("scale-fixup"),
+    int("corner-radius", 0, 200),
+    int("artwork-subtype", 0, 10000),
     flag("ios16-fixup"),
     Key { many: true, ..key("text-fixup", Kind::Text { max_len: 160 }) },
     flag("input"),
     flag("display-direct"),
     flag("touch-exclusive"),
     path("input-script"),
+    path("a64-table"),
     flag("tasks"),
     atoi("task-uid"),
     flag("touch-sleep"),
@@ -686,7 +915,7 @@ pub const KEYS: &[Key] = &[
     key("camera-model", Kind::Text { max_len: 16 }),
     flag("bridges"),
     key("clusters", Kind::Text { max_len: 9 }),
-    key("wifi", Kind::Choice(&["auto", "off", "tap", "sim"])),
+    key("wifi", Kind::Choice(&["auto", "off", "tap", "cell", "sim"])),
     key("bluetooth", Kind::Choice(&["auto", "virtual", "hidl", "sim"])),
     key("haptics", Kind::Choice(&["auto", "off", "sim"])),
     flag("haptics-native-impacts"),
@@ -699,6 +928,9 @@ pub const KEYS: &[Key] = &[
     Key { also: &["2"], ..flag("cpu-pin") },
     flag("map-defer"),
     int("task-trim-idle", 1, 86400),
+    flag("thermal-cap"),
+    int("thermal-cap-dwell-ms", 0, 600000),
+    int("gpu-anim-hold-ms", 0, 10000),
     int("ram-tasks-awake", 0, 4096),
     sized("ram-task-idle-cost"),
     key("host-device", Kind::Text { max_len: 32 }),

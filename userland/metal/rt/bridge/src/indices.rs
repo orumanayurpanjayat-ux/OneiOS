@@ -92,3 +92,52 @@ impl Indices {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn test_indices() -> Indices {
+        Indices {
+            inner: Mutex::new(Inner {
+                next: [rt::IndexClass::Texture.range().start, rt::IndexClass::Sampler.range().start],
+                free: [Vec::new(), Vec::new()],
+                constexprs: HashMap::new(),
+            }),
+            _grants: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn sampler_ids_is_atomic_under_concurrent_compiles() {
+        let indices = Arc::new(test_indices());
+        let words = [0x1122_3344_5566_7788u64, 0x99aa_bbcc_ddee_ff00u64];
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let indices = Arc::clone(&indices);
+                std::thread::spawn(move || {
+                    indices.sampler_ids(&[rt::NumberedSampler::Constexpr(words)]).unwrap()[0]
+                })
+            })
+            .collect();
+        let ids: Vec<u32> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(ids.iter().all(|&id| id == ids[0] && id == rt::IndexClass::Sampler.range().start));
+        // Only one index was allocated (no leaked duplicate index).
+        let inner = indices.inner.lock().unwrap();
+        assert_eq!(inner.next[1], rt::IndexClass::Sampler.range().start + 1);
+    }
+
+    #[test]
+    fn sampler_ids_exhaustion_does_not_cache_zero() {
+        let indices = test_indices();
+        let end = rt::IndexClass::Sampler.range().end;
+        indices.inner.lock().unwrap().next[1] = end;
+        let words = [42u64, 7u64];
+        assert_eq!(indices.sampler_ids(&[rt::NumberedSampler::Constexpr(words)]).unwrap(), vec![0]);
+        assert!(!indices.inner.lock().unwrap().constexprs.contains_key(&words));
+        // Once a sampler index is returned, a retry gets the real index instead of a cached 0.
+        indices.give(rt::IndexClass::Sampler, end - 1);
+        assert_eq!(indices.sampler_ids(&[rt::NumberedSampler::Constexpr(words)]).unwrap(), vec![end - 1]);
+    }
+}

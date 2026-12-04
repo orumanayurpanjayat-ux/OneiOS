@@ -148,7 +148,8 @@ Read in iOS's own log (the 14:12 session: the owner moved the slider) and in 24A
    display container: SpringBoard logged `Failed to get initial brightness ... No container for handle Display(id: 1)`
    at each slider look-up, and no `DisplayBrightness` came from the slider.
 4. `CBBrightnessBroadcaster init failed; UIBacklightLevelChangedNotification takeover disabled` and
-   `power-lut-data-y not found` are logged on this path too; neither stops a request [I].
+   `power-lut-data-y not found` are logged on this path too; neither stops a request. The first is a real
+   iPhone18,2's behaviour too [F, 2026-11-29]: "Auto-brightness and iOS's sliders" below.
 5. Also seen: `capabilities = {MaxNits = 0; MinNits = 0; ...}`: iOS 27 takes the nits range from
    `IODisplayParameters.BrightnessMilliNits`, which the service did not publish.
 
@@ -331,6 +332,70 @@ Tests: `test_bl_request.c` (`drivers/tests/host.sh`): 2048 checks, with the prec
 What proves it on the phone: the backboardd lines above; `ONEIOS BACKLIGHT: request N from backboardd
 {brightness-nits} -> level L` lines with L following the slider in a drag; iOS's `Lmid_product=125`,
 `Lmin_product=1`; the panel's level following the slider. Not booted yet.
+
+## Auto-brightness and iOS's sliders (2026-11-29, read in 24A446; no code change)
+
+Two lines of every boot with BLControl looked like the reason Control Center's and Settings' sliders would not follow
+auto-brightness: `CBBrightnessBroadcaster init failed; UIBacklightLevelChangedNotification takeover disabled for this
+boot` then `using legacy Display.m path for the com.apple.iokit.hid.displayStatus notification`
+(CoreBrightness.BLControl), and 20 `CBALSNode: Failed to load ALS orientation / sensor type / fast, super fast, slow
+integration time` errors. Neither is a fault. Read in 24A446's shared cache (`oneios-tool sym dis|cstr|ptrs|refs`) and
+in its `/usr/libexec/backboardd` (copied out of `os.img` with `oneios-tool image apfs-copy`, read with
+`llvm-objdump`) [F]:
+
+**Who tells the sliders.** On this product backboardd does, not CoreBrightness:
+
+- The broadcaster's init (CoreBrightness 0x22aab4fd8) is `MGIsDeviceOfType(id)` with a 20-byte id (16 bytes at
+  0x22aba1f68 and `0xb562f10e`, i.e. `ab9bcb06 823dfb24 f5f48b41 b5a7c41c 0ef162b5`); only then does it make a notifier
+  for `UIBacklightLevelChangedNotification` (log category `BrightnessLevelNotifier`). `MGIsDeviceOfType`
+  (libMobileGestalt 0x1af9ebf0c) compares those 20 bytes with the product's `IODeviceTree:/product product-id`
+  (docs/userland.md has the same for 20F66). The real iPhone18,2's tree (24A446 `DeviceTree.v54ap`) has `product-id`
+  = `198f2278 0020de24 b092bead 6616e6f8 8085e33c`: another product's id, so **a real iPhone18,2 logs the same
+  `init failed` line** (ours has no `product-id` at all; the answer is the same NO).
+- BLControl's `copyPropertyForKey:` answers `CBUIBrightnessNotificationTakenOver` with "the broadcaster is not nil"
+  (0x22aa2761c): NO. backboardd's BKDisplayBrightnessController asks exactly that at its start
+  (`copyPropertyForKey:` + `boolValue`, backboardd 0x10004b988); YES would log `CoreBrightness owns
+  UIBacklightLevelChangedNotification; backboardd will not post it`, which no boot has logged.
+- Every `DisplayBrightness` change of BrightnessSystem reaches backboardd's handler (0x10000908c), which calls
+  `setBrightnessLevel:reason:@"BrightnessSystemDidChange" options:4` (0x100009158). With options bit 2 set,
+  `setBrightnessLevel:` (0x1000091d8) does `notify_set_state` (the level in 5 % steps x 10^6) and
+  `notify_post("UIBacklightLevelChangedNotification")` whenever level x 10^6 changed, unless an explicit brightness
+  transaction is open (`BKDisplayBrightnessController suppress-darwin-notifications`, held while a
+  `BKSDisplayBrightnessTransaction` exists: a slider drag).
+- UIKit's UIScreen observes it on the Darwin center (`_UIScreenBacklightLevelDidChangeCallback`, UIKitCore 0x184e36304),
+  reads the level again for an embedded screen (`_currentSystemResolvedBrightnessForScreen:`) and posts
+  `UIScreenBrightnessDidChangeNotification`. Control Center's `CCUIDisplayModuleViewController` (DisplayModule)
+  observes that (`_noteScreenBrightnessDidChange:`) and sets its slider from `BKSDisplayBrightnessGetCurrent()` (a MIG
+  call to backboardd: `_BKSHIDGetCurrentDisplayBrightness`).
+
+The phone (2026-11-28, v0.1.44, `out/session-logs/2026-11-28-v0144-glitch`): backboardd logged 1077 `brightness
+change:X reason:BrightnessSystemDidChange` lines (`com.apple.BackBoard:Backlight`), and X followed every AABC ramp
+(e.g. 12:19:12-12:19:20, `L: 88.53 -> L: 25.22`: X 0.420 -> 0.228, a line about every second at least). That is the
+level the `notify_post` above sends and `BKSDisplayBrightnessGetCurrent` returns. So the code path from auto-brightness
+to the slider is iOS's own and is fed; no hook is added for it. Forcing the broadcaster (an `MGIsDeviceOfType` or
+`initWithDisplayManager:` hook in `BacklightMode.inc`) would move the posting from backboardd to CoreBrightness, the way
+of another product, for no gain. Not seen yet: the slider itself moving during a ramp. The check: Control Center open
+while the light changes (cover the sensor) and the slider moving; if it does not, look first for a brightness
+transaction left open (backboardd's `Begin transaction:` / `Ending transaction:` lines,
+BKDisplayBrightnessUpdateTransactionManager), the one thing that stops the notification.
+
+**The CBALSNode errors.** `-[CBALSNode initALSProperties]` (0x22aa22b28) reads from the light sensor's service, each a
+`kCFNumberSInt32Type` number, and keeps its default when one is missing: `Orientation` (0), `Placement` /
+`SensorLocation` (0; ours publishes `Placement`, so no error for it), `ALSSensorType` (0), `ALSFastIntegrationTime`
+(100000), `ALSSuperFastIntegrationTime` (99000), `ALSSlowIntegrationTime` (250000); a missing one is one error line
+(5 per node; backboardd makes 4 nodes of the one SPU service at its start: 20 lines). The defaults are what the
+next line prints (`orientation = 0, placement = 0, ...`) and what auto-brightness ran with on the phone. They are only
+noise, and they stay unpublished on purpose:
+
+- `AABC::registerService` (0x22aa21b94) reads the same keys itself. `ALSSensorType` 8, 9 or 11 sets a flag of AABC's
+  (0x22aa21e18..0x22aa21e3c); 0 does not. The three integration times are read there as **Float32 microseconds**
+  (`kCFNumberFloat32Type`, divided by 10^6) whenever the service has no true `FDRCalibration`, over AABC's own
+  defaults of 0.05 s (super fast), 0.1 s (fast) and 1.6 s (slow) (0x22aa21c5c..0x22aa21c8c), which are not
+  CBALSNode's. Publishing any integration time changes AABC's timing; `AABC::lazyLoadIntegrationTimes` reads them
+  again only with `Calibrated` true.
+- `Orientation` 0 and `ALSSensorType` 0 would be the same values for both readers and would take 8 of the 20 lines
+  away, but only with a kernel rebuild (`OneiOSALSDevice.cpp`, `oneios_als_spu_properties`); not done for that alone.
+  What a real V54 publishes for these keys is not known [U].
 
 ## Only a session can show
 

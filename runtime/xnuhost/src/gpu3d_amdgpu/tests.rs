@@ -61,7 +61,10 @@ struct Rig {
 
 impl Rig {
     fn new(chunks: Chunks) -> Rig {
-        let stand = Stand::new("amdgpu", chunks);
+        Self::with_stand(Stand::new("amdgpu", chunks))
+    }
+
+    fn with_stand(stand: Arc<Stand>) -> Rig {
         let fd = xh_core::fd::sealed_memfd(c"test-ram", 0, RAM_BYTES).unwrap();
         // SAFETY: a shared map of our memfd, kept for the test's life.
         let ram = unsafe {
@@ -951,6 +954,8 @@ fn the_layout_is_the_headers() {
             size_of::<InfoDevice>(),
             size_of::<InfoHwIp>(),
             size_of::<InfoVramGtt>(),
+            size_of::<HeapInfo>(),
+            size_of::<MemoryInfo>(),
             // offsets
             offset_of!(DrmVersion, name_len),
             offset_of!(DrmVersion, desc),
@@ -1046,6 +1051,7 @@ fn the_layout_is_the_headers() {
             AMDGPU_INFO_READ_MMR_REG as u64,
             AMDGPU_INFO_DEV_INFO as u64,
             AMDGPU_INFO_VIS_VRAM_USAGE as u64,
+            AMDGPU_INFO_MEMORY as u64,
             AMDGPU_FAMILY_AI as u64,
             AMDGPU_FAMILY_CI as u64,
             AMDGPU_TIMEOUT_INFINITE,
@@ -1245,4 +1251,47 @@ fn opengl_es_needs_a_kernel_that_reads_its_switch() {
     kc.extend_from_slice(b"oneios-gpu-amd-gl\0");
     assert!(kernel_knows_gl(&kc));
     assert!(!kernel_knows_gl(b"oneios-gpu-amd-g"));
+}
+
+#[test]
+fn galaxy_a56_xclipse_540_probe_capset_memory_fallback_and_selftest() {
+    let stand = Stand::new_a56(Chunks::PerSegment);
+    let rig = Rig::with_stand(stand.clone());
+    let g = &rig.gpu;
+    let mut c = [0u8; cap::SIZE];
+    assert_eq!(g.capset(gpu3d::CAPSET_DRM, 0, &mut c), cap::SIZE);
+    let w = |at: usize| le::u32(&c, at);
+    assert_eq!((w(cap::VERSION_MAJOR), w(cap::VERSION_MINOR), w(cap::VERSION_PATCHLEVEL)), (3, 49, 0));
+    assert_eq!(w(cap::CONTEXT_TYPE), cap::CONTEXT_AMDGPU);
+    assert_eq!(w(cap::FLAGS), 0, "has_vm_always_valid = 0");
+    assert_eq!(w(cap::ADDRESS32_HI), 0xffff_8000);
+    let i = |at: usize| le::u32(&c, cap::GPU_INFO + at);
+    assert_eq!(i(cap::info::ASIC_ID), 0x73a0);
+    assert_eq!(i(cap::info::FAMILY_ID), AMDGPU_FAMILY_XCLIPSE);
+    assert_eq!(i(cap::info::CHIP_EXTERNAL_REV), 0);
+    assert_eq!(i(cap::info::GB_ADDR_CFG), standin::A56_GB_ADDR_CONFIG);
+    let name = xh_core::text::nul_text(&c[cap::MARKETING_NAME..cap::MARKETING_NAME + cap::MARKETING_NAME_LEN]);
+    assert_eq!(name, "Samsung Xclipse 540 (73a0)");
+    // Exact A56 rings: GFXx4, COMPUTEx3, 0 SDMA rings -> 7 virtio rings.
+    assert_eq!(g.probe().rings, vec![(0, 4), (1, 3)]);
+    assert_eq!(g.probe().timelines, 7);
+    assert_eq!(gfx_ring(g.probe()), Some(1));
+    assert!(said("device 0x73a0 rev 0x00 ext_rev 0x00 family 147 gfx 11.0"));
+
+    // AMDGPU_INFO_MEMORY is not handled by the stand-in (as on older sgpu/amdgpu): renderer synthesizes it from VRAM_GTT.
+    let mut guest = rig.ctx(1, "xnu:a56");
+    let mem_sz = std::mem::size_of::<MemoryInfo>();
+    let r = guest
+        .one(ccmd::QUERY_INFO, &body::query_info(AMDGPU_INFO_MEMORY, mem_sz as u32, [0; 4]), RSP + mem_sz)
+        .unwrap();
+    assert_eq!(ret(&r), 0);
+    assert_eq!(le::u64(&r, RSP), 512 << 20, "vram.total_heap_size");
+    assert_eq!(le::u64(&r, RSP + 32), 512 << 20, "cpu_accessible_vram.total_heap_size");
+    assert_eq!(le::u64(&r, RSP + 64), 4 << 30, "gtt.total_heap_size");
+
+    // Self-test passes on the exact A56 Xclipse 540 profile.
+    let st = Stand::new_a56(Chunks::PerSegment);
+    st.st().instant = true;
+    selftest::run(st, NODE, log_line).unwrap();
+    assert!(said("device 0x73a0"));
 }

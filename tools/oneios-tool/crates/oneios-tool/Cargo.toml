@@ -26,6 +26,9 @@ oneios-imagebuild.workspace = true
 oneios-json.workspace = true
 oneios-ios.workspace = true
 oneios-conf.workspace = true
+oneios-a64.workspace = true
+oneios-corefp.workspace = true
+oneios-sapd.workspace = true
 oneios-common.workspace = true
 rayon.workspace = true
 

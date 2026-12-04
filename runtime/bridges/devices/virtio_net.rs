@@ -22,12 +22,19 @@ use xh_core::virtio::{self, Device, Info, Viov, Virtio};
 const NET_F_MAC: u64 = 1 << 5;
 const NET_HDR: usize = 12;
 /// A frame of the Wi-Fi station's own type (drivers/net/oneios_wifi_proto.h: scan records, the scan's end, a join's
-/// result) is not traffic that may be dropped when the guest has no buffer free: it waits for one, up to this long.
-/// A scan sends as many frames as the receive ring has buffers (64), and the one that was dropped was its end.
+/// result, AWDL action/data MPDUs) is not traffic that may be dropped when the guest has no buffer free: it waits for
+/// one, up to this long. A scan sends as many frames as the receive ring has buffers (64), and the one that was dropped
+/// was its end. Jumbo AWDL MPDUs (up to 1600 B) travel on this ethertype up to [`CONTROL_FRAME_MAX`] (1638 B), fitting
+/// inside the guest transport's 2048 B DMA buffers while regular Ethernet frames stay capped at [`FRAME_MAX`] (1514 B).
 const CONTROL_TYPE: u16 = 0x88b5;
+const CONTROL_FRAME_MAX: usize = crate::wifi::proto::OW_AWDL_FRAME_MAX;
 pub const CONTROL_WAIT_MS: u64 = 50;
 /// How long a data frame waits for the guest to give buffers back before it is dropped.
 pub const DATA_WAIT_MS: u64 = 20;
+
+fn is_control(frame: &[u8]) -> bool {
+    frame.len() >= 14 && u16::from_be_bytes([frame[12], frame[13]]) == CONTROL_TYPE
+}
 
 /// The guest's kicks of the receive queue: a count that a waiting frame watches.
 #[derive(Default)]
@@ -83,16 +90,20 @@ impl Device for NetDevice {
             return Some(0);
         }
         let size = virtio::readable_len(iov);
-        if size > NET_HDR + FRAME_MAX {
-            return Some(0); // larger than a frame: dropped
+        if size > NET_HDR + CONTROL_FRAME_MAX {
+            return Some(0); // larger than even a jumbo AWDL control frame: dropped
         }
         let mut packet = vec![0u8; size];
         virtio::read_chain(iov, 0, &mut packet);
         if size > NET_HDR {
+            let frame = &packet[NET_HDR..];
+            if frame.len() > FRAME_MAX && !is_control(frame) {
+                return Some(0); // non-control Ethernet frame larger than MTU: dropped
+            }
             if let Some(b) = self.backend.borrow().as_ref() {
                 self.tx_frames.fetch_add(1, Ordering::Relaxed);
                 IN_SEND.with(|s| s.set(true));
-                let _ = b.send(&packet[NET_HDR..]);
+                let _ = b.send(frame);
                 IN_SEND.with(|s| s.set(false));
             }
         }
@@ -123,11 +134,12 @@ pub(crate) fn config_word(config: &[u8], offset: u32, size: u32) -> u32 {
 /// A frame for the guest (the backend's thread, or the backend's send answering DHCP on a vCPU). True when the guest
 /// got it.
 fn to_guest(dev: &Virtio<NetDevice>, posted: &Posted, rx: &RxCounts, frame: &[u8]) -> bool {
-    if frame.len() > FRAME_MAX {
+    let control = is_control(frame);
+    let max_len = if control { CONTROL_FRAME_MAX } else { FRAME_MAX };
+    if frame.len() > max_len {
         rx.dropped.fetch_add(1, Ordering::Relaxed);
         return false;
     }
-    let control = frame.len() >= 14 && u16::from_be_bytes([frame[12], frame[13]]) == CONTROL_TYPE;
     // wifi-ring-wait=0 (docs/switches.md): no wait, the frame is dropped at once (before cbf97ea).
     let wait = if IN_SEND.with(Cell::get) || !crate::switches::wifi().ring_wait {
         Duration::ZERO

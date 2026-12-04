@@ -23,6 +23,9 @@ script before it may replace it; the commands and the results are below. What is
 | `cycle` | the test cycle of `docs/building.md` section 6 by hand (new) | written; **not run as a whole cycle on the phone or with real builds** (`phone log` itself ran on 2026-11-16) | not applicable; 117 checks pass with a stand-in checkout and phone (`tests/cycle/run.sh`) |
 | `ios` | `scripts/ios/{ios-sign,macho-check,make-tbds}.py` (over the `ipsw` program), `userland/metal/shim/codesign` and `userland/metal/build.sh`'s inline Python (**retired 2026-11-21**: deleted) | done; the callers (`scripts/setup/ios-toolchain.sh`, `userland/helpers`, `userland/camera`, `userland/metal`) run it | yes: `sign` 96 of 96 byte for byte, `macho-check` 11 of 11 reports, `tbds` every exported name of 24A446's 4723 stubs (4.5 s; no `ipsw`), the Metal steps' tree, record and sidecar ("ios", below) |
 | `json` | the inline `python3 -c 'import json ...'` lines of the shell scripts (new, 2026-11-21) | done | not applicable; 4 unit tests (the edited file as Python's `json.dump(indent=2)` wrote it) |
+| `a64` | ported from `akshaynexus/iOSPlus10` `op10tool` (`laurel-sprout`, MIT) for non-PAC ARMv8.0–8.2 Project Treble targets | host-tested only (`census`, `lower`, `verify`, `preflight`, `selftest`) | unit tests + `a64 selftest` (`qemu-aarch64` native `-cpu max` vs lowered `-cpu cortex-a53`); S24 Ultra defaults untouched |
+| `corefp` (2026-12-03) | nothing (new): Apple Music Android's libCoreFP.so set — unpack, deps (the ELF surface: an ARM64 Android ELF, bionic-only, BIND_NOW), run (load + init under the bootstrap stub, qemu-aarch64), boot (the Store/FairPlay chain of a log, incl. the bridge's selector map), and `image fairplay-patch` (the App Store/FairPlay patch of an already-built set, local materials only) | host-tested only; the patch is a canary for evaluation, not booted on a phone | 8 unit tests + `tests/corefp/run.sh` (28 checks: synthetic object, the real Apple cores, a fake set, a synthetic fairplay boot — incl. the device-type and scoped-identity-sign selectors; no S24 Ultra default changes) |
+| `image sapd-patch` (2026-12-03, crate oneios-sapd) | the opt-in storefront-signing kit (`docs/sapd.md`): stage `tools/sapd` (the Rust SAP/signing service, built by `scripts/sapd/build.sh` into `out/sapd`) and hakios's Mescal inject library into an already-built set — a `oneios-init` service under `/private/var/oneios`, the binary + four Apple files + dylibs, an optional `store.conf`, and (with `--os-root`) the launchd-cache `DYLD_INSERT_LIBRARIES` env for the store daemons | host-tested here (a fake seed tree + the real out/sapd materials); the iOS cross-link and a boot are not | `oneios-sapd`: stage-file layout + material verification; the port's host tests live in `tools/sapd` (`scripts/sapd/host-test.sh`) |
 
 **No Python of this repository is left** (2026-11-21: the owner retired it; the last were `scripts/ios/`, the root tweaks' frozen original and the comparisons' Python halves, which went with it). The Python that still runs is other projects' pinned code inside the kernel and Metal builds (todo_rust.md section 7, "external"). The image scripts call `oneios-tool image`
 (`IMAGETOOL_IMPL` is gone; `scripts/image/imagetool.py` is left in the tree, unused), as do the retired tools' callers (`kernel/prelink/build.sh`
@@ -411,7 +414,7 @@ nothing arrives.
 block written in place into the part (`pwrite`) as it arrives, the pieces in rising order. `connections` is a key
 of `download`, `zip-get` and `fetch`: 1 to 8, default 8, and never more than the request's `jobs`. The connections
 are threads of the request (scoped: joined before its last event); a `download` has one more thread for the
-SHA-256. **A piece is a 4th of a connection's share of the file, 8 to 256 MiB** (1 GiB by 8 connections: 32 pieces
+SHA-256. **A piece is a 4th of a connection's share of the file, 8 to 256 MiB** (a lower cap with `ONEIOS_FETCH_RANGE_MIB=N`, N from 8 to 256, for a network that throttles long responses; out of that range, 256; a transfer that resumes keeps its recorded piece size) (1 GiB by 8 connections: 32 pieces
 of 32 MiB; a file under 16 MiB: one piece, one connection), and **each piece is one request on a new
 connection.** The reason is ureq 2: a connection it takes back from its pool has no read timeout any more, so a
 reused connection that goes silent would hold its thread for good and a cancel would not be seen; a new one has the
@@ -546,10 +549,10 @@ stage.
 | `verify` | H | `set`, `quick` | `verify` | `image verify` of a set folder against its `manifest.json`; a file that is not the listed one: `refused`, `mismatch` |
 | `apfs-ls` | | `image`, `path`, `volume`, `newest`, `checkpoint` | | `row` `entry`: `name`, `mode`, `uid`, `gid`, `bytes`. `ok`: `entries` |
 | `apfs-copy` | H | `image`, `src`, `dst`, `volume`, `newest`, `checkpoint` | `scan`, `copy`, `place` | a file or a folder out of a raw APFS image, without a mount, the files in parallel, into `dst.part`, then renamed. `dst` must not exist. `ok`: `dst`, `files`, `bytes`, `compressed`, `skipped` |
-| `tweaks` | H | `data` (the copied Data tree, changed in place), `overlay` (the files go to `OVERLAY/userland`), `os_root` (the OS volume's files) **or** `os_image` (its raw image, read with our APFS reader, no mount; `os_volume` a number or a name, default the first), and optionally `build`, `device` (target identity; if absent, `ONEIOS_DEVICE`), `helpers`, `metal_plugin`, `camera_plugin` (each used when it is what image-hook wants: a folder, a `.bundle` folder (its `NAME.build.json` beside it is checked), a folder holding `H9ISP.mediacapture`), `scale` (2 or 3), `config` (another `userland/config`; default the one built into the tool), `args` (more `apply` options, a list: `["--group", "fewest"]`), `owners`, `info` (the hook's `ONEIOS_OWNERS`, appended to, and `ONEIOS_INFO`) | `tweaks`, `place` | `image tweaks hook` in this process ("image tweaks", below): the root tweaks on the Data tree and `boot-contract.json`, `owner-trust.json`, `report.json`, `report.txt`, `tweaks.manifest.json`, `xnuhost.conf` (and `bin/oneios-seed` when the helpers have it) in `OVERLAY/userland`: build.sh's hook's bytes. One `space` event (the plug-ins and helpers it places, and 16 MiB). The report as `line`s; `row` `off`: `item`. A wrong input (not an iOS root, a file that is not a property list, a group that is not there, a helper that is not signed, a plug-in that is not its build record's): `refused`, `input`. `ok`: `out`, `build`, `disabled_jobs`, `owner_cdhashes`, `first_start_unpacker`, `off`, `not_found` |
+| `tweaks` | H | `data` (the copied Data tree, changed in place), `overlay` (the files go to `OVERLAY/userland`), `os_root` (the OS volume's files) **or** `os_image` (its raw image, read with our APFS reader, no mount; `os_volume` a number or a name, default the first), and optionally `build`, `device` (target identity; if absent, `ONEIOS_DEVICE`), `helpers`, `metal_plugin`, `camera_plugin` (each used when it is what image-hook wants: a folder, a `.bundle` folder (its `NAME.build.json` beside it is checked), a folder holding `H9ISP.mediacapture`), `scale` (2 or 3), `config` (another `userland/config`; default the one built into the tool), `args` (more `apply` options, a list: `["--group", "fewest"]`), `owners`, `info` (the hook's `ONEIOS_OWNERS`, appended to, and `ONEIOS_INFO`) | `tweaks`, `place` | `image tweaks hook` in this process ("image tweaks", below): the root tweaks on the Data tree and `boot-contract.json`, `owner-trust.json`, `report.json`, `report.txt`, `tweaks.manifest.json`, `xnuhost.conf` (`scale=` and, on non-20F66 builds, `pen=auto`) (and `bin/oneios-seed` when the helpers have it) in `OVERLAY/userland`: build.sh's hook's bytes. One `space` event (the plug-ins and helpers it places, and 16 MiB). The report as `line`s; `row` `off`: `item`. A wrong input (not an iOS root, a file that is not a property list, a group that is not there, a helper that is not signed, a plug-in that is not its build record's): `refused`, `input`. `ok`: `out`, `build`, `disabled_jobs`, `owner_cdhashes`, `first_start_unpacker`, `off`, `not_found` |
 | `prelink` | H | `kernel` (xnu.macho), `kernelcache`, `profile`, `reviewed`, `more_reviewed` (a list, optional), `pairs`, `stubs`, `xnuprelink` (the folder with XnuPrelink's files), `reference` (optional), `out` (a folder), `keep_work`, `oneios_commit`, `xnuprelink_commit` (for the record, optional) | `check`, `native-input`, `merge-reviewed`, `roots`, `hosted`, `match`, `align`, `kclasses`, `structors`, `vtables`, `emit`, `audit`, `stubs-check`, `record`, `hashes`, `place` | `prelink build`: the steps of `kernel/prelink/build.sh` in this process, in `OUT/work` (removed at the end unless `keep_work`); `kernel.kc`, its hash list and its three records are put into `OUT` only when the audit and the stub check pass (else `refused`, `audit`). A kernelcache that is not the profile's: `refused`, `mismatch`. `ok`: `kc`, `bytes`, `sha256` |
 | `stubs-check` | H | `kc` | `check` | `prelink stubs-check` alone; a bad stub: `refused`, `audit` |
-| `make-image` | H | `indir`, `out` (absent or an empty folder: root's `begin image` makes `image.new`), `work` (the build's own files go to `WORK/build`), `sums_list`, `ids_list` (the stage's lists, written whole; optional), and optionally `profile` (the OneOS app sends `STAGE/runtime/lib/profiles/ios-27.0.1-iPhone18-2.toml` since fork `62a2383`; default: the staged runtime's `lib/profiles/` when it holds one file, else the one `INDIR/inputs.json` names, else of the IPSW profiles there (`image profile` reads them; a host profile `host-*.toml` is not one) the only one, else the only one of the staged kernel's iOS (`runtime.json` `kernel.profile`, `ios-<version>-<build>`), else the only one of those for iPhone18,2; else `refused`, `usage`, naming them. Up to v0.1.16 the default was only a folder of one file, and every released runtime packs four or more, so the app's request without `profile` was refused `usage`: issue 75), `fetch` (default true), `source`, `resume` (default **true**: a stop keeps the fetch's parts), `tweaks` (default true: the root tweaks run, `oneios_tweaks::run_hook` on the OS image; false: the seed is the OS volume's own `/private/var`), `helpers`, `metal_plugin`, `camera_plugin`, `scale`, `tweaks_config`, `tweak_args` (the tweaks' optional inputs; none: the userland config built into the tool; without `metal_plugin` (`camera_plugin`), the staged runtime's `lib/guest/` bundle (capture plug-in), runtime.json `metal.bundle` (`camera.path`), when the bundle's `oneios-target` is the image's `<device> <build>`: docs/image-format.md, "The Metal plug-in of an image made on the phone"); since 2026-11-25 also every other target the runtime lists in `metals` and `cameras` (`lib/guest/<build>/`), the one built for the image, `runtime_plugins` (default true; false: not the runtime's), `kc` (a `kernel.kc` to put in) or `no_kernel`, else `xnu` (default: the staged runtime's `runtime.json` `kernels` entry of the profile's `[os] build` when it has one that is not `kernel`'s, iOS 27.2.1's `kernel/24B156/xnu.macho`; else `kernel.path`), `kb` (default `STAGE/kb-<build>` for such a `kernels` entry, else `STAGE/kb`), `kernelcache` (default `KB/kernelcache.macho` when it is there, else the IPSW's member decoded), `keep_work`, `connections`, `give_up_s` | `check`, `directory`, `download`, `decrypt`, `place`, `data`, `tweaks`, `seed`, `kernelcache`, `kernel-check` ... `kernel-place` (`prelink build`'s sixteen), `manifest`, `verify`, `lists` | `image build` ("image build", below): the whole image set, `scripts/image/build.sh`'s steps in this process. **One `space` event** at `check`, for everything it writes (the fetch and the copies inside say none of their own); short: `refused`, `space`, before anything is fetched or written. An AEA image is decrypted (`decrypt`, since 2026-11-21); a wrong key or a changed byte: `refused`, `auth`; a plain image that is not the profile's `plain_sha256`: `refused`, `mismatch`. Pausable (`pause` holds the fetch at once and the build between steps). A stop or a failure removes `WORK/build`, the set's files and the lists' lines; INDIR keeps what was fetched. `ok`: `files` (the set's files with `manifest.json`: the lists' lines), `format`, `version`, `build` (root's `finish image <files> <format> <version> <build>`), `out`, `bytes`, `manifest_sha256`, `seed_sha256`, `metal` (where the seed's Metal plug-in came from, or why there is none: the build's `Metal plug-in: ...` line), `kernel_sha256` |
+| `make-image` | H | `indir`, `out` (absent or an empty folder: root's `begin image` makes `image.new`), `work` (the build's own files go to `WORK/build`), `sums_list`, `ids_list` (the stage's lists, written whole; optional), and optionally `profile` (the OneOS app sends `STAGE/runtime/lib/profiles/ios-27.0.1-iPhone18-2.toml` since fork `62a2383`; default: the staged runtime's `lib/profiles/` when it holds one file, else the one `INDIR/inputs.json` names, else of the IPSW profiles there (`image profile` reads them; a host profile `host-*.toml` is not one) the only one, else the only one of the staged kernel's iOS (`runtime.json` `kernel.profile`, `ios-<version>-<build>`), else the only one of those for iPhone18,2; else `refused`, `usage`, naming them. Up to v0.1.16 the default was only a folder of one file, and every released runtime packs four or more, so the app's request without `profile` was refused `usage`: issue 75), `fetch` (default true), `source`, `resume` (default **true**: a stop keeps the fetch's parts), `tweaks` (default true: the root tweaks run, `oneios_tweaks::run_hook` on the OS image; false: the seed is the OS volume's own `/private/var`), `helpers`, `metal_plugin`, `camera_plugin`, `scale`, `tweaks_config`, `tweak_args` (the tweaks' optional inputs; none: the userland config built into the tool; without `metal_plugin` (`camera_plugin`), the staged runtime's `lib/guest/` bundle (capture plug-in), runtime.json `metal.bundle` (`camera.path`), when the bundle's `oneios-target` is the image's `<device> <build>`: docs/image-format.md, "The Metal plug-in of an image made on the phone"); since 2026-11-25 also every other target the runtime lists in `metals` and `cameras` (`lib/guest/<build>/`), the one built for the image, `runtime_plugins` (default true; false: not the runtime's), `kc` (a `kernel.kc` to put in) or `no_kernel`, else `xnu` (default: the staged runtime's `runtime.json` `kernels` entry of the profile's `[os] build` when it has one that is not `kernel`'s, iOS 27.2.1's `kernel/24B156/xnu.macho`; else `kernel.path`), `kb` (default `STAGE/kb-<build>` for such a `kernels` entry, else `STAGE/kb`), `kernelcache` (default `KB/kernelcache.macho` when it is there, else the IPSW's member decoded), `keep_work`, `connections`, `give_up_s` | `check`, `directory`, `download`, `decrypt`, `place`, `data`, `tweaks`, `seed`, `kernelcache`, `kernel-check` ... `kernel-place` (`prelink build`'s sixteen), `manifest`, `verify`, `lists` | `image build` ("image build", below): the whole image set, `scripts/image/build.sh`'s steps in this process. On an iOS 16.5 set the staged runtime's A56 GPU plug-ins are for (runtime.json `metal_a56`), `manifest` also writes their CDHashes into owner-trust.json and its manifest entry, and `kernel.kc.gpuaddon` goes in after `verify` (a sidecar outside the manifest, named in the lists; before 2026-11-28 it went in first and `verify` refused it, `refused`, `mismatch`, "not in the manifest: kernel.kc.gpuaddon": issue 87). **One `space` event** at `check`, for everything it writes (the fetch and the copies inside say none of their own); short: `refused`, `space`, before anything is fetched or written. An AEA image is decrypted (`decrypt`, since 2026-11-21); a wrong key or a changed byte: `refused`, `auth`; a plain image that is not the profile's `plain_sha256`: `refused`, `mismatch`. Pausable (`pause` holds the fetch at once and the build between steps). A stop or a failure removes `WORK/build`, the set's files and the lists' lines; INDIR keeps what was fetched. `ok`: `files` (the set's files with `manifest.json`: the lists' lines), `format`, `version`, `build` (root's `finish image <files> <format> <version> <build>`), `out`, `bytes`, `manifest_sha256`, `seed_sha256`, `metal` (where the seed's Metal plug-in came from, or why there is none: the build's `Metal plug-in: ...` line), `kernel_sha256` |
 | `package-check` | H | `dir` | `check` | `package check`: no Apple file in a runtime folder (else `refused`, `apple-file`) |
 | `ioslog-boots` | H | `source` (the Data store's image, a `.logarchive`, a folder), `volume` | `read` | `ioslog boots`: `row` `boot`: `uuid`, `start`, `first`, `last`, `entries`; and the table as `line`s |
 | `ioslog-show` | H | `source`, `out` (a file; without it the entries come as `line`s), `format` (`text`, `csv`, `jsonl`), `boot`, `since`, `until`, `proc` (a list), `pid`, `subsystem`, `category`, `type`, `grep`, `sort`, `volume` | `read` | `ioslog show`. `row` `shown`: `entries` (written), `of` (read). `ok`: `entries`, and with a file `out`, `bytes` |
@@ -684,6 +687,39 @@ oneios-tool json set out/k/xnu-inputs.json "patches[path=$PATCH].sha256" "\"$sum
 An edited file keeps its keys' order and is written as Python's `json.dump(..., indent=2)` wrote it (two spaces,
 non-ASCII as `\uXXXX`, a newline at the end), so a file the scripts edited before reads the same. Tests: 4 unit
 tests (paths, selectors, the written bytes against `json.dumps`' for the same edits).
+
+## devices: the supported OneiOS host phones (2026-12-03)
+
+`oneios-tool devices` (crate `crates/oneios-phone`, `devices.rs`) prints the OneiOS host table — the phones xnuhost
+knows, from `runtime/bridges/hw/host_device.rs` (the source of truth; `crates/oneios-phone/src/host.rs` mirrors it and
+`table_matches_the_bridges` keeps them in sync) — so the OneOS app's device-support check can read the host-device list
+instead of a hardcoded app list. `runtime/package.sh` writes it as a runtime package's `lib/devices.json` (step 1e),
+beside `lib/switches.json`; a phone added to the host table is in the manifest with no other change.
+
+```
+oneios-tool devices [--json] [--runtime DIR]   # --json the manifest ({devices: [...]}), else a human table
+```
+
+`devices --json` is `{"devices": [{"name", "label", "models": [...], "devices": [...], "socs": [...], "platforms": [...],
+"takeover"}]}`, one object per host row. The OneOS app reads it with `OneiosSystem.hostDevicesOf` (docs/oneios.md,
+"the device list is de-centralized into the OneiOS repo") and matches a phone's `ro.product.model`/soc with
+`offeredOnHost`. Test: `devices.rs`'s `the_manifest_lists_every_host_row`.
+
+**The committed copy at the repo root** (2026-12-03): `devices.json` is the same manifest, committed at the repo root
+so the OneOS app can fetch it from
+`https://raw.githubusercontent.com/akshaynexus/OneiOS/main/devices.json` before any runtime is staged (its resolution
+order: this fetch, the app's last-good cached copy, the staged runtime's `lib/devices.json`, the built-in app list).
+It is generated, never edited by hand: `devices.rs`'s
+`the_committed_devices_json_matches_the_table` (`cargo test -p oneios-phone`) fails with the refresh command when the
+host table moved and the commit was not refreshed —
+
+```
+cargo run --release --manifest-path tools/oneios-tool/Cargo.toml -- devices --json > devices.json
+```
+
+— and the refreshed file is committed in the same commit as the host-table change. `runtime/package.sh` still writes
+`lib/devices.json` from the tree's own tool (step 1e), so a runtime package always carries its own tree's table; the
+committed copy is for the app's fetch alone.
 
 ## switches and conf: xnuhost's switches and an image's xnuhost.conf (2026-11-25)
 
@@ -2049,9 +2085,19 @@ Limits:
 - `xnu.macho`'s own `__DWARF` sections (source 2) were not met in a real file; a dSYM (sources 1 and 3 share the
   reader) and the debug map were.
 
+**`log thermal` (2026-12-03): the thermal bridge's side.** Five tables from the bridge's own lines: the level changes
+(`level`, `was`, `by` which rule, and the case/SoC/zone/battery readings), the host's cap steps (`step`, the level,
+the mask the P vCPUs sit on), the load line (host CPU %, sys/user/irq, swap in/out, xnuhost %, battery C and state
+with the charging current, case C, SoC C and its zone), the clocks line (one row per cpufreq policy: `busy%`,
+`mean_mhz`, `top_mhz`, `at_top%`, `under_half%`), and a per-level span summary (changes, total/max seconds, the share
+of the boot). The notes end with the bounce count: a level A that returns inside 150 s of leaving (`A -> B -> A`), the
+shape of the case rule riding its SLEEPING threshold when the phone runs hot — one cap toggle each (thermal_step
+re-places every vCPU). Built from the 2026-12-03 S24 Ultra sessions, where the case rode 47-50 C: 15 SLEEPING-in,
+12 out. Tested: `cargo test -p oneios-log` (`synthetic.rs` `thermal_report`).
+
 ## log
 
-`oneios-tool log stacks|timeline|summary|diff|gpu|cpu|display|perf|pen LOG...` reads an xnuhost session log
+`oneios-tool log stacks|timeline|summary|diff|gpu|cpu|display|perf|thermal|pen LOG...` reads an xnuhost session log
 ([todo_rust.md](todo_rust.md) has each subcommand). No Python original.
 
 `log perf`'s table of the host vCPUs (`perf: cpuN` lines) has a column `host_wait%` since 2026-11-23: the vCPU thread's
@@ -2181,18 +2227,28 @@ gzip stream and broke twice (below, "The copy that goes on"); the copy in chunks
 on the phone**. `scripts/phone/stage.sh` stays until they have.
 
 ```sh
-oneios-tool phone status                      # root, the host phone, the installed app, the session, the boot screen's step (`control/bootui/progress`, `next`), `oneios_root.sh status` (read only)
+oneios-tool phone status                      # root, the host phone, the installed app, Treble standalone mode/slot/xnuhost pid when active, the session, the boot screen's step, `oneios_root.sh status` (when staged; Treble log summary otherwise) (read only)
 oneios-tool phone stage runtime DIR           # an unpacked runtime package, through oneios_root.sh begin/receive/finish
                                               #   (finish's ten fields: runtime.json's kernel build_id, sha256, xnu last,
                                               #   or `none` each; the fork's script since 53abb04, fixed here 2026-11-21)
 oneios-tool phone stage runtime-asis DIR      # the same with each file's own size and SHA-256
-oneios-tool phone stage image DIR             # files of an image set at their paths; image.sha256 and image.ids follow
+oneios-tool phone stage image DIR             # files of an image set at their paths; image.sha256 and image.ids follow.
+                                              #   With no image staged (no image/, image.conf) and a whole set in DIR
+                                              #   (its manifest.json): the first import, oneios_root.sh begin, receive
+                                              #   each file (manifest.json's size and SHA-256), finish image; each pushed
+                                              #   copy removed once received (from YumikoHayamato/OneiOS 1fadd759)
 oneios-tool phone status --watch [SECONDS]    # the same again every 5 s until Ctrl-C
 oneios-tool phone log [--file NAME] [--tail N] [--follow] [--save PATH | --save-auto] [filters] [--since S] [--analyze]
-oneios-tool phone log --list                  # the logs by name, with sizes
+                                              #   resolves both OneOS (`session/xnuhost.log`, `control/display.log`) and Treble (`logs/xnuhost.log`, `logs/treble-init.log`, `logs/display.log`)
+oneios-tool phone log --list                  # the logs by name (including Treble `logs/`), with sizes
 oneios-tool phone sums                        # sha256 of the staged kernel.kc, its hash list, manifest.json, data.seed's line, xnuhost.conf, the runtime
-oneios-tool phone image-check                 # the staged manifest.json against the staged files (image.sha256), as xnuhost will (read only)
+oneios-tool phone image-check                 # the staged manifest.json against the staged files (image.sha256), xnuhost.conf skipped (read only)
 oneios-tool phone manifest DIR [--out FILE] [--stage]   # the phone's manifest.json with DIR's files' entries set to theirs
+oneios-tool phone conf show                   # read STAGE/config/xnuhost.conf (outside image/ and manifest.json; read only)
+oneios-tool phone conf push FILE [--force]    # validate and stage FILE as STAGE/config/xnuhost.conf (no manifest update)
+oneios-tool phone conf set NAME=VALUE...      # edit STAGE/config/xnuhost.conf in place (no manifest update)
+oneios-tool phone conf unset NAME...          # remove settings from STAGE/config/xnuhost.conf
+oneios-tool phone conf clear                  # remove STAGE/config/xnuhost.conf (fall back to image/host defaults)
 oneios-tool phone addon FILE [--cdhashes LIST]   # a boot addon (ios addon) as image/kernel.kc.gpuaddon, owner-trust.json plus its CDHashes, a manifest
 oneios-tool phone addon --remove              # no boot addon at the next boot (owner-trust.json is left as it is)
 oneios-tool phone switch [--version-code N]   # busybox setsid sh oneios_root.sh switch <the installed app's versionCode> 1
@@ -2208,6 +2264,7 @@ oneios-tool phone pen wake                    # 2,0 then 2,1 to that node, then 
 oneios-tool phone backlight status            # the panel's level, max_brightness, One UI's own value (read only)
 oneios-tool phone backlight set N             # 1..max_brightness (12750); the return writes One UI's own value back
 oneios-tool phone cpu [--trace S] [--out F]   # cores, domains, top and capped clocks, cpusets, xnuhost's threads and uclamps (read only)
+oneios-tool phone hw [--out DIR]              # the hardware map of a new port: fdt.dtb, iomem, interrupts, partitions, treble.txt, kernel.config (read only)
 oneios-tool phone wifi p2p [--station IFACE] [--save FILE]   # the staged wifictl p2p as root (read only): every radio, Wonder,
                                               #   the AirDrop verdicts, Wonder's files; then a summary of those lines
 oneios-tool phone wifi wonder [--seconds 30] [--freq 2437|5220|5745] [--country CC] [--save FILE]
@@ -2238,8 +2295,8 @@ oneios-tool phone sparse-write OUT [--gunzip] [--expect-size N]   # stdin to OUT
 ```
 
 **The host phone in `status` (2026-11-21).** After `root: yes`, one line: `host: galaxy-s24-ultra (Galaxy S24 Ultra
-(SM-S928, SM8650)), matched by ro.product.model=SM-S928B; defaults: none (today's)`, or for another known phone its
-defaults (`galaxy-s26-ultra ... defaults: ONEIOS_BRIGHT_MAX=2300`, `galaxy-a56 ... defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend-haptics=treble, hw-backend-fallback=1`), or `host: unknown
+(SM-S928, SM8650)), matched by ro.product.model=SM-S928B; defaults: pen=auto, encoder=auto` (xnuhost's table's S24 Ultra row since 7c70ef93; this mirror followed on 2026-11-28), or for another known phone its
+defaults (`galaxy-s26-ultra ... defaults: ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1`, `galaxy-a56 ... defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend-haptics=treble, hw-backend-fallback=1`), or `host: unknown
 phone (ro.product.model=... ...): xnuhost keeps today's defaults (host-device=NAME forces one)`. One `adb shell` call as
 the shell user: `getprop` of `ro.product.model`, `ro.product.device`, `ro.board.platform`, `ro.soc.model`,
 `ro.soc.manufacturer`, and `/sys/devices/soc0/{machine,soc_id}`, `/proc/device-tree/compatible`; matched in xnuhost's
@@ -2270,7 +2327,10 @@ The rules of `docs/building.md` section 6 are in the tool (`crates/oneios-phone/
 - **One phone only.** `--serial`, `ANDROID_SERIAL`, or the only phone attached; several attached is refused, and
   so is a phone adb lists as anything but `device`.
 - **Root first.** Every command asks `su -c 'id -u'` before anything else and says so when the answer is not 0
-  (KernelSU's root does not survive a restart of the phone). Nothing is changed then.
+  (KernelSU's root does not survive a restart of the phone). Nothing is changed then. With no `su` on the phone but
+  `adbd` itself running as root (`adb root`: LineageOS's rooted debugging, the Xiaomi Mi A3), a plain `id -u` of 0 is
+  taken instead and the root scripts run as `sh -s` (`Adb::need_root`, `root_cmd`; 2026-11-30, used on the Mi A3 for
+  `phone status`, `conf push`, `pull-log`).
 - **Named files only.** No command sends `find`, `ls -R`, `du` or any walk of a tree to the phone (a walk of
   sysfs or /proc panicked the phone's kernel on 2026-11-12). `stage image` lists the *local* folder.
 - **Nothing but status, return, log and the session's own commands runs beside a session.** A session is open when
@@ -2288,18 +2348,27 @@ The rules of `docs/building.md` section 6 are in the tool (`crates/oneios-phone/
 What each does:
 - `image-check` reads the staged `image/manifest.json` and `image.sha256` (the sums the app and `stage image` write
   when they stage a file; nothing is hashed on the phone) and names every entry whose staged file has another
-  SHA-256 or is missing. xnuhost refuses such a set ("trust caches of /data/image: a file of the image set is not
-  the one manifest.json lists"): on 2026-11-12 23:04 a cycle staged the Mac's own `out/image/24A446/manifest.json`
-  (another set: `data.seed` `58db87e4`, the phone's is `f201d6ca`) with a new kernel, and the session ended 2 s
-  after One UI was stopped. `switch` runs it first and refuses before anything is stopped; `stage image` runs it
-  after staging and warns.
+  SHA-256 or is missing, skipping mutable session config (`xnuhost.conf`, `overlay/userland/xnuhost.conf`) so
+  editing session config never blocks a switch even on legacy manifests. xnuhost refuses a set whose verified files
+  differ ("trust caches of /data/image: a file of the image set is not the one manifest.json lists"): on 2026-11-12
+  23:04 a cycle staged the Mac's own `out/image/24A446/manifest.json` (another set: `data.seed` `58db87e4`, the
+  phone's is `f201d6ca`) with a new kernel, and the session ended 2 s after One UI was stopped. `switch` runs it
+  first and refuses before anything is stopped; `stage image` runs it after staging and warns.
+- `conf show|push|set|unset|clear` (2026-11-29) reads or edits the separate mutable session config at
+  `STAGE/config/xnuhost.conf` (visible to xnuhost as `/data/config/xnuhost.conf`), outside `image/` and
+  `manifest.json`. `push`, `set`, and `unset` validate against the built-in switch catalog (`oneios-conf`) and write
+  atomically (`root:root`, `0644` inside `0700` `config/`) without touching `image/`, `manifest.json`, `image.sha256`,
+  or `image.ids`, so changing session config never requires `phone manifest --stage`. `show` is read-only and works
+  beside an open session; the write commands refuse during a session.
 - `manifest DIR` makes the manifest for files staged on their own (a new `kernel.kc` and `kernel.kc.hashes`): the
   phone's `manifest.json` (read with oneios-common's `json`, so the key order is kept, and written with an indent of 2,
   the layout the fork's `manifest_rekernel` awk reads line by line), each entry of DIR's
   files set to their SHA-256 and size. Every other entry must already list the staged file, and a file of DIR
-  that the manifest does not list is refused. Printed, `--out FILE`, or `--stage`: DIR's files and the manifest
+  that the manifest does not list is refused (except `kernel.kc.gpuaddon` and session config `xnuhost.conf`; if
+  `overlay/userland/xnuhost.conf` is in DIR and missing from a `v0.1.54` manifest, it is inserted in sorted order for
+  OneOS app `<= 0.5.104` compatibility). Printed, `--out FILE`, or `--stage`: DIR's files and the manifest
   staged together, then `image-check`. Run on the phone: the manifest it replaced by hand that night (21 entries,
-  all equal to `image.sha256`). The kernel's boot addon `kernel.kc.gpuaddon` is the one file DIR may hold that the
+  all equal to `image.sha256`). The kernel's boot addon `kernel.kc.gpuaddon` is a sidecar DIR may hold that the
   manifest does not list (xnuhost reads a sidecar beside the kernel itself): it is staged new, its lines added.
 - `addon FILE` (2026-11-23, hosted 0090): `ios addon`'s sidecar staged as `image/kernel.kc.gpuaddon` with the phone's
   `overlay/userland/owner-trust.json` plus the CDHashes of `FILE.cdhashes` (`--cdhashes LIST`; sorted, each once, every
@@ -2609,6 +2678,22 @@ that one named node: the bridge's own search of `tsp*` folders is not repeated h
 `docs/hardware.md` 7f). Only in a session, only that node. The brightness bridge wakes it with the touch IC when xnuhost
 gives iOS the pen (`ONEIOS_PEN_IC=1`); this is the check and the fix by hand. Unit-tested (the scripts name only
 that node); the stand-in phone (`tests/phone`) has no `sec_epen` node, and the commands have not run on the phone.
+
+**`phone hw [--out DIR]`** (2026-11-28, from YumikoHayamato/OneiOS `9ff6bbd9`; `crates/oneios-phone/src/hw.rs`). Read
+only, refused during a session: the phone's hardware as its running kernel was given it, the first facts of a new port
+(beside `tools/probe/s25-probe.sh`; [docs/forks.md](../../docs/forks.md) "What a new port still needs"). Into DIR
+(default `phone-hw`): `fdt.dtb` (`/sys/firmware/fdt`, the flattened tree the bootloader handed Linux; checked for its
+magic; `dtc -I dtb -O dts` decompiles it), `cmdline.txt`, `version.txt`, `cpuinfo.txt`, `meminfo.txt`, `iomem.txt`
+(root: real addresses), `partitions.txt`, `interrupts.txt`, `cpuregs.txt` (MIDR and REVIDR of cpu0-7 by name),
+`drm.txt` (`/sys/class/drm/card0-DSI-1/{status,modes}`), `by-name.txt` (`ls -l /dev/block/by-name`), `props.txt`,
+`modules.txt` (`/proc/modules`), `hyp.txt` (`ls -lZ` of `/dev/gunyah`, `/dev/kvm`, `/dev/udmabuf` and AVF's
+`crosvm`, `vm`, `pvmfw.img` by name; the hypervisor's properties; the package manager's virtualization features),
+`avf.txt` (`vm info`, `crosvm version`, `crosvm run --help`: queries, no VM is made, 20 s each), `treble.txt` (Project Treble probe: named-file reads of `/vendor/etc/vintf/manifest.xml`, `/odm/etc/vintf/manifest.xml`, `/dev/kgsl-3d0`, `/dev/dri/renderD128..129`, `/dev/dri/card0..3`, `/dev/mali0`, `/dev/pvrsrvkm`, `/dev/udmabuf`, `/dev/dma_heap/system`, and named backlight/LED nodes; [docs/treble.md](../../docs/treble.md)) and `config.gz`
+(`/proc/config.gz`, also unpacked to `kernel.config`); `hw.txt` lists what came. One script for the texts (each after
+a `=== NAME` line, each in a subshell whose stdin is /dev/null: on the fork's phone `vm info` waited on the script's
+own stdin for ever), one `exec-out` per binary. Named files only (`hw::tests::the_script_reads_named_files_only`; 3
+unit tests). Run by the fork on an SM-S938B on 2026-11-20; not run here on the S24 Ultra. The files carry the
+handset's serial number: keep them in the git-ignored `logs/` or `out/`.
 
 **`phone cpu [--trace SECONDS] [--out FILE]`** (fix-host-overhead, 2026-11-15; `crates/oneios-phone/src/cpu.rs`). Read
 only, with or without a session: for each of cpu0-7 by name, the core (`regs/identification/midr_el1`), `cpu_capacity`,
@@ -3863,3 +3948,120 @@ ends with a traceback for (a non-string `CFBundleExecutable`, a dictionary key t
 with a message; a wrong command line ends with clap's usage (status 2, as argparse's).
 
 Not done: **a run on the phone** (as root under `serve`); the Mac (nothing was built or run there).
+
+## a64: `arm64e` -> `arm64` (ARMv8.0) lowering for non-PAC Project Treble devices
+
+Crate `crates/oneios-a64` (ported from `akshaynexus/iOSPlus10` `tools/op10tool/src/`, branch `laurel-sprout`, MIT
+license; details in [docs/a64-lowering.md](../../docs/a64-lowering.md)). Rewrites `arm64e` Mach-O executables and split
+dyld shared caches (PAC, LSE, RCpc, FP16 compare/immediate-move, DIT/SB, slide info v5 authenticated rebases, corecrypto
+FIPS HMACs, and code signatures) so they can run on non-PAC ARMv8.0–8.2 Project Treble devices while leaving Galaxy S24
+Ultra (`arm64e`) defaults completely untouched.
+
+```sh
+oneios-tool a64 selftest [--words lse-words.txt] [--out DIR]
+oneios-tool a64 census [--cache DSC] [--root DIR]... --out DIR [--sample N] [--all-slices]
+oneios-tool a64 lower [--cache DSC] [--macho PATH]... [--out DIR] [--rules all] [--page-shift 0|12] [--dead-image SUBSTR]... [--plan] [--runtime-table FILE]
+oneios-tool a64 verify --orig DSC --lowered DIR [--dead-image SUBSTR]... [--macho-orig DIR]
+oneios-tool a64 preflight [--cache] DSC
+```
+
+- `census` and `lower`/`verify` require `llvm-mc` on `PATH` for ARMv8.0 (`-mcpu=cortex-a73`) vs full A-profile decoding.
+- `selftest` requires `qemu-aarch64` on `PATH` and compares every register, `NZCV`, `FPSR`, the 128-byte Darwin red
+  zone, and memory between native execution (`-cpu max`) and lowered trampolines/stubs (`-cpu cortex-a53`).
+- `lower` never writes in place, checks every original instruction word before rewriting, refuses `--dead-image` targets
+  that contain load-time initializers (`__mod_init_func`, `__init_offsets`, `+load` sections), reseals corecrypto
+  `__fips_hmacs` with pure-Rust HMAC-SHA256, and rehashes CodeDirectories in place (or rebuilds for `--page-shift 12`).
+- `lower --runtime-table FILE` emits a compact binary `A64T` v1 runtime page-patch sidecar table (zero-slack only,
+  excluding FIPS `__TEXT`, standalone Mach-O header pages, and 16 KiB-aligned subcache preflight headers) for `xnuhost --set a64-table=FILE`
+  (or auto-discovery at `<stage>/config/a64-patch-table.bin`), lowering LSE/FP16/`objc_msgSend` sites in RAM without
+  modifying sealed APFS `os.img`/`systemos.img`.
+- `lower --runtime-table` and dyld shared-cache dylib page 0 (2026-12-01, host-tested only, not booted): page 0 of a
+  cache dylib (`MH_DYLIB` + `MH_DYLIB_IN_CACHE`) is no longer excluded. Edits and LSE sites go only past
+  `32 + sizeofcmds`, xnuhost's `min_word_idx`; it refuses a page's edits if any falls below that word. Trampolines
+  still never land on a Mach-O header page. Standalone Mach-O header pages (`--macho`) stay excluded. The report and
+  stderr give `dyld-cache dylib header pages: N lowered past load commands, M load-command words skipped`. The `A64T`
+  format is unchanged: an old table stays safe with the new xnuhost, but the table must be regenerated and re-staged to
+  lower LSE/FP16 sites on those pages. Commands are in [docs/laurel-sprout.md](../../docs/laurel-sprout.md) 7, last part.
+- **Status**: offline lowering is host-tested only; `--runtime-table` (`A64T` v1) is phone-booted on the Xiaomi Mi A3
+  (2026-11-30, [docs/laurel-sprout.md](../../docs/laurel-sprout.md) 7).
+
+## corefp: Apple Music's libCoreFP.so, and the FairPlay kit of an image (2026-12-03)
+
+Crate `crates/oneios-corefp`; kernel side `kernel/patches/oneios-hosted/fairplay` (series 0118,
+`oneios-tool kernel gen fairplay`). What this is, in one paragraph ([docs/userland.md](../../docs/userland.md)
+"App Store and FairPlay" has the full Story): Apple ships its CoreFoundation port ("CoreFP") inside Apple Music
+for Android as `lib/arm64-v8a/libCoreFP.so`. `corefp` extracts that set from the APK, reads its real dependency
+surface, loads it on the host under a mini bootstrap (`stub/loader.c`, under qemu-aarch64) to prove what kind of
+code it is, and — the part that moves the App Store/FairPlay goal — the **make-image FairPlay kit**: a kernel-side
+**FairPlayIOKit bridge** (the real kext is FORCE_OUT; without a service fairplayd hung lockdownd and the apps
+behind it — droidvm's evidence) plus the extracted lib set as the staged audit artifact of the selector mapping.
+The honest finding, verified on the real file: the .so is an ARM64 **Android ELF** importing only 31 bionic
+`@LIBC` functions and exporting `JNI_OnLoad`, so it is not the bridge — the bridge is the kernel IOKit service
+(series 0118, default off, `oneios-fairplay=1`) — and it contains no FairPlay key code. The bridge's purpose is
+a **working FairPlay channel** (service present, opens, the software device-identity surface answers), not
+content decryption: the DRM key/attestation operations (content keys, playback licenses, SE attestation, any
+purchase bypass) need Apple's server-issued keys for a recognized device (no Apple device key/SE) and are not
+claimed — they answer `0xe00002c7`, logged. Nothing of Apple's is in git: the tools read/stage the
+extracted set from `inputs/corefp` or `out/corefp` (both git-ignored), never download at patch time, and never
+write the .so or the kernel into a release.
+
+```sh
+oneios-tool corefp unpack APK|XAPK DIR      # the arm64 lib set of the APK into DIR/lib/arm64-v8a/ + DIR/corefp.json
+                                            #  (source, package, libCoreFP.so's SHA-256)
+oneios-tool corefp deps SO [--check]        # NEEDED / imports / exports / relocations of one ARM64 Android .so;
+                                            #  --check: every import has a binding in the bootstrap (exit 1 else)
+oneios-tool corefp run SO [--stub DIR] [--ndk PATH] [--qemu PATH]
+                                            # load SO with the bootstrap stub under qemu-aarch64 and run its
+                                            #  init path: JNI_OnLoad; it prints the result (0x10006 = JNI_VERSION_1_6
+                                            #  on the two Apple cores) and exits 0 when the init ran
+oneios-tool corefp boot LOG                 # the Store/FairPlay chain of a boot, from a text log (the acceptance
+                                            #  proxy): fairplayd spawn + error = 3, the lockdownd/accountsd hang
+                                            #  evidence, AMSErrorDomain, itunescloudd/amsengagementd, MobileStore;
+                                            #  reports the bridge's per-selector log lines as the selector map
+                                            #  (the software surface's names when they are ours)
+oneios-tool image fairplay-patch SET        # patch an ALREADY-BUILT image set in place: verify the local materials,
+     [--libs DIR|APK] [--kernel P] [--kernel-out DIR] [--seed-tree DATA] [--overlay O]
+                                            #  inject into SET/overlay/userland/corefp (+ the seed tree's
+                                            #  /private/var/oneios/corefp), stage the fairplay kernel beside the
+                                            #  set, verify offline (deps --check, record SHA-256, the kernel hashes)
+oneios-tool kernel gen fairplay             # the kernel-side archive (liboneiosfairplay.a): the FairPlayIOKit
+                                            #  IOService + user client of series 0118; built by kernel/build-hosted.sh
+```
+
+- `run` proves on the host what the library is: libCoreFP.so loads, all 31 of its undefined symbols (all bionic,
+  `@LIBC`) bind, all 190 RELATIVE + 31 JUMP_SLOT relocations apply, and `JNI_OnLoad` returns `0x10006`
+  (JNI_VERSION_1_6 — the value Android's runtime requires of an init that succeeded). Its bionic sibling
+  `libCoreLSKD.so` (32 imports, 1527 relocations) does the same. The stub is a statically linked aarch64 program
+  built with the NDK's clang — the same toolchain that builds oneios-tool for the phone — run under qemu-aarch64
+  user mode, the same mechanism `a64 selftest` uses; it is not a boot, kernel or otherwise. The same numbers are
+  what say the .so cannot be the bridge: it has no IOKit and no FairPlay code to bridge with.
+- The bridge (`kernel gen fairplay` + `image fairplay-patch --kernel`): the kernel's `FairPlayIOKit` service is
+  the real fix for the hang — the IOKit channel completes (IOServiceOpen succeeds). The user client answers the
+  software **device-identity provisioning** surface — selector 6 device identity (a self-signed, per-device
+  certificate; root derived from the Data store's identity), 7 keyseed (a per-device, per-label 32-byte key),
+  8 verify identity, 9 device type (the OneiOS device-type answer, a OneiOS code + the booter's device model),
+  10 scoped identity sign (device id + a caller scope label + an optional request + a mode byte, mirroring
+  Apple Music Android's `sign(DataBufferView, IBag, BundleInfoWrapper, byte)`) — and logs every other selector
+  once per process: `oneios-fairplay: selector N from NAME:
+  0x...`, so the boot log maps the selector ABI. The numbers 6-10 are OneiOS's own and provisional until the
+  first staged boot names the real ones; the tool's selector table (`crates/oneios-corefp/src/selectors.rs`)
+  mirrors the kernel and `kernel/tests/host.sh` checks the two agree. Default off (`oneios-fairplay=1`), no S24
+  Ultra default flipped without a booted A/B comparison.
+- `run` exits 0 only when the object loaded, every import bound, and JNI_OnLoad returned; 3 when the stub refused it
+  (an import without a binding, no JNI_OnLoad, a map failure) or qemu failed. `deps --check` is the static half of
+  that guarantee (the binding table below is compared with `stub/loader.c`'s by `tests/corefp/run.sh`, so the two
+  cannot drift).
+- **Status (2026-12-03):** all host-tested on the build laptop — `cargo test` (the crate's unit tests: the binding-table parity, the
+  boot scan, the record, the selector map, the fairplay selector report), `kernel/tests/host.sh` (the 0118
+  invariants: archive in the build list and the defconfig's force-loads, the call from `oneios_board_late_start`,
+  the gate before allocation **and before the identity crypto**, the off default, the selector constants,
+  the self-test's RFC 4231 vector, the scoped-identity blob, and the mirrored `selectors.rs` table), and
+  `tests/corefp/run.sh`
+  against the synthetic aarch64 object built by the test, the real `libCoreFP.so`/`libCoreLSKD.so` of Apple Music
+  7.1.0-beta in `inputs/corefp` (git-ignored; the APK fetched to `out/apk` via apkeep, not in git), a fake already-built
+  set for `fairplay-patch` (overlay, seed tree, and `--kernel`), and a synthetic fairplay boot-log for the selector
+  report. Not booted on a phone: the kernel archive compiles inside a kernel build (`kernel gen fairplay`, the
+  `iokit` record's flags), and what a staged boot must show is the start line, the selector map (which of the
+  software surface's selectors 6-10 fairplayd reaches, and what else it asks), and `corefp boot LOG` free of
+  fairplayd's `error = 3` and the lockdownd/accountsd hang. No S24 Ultra defaults changed; `--patch-fairplay` stays
+  off in build.sh and `oneios-fairplay=1` is needed on the evaluation boot.

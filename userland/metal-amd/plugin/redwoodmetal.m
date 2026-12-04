@@ -3029,15 +3029,27 @@ rm_offered(const char *process, char *why, size_t why_size)
 	m2m_watch_crashes();
 	m2m_log('I', "DEV", "OneiOSRadeonMetal in %s[%d], accelerator %#x\n", getprogname(), getpid(), port);
 
-	/* And the compiler, if it is there. Its absence is not fatal: the device still has to
-	 * exist and answer, it just cannot make a pipeline (and says so when asked). */
-	if (mesa_available()) {
+	/* OneiOS (the Galaxy A56): every Metal buffer, texture and pipeline lives on Mesa's radeonsi
+	 * screen, so without the compiler library or a GPU screen this device cannot allocate anything
+	 * (returning a stub "noGPUscreen" object makes chronod and other clients SIGABRT on the first
+	 * buffer/texture allocation). Return nil cleanly so the caller takes its no-Metal path. */
+	if (!mesa_available()) {
+		m2m_log('E', "DEV", "no compiler library; declining Metal device\n");
+		[self release];
+		return nil;
+	}
+	{
 		char why[256] = { 0 };
 
 		_mesa = mesa.device_open(why, sizeof(why));
 		/* the screen open's result, the one line that says whether this process has the GPU */
 		m2m_log(_mesa != NULL ? 'I' : 'E', "DEV", "screen %s\n",
 		         _mesa != NULL ? mesa.device_name(_mesa) : why);
+		if (_mesa == NULL) {
+			m2m_log('E', "DEV", "no GPU screen; declining Metal device\n");
+			[self release];
+			return nil;
+		}
 	}
 
 	/* The struct Metal reads out of this device by raw pointer, filled here rather than on

@@ -9,18 +9,38 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-/// The stage's log files (oneos/interface.md section 3), by the name `--file` takes.
-pub const FILES: [(&str, &str, &str); 7] = [
-    ("xnuhost", "session/xnuhost.log", "this session's log, or the last one's (the next switch moves it to logs/)"),
+/// The stage's log files (oneos/interface.md section 3, plus Treble standalone logs/), by the name `--file` takes.
+pub const FILES: [(&str, &str, &str); 8] = [
+    ("xnuhost", "session/xnuhost.log", "this session's log, or the last one's (OneOS: session/xnuhost.log; Treble: logs/xnuhost.log)"),
+    ("treble-init", "logs/treble-init.log", "standalone Project Treble GSI init script log"),
     ("switch", "switch.log", "the switch"),
     ("return", "return.log", "the return, with the watcher and the key readers"),
     ("outcome", "return.outcome", "how the last return ended"),
-    ("display", "control/display.log", "the display helper's output"),
+    ("display", "control/display.log", "the display helper's output (OneOS: control/display.log; Treble: logs/display.log)"),
     ("watchdog", "control/watchdog_feeder.log", "the watchdog feeder"),
     ("usb", "control/usb.log", "the session's USB watcher: the gadget and adbd, its repairs"),
 ];
 
-/// The file on the phone for `--file NAME`: one of FILES, or `logs/xnuhost-<epoch>.log` (an earlier session).
+/// Alternate Treble/standalone paths checked when the primary OneOS path is missing or older.
+fn treble_alt_rel(name: &str) -> Option<&'static str> {
+    match name {
+        "xnuhost" => Some("logs/xnuhost.log"),
+        "display" => Some("logs/display.log"),
+        _ => None,
+    }
+}
+
+/// Named previous-boot / Treble logs accepted explicitly under `logs/`.
+const EXTRA_TREBLE_LOGS: [&str; 6] = [
+    "logs/xnuhost.log",
+    "logs/xnuhost.prev.log",
+    "logs/xnuhost-prev.log",
+    "logs/display.log",
+    "logs/display-prev.log",
+    "logs/treble-init.log",
+];
+
+/// The file on the phone for `--file NAME`: one of FILES, a named Treble `logs/*.log`, or `logs/xnuhost-<epoch>.log`.
 pub fn path_of(name: &str) -> Result<String> {
     Ok(format!("{STAGE}/{}", rel_path_of(name)?))
 }
@@ -30,11 +50,45 @@ pub fn rel_path_of(name: &str) -> Result<String> {
     if let Some((_, path, _)) = FILES.iter().find(|(n, _, _)| *n == name) {
         return Ok(path.to_string());
     }
+    if EXTRA_TREBLE_LOGS.contains(&name) {
+        return Ok(name.to_string());
+    }
     let earlier = name.strip_prefix("logs/xnuhost-").and_then(|r| r.strip_suffix(".log")).is_some_and(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit()));
     if earlier {
         return Ok(name.to_string());
     }
     bail!("--file {name}: one of {} or logs/xnuhost-<epoch>.log (phone log --list)", FILES.map(|f| f.0).join(", "))
+}
+
+/// Pick between a primary OneOS path and a Treble fallback path given their `(exists, mtime)` pairs.
+/// Primary wins on tie so Samsung/OneOS behavior is unchanged.
+fn pick_newer_rel<'a>(primary: &'a str, primary_mtime: Option<u64>, alt: &'a str, alt_mtime: Option<u64>) -> &'a str {
+    match (primary_mtime, alt_mtime) {
+        (Some(p), Some(a)) if a > p => alt,
+        (None, Some(_)) => alt,
+        _ => primary,
+    }
+}
+
+/// Resolve `--file NAME` on the live phone: checks both the OneOS path and the Treble `logs/` fallback
+/// for `xnuhost` and `display`, picking whichever exists and is newer.
+pub fn resolve_path(adb: &Adb, name: &str) -> Result<String> {
+    let primary = rel_path_of(name)?;
+    let Some(alt) = treble_alt_rel(name) else {
+        return Ok(format!("{STAGE}/{primary}"));
+    };
+    let script = format!(
+        "printf 'P %s\\n' \"$(stat -c '%Y' {STAGE}/{primary} 2>/dev/null || echo missing)\"; \
+         printf 'A %s\\n' \"$(stat -c '%Y' {STAGE}/{alt} 2>/dev/null || echo missing)\"\n"
+    );
+    let out = adb.root_ok(&script, "locating the log file")?;
+    let parse_mt = |tag: &str| {
+        out.lines()
+            .find_map(|l| l.strip_prefix(tag))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    };
+    let chosen = pick_newer_rel(&primary, parse_mt("P "), alt, parse_mt("A "));
+    Ok(format!("{STAGE}/{chosen}"))
 }
 
 // ---------------------------------------------------------------- Ctrl-C
@@ -204,21 +258,57 @@ pub struct Options {
     pub analyze: bool,
 }
 
-/// `--list`: each named file with its size and the time of its last change, and the earlier sessions' logs as the
-/// fork's own `oneios_root.sh logs` names them. Named files only: no folder of the phone is listed here.
+/// `--list`: each named file with its size and the time of its last change (checking Treble `logs/` fallbacks
+/// when the OneOS `session/` or `control/` path is absent or older), plus earlier sessions' logs.
 pub fn list(adb: &Adb) -> Result<()> {
     adb.need_root()?;
-    let script: String = FILES.iter().map(|(name, path, _)| format!("echo \"{name} $(stat -c '%s %Y' {STAGE}/{path} 2>/dev/null || echo missing)\"\n")).collect();
-    let out = adb.root_ok(&script, "reading the logs' sizes")?;
-    for (line, (_, path, what)) in out.lines().zip(FILES) {
-        let mut words = line.split_whitespace();
-        let name = words.next().unwrap_or("?");
-        match (words.next(), words.next()) {
-            (Some(size), Some(time)) if size != "missing" => println!("{name:9} {size:>10} bytes  changed {time}  {path}: {what}"),
-            _ => println!("{name:9} {:>10}        {path}: {what}", "missing"),
+    let mut script = String::new();
+    for (name, primary, _) in FILES {
+        if let Some(alt) = treble_alt_rel(name) {
+            script += &format!(
+                "p=$(stat -c '%s %Y' {STAGE}/{primary} 2>/dev/null || echo missing); \
+                 a=$(stat -c '%s %Y' {STAGE}/{alt} 2>/dev/null || echo missing); \
+                 if [ \"$p\" != missing ] && [ \"$a\" != missing ]; then \
+                   pt=$(echo \"$p\" | cut -d' ' -f2); at=$(echo \"$a\" | cut -d' ' -f2); \
+                   if [ \"$at\" -gt \"$pt\" ]; then echo \"{name} {alt} $a\"; else echo \"{name} {primary} $p\"; fi; \
+                 elif [ \"$p\" != missing ]; then echo \"{name} {primary} $p\"; \
+                 elif [ \"$a\" != missing ]; then echo \"{name} {alt} $a\"; \
+                 else echo \"{name} {primary} missing\"; fi\n"
+            );
+        } else {
+            script += &format!(
+                "echo \"{name} {primary} $(stat -c '%s %Y' {STAGE}/{primary} 2>/dev/null || echo missing)\"\n"
+            );
         }
     }
-    let r = adb.root(&format!("sh {STAGE}/bin/oneios_root.sh logs\n"))?;
+    for extra in ["logs/xnuhost.prev.log", "logs/xnuhost-prev.log", "logs/display-prev.log"] {
+        script += &format!(
+            "if [ -f {STAGE}/{extra} ]; then echo \"@@EXTRA {extra} $(stat -c '%s %Y' {STAGE}/{extra} 2>/dev/null || echo 0 0)\"; fi\n"
+        );
+    }
+    let out = adb.root_ok(&script, "reading the logs' sizes")?;
+    let mut file_lines = out.lines().filter(|l| !l.starts_with("@@EXTRA "));
+    for (_, _, what) in FILES {
+        let line = file_lines.next().unwrap_or("");
+        let mut words = line.split_whitespace();
+        let name = words.next().unwrap_or("?");
+        let path = words.next().unwrap_or("?");
+        match (words.next(), words.next()) {
+            (Some(size), Some(time)) if size != "missing" => {
+                println!("{name:11} {size:>10} bytes  changed {time}  {path}: {what}");
+            }
+            _ => println!("{name:11} {:>10}        {path}: {what}", "missing"),
+        }
+    }
+    for line in out.lines().filter_map(|l| l.strip_prefix("@@EXTRA ")) {
+        let mut words = line.split_whitespace();
+        if let (Some(path), Some(size), Some(time)) = (words.next(), words.next(), words.next()) {
+            println!("{path:23} {size:>10} bytes  changed {time}  previous Treble/standalone log");
+        }
+    }
+    let r = adb.root(&format!(
+        "if [ -f {STAGE}/bin/oneios_root.sh ]; then sh {STAGE}/bin/oneios_root.sh logs; fi\n"
+    ))?;
     for line in r.out.lines().filter(|l| l.starts_with("@@RESULT log ")) {
         println!("{line}");
     }
@@ -343,7 +433,9 @@ fn before_switch(now: &Seen, switch: Option<u64>) -> bool {
 /// or the stream ends, it carries on after the last whole line read when the file is the same one; a new file is
 /// read from its start; a session's log older than the last switch is waited out.
 fn follow(adb: &Adb, name: &str, path: &str, tail: Option<u64>, sink: &mut Sink) -> Result<()> {
-    let session_log = name == "xnuhost";
+    // Only apply OneOS switch.log epoch gating when following OneOS's `session/xnuhost.log`
+    // (Treble standalone writes `logs/xnuhost.log` without a OneOS `switch.log`).
+    let session_log = name == "xnuhost" && path.ends_with("/session/xnuhost.log");
     let mut current: Option<Seen> = None;
     let mut read = 0u64;
     let mut drops = 0u64;
@@ -409,7 +501,7 @@ fn follow(adb: &Adb, name: &str, path: &str, tail: Option<u64>, sink: &mut Sink)
         let done = AtomicBool::new(false);
         let clean = std::thread::scope(|scope| {
             scope.spawn(|| watch_replaced(adb, path, &following, &done, &replaced));
-            let r = stream(adb, &format!("su -c 'tail -n +{} -f {path}'", read + 1), sink);
+            let r = stream(adb, &adb.root_cmd(&format!("tail -n +{} -f {path}", read + 1)), sink);
             done.store(true, Ordering::SeqCst);
             r
         })?;
@@ -460,8 +552,9 @@ fn watch_replaced(adb: &Adb, path: &str, was: &Seen, done: &AtomicBool, replaced
 
 pub fn log(adb: &Adb, o: &Options, filter: Filter) -> Result<()> {
     adb.need_root()?;
-    // one of the fixed names, or logs/xnuhost-<digits>.log: nothing else reaches the phone's shell
-    let path = path_of(&o.file)?;
+    // one of the fixed names (auto-resolving OneOS session/ vs Treble logs/), or logs/xnuhost-<digits>.log:
+    // nothing arbitrary reaches the phone's shell
+    let path = resolve_path(adb, &o.file)?;
     let save = match &o.save {
         Some(p) => {
             if let Some(dir) = std::path::Path::new(p).parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -475,8 +568,8 @@ pub fn log(adb: &Adb, o: &Options, filter: Filter) -> Result<()> {
     catch_stop();
     if !o.follow {
         let cmd = match o.tail {
-            Some(n) => format!("su -c 'tail -n {n} {path}'"),
-            None => format!("su -c 'cat {path}'"),
+            Some(n) => adb.root_cmd(&format!("tail -n {n} {path}")),
+            None => adb.root_cmd(&format!("cat {path}")),
         };
         if !stream(adb, &cmd, &mut sink)? && !stopped() {
             bail!("reading {path} failed (phone log --list shows which logs are there)");
@@ -569,8 +662,17 @@ mod tests {
         let mut all = Filter::new(&[], &[], false, None).unwrap();
         assert!(all.takes("anything"));
         assert!(path_of("xnuhost").unwrap().ends_with("/session/xnuhost.log"));
+        assert!(path_of("treble-init").unwrap().ends_with("/logs/treble-init.log"));
+        assert!(path_of("logs/xnuhost.log").unwrap().ends_with("/logs/xnuhost.log"));
+        assert!(path_of("logs/xnuhost.prev.log").unwrap().ends_with("/logs/xnuhost.prev.log"));
         assert!(path_of("logs/xnuhost-1794000000.log").is_ok());
         assert!(path_of("logs/../../etc/passwd").is_err() && path_of("session").is_err());
+        // Treble fallback resolution: missing session/ chooses logs/, newer logs/ chooses logs/, tie keeps session/.
+        assert_eq!(pick_newer_rel("session/xnuhost.log", None, "logs/xnuhost.log", Some(100)), "logs/xnuhost.log");
+        assert_eq!(pick_newer_rel("session/xnuhost.log", Some(90), "logs/xnuhost.log", Some(100)), "logs/xnuhost.log");
+        assert_eq!(pick_newer_rel("session/xnuhost.log", Some(100), "logs/xnuhost.log", Some(100)), "session/xnuhost.log");
+        assert_eq!(pick_newer_rel("session/xnuhost.log", Some(100), "logs/xnuhost.log", None), "session/xnuhost.log");
+        assert_eq!(pick_newer_rel("session/xnuhost.log", None, "logs/xnuhost.log", None), "session/xnuhost.log");
     }
 
     #[test]

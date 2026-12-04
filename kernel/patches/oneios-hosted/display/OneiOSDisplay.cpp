@@ -57,6 +57,7 @@ extern volatile uint64_t native_legacy_object;
 extern volatile uint64_t native_legacy_gop_physical, native_legacy_gop_bytes;
 extern volatile uint32_t native_legacy_gop_width, native_legacy_gop_height;
 extern volatile uint32_t droidvm_virtio_display_state, droidvm_virtio_display_blob, droidvm_virtio_display_last_status;
+extern volatile uint32_t droidvm_virtio_complete_on_post;
 
 // 0 not started; 1 the parent class is the bound one; 0x40 no such class (no kernel collection); 0x41 turned off;
 // 0x81 the live class is not the bound one. For a debugger and the log.
@@ -99,7 +100,10 @@ boolean_t oneios_display_boot_arg(const char *name, void *value, int size)
         {"offline-legacy-cpu-present", 1},  // a frame the virtio scanout did not take is copied and still retires
         {"offline-legacy-unit-scale", 3},   // /chosen display-scale: @3x unless xnuhost says 2
         {"sheng-vsync", 60},                // the refresh tick (work-loop timer) while a client asks for vsync
-        {"sheng-vsync-min", 60},            // above 60 Hz the slowest rate reported (staged/display.rs LEGACY; 24: the family's)
+        {"sheng-vsync-min", 60},            // above 60 Hz the slowest rate reported when sheng-vsync-fixed=0 (staged/display.rs LEGACY)
+        {"sheng-vsync-fixed", 1},           // fixed 1/hz range (v0.1.44 vs v0.1.46 A/B: 60..120 Hz VRR caused 100+ ms CoreAnimation frame holds)
+        {"sheng-vsync-grid", 0},            // 1: the vsync tick stays on its absolute 1/hz grid after a late fire (staged/display.rs VSYNC;
+                                            //   xnuhost's display-ack=send passes it with sheng-vsync above 60 Hz)
     };
     if (size != (int)sizeof(uint32_t) || !displayEnabled()) return FALSE;
     for (const auto &entry : defaults) {
@@ -154,6 +158,13 @@ void oneios_display_parent_slide(void)
 
 void native_legacy_display_probe(void)
 {
+    // Wait for the host's scanout copy before retiring a swap by default (2026-11-28): live S24 Ultra logs showed
+    // backboardd rotates 2 framebuffer surfaces (not 3), so retiring on post let the GPU overwrite Surface 0 while
+    // xh-drm-copy was mid-copy (mid-screen horizontal glitch band). droidvm_virtio_present_pipeline stays on, so
+    // Surface 1 still renders in parallel at 120 Hz; boot-arg oneios-complete-on-post=1 restores early retire.
+    uint32_t complete_on_post = 0;
+    PE_parse_boot_argn("oneios-complete-on-post", &complete_on_post, sizeof complete_on_post);
+    droidvm_virtio_complete_on_post = complete_on_post ? 1 : 0;
     oneios_native_legacy_display_probe();
     // Stage 3 with init 1: the object exists and waits for the late probe (IOSurface needs bsd_autoconf's IOBSD).
     IOLog("oneios-display: probe: stage %u, class registration %d, object %u bytes (parent %u), init %u\n", native_legacy_stage,
@@ -169,15 +180,40 @@ void native_legacy_display_late_probe(void)
           "display-scale %u), power stage %u status %d\n", native_legacy_stage, native_legacy_surface_status, native_legacy_surface_found,
           native_legacy_dt_attached, native_legacy_probe_match, native_legacy_start_result, native_legacy_unit_scale_status,
           native_legacy_chosen_scale, native_legacy_pm_stage, native_legacy_pm_status);
-    IOLog("oneios-display: panel %ux%u at %#llx (%llu bytes); virtio scanout state %u (2 = presenting), %s resources\n",
+    IOLog("oneios-display: panel %ux%u at %#llx (%llu bytes); virtio scanout state %u (2 = presenting), %s resources; complete_on_post=%u (%s)\n",
           native_legacy_gop_width, native_legacy_gop_height, native_legacy_gop_physical, native_legacy_gop_bytes,
-          droidvm_virtio_display_state, droidvm_virtio_display_blob ? "blob" : "2D");
+          droidvm_virtio_display_state, droidvm_virtio_display_blob ? "blob" : "2D", droidvm_virtio_complete_on_post,
+          droidvm_virtio_complete_on_post ? "retire on post" : "wait for host copy");
     IOLog("oneios-display: half-float frames: %s\n", oneios_display_wide()
               ? "to the virtio scanout as they are, wide colour and EDR kept (oneios-display-wide=1)"
               : "narrowed to 8-bit sRGB by the CPU (xnuhost's frame is 8-bit; display-format=rgba16f keeps them)");
     oneios_display_power_on();
-    if (native_legacy_stage == 10)
-        oneios_display_properties(reinterpret_cast<IOService *>(static_cast<uintptr_t>(native_legacy_object)));
+    if (native_legacy_stage == 10) {
+        IOService *display = reinterpret_cast<IOService *>(static_cast<uintptr_t>(native_legacy_object));
+        // QuartzCore CA::WindowServer::AppleDisplay::update_display_limits (24B156 0x1844e84a8) reads these two
+        // dictionaries from IOMobileFramebuffer to align linear display surfaces. Publishing 64 matches Adreno 750's
+        // 64-byte fd6_layout linear pitch alignment and silences backboardd's missing-property warnings.
+        if (display) {
+            if (OSDictionary *stride = OSDictionary::withCapacity(2)) {
+                if (OSNumber *n = OSNumber::withNumber(64ULL, 32)) {
+                    stride->setObject("StrideLinearHorizontal", n);
+                    stride->setObject("StrideLinearVertical", n);
+                    n->release();
+                }
+                display->setProperty("DisplayPipeStrideRequirements", stride);
+                stride->release();
+            }
+            if (OSDictionary *align = OSDictionary::withCapacity(1)) {
+                if (OSNumber *n = OSNumber::withNumber(64ULL, 32)) {
+                    align->setObject("PlaneBaseAlignmentLinear", n);
+                    n->release();
+                }
+                display->setProperty("DisplayPipePlaneBaseAlignment", align);
+                align->release();
+            }
+        }
+        oneios_display_properties(display);
+    }
 }
 
 // The display is on: said to the family the way the power manager says it.

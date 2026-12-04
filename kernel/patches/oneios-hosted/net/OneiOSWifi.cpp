@@ -46,6 +46,7 @@
 #include <sys/proc.h>
 #include <sys/sockio.h>
 #include "oneios_wifi_proto.h"
+#include "OneiOSAwdl.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 extern vm_offset_t vm_kernel_slide;
@@ -95,8 +96,9 @@ enum {
     kSsid = 1, kAuthType = 2, kCipherKey = 3, kChannel = 4, kPowerSave = 5, kTxPower = 7, kRate = 8, kBssid = 9, kScanReq = 10,
     kScanResult = 11, kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20,
     kAssociateResult = 21, kDisassociate = 22, kHostApMode = 25, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43,
-    kHardwareVersion = 44, kCountryCode = 51, kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103,
-    kRssiBounds = 106, kChannelsInfo = 207, kHwSupportedChannels = 254,
+    kHardwareVersion = 44, kCountryCode = 51, kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90,
+    kVirtualIfCreate = 94, kVirtualIfDelete = 95, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207,
+    kHwSupportedChannels = 254, kVirtualIfState = 503,
 };
 // events: class IEEE 802.11 (6), subclass 1, the data starting with the interface name
 enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10,
@@ -256,16 +258,21 @@ static void first_time(unsigned what, const char *text) {
 }
 
 // A message to the host's bridge, as a frame of our own type on the transmit queue.
-static void send(uint16_t type, const void *payload, uint16_t length) {
-    uint8_t frame[WIFI_FRAME];
-    if (length > OW_MAX_PAYLOAD) return;
+static int send(uint16_t type, const void *payload, uint16_t length) {
+    uint8_t frame[OW_AWDL_FRAME_MAX];
+    const uint16_t max_payload = type == OW_AWDL_TX ? OW_AWDL_MAX_PAYLOAD : OW_MAX_PAYLOAD;
+    if (length > max_payload) return -1;
     memcpy(frame, ow_address, 6);
     memcpy(frame + 6, gMac, 6);
     frame[12] = (uint8_t)(OW_ETHERTYPE >> 8); frame[13] = (uint8_t)OW_ETHERTYPE;
     ow_header h = { OW_MAGIC, type, length };
     memcpy(frame + 14, &h, sizeof h);
     if (length) memcpy(frame + 14 + sizeof h, payload, length);
-    if (droidvm_net_tx_frame(frame, 14 + sizeof h + length)) log("message %u to the host not sent (transmit queue full or down)", type);
+    if (droidvm_net_tx_frame(frame, 14 + sizeof h + length)) {
+        log("message %u to the host not sent (transmit queue full or down)", type);
+        return -1;
+    }
+    return 0;
 }
 
 // ---- the rates: one line a minute while anything happened (kept: it is what says whether iOS asks again and again) ----
@@ -581,7 +588,11 @@ static void host_message(uint16_t type, const uint8_t *payload, size_t length) {
             signal = !completes && signal_due_locked(false);   // a completing state's record goes with joined()
         } else if (gState == kStaUp) leave_locked(true, s.reason, &notify);
         const int32_t rssi = gRssi, noise = gNoise; const uint32_t rate = gRate;
+        const char cc[2] = { gCountry[0], gCountry[1] };
+        const uint16_t infra_freq = s.link == OW_LINK_UP ? s.bss.freq_mhz : 0;
         IOLockUnlock(gLock);
+        oneios_awdl_set_country(cc);
+        oneios_awdl_set_infra(infra_freq);
         if (signal) signal_post(rssi, noise, rate);
         if (first) log("the host has the phone's radio (%02x:%02x:%02x:..)", s.mac[0], s.mac[1], s.mac[2]);
         if (lost) log("the host has no radio any more");
@@ -641,6 +652,30 @@ static void host_message(uint16_t type, const uint8_t *payload, size_t length) {
         thread_call_cancel(gJoinTimeout);
         log("join %s (status %u, 802.11 code %u)", r.status == OW_JOIN_OK ? "done: joined" : "failed", r.status, r.code);
         if (r.status == OW_JOIN_OK) joined(); else post_assoc_done();
+        break;
+    }
+    case OW_AWDL_CAPS: {
+        if (length < sizeof(ow_awdl_caps)) return;
+        ow_awdl_caps caps; memcpy(&caps, payload, sizeof caps);
+        oneios_awdl_host_caps(&caps);
+        break;
+    }
+    case OW_AWDL_STATE: {
+        if (length < sizeof(ow_awdl_state)) return;
+        ow_awdl_state st; memcpy(&st, payload, sizeof st);
+        oneios_awdl_host_state(&st);
+        break;
+    }
+    case OW_AWDL_RX: {
+        if (length < sizeof(ow_awdl_rx)) return;
+        ow_awdl_rx rx; memcpy(&rx, payload, sizeof rx);
+        oneios_awdl_host_rx(&rx, payload + sizeof rx, length - sizeof rx);
+        break;
+    }
+    case OW_AWDL_TX_DONE: {
+        if (length < sizeof(ow_awdl_tx_done)) return;
+        ow_awdl_tx_done done; memcpy(&done, payload, sizeof done);
+        oneios_awdl_host_tx_done(&done);
         break;
     }
     default: break;
@@ -799,6 +834,22 @@ static int answer(bool set, apple80211req &rq) {
             first_time(kSeenJoin, "join request");
             return join(modern ? out.assoc27.network : out.assoc.network); }
         case kDisassociate: case kDeauth: log("leave"); leave(); return 0;
+        case kVirtualIfCreate: case kVirtualIfDelete: {
+            uint8_t vif[32];
+            if (copy_in(rq, vif, sizeof vif)) return EFAULT;
+            const int r = type == kVirtualIfCreate ? oneios_awdl_vif_create(vif, sizeof vif)
+                                                   : oneios_awdl_vif_delete(vif, sizeof vif);
+            if (!r && type == kVirtualIfCreate &&
+                copyout(vif, rq.req_data, rq.req_len < sizeof vif ? rq.req_len : sizeof vif))
+                return EFAULT;
+            return r;
+        }
+        case kVirtualIfState: {
+            uint8_t vstate[20];
+            if (rq.req_len != sizeof vstate) return EINVAL;
+            if (copy_in(rq, vstate, sizeof vstate)) return EFAULT;
+            return oneios_awdl_vif_state(vstate, sizeof vstate);
+        }
         // Every other set: refused when it asks for something only another kind of driver does, else accepted with
         // no effect (kRefusedSets).
         default: return refused_set(type) ? EOPNOTSUPP : 0;
@@ -836,6 +887,7 @@ static int answer(bool set, apple80211req &rq) {
     case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval
         static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
         for (uint8_t b : has) out.raw[b / 8] |= static_cast<uint8_t>(1u << (b % 8));
+        if (oneios_awdl_capable()) out.raw[4] |= 1u;   // bit 32: AWDL (what wifip2pd gates awdl0 creation on)
         return answer_bytes(rq, out.raw, 12); }
     case kPhyMode: {
         uint32_t active = 0;
@@ -1052,6 +1104,7 @@ public:
         if (interface) {
             oneios_net_set_subtype(interface, IFNET_SUBFAMILY_WIFI);
             interface->setProperty("IO80211InterfaceRole", "Infrastructure");
+            interface->setProperty("NativeSandboxGrantProcess", "wifid,wifip2pd");
         }
         return interface;
     }
@@ -1236,9 +1289,14 @@ int droidvm_net_if_attach(const uint8_t mac[6]) {
     oneios_wifi_stage = 4;
     IOLog("ONEIOS WIFI: on: the phone's Wi-Fi, address %02x:%02x:%02x:%02x:%02x:%02x; asking the host for its radio\n",
           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    oneios_awdl_init(mac, oneios_wifi::gCountry);
     ow_hello hello = { OW_VERSION };
     oneios_wifi::send(OW_HELLO, &hello, sizeof hello);
     return 0;
+}
+
+extern "C" int oneios_wifi_send_msg(uint16_t type, const void *payload, uint16_t length) {
+    return oneios_wifi::send(type, payload, length);
 }
 
 void droidvm_net_if_input(const void *frame, unsigned length) {

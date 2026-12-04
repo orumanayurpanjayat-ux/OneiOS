@@ -77,7 +77,8 @@ Its cost is the FMQ and `EventFlag` code (`runtime/bridges/hal` has neither yet)
    sensor is logged.
 3. Nothing streams yet.
 
-`Hub::start` (with the bridges): the accelerometer and gyroscope at `sensors-hz` (default 50), the magnetometer at
+`Hub::start` (with the bridges): the accelerometer and gyroscope at `sensors-hz` (default 50; 25 from the Xiaomi Mi A3's host
+table row since 2026-12-01, `docs/hardware.md` 7i: each frame is three HID reports backboardd takes), the magnetometer at
 min(hz, 25), the light on change; one thread blocks in `poll()` on the sockets and an eventfd. Each accelerometer sample
 makes one motion frame for the guest (with the last gyroscope and magnetometer values); each light reading goes to the
 brightness bridge's listener (`Bright::als_feed`: a change of a tenth or 1 lux, or 2 s, then `OB_BRIGHT_ALS`).

@@ -22,29 +22,34 @@
 use std::sync::{PoisonError, RwLock};
 
 /// A backend. Unset: in the settings, not given; in a bridge's options, the process's setting.
+/// Auto: resolves to Samsung on known/Samsung phones and Treble on non-Samsung Treble/GSI phones
+/// (`hw::treble::resolve_auto_backend`). Default (Unset) always stays Samsung so S24 Ultra defaults are unchanged.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Backend {
     #[default]
     Unset,
     Samsung,
     Treble,
+    Auto,
 }
 
 impl Backend {
-    /// "samsung", "treble", "unset".
+    /// "samsung", "treble", "auto", "unset".
     pub fn name(self) -> &'static str {
         match self {
             Backend::Samsung => "samsung",
             Backend::Treble => "treble",
+            Backend::Auto => "auto",
             Backend::Unset => "unset",
         }
     }
 
-    /// "samsung" or "treble" (exactly); anything else is None.
+    /// "samsung", "treble", or "auto" (exactly); anything else is None.
     pub fn parse(text: &str) -> Option<Backend> {
         match text {
             "samsung" => Some(Backend::Samsung),
             "treble" => Some(Backend::Treble),
+            "auto" => Some(Backend::Auto),
             _ => None,
         }
     }
@@ -190,17 +195,53 @@ impl HwSettings {
         Ok(())
     }
 
+    /// Whether any slot uses `Backend::Auto`.
+    pub fn has_auto(&self) -> bool {
+        self.all == Backend::Auto || self.one.contains(&Backend::Auto)
+    }
+
+    /// Resolves any `Backend::Auto` slot (`hw-backend=auto` or `hw-backend-<bridge>=auto`) to `target`
+    /// (`Backend::Samsung` or `Backend::Treble`). Leaves `Backend::Unset`, `Samsung`, and `Treble` untouched.
+    /// Returns true if at least one `Auto` slot was resolved.
+    pub fn resolve_auto(&mut self, target: Backend) -> bool {
+        let concrete = match target {
+            Backend::Treble => Backend::Treble,
+            _ => Backend::Samsung,
+        };
+        let mut changed = false;
+        if self.all == Backend::Auto {
+            self.all = concrete;
+            changed = true;
+        }
+        for slot in &mut self.one {
+            if *slot == Backend::Auto {
+                *slot = concrete;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// The choice for one bridge: forced (a bridge's options, a test; Unset: none), else hw-backend-<bridge>, else
     /// hw-backend, else samsung; and which: "hw-backend-touch=treble", "hw-backend=treble", "the default", "the
-    /// caller's choice".
+    /// caller's choice". Always returns a concrete backend (`Samsung` or `Treble`).
     pub fn choose(&self, bridge: Bridge, forced: Backend) -> (Backend, String) {
         let one = self.one[bridge as usize];
         if forced != Backend::Unset {
-            (forced, "the caller's choice".to_owned())
+            let concrete = if forced == Backend::Auto { Backend::Samsung } else { forced };
+            (concrete, "the caller's choice".to_owned())
         } else if one != Backend::Unset {
-            (one, format!("hw-backend-{}={}", bridge.name(), one.name()))
+            if one == Backend::Auto {
+                (Backend::Samsung, format!("hw-backend-{}=auto -> samsung", bridge.name()))
+            } else {
+                (one, format!("hw-backend-{}={}", bridge.name(), one.name()))
+            }
         } else if self.all != Backend::Unset {
-            (self.all, format!("hw-backend={}", self.all.name()))
+            if self.all == Backend::Auto {
+                (Backend::Samsung, "hw-backend=auto -> samsung".to_owned())
+            } else {
+                (self.all, format!("hw-backend={}", self.all.name()))
+            }
         } else {
             (Backend::Samsung, "the default".to_owned())
         }

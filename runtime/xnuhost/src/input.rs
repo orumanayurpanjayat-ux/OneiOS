@@ -43,6 +43,10 @@ pub trait EventSink {
     fn backlog(&self) -> u32 {
         0
     }
+    /// Motion reports coalesced in the sink's backlog since the boot.
+    fn merged(&self) -> u64 {
+        0
+    }
 }
 
 impl<T: EventSink + ?Sized> EventSink for &T {
@@ -52,6 +56,9 @@ impl<T: EventSink + ?Sized> EventSink for &T {
     fn backlog(&self) -> u32 {
         (**self).backlog()
     }
+    fn merged(&self) -> u64 {
+        (**self).merged()
+    }
 }
 
 impl<T: EventSink + ?Sized> EventSink for std::sync::Arc<T> {
@@ -60,6 +67,9 @@ impl<T: EventSink + ?Sized> EventSink for std::sync::Arc<T> {
     }
     fn backlog(&self) -> u32 {
         (**self).backlog()
+    }
+    fn merged(&self) -> u64 {
+        (**self).merged()
     }
 }
 
@@ -102,10 +112,11 @@ impl Default for State {
 /// What one gesture (first finger down to last finger up) looked like: logged when it ends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Timing {
-    /// touch frames; contacts begun; frames the guest had no buffers for
+    /// touch frames; contacts begun; frames the guest had no buffers for; motion reports merged in the backlog
     pub frames: u32,
     pub began: u32,
     pub held: u32,
+    pub merged: u32,
     /// the guest showed no frame for 100 ms before the touch-down
     pub still: bool,
     pub first_scan_ns: i64,
@@ -136,6 +147,7 @@ pub struct Source<S> {
     pub drops: u32,
     /// the tracking id the guest was last sent per slot
     pub sent_id: [i32; SLOTS],
+    merged_at: u64,
     pub timing: Timing,
 }
 
@@ -250,6 +262,7 @@ impl<S: EventSink> Source<S> {
             frame_began: 0,
             drops: 0,
             sent_id: [-1; SLOTS],
+            merged_at: 0,
             timing: Timing::default(),
         }
     }
@@ -301,7 +314,7 @@ impl<S: EventSink> Source<S> {
         let span = t.last_scan_ns - t.first_scan_ns;
         logi!(
             "input: touch: {} frame{} in {} ms, {} contact{}, a frame every {}..{} ms; read {}/{}/{} us after the scan \
-             (min/avg/max){}{}",
+             (min/avg/max){}; merged {}{}",
             t.frames,
             plural(t.frames),
             span / 1_000_000,
@@ -313,6 +326,7 @@ impl<S: EventSink> Source<S> {
             t.read_sum_ns / t.frames as i64 / 1000,
             t.read_max_ns / 1000,
             held,
+            t.merged,
             shown
         );
         self.timing = Timing::default();
@@ -325,7 +339,13 @@ impl<S: EventSink> Source<S> {
             return;
         }
         crate::frame_path::touch(scan_ns.max(0) as u64 / 1000); // the frame line's touch -> next flush
+        crate::gpu3d_kgsl::touch_activity(self.timing.frames == 0);
         let read = if now_ns > scan_ns { now_ns - scan_ns } else { 0 };
+        let merged_now = self.sink.merged();
+        if self.timing.frames == 0 {
+            self.merged_at = merged_now;
+        }
+        let merged_delta = merged_now.saturating_sub(self.merged_at) as u32;
         let t = &mut self.timing;
         if t.frames == 0 {
             t.first_scan_ns = scan_ns;
@@ -350,6 +370,7 @@ impl<S: EventSink> Source<S> {
         t.read_sum_ns += read;
         t.read_min_ns = t.read_min_ns.min(read);
         t.read_max_ns = t.read_max_ns.max(read);
+        t.merged = merged_delta;
         if self.sink.backlog() != 0 {
             self.timing.held += 1;
         }
@@ -444,6 +465,10 @@ impl<S: EventSink> Source<S> {
                     _ => {}
                 },
                 EV_KEY => {
+                    // Drop Linux power-key autorepeat (value == 2) rather than forwarding synthetic repeats to iOS.
+                    if v.code == KEY_POWER && v.value == 2 {
+                        continue;
+                    }
                     // The side keys, and the two the guest also takes from a host that has them (OneiOSSideKeys.inc):
                     // Home, the ringer.
                     let side = matches!(v.code, KEY_VOLUMEDOWN | KEY_VOLUMEUP | KEY_POWER | KEY_MUTE | KEY_HOMEPAGE);
@@ -587,6 +612,10 @@ fn read_state(s: &Source<InputDev>) -> Option<State> {
 }
 
 fn reader_main(mut devices: Devices, running: std::sync::Arc<AtomicBool>) {
+    // Slightly favor the touchscreen/side-key reader under normal CFS (never realtime: AGENTS.md) so saturated vCPUs
+    // and DRM copy threads do not delay evdev reads by 5-10 ms (Batch 12: read max 10,062 us).
+    // SAFETY: gettid and setpriority of this thread only.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, -5) };
     let mut fds: Vec<libc::pollfd> = devices
         .sources
         .iter()
@@ -597,7 +626,7 @@ fn reader_main(mut devices: Devices, running: std::sync::Arc<AtomicBool>) {
     let pen_index = devices.pen.as_ref().map(|_| devices.sources.len());
     let mut raw = [evdev::InputEvent::default(); 64];
     let mut batch = [Event::default(); 64];
-    let hz = crate::hostcalls::info().timebase_hz;
+    let hz = crate::cpu::guest_timebase_hz(crate::hostcalls::info().timebase_hz);
     while running.load(Ordering::Acquire) {
         // A pen frame held by the coalescing (pen.rs) is sent when its time comes, even if the pen sends nothing more.
         let mut timeout = 500;
@@ -619,7 +648,7 @@ fn reader_main(mut devices: Devices, running: std::sync::Arc<AtomicBool>) {
             }
             let Some(count) = evdev::read(p.fd, &mut raw) else { continue };
             let now_ns = monotonic_ns();
-            let now_counter = crate::cpu::counter();
+            let now_counter = crate::cpu::guest_counter();
             for (b, e) in batch.iter_mut().zip(&raw[..count]) {
                 *b = Event::new(e.sec * 1_000_000_000 + e.usec * 1000, e.kind, e.code, e.value);
             }
@@ -773,7 +802,10 @@ pub fn start(
     }
     let running = std::sync::Arc::new(AtomicBool::new(true));
     let r = running.clone();
-    let thread = std::thread::Builder::new().spawn(move || reader_main(devices, r)).map_err(|_| Failed)?;
+    let thread = std::thread::Builder::new()
+        .name("xh-input".into())
+        .spawn(move || reader_main(devices, r))
+        .map_err(|_| Failed)?;
     *READER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Reader { running, thread });
     Ok(())
 }

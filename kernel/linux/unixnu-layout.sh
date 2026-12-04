@@ -18,8 +18,18 @@ SRC=${XNU_LINUX_PREFIX:-$ROOT/out/toolchain}
 # clang link named OneiOS-wt/codec-irq/out/toolchain/... after that worktree went, and both release kernels failed).
 SRC=$(cd "$SRC" && pwd -P)
 DST=$SRC/unixnu
-UNIXNU=$ROOT/external/Droid-VM-UniXNU
+# UNIXNU_LAYOUT_SRC: another UniXNU checkout to take the shims from (kernel/tests/host.sh uses a made-up one)
+UNIXNU=${UNIXNU_LAYOUT_SRC:-$ROOT/external/Droid-VM-UniXNU}
 [ -x "$SRC/cctools/bin/ld" ] && [ -x "$SRC/bin/migcom" ] || { echo "unixnu-layout: run kernel/linux/setup-toolchain.sh first" >&2; exit 1; }
+# Every input is checked before the old layout is removed: a missing one stops here and leaves the layout that worked
+# (YMGPwcca/OneiOS 5d5ed36b: on a clean checkout UniXNU was not fetched yet, and the layout was removed, then failed).
+# Run by hand on a clean checkout, the pin is fetched first (build-hosted.sh fetches it before it calls this).
+[ -n "${UNIXNU_LAYOUT_SRC:-}" ] || [ -d "$UNIXNU" ] || "$ROOT/kernel/fetch.sh" Droid-VM-UniXNU
+for need in "$UNIXNU"/scripts/linux/{cc,codesign,gm4,install,plutil,xcrun,setup-toolchain.py} "$ROOT/kernel/linux/clang-wrapper" \
+    "$SRC"/bin/{tcsh,mig,iig,lzfse,unifdef} "$SRC/src/cctools-port/cctools/libmacho/.libs/libmacho.a" \
+    "$SRC/src/cctools-port/cctools/libstuff/.libs/libstuff.a"; do
+  [ -f "$need" ] || { echo "unixnu-layout: $need is missing (the old layout is kept)" >&2; exit 1; }
+done
 CLT=$DST/CommandLineTools/usr
 XCT=$DST/XcodeDefault.xctoolchain/usr
 rm -rf "$DST"

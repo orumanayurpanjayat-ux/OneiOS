@@ -9,6 +9,10 @@ pub const CACHE: &str = "System/Library/xpc/launchd.plist";
 pub const DAEMONS_DIR: &str = "System/Library/LaunchDaemons";
 /// in the Data tree (/private/var)
 pub const OVERRIDES_DIR: &str = "db/com.apple.xpc.launchd";
+/// Supplemental cryptex jetsam properties overlay in the Data tree (exposed under /private/preboot by hosted 0004).
+pub const SUPPLEMENTAL_JETSAM_DIR: &str = "oneios/preboot/Cryptexes/Supplemental/System/Library/JetsamProperties";
+pub const SUPPLEMENTAL_JETSAM: &str = "oneios/preboot/Cryptexes/Supplemental/System/Library/JetsamProperties/com.apple.jetsamproperties.cryptex.plist";
+pub const SUPPLEMENTAL_JETSAM_GUEST: &str = "/private/preboot/Cryptexes/Supplemental/System/Library/JetsamProperties/com.apple.jetsamproperties.cryptex.plist";
 
 /// (label, group, key) of every job in a compiled cache dictionary, the first of a label kept, in the cache's order.
 pub fn jobs(cache: &P) -> Vec<(String, String, String)> {
@@ -135,6 +139,65 @@ pub fn drop_recover_on_crash(jetsam: &mut P, labels: &[&str]) -> Vec<String> {
                 if entry.remove("RecoverOnCrash").is_some() {
                     out.insert(label.to_string());
                 }
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Builds iOS 27's Supplemental cryptex jetsam overlay (`Version4 -> {Daemon, XPCService} -> Override`).
+pub fn supplemental_jetsam_overlay(floors: &[crate::config::JetsamFloor]) -> P {
+    let mut version4 = Vec::new();
+    for kind in ["Daemon", "XPCService"] {
+        let mut overrides = Vec::new();
+        for f in floors {
+            if f.kinds.iter().any(|k| k == kind) {
+                overrides.push((
+                    f.label.clone(),
+                    P::Dict(vec![
+                        ("ActiveSoftMemoryLimit".into(), P::Int(f.active_soft_mb as i128)),
+                        ("InactiveHardMemoryLimit".into(), P::Int(f.inactive_hard_mb as i128)),
+                    ]),
+                ));
+            }
+        }
+        if !overrides.is_empty() {
+            version4.push((kind.into(), P::Dict(vec![("Override".into(), P::Dict(overrides))])));
+        }
+    }
+    P::Dict(vec![("Version4".into(), P::Dict(version4))])
+}
+
+/// Raises `ActiveSoftMemoryLimit` and `InactiveHardMemoryLimit` to at least each floor in `floors`, never lowering
+/// a higher existing limit. Returns the labels changed, sorted.
+pub fn raise_jetsam_limits(jetsam: &mut P, floors: &[crate::config::JetsamFloor]) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for (version, kind) in override_tables(jetsam) {
+        let table = table_mut(jetsam, &version, kind).unwrap();
+        for f in floors {
+            if !f.kinds.iter().any(|k| k == kind) {
+                continue;
+            }
+            if table.get(&f.label).is_none() {
+                table.set(&f.label, P::dict());
+            }
+            let Some(entry @ P::Dict(_)) = table.get_mut(&f.label) else { continue };
+            let mut changed = false;
+            for (key, floor) in [
+                ("ActiveSoftMemoryLimit", f.active_soft_mb as i128),
+                ("InactiveHardMemoryLimit", f.inactive_hard_mb as i128),
+            ] {
+                let current = match entry.get(key) {
+                    Some(P::Int(v)) => Some(*v),
+                    _ => None,
+                };
+                if current.is_none_or(|v| v < floor) {
+                    entry.set(key, P::Int(floor));
+                    changed = true;
+                }
+            }
+            if changed {
+                out.insert(f.label.clone());
             }
         }
     }

@@ -10,7 +10,10 @@ use super::*;
 use crate::cam_log;
 use crate::convert::Yuv;
 use crate::core::{Backend, FrameSink};
-use crate::meta::{set_i32, CamInfo, CAM_MAX_LIST, CAM_TAG_AE_TARGET_FPS_RANGE};
+use crate::meta::{
+    set_i32, set_u8, torch_strength_level, CamInfo, CAM_MAX_LIST, CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_FLASH_MODE,
+    FLASH_MODE_OFF, FLASH_MODE_TORCH,
+};
 use crate::util::verbose;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr::null_mut;
@@ -326,9 +329,19 @@ struct Stream {
     height: usize,
     max_inflight: usize,
     inflight: usize,
+    /// binder callback threads currently copying out of a locked AHardwareBuffer (outside STREAM lock)
+    copying: usize,
+    /// one-shot flag so AHardwareBuffer_lockPlanes / plane stride failures are logged once per stream
+    lock_err_logged: bool,
     buffers: Vec<Buffer>,
-    /// the preview template with our frame rate, sent with frame 0
+    /// the preview template with our frame rate, sent with frame 0 (and updated on torch changes)
     settings: Vec<u8>,
+    /// original preview template kept so torch toggles can patch CAM_TAG_FLASH_MODE cleanly
+    base_settings: Vec<u8>,
+    /// active camera id while streaming (so set_torch knows whether to patch request settings vs device AIDL)
+    active_id: String,
+    /// torch level in 0..=1000 applied to the active capture stream
+    torch_level: u32,
     next_frame: u32,
     /// the shutter's time of each frame (frame % 64)
     stamps: [(u32, u64); 64],
@@ -348,8 +361,13 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
     height: 0,
     max_inflight: 0,
     inflight: 0,
+    copying: 0,
+    lock_err_logged: false,
     buffers: Vec::new(),
     settings: Vec::new(),
+    base_settings: Vec::new(),
+    active_id: String::new(),
+    torch_level: 0,
     next_frame: 0,
     stamps: [(u32::MAX, u64::MAX); 64],
     sink: None,
@@ -381,54 +399,81 @@ fn handle_of(buffer: *mut AHardwareBuffer) -> Option<NativeHandle> {
 }
 
 /// A buffer came back: in a result (the request it belonged to is done) or unused (`buffer_done`).
-fn buffer_done(st: &mut Stream, r: Returned) {
+/// Releases the STREAM lock while locking/converting/unlocking the AHardwareBuffer so binder callbacks
+/// (shutter timestamps, buffer requests) are not blocked during frame conversion.
+fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
     if r.result && st.inflight > 0 {
         st.inflight -= 1;
     }
     let Some(index) = usize::try_from(r.id).ok().filter(|&i| i >= 1 && i <= st.buffers.len()).map(|i| i - 1) else {
+        WAKE.notify_all();
         return;
     };
     let b = &st.buffers[index];
     if r.picture && st.running && b.state.held {
         let stamp = st.stamps[(r.frame % 64) as usize];
-        let time = if stamp.0 == r.frame { stamp.1 } else { 0 };
+        let time = if stamp.0 == r.frame && stamp.1 != 0 { stamp.1 } else { crate::util::monotonic_ns() };
+        let buffer = b.buffer;
+        let (width, height) = (st.width, st.height);
+        let sink = st.sink.clone();
+        // Keep `held = true` and bump `copying` so neither submit()/CALLBACK_REQUEST_BUFFERS nor teardown()
+        // reuses or releases this AHardwareBuffer until the copy finishes.
+        st.copying += 1;
+        drop(st);
+
         // SAFETY: an all-zero planes record to fill.
         let mut planes: HardwareBufferPlanes = unsafe { std::mem::zeroed() };
         // SAFETY: our buffer, locked for reading and unlocked below.
-        if unsafe {
-            AHardwareBuffer_lockPlanes(
-                b.buffer,
-                AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
-                -1,
-                std::ptr::null(),
-                &mut planes,
-            )
-        } == 0
-        {
+        let lock_rc = unsafe {
+            AHardwareBuffer_lockPlanes(buffer, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, std::ptr::null(), &mut planes)
+        };
+        let mut lock_err: Option<String> = None;
+        if lock_rc == 0 {
             let p = planes.planes;
-            if planes.count >= 3 && !p[0].data.is_null() && !p[1].data.is_null() && !p[2].data.is_null() {
+            let y_stride = p[0].row_stride as usize;
+            let uv_stride = p[1].row_stride as usize;
+            let uv_step = p[1].pixel_stride as usize;
+            let valid_strides = y_stride >= width && uv_step >= 1 && uv_stride >= (width / 2) * uv_step;
+            if planes.count >= 3
+                && !p[0].data.is_null()
+                && !p[1].data.is_null()
+                && !p[2].data.is_null()
+                && valid_strides
+            {
                 // SAFETY: the locked buffer's planes, as gralloc describes them, valid until the unlock.
                 let picture = unsafe {
-                    Yuv::from_raw(
-                        p[0].data,
-                        p[1].data,
-                        p[2].data,
-                        p[0].row_stride as usize,
-                        p[1].row_stride as usize,
-                        p[1].pixel_stride as usize,
-                        st.width,
-                        st.height,
-                    )
+                    Yuv::from_raw(p[0].data, p[1].data, p[2].data, y_stride, uv_stride, uv_step, width, height)
                 };
-                if let Some(sink) = &st.sink {
+                if let Some(sink) = &sink {
                     sink.frame(&picture, time);
                 }
+            } else {
+                lock_err = Some(format!(
+                    "unexpected planes: count={}, y_stride={}, uv_stride={}, uv_step={} for {}x{}",
+                    planes.count, y_stride, uv_stride, uv_step, width, height
+                ));
             }
             // SAFETY: as above.
-            unsafe { AHardwareBuffer_unlock(b.buffer, null_mut()) };
+            unsafe { AHardwareBuffer_unlock(buffer, null_mut()) };
+        } else {
+            lock_err = Some(format!("AHardwareBuffer_lockPlanes returned {lock_rc}"));
         }
+        let mut st = stream();
+        if let Some(err) = lock_err {
+            if !st.lock_err_logged {
+                st.lock_err_logged = true;
+                cam_log!("hal: frame drop: {err}");
+            }
+        }
+        st.copying -= 1;
+        if index < st.buffers.len() && st.buffers[index].buffer == buffer {
+            st.buffers[index].state.held = false;
+        }
+        WAKE.notify_all();
+        return;
     }
     st.buffers[index].state.held = false;
+    WAKE.notify_all();
 }
 
 use crate::backend_ndk::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
@@ -471,9 +516,7 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
         }
         CALLBACK_RESULT => {
             read_results(&mut p, &mut |r| {
-                let mut st = stream();
-                buffer_done(&mut st, r);
-                WAKE.notify_all();
+                buffer_done(stream(), r);
             });
             reply_ok(out);
         }
@@ -493,9 +536,7 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
         }
         CALLBACK_RETURN_BUFFERS => {
             read_returned(&mut p, &mut |r| {
-                let mut st = stream();
-                buffer_done(&mut st, r);
-                WAKE.notify_all();
+                buffer_done(stream(), r);
             });
             reply_ok(out);
         }
@@ -540,9 +581,9 @@ fn submit() {
         let frame = st.next_frame;
         st.next_frame += 1;
         st.inflight += 1;
-        // The settings go with the first request only (empty = as the request before); a buffer's handle only on
-        // its first trip.
-        let settings = if frame == 0 { std::mem::take(&mut st.settings) } else { Vec::new() };
+        // The settings go with the first request and whenever torch state changes (empty = as the request before);
+        // a buffer's handle only on its first trip.
+        let settings = std::mem::take(&mut st.settings);
         let handle = buffer.and_then(|b| {
             st.buffers[b].state.held = true;
             (!st.buffers[b].state.sent).then(|| handle_of(st.buffers[b].buffer)).flatten()
@@ -561,6 +602,9 @@ fn submit() {
             st.buffers[b].state.sent = true;
         }
         if reply.is_none() {
+            if st.inflight > 0 {
+                st.inflight -= 1;
+            }
             if let Some(b) = buffer {
                 st.buffers[b].state.held = false;
             }
@@ -585,6 +629,10 @@ pub struct HalBackend {
     callback: usize,
     devices: Vec<(String, usize)>,
     submitter: Option<JoinHandle<()>>,
+    /// Camera id currently holding an AIDL torch lock (so Drop always turns it OFF cleanly).
+    torch_device_id: Option<String>,
+    /// Sysfs fallback path if used (so Drop always restores it to 0 cleanly).
+    torch_sysfs: Option<String>,
 }
 
 impl HalBackend {
@@ -623,15 +671,31 @@ impl HalBackend {
                 return Err(libc::ENOMEM);
             }
             // binder_threads() above: the HAL's calls into the callback arrive on those threads.
-            let name = CString::new(format!("{PROVIDER}/internal/0")).unwrap();
-            let provider = check(name.as_ptr());
-            if provider.is_null() {
-                cam_log!("hal: no service {PROVIDER}/internal/0");
-                return Err(libc::ENOENT);
+            // Discover AIDL ICameraProvider instances (ONEIOS_CAMERA_PROVIDER override, VINTF manifests, then
+            // standard Treble fallbacks starting with internal/0 so Samsung/Qualcomm takes the exact same first hit).
+            let env_override = std::env::var("ONEIOS_CAMERA_PROVIDER").ok();
+            let candidates = super::discover_provider_instances("", env_override.as_deref());
+            let mut chosen: Option<(*mut AIBinder, String)> = None;
+            for svc in &candidates {
+                let Ok(name) = CString::new(svc.as_str()) else { continue };
+                let candidate = check(name.as_ptr());
+                if candidate.is_null() {
+                    continue;
+                }
+                if !AIBinder_associateClass(candidate, provider_class) {
+                    cam_log!("hal: {svc} is not an {PROVIDER}");
+                    AIBinder_decStrong(candidate);
+                    continue;
+                }
+                chosen = Some((candidate, svc.clone()));
+                break;
             }
-            if !AIBinder_associateClass(provider, provider_class) {
-                cam_log!("hal: the provider is not an {PROVIDER}");
-                return Err(libc::EPROTO);
+            let Some((provider, chosen_name)) = chosen else {
+                cam_log!("hal: no service {PROVIDER}/internal/0 (tried: {})", candidates.join(", "));
+                return Err(libc::ENOENT);
+            };
+            if chosen_name != format!("{PROVIDER}/internal/0") {
+                cam_log!("hal: using camera provider {chosen_name}");
             }
             let callback = AIBinder_new(callback_class, null_mut());
             if callback.is_null() {
@@ -654,12 +718,18 @@ impl HalBackend {
             unsafe { AIBinder_decStrong(session) };
         }
         let mut st = stream();
+        while st.copying > 0 {
+            st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
         for b in st.buffers.drain(..) {
             // SAFETY: our buffer, released once.
             unsafe { AHardwareBuffer_release(b.buffer) };
         }
         st.inflight = 0;
         st.settings = Vec::new();
+        st.base_settings = Vec::new();
+        st.active_id.clear();
+        st.torch_level = 0;
     }
 
     /// The steps of a start up to the request thread (`hal_start` before its `failed:` label): the failed step.
@@ -685,7 +755,14 @@ impl HalBackend {
         if set_i32(&mut settings, CAM_TAG_AE_TARGET_FPS_RANGE, &fps).is_err() {
             cam_log!("hal: the preview template has no frame rate range: the camera's own rate is used");
         }
-        stream().settings = settings;
+        {
+            let mut st = stream();
+            st.base_settings = settings.clone();
+            if st.torch_level > 0 {
+                let _ = set_u8(&mut settings, CAM_TAG_FLASH_MODE, &[FLASH_MODE_TORCH]);
+            }
+            st.settings = settings;
+        }
 
         let step = "configureStreams";
         let (width, height) = {
@@ -700,7 +777,7 @@ impl HalBackend {
         };
         drop(reply);
         let mut st = stream();
-        st.hal_buffers = hal.hal_buffers || camera.hal_buffers;
+        st.hal_buffers = resolve_hal_buffers(hal.hal_buffers, camera.hal_buffers);
         st.max_inflight = (hal.max_buffers.max(1) as usize).min(MAX_BUFFERS - 1);
         let count = st.max_inflight + 1;
         if verbose() != 0 {
@@ -712,20 +789,54 @@ impl HalBackend {
                 i32::from(st.hal_buffers)
             );
         }
-        let desc = HardwareBufferDesc {
+        let mut desc = HardwareBufferDesc {
             width: width as u32,
             height: height as u32,
             layers: 1,
-            format: hal.format as u32,
+            format: resolve_alloc_format(hal.format),
             usage: hal.producer as u64 | hal.consumer as u64 | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
             stride: 0,
             rfu0: 0,
             rfu1: 0,
         };
-        for _ in 0..count {
+        for i in 0..count {
             let mut buffer = null_mut();
             // SAFETY: a buffer description; the buffer is released at the teardown.
-            if unsafe { AHardwareBuffer_allocate(&desc, &mut buffer) } != 0 || buffer.is_null() {
+            let mut rc = unsafe { AHardwareBuffer_allocate(&desc, &mut buffer) };
+            // Some vendor HALs (e.g. QTI/Samsung) report a private overrideFormat or vendor usage bit that
+            // AHardwareBuffer_allocate refuses; fall back cleanly to standard YCbCr_420_888 / CAMERA_OUTPUT.
+            if (rc != 0 || buffer.is_null()) && i == 0 && desc.format != FORMAT_YCBCR_420_888 as u32 {
+                cam_log!(
+                    "hal: AHardwareBuffer_allocate({width}x{height} fmt={:#x} usage={:#x}) returned {rc}; retrying with YCbCr_420_888",
+                    desc.format,
+                    desc.usage
+                );
+                desc.format = FORMAT_YCBCR_420_888 as u32;
+                buffer = null_mut();
+                // SAFETY: as above.
+                rc = unsafe { AHardwareBuffer_allocate(&desc, &mut buffer) };
+            }
+            if (rc != 0 || buffer.is_null()) && i == 0 {
+                let fallback_usage = USAGE_CAMERA_OUTPUT | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
+                if desc.usage != fallback_usage {
+                    cam_log!(
+                        "hal: AHardwareBuffer_allocate({width}x{height} fmt={:#x} usage={:#x}) returned {rc}; retrying with usage={:#x}",
+                        desc.format,
+                        desc.usage,
+                        fallback_usage
+                    );
+                    desc.usage = fallback_usage;
+                    buffer = null_mut();
+                    // SAFETY: as above.
+                    rc = unsafe { AHardwareBuffer_allocate(&desc, &mut buffer) };
+                }
+            }
+            if rc != 0 || buffer.is_null() {
+                cam_log!(
+                    "hal: AHardwareBuffer_allocate({width}x{height} fmt={:#x} usage={:#x}) failed: {rc}",
+                    desc.format,
+                    desc.usage
+                );
                 return Err("AHardwareBuffer_allocate");
             }
             st.buffers.push(Buffer { buffer, state: BufferState::default() });
@@ -813,6 +924,8 @@ impl Backend for HalBackend {
         {
             let mut st = stream();
             (st.width, st.height, st.next_frame) = (width as usize, height as usize, 0);
+            st.active_id = camera.id.clone();
+            st.lock_err_logged = false;
             st.sink = Some(sink);
             st.stamps = [(u32::MAX, u64::MAX); 64];
         }
@@ -862,6 +975,83 @@ impl Backend for HalBackend {
         }
         stream().sink = None;
         self.teardown();
+    }
+
+    fn set_torch(&mut self, camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
+        self.init()?;
+        let level = level_milli.min(1000);
+        // If this camera is currently streaming, patch CAM_TAG_FLASH_MODE in the capture request settings
+        // (ICameraDevice::setTorchMode returns CAMERA_IN_USE while a capture session is open).
+        {
+            let mut st = stream();
+            if st.running && st.active_id == camera.id {
+                st.torch_level = level;
+                if !st.base_settings.is_empty() {
+                    let mut patched = st.base_settings.clone();
+                    let mode = if level > 0 { FLASH_MODE_TORCH } else { FLASH_MODE_OFF };
+                    if set_u8(&mut patched, CAM_TAG_FLASH_MODE, &[mode]).is_ok() {
+                        st.settings = patched;
+                        WAKE.notify_all();
+                        cam_log!("hal: camera {} torch {level}/1000 via capture request", camera.id);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let device =
+            self.devices.iter().find(|(id, _)| *id == camera.id).map(|d| d.1 as *mut AIBinder).ok_or(libc::ENODEV)?;
+        if level == 0 {
+            let aidl_ok =
+                call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(off)", |p| write_torch_mode(p, false)).is_some();
+            self.torch_device_id = None;
+            let prev_sysfs = self.torch_sysfs.take();
+            if let Some(path) = prev_sysfs.as_deref() {
+                set_sysfs_torch(0, Some(path));
+            }
+            if aidl_ok || prev_sysfs.is_some() {
+                cam_log!("hal: camera {} torch off", camera.id);
+                return Ok(());
+            }
+            return Err(libc::EIO);
+        }
+        let strength = torch_strength_level(level, camera.flash_max_level);
+        let aidl_ok = if camera.flash_max_level > 1 {
+            call(device, DEVICE_TURN_ON_TORCH_STRENGTH, "turnOnTorchWithStrengthLevel", |p| {
+                write_torch_strength(p, strength)
+            })
+            .is_some()
+                || call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
+        } else {
+            call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
+        };
+        if aidl_ok {
+            self.torch_device_id = Some(camera.id.clone());
+            cam_log!(
+                "hal: camera {} torch {level}/1000 (strength {strength}/{})",
+                camera.id,
+                camera.flash_max_level.max(1)
+            );
+            return Ok(());
+        }
+        if let Some(path) = set_sysfs_torch(level, self.torch_sysfs.as_deref()) {
+            cam_log!("hal: camera {} torch {level}/1000 via sysfs {path}", camera.id);
+            self.torch_sysfs = Some(path);
+            return Ok(());
+        }
+        Err(libc::EIO)
+    }
+}
+
+impl Drop for HalBackend {
+    fn drop(&mut self) {
+        if let Some(id) = self.torch_device_id.take() {
+            if let Some(device) = self.devices.iter().find(|(did, _)| *did == id).map(|d| d.1 as *mut AIBinder) {
+                drop(call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(off on drop)", |p| write_torch_mode(p, false)));
+            }
+        }
+        if let Some(path) = self.torch_sysfs.take() {
+            set_sysfs_torch(0, Some(&path));
+        }
     }
 }
 

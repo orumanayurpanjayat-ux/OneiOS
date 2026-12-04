@@ -225,6 +225,13 @@ pub fn staged_hid_slots(text: String) -> Result<String> {
     gen::replace_once(text, HID_SLOTS, gone("NativeHidInput.cpp (the slot table's export)"))
 }
 
+/// Clang may emit a weak authenticated-call slot beside the real undefined method, for example
+/// `l__ZN11IOHIDDevice10conformsToEjj.ptrauth`. It is a linker-local pointer alias, not another IOHIDDevice
+/// function to bind; the corresponding global method supplies its target.
+fn is_ptrauth_alias(name: &str) -> bool {
+    name.starts_with("l_") && name.ends_with(".ptrauth")
+}
+
 /// The assembly of the original functions' stubs and of their targets, for the IOHIDDevice names the objects import;
 /// and the functions bound, by name.
 pub fn bindings(layout: &Value, layout_name: &str, slot_of: &IndexMap<String, usize>, table: &[Entry], imports: &BTreeSet<String>)
@@ -232,6 +239,9 @@ pub fn bindings(layout: &Value, layout_name: &str, slot_of: &IndexMap<String, us
     let slots = slots(gen::key_list(layout, "slots")?)?;
     let mut functions = Vec::new();
     for name in imports {
+        if is_ptrauth_alias(name) {
+            continue;
+        }
         if name == CONSTRUCTOR {
             functions.push((name.clone(), gen::key_hex(gen::key(layout, "constructor")?, "linked")?));
         } else if name == DESTRUCTOR {
@@ -386,7 +396,7 @@ pub fn main() -> Result<()> {
     for path in &objects {
         let data = gen::read_bytes(path)?;
         let object = Object::parse(&data, NOT_AN_OBJECT)?;
-        imports.extend(object.undefined().filter(|name| name.contains(CLASS)).map(str::to_string));
+        imports.extend(object.undefined().filter(|name| !is_ptrauth_alias(name) && name.contains(CLASS)).map(str::to_string));
     }
     // The metaclass is an absolute symbol: wherever it is read from (a GOT entry or the class's superClass pointer)
     // the value may be the link address. Its one use is as the superclass each static initializer passes, which
@@ -432,4 +442,48 @@ pub fn write_report(out: &Path, layout: &Value, functions: &[(String, u64)], own
     }
     report.set("owned_slots", owned_slots);
     gen::write_json(&out.join("report.json"), &report, 2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bindings, CONSTRUCTOR, META, VTABLE};
+    use indexmap::IndexMap;
+    use std::collections::BTreeSet;
+
+    fn sample_layout() -> oneios_common::json::Value {
+        oneios_common::json::parse(r#"{
+            "kernelcache_sha256": "0123456789abcdef0123456789abcdef",
+            "meta_class_linked": "0xfffffe000a001000",
+            "size": "0xd0",
+            "constructor": {"linked": "0xfffffe000a002000"},
+            "base_destructor": {"linked": "0xfffffe000a002010"},
+            "slots": []
+        }"#).unwrap()
+    }
+
+    #[test]
+    fn bindings_ignore_weak_ptrauth_linker_aliases() {
+        let layout = sample_layout();
+        let slot_of = IndexMap::new();
+        let imports: BTreeSet<String> = [
+            CONSTRUCTOR,
+            META,
+            VTABLE,
+            "l__ZN11IOHIDDevice10conformsToEjj.ptrauth",
+        ].into_iter().map(str::to_string).collect();
+        let (stubs, _targets, functions) = bindings(&layout, "test.json", &slot_of, &[], &imports).unwrap();
+        assert_eq!(functions, vec![(CONSTRUCTOR.to_string(), 0xfffffe000a002000)]);
+        assert!(!stubs.contains(".ptrauth"), "{stubs}");
+    }
+
+    #[test]
+    fn bindings_still_refuse_real_unknown_parent_imports() {
+        let layout = sample_layout();
+        let slot_of = IndexMap::new();
+        let imports: BTreeSet<String> = [
+            "__ZN11IOHIDDevice10conformsToEjj",
+        ].into_iter().map(str::to_string).collect();
+        let error = bindings(&layout, "test.json", &slot_of, &[], &imports).unwrap_err().to_string();
+        assert!(error.contains("__ZN11IOHIDDevice10conformsToEjj"), "{error}");
+    }
 }

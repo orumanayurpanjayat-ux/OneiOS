@@ -8,7 +8,10 @@ use std::sync::Arc;
 use xh_core::logi;
 use xh_core::virtio::{self, Viov, Virtio};
 
-use crate::input::ev::{EV_KEY, EV_SYN, KEY_POWER, KEY_VOLUMEDOWN, KEY_VOLUMEUP};
+use crate::input::ev::{
+    ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_PRESSURE, ABS_MT_SLOT, ABS_MT_TOUCH_MAJOR, ABS_MT_TRACKING_ID, EV_ABS,
+    EV_KEY, EV_MSC, EV_SYN, KEY_POWER, KEY_VOLUMEDOWN, KEY_VOLUMEUP, MSC_TIMESTAMP, SYN_REPORT,
+};
 use crate::input::{clip, EventSink};
 
 const CFG_ID_NAME: u8 = 1;
@@ -63,6 +66,12 @@ struct State {
     backlog: Box<[Event; BACKLOG]>, // events the guest had no buffer for
     head: usize,
     count: usize,
+    partial: bool, // the oldest queued report has already started reaching the guest (or lost its prefix)
+    first_motion_end: usize, // queued events through the first motion report after touch-down (0: none)
+    contact_began: bool,
+    report_has_position: bool,
+    preserve_next_motion: bool,
+    merged: u64,    // consecutive identical-shape motion reports coalesced while queued
     lost: u64,      // events dropped because the backlog was full (the guest posted no buffers)
     losing: bool,   // in such an episode: told once, and when it ends
     name: String,   // the configuration's ID_NAME (at most 31 bytes)
@@ -106,7 +115,7 @@ impl State {
                 }
                 top as u8
             }
-            CFG_EV_BITS if self.subsel == crate::input::ev::EV_ABS as u8 => {
+            CFG_EV_BITS if self.subsel == EV_ABS as u8 => {
                 let mut top = 0;
                 for a in (0..ABS_COUNT).filter(|&a| self.abs[a].present) {
                     out[a / 8] |= 1 << (a % 8);
@@ -124,24 +133,115 @@ impl State {
             _ => 0,
         }
     }
+
+    fn queued(&self, offset: usize) -> Event {
+        self.backlog[(self.head + offset) % BACKLOG]
+    }
+
+    fn set_queued(&mut self, offset: usize, ev: Event) {
+        let at = (self.head + offset) % BACKLOG;
+        self.backlog[at] = ev;
+    }
+
+    fn consume_event(&mut self) {
+        self.partial = !report_end(self.queued(0));
+        self.head = (self.head + 1) % BACKLOG;
+        self.count -= 1;
+        if self.first_motion_end > 0 {
+            self.first_motion_end -= 1;
+        }
+    }
+
+    fn report_start(&self, end: usize) -> usize {
+        let mut first = end;
+        while first > 0 && end - first < 32 && !report_end(self.queued(first - 1)) {
+            first -= 1;
+        }
+        first
+    }
+
+    /// Coalesce two consecutive complete motion reports (keeping the newer) only when both share
+    /// identical event codes in the same order, identical `ABS_MT_SLOT` values, and exclusively
+    /// multitouch motion fields. Key events, contact down/lift lifecycles, partially drained
+    /// reports, and the first motion report after touch-down stay strict FIFO.
+    fn merge_motion(&mut self) {
+        let end = self.count - 1;
+        let newer = self.report_start(end);
+        if newer == 0 || !report_end(self.queued(newer - 1)) {
+            return;
+        }
+        let older = self.report_start(newer - 1);
+        if newer == self.first_motion_end
+            || (older == 0 && self.partial)
+            || (older > 0 && !report_end(self.queued(older - 1)))
+            || newer - older != self.count - newer
+        {
+            return;
+        }
+        let mut explicit_slot = false;
+        let mut motion = false;
+        for i in 0..(end - newer) {
+            let a = self.queued(older + i);
+            let b = self.queued(newer + i);
+            if a.kind != b.kind || a.code != b.code {
+                return;
+            }
+            if b.kind == EV_MSC && b.code == MSC_TIMESTAMP {
+                continue;
+            }
+            if b.kind != EV_ABS {
+                return;
+            }
+            match b.code {
+                ABS_MT_SLOT => {
+                    if a.value != b.value || (!explicit_slot && motion) {
+                        return;
+                    }
+                    explicit_slot = true;
+                }
+                ABS_MT_POSITION_X | ABS_MT_POSITION_Y | ABS_MT_PRESSURE | ABS_MT_TOUCH_MAJOR => {
+                    motion = true;
+                }
+                _ => return,
+            }
+        }
+        if !motion {
+            return;
+        }
+        for i in 0..=(end - newer) {
+            let ev = self.queued(newer + i);
+            self.set_queued(older + i, ev);
+        }
+        self.count = newer;
+        self.merged += 1;
+    }
+}
+
+fn report_end(ev: Event) -> bool {
+    ev.kind == EV_SYN && ev.code == SYN_REPORT
 }
 
 impl Input {
-    /// Moves backlog events into buffers the guest has posted on the event queue.
+    /// Moves backlog events into buffers the guest has posted on the event queue, raising one interrupt after the
+    /// whole batch is in the used ring so the guest never wakes mid-report before `SYN_REPORT` is visible.
     fn drain(&self, dev: &Virtio<Input>, s: &mut State) {
         let mut iov = [Viov::EMPTY; 4];
+        let mut pushed = false;
         while s.count > 0 {
-            let Some((head, _)) = dev.pop(0, &mut iov) else { return };
+            let Some((head, _)) = dev.pop(0, &mut iov) else { break };
             if iov[0].writable() && iov[0].len() >= 8 {
-                iov[0].write_at(0, &s.backlog[s.head].bytes());
-                s.head = (s.head + 1) % BACKLOG;
-                s.count -= 1;
-                dev.push(0, head, 8);
+                iov[0].write_at(0, &s.queued(0).bytes());
+                s.consume_event();
+                dev.push_quiet(0, head, 8);
             } else {
-                dev.push(0, head, 0);
+                dev.push_quiet(0, head, 0);
             }
+            pushed = true;
         }
-        if s.losing {
+        if pushed {
+            dev.signal_queue(0);
+        }
+        if s.count == 0 && s.losing {
             // all handed over: the episode ends
             s.losing = false;
             logi!("input: {}: the guest takes events again ({} lost since the boot)", s.name, s.lost);
@@ -198,6 +298,12 @@ pub fn create(base: u64, spi: u32) -> Option<InputDev> {
         backlog: Box::new([Event::default(); BACKLOG]),
         head: 0,
         count: 0,
+        partial: false,
+        first_motion_end: 0,
+        contact_began: false,
+        report_has_position: false,
+        preserve_next_motion: false,
+        merged: 0,
         lost: 0,
         losing: false,
         name: String::new(),
@@ -242,8 +348,7 @@ pub fn event(dev: &Virtio<Input>, kind: u16, code: u16, value: i32) {
     let mut s = g.st.borrow_mut();
     if s.count == BACKLOG {
         // oldest lost
-        s.head = (s.head + 1) % BACKLOG;
-        s.count -= 1;
+        s.consume_event();
         s.lost += 1;
         if !s.losing {
             logi!(
@@ -268,10 +373,32 @@ pub fn event(dev: &Virtio<Input>, kind: u16, code: u16, value: i32) {
             s.count
         );
     }
+    if kind == EV_ABS {
+        if code == ABS_MT_TRACKING_ID && value >= 0 {
+            s.contact_began = true;
+        }
+        if code == ABS_MT_POSITION_X || code == ABS_MT_POSITION_Y {
+            s.report_has_position = true;
+        }
+    }
     let at = (s.head + s.count) % BACKLOG;
     s.backlog[at] = Event { kind, code, value };
     s.count += 1;
     if kind == EV_SYN {
+        if code == SYN_REPORT {
+            // An edge gesture needs an initial movement sample even if the guest is
+            // temporarily behind. Keep that sample as well as the latest position.
+            if s.contact_began {
+                s.preserve_next_motion = true;
+            } else if s.preserve_next_motion && s.report_has_position {
+                s.first_motion_end = s.count;
+                s.preserve_next_motion = false;
+            } else if s.count > 1 {
+                s.merge_motion();
+            }
+            s.contact_began = false;
+            s.report_has_position = false;
+        }
         g.drain(dev, &mut s);
     }
 }
@@ -283,6 +410,13 @@ pub fn backlog(dev: &Virtio<Input>) -> u32 {
     n as u32
 }
 
+/// Motion reports coalesced while waiting for the guest's buffers since the boot.
+pub fn merged(dev: &Virtio<Input>) -> u64 {
+    let g = dev.lock();
+    let n = g.st.borrow().merged;
+    n
+}
+
 impl EventSink for Virtio<Input> {
     fn event(&self, kind: u16, code: u16, value: i32) {
         event(self, kind, code, value)
@@ -290,6 +424,10 @@ impl EventSink for Virtio<Input> {
 
     fn backlog(&self) -> u32 {
         backlog(self)
+    }
+
+    fn merged(&self) -> u64 {
+        merged(self)
     }
 }
 

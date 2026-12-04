@@ -260,7 +260,8 @@ fn touch() {
     b.key();
     ms(80);
     assert!(trace.is("t:2,0 t:2,1"));
-    // A level iOS sets while its display is off is taken; the on that follows does not undo it.
+    // A level iOS sets while its display is off is taken; the on that follows does not undo it. (The default,
+    // ONEIOS_BRIGHTNESS_HOLD_OFF unset: the S24 Ultra's behaviour until an A/B phone boot; `hold_off` below is the opt-in.)
     b.set(FULL / 2, true, 0);
     ms(80);
     assert!(trace.is("p:128"));
@@ -529,7 +530,30 @@ fn treble() {
     o.backlight_dir = Some(tmp.0.clone());
     o.backend = Backend::Unset;
     let b = Bright::open(&o).unwrap();
-    assert!(b.info().backend == Backend::Treble && b.info().node.contains("/panel0-backlight/"));
+    assert_eq!(b.info().backend, Backend::Treble);
+    assert!(b.info().node.contains("/panel0-backlight/"));
+    b.close();
+
+    // AOSP Lights HAL LED backlight (/sys/class/leds/lcd-backlight) discovered cleanly in Treble mode when backlight
+    // class has no matching device (MediaTek / Pixel / GSI phones).
+    let led_root = Tmp::new("treble-led");
+    mkdir(&led_root.path("sys/class/backlight"));
+    let led_bl = led_root.path("sys/class/leds/lcd-backlight");
+    mkdir(&led_bl);
+    put(&led_bl, "max_brightness", "2047\n");
+    put(&led_bl, "brightness", "500\n");
+    let lo = Options {
+        backlight_dir: Some(led_root.path("sys/class/backlight")),
+        touch_dir: Some(led_root.path("nosec")),
+        no_als: true,
+        backend: Backend::Treble,
+        ..Options::default()
+    };
+    let b = Bright::open(&lo).unwrap();
+    let i = b.info();
+    assert!(i.backend == Backend::Treble && i.panel && i.node.ends_with("leds/lcd-backlight/brightness"));
+    assert_eq!(i.max_brightness, 2047);
+    assert_eq!(i.saved, 500);
     b.close();
 }
 
@@ -603,5 +627,126 @@ fn external_light() {
     b.listen(None);
     b.als_feed(500_000);
     assert_eq!(heard.lock().unwrap().len(), 4);
+    b.close();
+}
+
+/// ONEIOS_BRIGHTNESS_HOLD_OFF=1 (Clysmic590/OneIOS-s25plus ddb13693, opt-in): while iOS's display is off a level it
+/// sets is not written (the locked phone's panel stays at its floor) but held, a trailing 0 does not replace it, and the
+/// display on lights the panel at it. With the display on, levels are written as without it.
+#[test]
+fn hold_off() {
+    let _hw = crate::hw::settings_lock();
+    let tmp = Tmp::new("hold-off");
+    let (panel, sec) = (tmp.path("panel"), tmp.path("sec"));
+    mkdir(&panel);
+    mkdir(&sec);
+    put(&panel, "max_brightness", "255\n");
+    put(&panel, "brightness", "100\n");
+    touch_node(&sec, "tsp", "sec_touchscreen\n", false);
+    let trace = Trace::default();
+    let o = Options {
+        backlight_dir: Some(tmp.0.clone()),
+        touch_dir: Some(sec.clone()),
+        no_als: true,
+        hold_off: true,
+        trace: Some(trace.hook()),
+        ..Options::default()
+    };
+    let b = Bright::open(&o).unwrap();
+    assert!(trace.is("t:2,0 t:2,1"));
+    b.set(FULL, false, 0);
+    ms(80);
+    assert!(trace.is("p:255"));
+    b.display(false, Some("test"));
+    ms(80);
+    assert!(trace.is("t:1,0 t:1,1 p:1"));
+    // Off: the lock screen's level and the 0 after it reach no panel write.
+    b.set(FULL / 2, true, 0);
+    ms(80);
+    b.set(0, false, 0);
+    ms(80);
+    assert!(trace.is("") && get(&panel, "brightness") == 1);
+    // On: the held level, then the IC.
+    b.display(true, Some("test"));
+    ms(80);
+    assert!(trace.is("p:128 t:2,0 t:2,1") && get(&panel, "brightness") == 128);
+    // On, a level is written as without the switch.
+    b.set(FULL, false, 0);
+    ms(80);
+    assert!(trace.is("p:255"));
+    // Off with nothing set meanwhile: back on at the level from before the off, as without the switch.
+    b.display(false, Some("test"));
+    ms(80);
+    assert!(trace.is("t:1,0 t:1,1 p:1"));
+    b.display(true, Some("test"));
+    ms(80);
+    assert!(trace.is("p:255 t:2,0 t:2,1"));
+    b.close();
+    assert!(trace.is("p:100 t:2,0 t:2,1") && get(&panel, "brightness") == 100);
+}
+
+/// The switch is read from the environment as 1 only; unset (the S24 Ultra's default) it is off.
+#[test]
+fn hold_off_env() {
+    let _hw = crate::hw::settings_lock();
+    std::env::remove_var("ONEIOS_BRIGHTNESS_HOLD_OFF");
+    assert!(!Options::from_env().hold_off);
+    std::env::set_var("ONEIOS_BRIGHTNESS_HOLD_OFF", "0");
+    assert!(!Options::from_env().hold_off);
+    std::env::set_var("ONEIOS_BRIGHTNESS_HOLD_OFF", "1");
+    assert!(Options::from_env().hold_off);
+    std::env::remove_var("ONEIOS_BRIGHTNESS_HOLD_OFF");
+}
+
+/// Treble DRM/KMS takeover (e.g. Xiaomi Mi A3 Qualcomm msm-4.14 SDE + DCS OLED panel):
+/// - `Backend::Treble` unblanks `bl_power` (e.g. 4 -> 0) and re-applies brightness with a real transition (`nudge ->
+///   start`) even when sysfs `brightness` is non-zero (`103`), because stopping HWC and running SETCRTC resets the
+///   OLED hardware's DBV register to 0 while sysfs retains the stale integer.
+/// - `Backend::Samsung` (S24 Ultra default) keeps existing invariance: no open-time write when `saved != 0` and
+///   `bl_power` is untouched.
+#[test]
+fn treble_reapplies_brightness_and_unblanks_bl_power() {
+    let _hw = crate::hw::settings_lock();
+    let tmp = Tmp::new("treble-reapply");
+    let qcom = tmp.path("panel0-backlight");
+    mkdir(&qcom);
+    put(&qcom, "max_brightness", "2047\n");
+    put(&qcom, "brightness", "103\n");
+    put(&qcom, "bl_power", "4\n");
+
+    let trace = Trace::default();
+    let o_treble = Options {
+        backlight_dir: Some(tmp.0.clone()),
+        touch_dir: Some(tmp.path("nosec")),
+        no_als: true,
+        backend: Backend::Treble,
+        trace: Some(trace.hook()),
+        ..Options::default()
+    };
+    let b = Bright::open(&o_treble).unwrap();
+    let i = b.info();
+    assert_eq!(i.saved, 103);
+    assert_eq!(i.start, 103);
+    assert_eq!(get(&qcom, "bl_power"), 0);
+    assert_eq!(get(&qcom, "brightness"), 103);
+    assert!(trace.is("p:102 p:103"));
+    b.close();
+    assert_eq!(get(&qcom, "brightness"), 103);
+
+    // Samsung invariance: no open-time brightness write or bl_power touch when saved != 0.
+    put(&qcom, "brightness", "103\n");
+    put(&qcom, "bl_power", "4\n");
+    trace.clear();
+    let o_samsung = Options {
+        backlight_dir: Some(tmp.0.clone()),
+        touch_dir: Some(tmp.path("nosec")),
+        no_als: true,
+        backend: Backend::Samsung,
+        trace: Some(trace.hook()),
+        ..Options::default()
+    };
+    let b = Bright::open(&o_samsung).unwrap();
+    assert!(trace.is(""));
+    assert_eq!(get(&qcom, "bl_power"), 4);
     b.close();
 }

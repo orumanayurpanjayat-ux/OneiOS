@@ -10,8 +10,8 @@ trap 'rm -f "$out"' EXIT
 ${CC:-cc} -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -I. -I../../drivers/camera \
   oneios_camera_reader.c tests/test_reader.c -o "$out"
 "$out"
-# the stream formats CMCapture matches (its 24A446 rule) and the scalers: plain C
+# the stream formats CMCapture matches (its 24A446 rule), the scalers and the pool lifecycle: plain C
 ${CC:-cc} -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -I. -I../../drivers/camera \
-  oneios_camera_formats.c oneios_camera_scale.c tests/test_formats.c -o "$out"
+  oneios_camera_formats.c oneios_camera_pool.c oneios_camera_scale.c tests/test_formats.c -o "$out"
 "$out"
 tests/host-mac.sh 2>/dev/null | tail -1

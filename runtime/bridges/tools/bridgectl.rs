@@ -2,6 +2,11 @@
 //! bridgectl (C: tools/bridgectl.c): tries each host bridge on the phone, without xnuhost or a guest. Run as root (su):
 //!   bridgectl host                   the host phone: the properties read, the table entry they match and why, the table
 //!                                    (read only; ONEIOS_HOST_PROPS=FILE: a getprop dump of another phone)
+//!   bridgectl gunyah [--json]        read-only hypervisor readiness probe (KVM primary, Gunyah fallback; never starts a VM)
+//!   bridgectl treble                 Project Treble / GSI capability summary: VINTF HALs, thermal zones, power_supply,
+//!                                    backlight, camera providers, GPU/DRM/udmabuf/dma_heap, Wi-Fi, power/DVFS/cooling,
+//!                                    evdev input (with never_grab side keys), and HAL readiness + host HAL verdict
+//!                                    (read only; respects ONEIOS_HOST_PROPS and ONEIOS_HOST_ROOT)
 //!   bridgectl cpu [NVCPU]            the host's cores and the vCPU plan made from them
 //!   bridgectl haptic-inspect              O_RDONLY evdev queries only: name, sine/periodic/gain bits, max effects
 //!   bridgectl haptic-hal-inspect          read-only AIDL getCapabilities/version: never on, off or amplitude
@@ -82,6 +87,59 @@ fn host_cmd() -> i32 {
         defaults.iter().for_each(|d| line += &format!(" {d}"));
         println!("{line}");
     }
+    0
+}
+
+/// `bridgectl gunyah [--json]`: read-only Gunyah / hypervisor readiness probe (never touches hardware state).
+fn gunyah_cmd(args: &[String]) -> (i32, bool) {
+    let mut json = false;
+    for a in args.iter().skip(2) {
+        if a == "--json" {
+            json = true;
+        } else {
+            eprintln!("usage: bridgectl gunyah [--json]");
+            return (2, false);
+        }
+    }
+    match hw::gunyah::probe_env() {
+        Ok(report) => {
+            if json {
+                println!("{}", report.format_json());
+            } else {
+                print!("{}", report.format_report());
+            }
+            (0, json)
+        }
+        Err(why) => {
+            eprintln!("gunyah: {why}");
+            (1, json)
+        }
+    }
+}
+
+/// `bridgectl treble`: read-only Project Treble / GSI capability report (VINTF HALs, thermal, power_supply, backlight,
+/// camera provider instances, GPU/DRM/udmabuf/dma_heap, Wi-Fi interface, and recommended `hw-backend`).
+fn treble_cmd() -> i32 {
+    let var = |n: &str| std::env::var(n).unwrap_or_default();
+    let root = var("ONEIOS_HOST_ROOT");
+    let (e, f, why) = match hw::host_choose(&var("ONEIOS_HOST_DEVICE"), &var("ONEIOS_HOST_PROPS"), &root) {
+        Ok(chosen) => chosen,
+        Err(why) => {
+            println!("treble: {why}");
+            return 1;
+        }
+    };
+    println!("read: {}", hw::host_describe(&f));
+    println!("host: {} ({why})", e.map_or("none", |e| e.name));
+    let profile = hw::treble::TrebleProfile::probe(&root, &f, e);
+    print!("{}", profile.format_report());
+    let root_path = if root.is_empty() { std::path::Path::new("/") } else { std::path::Path::new(&root) };
+    let power = hw::treble_power::PowerProfile::probe_in(root_path, &profile.vintf);
+    let input = hw::treble_input::InputInventory::probe_in(root_path);
+    let hal_matrix = hw::treble_hal::HalReadinessMatrix::probe_in(root_path, &profile.vintf, &input);
+    print!("{}", power.format_report());
+    print!("{}", input.format_report());
+    print!("{}", hal_matrix.format_report());
     0
 }
 
@@ -775,6 +833,22 @@ fn main() {
         eprintln!("bridgectl: bad {bad} (samsung or treble; ONEIOS_HW_FALLBACK 0 or 1)");
         std::process::exit(2);
     }
+    if args.len() >= 2 && args[1] == "gunyah" {
+        let (rc, json) = gunyah_cmd(&args);
+        if !json {
+            println!(
+                "{}",
+                if rc == 0 {
+                    "ok"
+                } else if rc == 2 {
+                    "unknown command"
+                } else {
+                    "failed"
+                }
+            );
+        }
+        std::process::exit(rc);
+    }
     // The host phone: its environment defaults (ONEIOS_BRIGHT_MAX on the S26 Ultra) and hw-backend defaults under the
     // environment's own, as xnuhost takes them; ONEIOS_HOST_DEVICE=none: today's defaults.
     match hw::host_tool(&mut settings) {
@@ -787,14 +861,15 @@ fn main() {
     hw::hw_configure(&settings);
     if args.len() < 2 {
         eprintln!(
-            "usage: bridgectl host|cpu|haptic-inspect|haptic-hal-inspect|haptic-hal-primitives|haptic-native-inspect|\
-             haptic-hal-click|haptic-hal-heavy-click|haptic|haptic-pattern|bt|net|audio|audio-loop ... (see \
-             tools/bridgectl.rs)"
+            "usage: bridgectl host|gunyah|treble|cpu|haptic-inspect|haptic-hal-inspect|haptic-hal-primitives|\
+             haptic-native-inspect|haptic-hal-click|haptic-hal-heavy-click|haptic|haptic-pattern|bt|net|audio|\
+             audio-loop ... (see tools/bridgectl.rs)"
         );
         std::process::exit(2);
     }
     let rc = match (args[1].as_str(), args.len() > 2) {
         ("host", _) => host_cmd(),
+        ("treble", _) => treble_cmd(),
         ("cpu", _) => cpu(&args),
         ("haptic-inspect", _) => haptic_inspect(),
         ("haptic-hal-inspect", _) => haptic_hal_inspect(),

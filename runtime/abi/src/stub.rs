@@ -55,6 +55,15 @@ pub struct XsConfig {
     pub uid: i32,
     /// 0 = no seccomp (hosts without it; svc is then not trapped)
     pub filter_length: u32,
+    /// Virtual timebase scale (droidvm-timebase-hz / CNTFRQ_EL0, e.g. 5/4 for 24 MHz over 19.2 MHz).
+    /// When timebase_num != timebase_den and timebase_den != 0, xs_handler fast-paths MACH_ARM_TRAP_ABSTIME (-3)
+    /// and MACH_ARM_TRAP_CONTTIME (-4) directly from CNTVCT_EL0 without a vCPU round-trip.
+    pub timebase_num: u32,
+    pub timebase_den: u32,
+    /// Non-zero when xnuhost runs in ARMv8.0 software PAC/LSE/RCpc emulation mode (`non-pac-emu`); enables the
+    /// in-stub `SIGILL` fast path inside `xs_handler` (0 on hardware-PAC hosts such as Galaxy S24 Ultra).
+    pub non_pac_emu: u32,
+    pub _pad_emu: u32,
     pub filter: [XsFilterInsn; XS_FILTER_MAX],
 }
 
@@ -82,7 +91,7 @@ pub struct XsOp {
 pub struct XsTrapPage {
     /// futex: xnuhost sets 1 to release the thread
     pub to_task: u32,
-    /// futex: the stub sets 1 when the thread has trapped (or its maps are done)
+    /// futex: the stub sets XS_HOST_OPS_ACK when deferred maps finish, or XS_HOST_TRAPPED when the thread has trapped
     pub to_host: u32,
     /// Linux thread id; the kernel zeroes it when the thread exits
     pub tid: u32,
@@ -109,11 +118,35 @@ pub struct XsTrapPage {
     /// the stub: CNTVCT_EL0 when its handler began, when it saw its release
     pub t_enter: u64,
     pub t_woken: u64,
+    /// the stub: non-zero recovery PC while an in-stub ARMv8.0 memory access is armed for nested SIGSEGV/SIGBUS
+    pub emu_fault_pc: u64,
+    /// the stub (`non_pac_emu != 0` only): in-stub `SIGILL` fast-path hit counters and last trapped `(pc, insn)` sample,
+    /// read by `xnuhost` on the 60 s `non-pac-emu:` line and banked when the thread exits. Untouched when `non_pac_emu == 0`.
+    pub emu_stub_pac: u64,
+    pub emu_stub_lse: u64,
+    pub emu_stub_rcpc: u64,
+    pub emu_stub_fp16: u64,
+    pub emu_stub_last_pc: u64,
+    pub emu_stub_last_insn: u32,
+    pub _pad_emu_stub: u32,
     pub trap: XhTrap,
     pub state: XhUserState,
 }
 pub const XS_RUN: u32 = 0;
 pub const XS_EXIT: u32 = 1;
+/// `XsTrapPage.to_host` futex values: publishing the deferred-map acknowledgement on `to_host` itself lets
+/// `FUTEX_WAIT(to_host, event)` return `EAGAIN` if the stub finishes its maps before the host enters the wait
+/// (YMGPwcca/OneiOS 9e5a9933: previously `ops_done = 1` + `FUTEX_WAKE(to_host)` while `to_host == 0` could lose
+/// the wakeup and stall the host vCPU up to 200 ms holding the task lock).
+pub const XS_HOST_PENDING: u32 = 0;
+pub const XS_HOST_TRAPPED: u32 = 1;
+pub const XS_HOST_OPS_ACK: u32 = 2;
+
+/// True when `to_host` shows the released thread has finished any deferred ops (either acknowledged or already trapped).
+#[inline]
+pub const fn xs_host_event_has_ack(event: u32) -> bool {
+    event == XS_HOST_OPS_ACK || event == XS_HOST_TRAPPED
+}
 // Deferred maps and unmaps (XS_OP_MAP, XS_OP_UNMAP) after the trap page, in the same slot.
 pub const XS_OPS_OFF: u64 = 0x1000;
 pub const XS_THREAD_OPS: u32 = 256;
@@ -136,8 +169,9 @@ impl XsOp {
     /// `xs_queue_join`: the deferred queue (task.rs, map-defer) joins `op` to `self`, the entry before it, where one
     /// host call does what the two did, in the same order (host-overhead, 2026-11-15). Returns true and rewrites
     /// `self` when they join:
-    /// - map + map: the next page of the same file range with the same protection: one longer map; the same range
-    ///   again: the later map (MAP_FIXED replaces);
+    /// - map + map: adjacent VA/file ranges with the same protection in either direction (ascending or descending): one
+    ///   longer map; the same range again: the later map (MAP_FIXED replaces); a contained subset in either direction
+    ///   with the same protection and backing offset: keep the larger map;
     /// - unmap + unmap: adjacent or overlapping ranges: one unmap of both;
     /// - unmap + map of the same range: the map alone (MAP_FIXED replaces the old mapping in one step);
     /// - map + unmap of the same range: the unmap alone (nothing ran between them that could use the map).
@@ -152,8 +186,41 @@ impl XsOp {
                 if same {
                     *self = *op;
                     true
-                } else if self.prot == op.prot && end == op.va && self.offset.wrapping_add(self.size) == op.offset {
-                    self.size = self.size.wrapping_add(op.size);
+                } else if self.prot == op.prot && op.va >= self.va && {
+                    let delta = op.va - self.va;
+                    delta <= self.size
+                        && op.size <= self.size - delta
+                        && self.offset.checked_add(delta) == Some(op.offset)
+                } {
+                    // Redundant subset of the immediately preceding pending map: no new coverage,
+                    // no change to backing or protection; partial overlaps stay separate.
+                    true
+                } else if self.prot == op.prot && self.va >= op.va && {
+                    let delta = self.va - op.va;
+                    delta <= op.size
+                        && self.size <= op.size - delta
+                        && op.offset.checked_add(delta) == Some(self.offset)
+                } {
+                    // Later identical superset subsumes the immediately preceding pending map
+                    // (YMGPwcca/OneiOS 5b764230); partial overlaps stay separate.
+                    *self = *op;
+                    true
+                } else if self.prot == op.prot
+                    && self.va.checked_add(self.size) == Some(op.va)
+                    && self.offset.checked_add(self.size) == Some(op.offset)
+                    && self.size.checked_add(op.size).is_some()
+                {
+                    self.size += op.size;
+                    true
+                } else if self.prot == op.prot
+                    && op.va.checked_add(op.size) == Some(self.va)
+                    && op.offset.checked_add(op.size) == Some(self.offset)
+                    && self.size.checked_add(op.size).is_some()
+                {
+                    // Descending adjacent fills are contiguous too; never reorder across another entry.
+                    self.va = op.va;
+                    self.offset = op.offset;
+                    self.size += op.size;
                     true
                 } else {
                     false
@@ -217,6 +284,88 @@ pub const fn fault_access(esr: u64, far: u64, pc: u64) -> u32 {
     }
 }
 
+/// Freestanding, exact, non-overlapping signal-state copy (`YMGPwcca/OneiOS` `7a239ff7`): copies `n` bytes from `from`
+/// to `to` without emitting a `memcpy` symbol, without touching NEON/SIMD registers (which carry guest state), and
+/// without reading or writing outside `[0, n)`.
+///
+/// When both ends are 8-byte aligned (every register block of a trap: 248-byte `x0..x30`, 512-byte `v0..v31`, and the
+/// 8-byte `esr`), 32-byte blocks use four scalar ARM64 registers (`ldp`/`stp`) followed by 8-byte, 4-byte, and byte
+/// tails.
+///
+/// # Safety
+/// `from` must be valid for reads of `n` bytes, `to` must be valid for writes of `n` bytes, and the two ranges must
+/// not overlap.
+#[inline]
+pub unsafe fn copy_state(mut to: *mut u8, mut from: *const u8, mut n: usize) {
+    if (to as usize | from as usize) & 7 == 0 {
+        while n >= 32 {
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: `to` and `from` are 8-byte aligned and valid for at least 32 non-overlapping bytes; `out(reg)`
+            // early-clobbers all four temporaries so none aliases `s` or `d`, and only scalar `ldp`/`stp` run.
+            unsafe {
+                core::arch::asm!(
+                    "ldp {a}, {b}, [{s}]",
+                    "ldp {c}, {e}, [{s}, #16]",
+                    "stp {a}, {b}, [{d}]",
+                    "stp {c}, {e}, [{d}, #16]",
+                    a = out(reg) _,
+                    b = out(reg) _,
+                    c = out(reg) _,
+                    e = out(reg) _,
+                    s = in(reg) from,
+                    d = in(reg) to,
+                    options(nostack, preserves_flags),
+                );
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            for i in 0..4 {
+                // SAFETY: `to` and `from` are 8-byte aligned and valid for at least 32 bytes.
+                unsafe {
+                    core::ptr::write_volatile(
+                        (to as *mut u64).add(i),
+                        core::ptr::read_volatile((from as *const u64).add(i)),
+                    );
+                }
+            }
+            // SAFETY: `n >= 32`, so advancing by 32 stays within or at the end of both allocations.
+            unsafe {
+                to = to.add(32);
+                from = from.add(32);
+            }
+            n -= 32;
+        }
+        while n >= 8 {
+            // SAFETY: `to` and `from` are 8-byte aligned and valid for at least 8 bytes.
+            unsafe {
+                core::ptr::write_volatile(to as *mut u64, core::ptr::read_volatile(from as *const u64));
+                to = to.add(8);
+                from = from.add(8);
+            }
+            n -= 8;
+        }
+    }
+    if (to as usize | from as usize) & 3 == 0 {
+        while n >= 4 {
+            // SAFETY: `to` and `from` are 4-byte aligned and valid for at least 4 bytes.
+            unsafe {
+                core::ptr::write_volatile(to as *mut u32, core::ptr::read_volatile(from as *const u32));
+                to = to.add(4);
+                from = from.add(4);
+            }
+            n -= 4;
+        }
+    }
+    while n != 0 {
+        // SAFETY: `to` and `from` are valid for at least `n` bytes.
+        unsafe {
+            core::ptr::write_volatile(to, core::ptr::read_volatile(from));
+            to = to.add(1);
+            from = from.add(1);
+        }
+        n -= 1;
+    }
+}
+
 const _: () = assert!(core::mem::size_of::<XsTrapPage>() as u64 <= XS_OPS_OFF, "the trap page is one 4 KiB page");
 const _: () = assert!(
     XS_OPS_OFF + XS_THREAD_OPS as u64 * core::mem::size_of::<XsOp>() as u64 <= XS_SLOT_SIZE,
@@ -268,6 +417,33 @@ mod tests {
         assert!(!last.queue_join(&qop(XS_OP_MAP, 0x100000 + 2 * P, P, 1, 0x8000 + 2 * P)) && last.size == 2 * P);
         assert!(!last.queue_join(&qop(XS_OP_MAP, 0x100000 + 2 * P, P, 3, 0x40000)));
         assert!(!last.queue_join(&qop(XS_OP_MAP, 0x100000 + 3 * P, P, 3, 0x8000 + 3 * P)));
+        // descending adjacent ranges, including a third page; wrong prot/offset, gap, or overlap stays separate
+        last = qop(XS_OP_MAP, 0x100000 + 2 * P, P, 3, 0x8000 + 2 * P);
+        assert!(last.queue_join(&qop(XS_OP_MAP, 0x100000 + P, P, 3, 0x8000 + P)));
+        assert_eq!(last, qop(XS_OP_MAP, 0x100000 + P, 2 * P, 3, 0x8000 + P));
+        assert!(!last.queue_join(&qop(XS_OP_MAP, 0x100000, P, 1, 0x8000)) && last.size == 2 * P);
+        assert!(!last.queue_join(&qop(XS_OP_MAP, 0x100000, P, 3, 0x40000)));
+        assert!(!last.queue_join(&qop(XS_OP_MAP, 0x100000 - P, P, 3, 0x8000 - P)));
+        assert!(!last.queue_join(&qop(XS_OP_MAP, 0x100000, 2 * P, 3, 0x8000)));
+        assert!(last.queue_join(&qop(XS_OP_MAP, 0x100000, P, 3, 0x8000)));
+        assert_eq!(last, qop(XS_OP_MAP, 0x100000, 3 * P, 3, 0x8000));
+        // later identical superset subsumes the earlier queued map; prot or offset mismatch stays separate
+        let sup = qop(XS_OP_MAP, 0x100000, 3 * P, 3, 0x8000);
+        last = qop(XS_OP_MAP, 0x100000 + P, P, 3, 0x8000 + P);
+        assert!(last.queue_join(&sup));
+        assert_eq!(last, sup);
+        last = qop(XS_OP_MAP, 0x100000 + P, P, 1, 0x8000 + P);
+        assert!(!last.queue_join(&sup) && last.size == P);
+        last = qop(XS_OP_MAP, 0x100000 + P, P, 3, 0x40000);
+        assert!(!last.queue_join(&sup) && last.offset == 0x40000);
+        // overflow boundaries never coalesce
+        last = qop(XS_OP_MAP, u64::MAX - P + 1, P, 3, u64::MAX - P + 1);
+        assert!(!last.queue_join(&qop(XS_OP_MAP, 0, P, 3, 0)));
+        last = qop(XS_OP_MAP, 0, P, 3, 0);
+        assert!(!last.queue_join(&qop(XS_OP_MAP, u64::MAX - P + 1, P, 3, u64::MAX - P + 1)));
+        // superset offset overflow never coalesces
+        last = qop(XS_OP_MAP, 0x100000 + P, P, 3, 0);
+        assert!(!last.queue_join(&qop(XS_OP_MAP, 0x100000, 3 * P, 3, u64::MAX - P + 1)));
         // the same range mapped again: the later map
         last = qop(XS_OP_MAP, 0x200000, P, 1, 0x1000 * 4);
         assert!(last.queue_join(&qop(XS_OP_MAP, 0x200000, P, 3, 0x40000)));
@@ -297,5 +473,176 @@ mod tests {
         last = qop(XS_OP_PROTECT, 0x600000, P, 1, 0);
         assert!(!last.queue_join(&qop(XS_OP_PROTECT, 0x600000 + P, P, 1, 0)));
         assert!(!last.queue_join(&qop(XS_OP_UNMAP, 0x600000, P, 0, 0)));
+    }
+
+    #[test]
+    fn queue_join_contained_map_exhaustive() {
+        const PAGE: u64 = 4096;
+        for start in 0u64..8 {
+            for size in 1u64..=8 {
+                for offset in 0u64..16 {
+                    for prot in 1u32..=3 {
+                        let large = qop(XS_OP_MAP, 0x100000, 8 * PAGE, 3, 8 * PAGE);
+                        let small = qop(XS_OP_MAP, large.va + start * PAGE, size * PAGE, prot, offset * PAGE);
+                        let same = start == 0 && size == 8;
+                        let contained = start + size <= 8 && offset == 8 + start && prot == 3;
+                        // Earlier superset + later subset (`op ⊆ self`): keep `large` (unless exact same range).
+                        let mut a = large;
+                        let merged = a.queue_join(&small);
+                        assert_eq!(
+                            merged,
+                            same || contained,
+                            "large+small start={start} size={size} offset={offset} prot={prot}"
+                        );
+                        if same {
+                            assert_eq!(a, small);
+                        } else {
+                            assert_eq!(a, large);
+                        }
+                        // Symmetric: earlier subset + later superset (`self ⊆ op`): replace with `large`.
+                        let mut b = small;
+                        let merged_rev = b.queue_join(&large);
+                        assert_eq!(
+                            merged_rev,
+                            same || contained,
+                            "small+large start={start} size={size} offset={offset} prot={prot}"
+                        );
+                        if merged_rev {
+                            assert_eq!(b, large);
+                        } else {
+                            assert_eq!(b, small);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const COPY_SIZES: &[usize] = &[
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+        30, 31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97, 127, 128, 129, 239, 240, 241, 247, 248, 249, 255, 256, 257,
+        479, 480, 481, 511, 512, 513, 519, 520, 521,
+    ];
+
+    /// Boundary sizes and every 16-byte alignment offset pair (`YMGPwcca/OneiOS` `e6457490`).
+    #[test]
+    fn copy_state_boundaries_and_alignments() {
+        #[repr(C, align(16))]
+        struct Buf([u8; 640]);
+        let mut src = Buf([0u8; 640]);
+        for (i, b) in src.0.iter_mut().enumerate() {
+            *b = ((i * 29) + (i / 7)) as u8;
+        }
+        let saved = src.0;
+        let mut dst = Buf([0u8; 640]);
+        let mut want = Buf([0u8; 640]);
+        for a in 0..16usize {
+            for b in 0..16usize {
+                for &n in COPY_SIZES {
+                    dst.0.fill(0xa5);
+                    want.0.fill(0xa5);
+                    want.0[b..b + n].copy_from_slice(&src.0[a..a + n]);
+                    // SAFETY: `a + n <= 640` and `b + n <= 640` in distinct stack buffers.
+                    unsafe { copy_state(dst.0.as_mut_ptr().add(b), src.0.as_ptr().add(a), n) };
+                    assert_eq!(dst.0, want.0, "a={a} b={b} n={n}");
+                    assert_eq!(src.0, saved, "src mutated a={a} b={b} n={n}");
+                }
+            }
+        }
+    }
+
+    /// `PROT_NONE` guard pages right after and right before each buffer catch any single-byte over-read or over-write
+    /// (`YMGPwcca/OneiOS` `e6457490`).
+    #[cfg(unix)]
+    #[test]
+    fn copy_state_guard_pages() {
+        use core::ffi::{c_int, c_void};
+
+        const PROT_NONE: c_int = 0;
+        const PROT_READ: c_int = 1;
+        const PROT_WRITE: c_int = 2;
+        const MAP_PRIVATE: c_int = 0x02;
+        #[cfg(target_os = "macos")]
+        const MAP_ANONYMOUS: c_int = 0x1000;
+        #[cfg(not(target_os = "macos"))]
+        const MAP_ANONYMOUS: c_int = 0x20;
+        const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+
+        extern "C" {
+            fn getpagesize() -> c_int;
+            fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: isize) -> *mut c_void;
+            fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+            fn munmap(addr: *mut c_void, len: usize) -> c_int;
+        }
+
+        // SAFETY: `getpagesize` takes no arguments and returns the host page size.
+        let page = unsafe { getpagesize() } as usize;
+        assert!(page >= 1024);
+
+        let mut src = [0u8; 640];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = ((i * 29) + (i / 7)) as u8;
+        }
+
+        // Guard page immediately AFTER the accessible page (exact end).
+        // SAFETY: anonymous private 2-page mappings with the second page protected PROT_NONE.
+        let (a, b) = unsafe {
+            let a = mmap(core::ptr::null_mut(), 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            let b = mmap(core::ptr::null_mut(), 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            assert_ne!(a, MAP_FAILED);
+            assert_ne!(b, MAP_FAILED);
+            assert_eq!(mprotect((a as *mut u8).add(page) as *mut c_void, page, PROT_NONE), 0);
+            assert_eq!(mprotect((b as *mut u8).add(page) as *mut c_void, page, PROT_NONE), 0);
+            (a as *mut u8, b as *mut u8)
+        };
+        for &n in COPY_SIZES {
+            // SAFETY: `[0, page)` is read-write in both `a` and `b`; `n <= 521 < page`.
+            unsafe {
+                let a_slice = core::slice::from_raw_parts_mut(a, page);
+                let b_slice = core::slice::from_raw_parts_mut(b, page);
+                a_slice[page - n..page].copy_from_slice(&src[..n]);
+                b_slice.fill(0xa5);
+                copy_state(b.add(page - n), a.add(page - n), n);
+                assert_eq!(&b_slice[page - n..page], &src[..n], "end guard n={n}");
+                assert_eq!(b_slice[page - n - 1], 0xa5, "sentinel before copy n={n}");
+            }
+        }
+        // Guard page immediately BEFORE the accessible page (exact start).
+        // SAFETY: re-protect page 0 as PROT_NONE and page 1 as read-write in both mappings.
+        unsafe {
+            assert_eq!(mprotect(a.add(page) as *mut c_void, page, PROT_READ | PROT_WRITE), 0);
+            assert_eq!(mprotect(b.add(page) as *mut c_void, page, PROT_READ | PROT_WRITE), 0);
+            assert_eq!(mprotect(a as *mut c_void, page, PROT_NONE), 0);
+            assert_eq!(mprotect(b as *mut c_void, page, PROT_NONE), 0);
+        }
+        for &n in COPY_SIZES {
+            // SAFETY: `[page, 2 * page)` is read-write in both `a` and `b`; `n <= 521 < page`.
+            unsafe {
+                let a_slice = core::slice::from_raw_parts_mut(a.add(page), page);
+                let b_slice = core::slice::from_raw_parts_mut(b.add(page), page);
+                a_slice[..n].copy_from_slice(&src[..n]);
+                b_slice.fill(0xa5);
+                copy_state(b.add(page), a.add(page), n);
+                assert_eq!(&b_slice[..n], &src[..n], "start guard n={n}");
+                assert_eq!(b_slice[n], 0xa5, "sentinel after copy n={n}");
+            }
+        }
+        // SAFETY: unmap the two 2-page test mappings allocated above.
+        unsafe {
+            assert_eq!(munmap(a as *mut c_void, 2 * page), 0);
+            assert_eq!(munmap(b as *mut c_void, 2 * page), 0);
+        }
+    }
+
+    #[test]
+    fn host_event_states() {
+        assert!(!xs_host_event_has_ack(XS_HOST_PENDING));
+        assert!(xs_host_event_has_ack(XS_HOST_OPS_ACK));
+        assert!(xs_host_event_has_ack(XS_HOST_TRAPPED));
+        // Distinct non-zero values so FUTEX_WAIT(to_host, XS_HOST_PENDING) wakes on OPS_ACK,
+        // and FUTEX_WAIT(to_host, XS_HOST_OPS_ACK) wakes on TRAPPED.
+        assert_ne!(XS_HOST_PENDING, XS_HOST_OPS_ACK);
+        assert_ne!(XS_HOST_OPS_ACK, XS_HOST_TRAPPED);
+        assert_ne!(XS_HOST_PENDING, XS_HOST_TRAPPED);
     }
 }

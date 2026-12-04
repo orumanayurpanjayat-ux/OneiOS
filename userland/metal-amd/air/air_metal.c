@@ -659,8 +659,8 @@ rwa_device_open(char *why, size_t why_size)
       char reason[256] = { 0 };
       device->screen = oneios_radeonsi_screen_create(reason, sizeof(reason));
       if (!device->screen) {
-         say(why, why_size, "no radeonsi screen: %s",
-             reason[0] ? reason : "oneios_radeonsi_screen_create gave no reason");
+         say(why, why_size, "%s",
+             reason[0] ? reason : "no radeonsi screen");
          goto fail;
       }
    }

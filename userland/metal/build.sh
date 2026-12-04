@@ -6,20 +6,30 @@
 #   ONEIOS_METAL_TARGET="iPhone18,2 24B156" userland/metal/build.sh   for iOS 27.2.1 (hooks/iPhone18,2-24B156.json), in
 #                               out/userland-24B156 (the default target, iPhone18,2 24A446, is out/userland's)
 #   METAL_RUNTIME=rt userland/metal/build.sh ...            the same with the bridge on metal2vulkan-rt (userland/metal/rt: the
-#                               pin development 89fb4207967f7a354d3ae96b9d5f09d3ba852ad4 and its patches, the bridge rewritten on its API), in out/metal-rt and
+#                               pin development 89fb42079 and its patches, the bridge rewritten on its API), in out/metal-rt and
 #                               out/userland-rt unless METAL_WORK and METAL_OUT say otherwise; the default stays 624bab3
 #
 # What is built (docs/gpu.md section 7, docs/userland.md 7.1):
 #   libvulkan_freedreno.dylib   Mesa's Turnip (external/mesa-droidvm cecc0e9 + Droid-VM-UniXNU patches/mesa, the list of
-#                               scripts/data/adreno-compiler-inputs.json, + this folder's trace-turnip-init.patch and
-#                               turnip-idle-bo-cache.patch, turnip-submit-split.patch and turnip-gmem-mutable-swap.patch) with the darwin virtio-gpu backend, a Mach-O dylib
+#                               scripts/data/adreno-compiler-inputs.json, + this folder's trace-turnip-init.patch,
+#                               turnip-idle-bo-cache.patch, turnip-submit-split.patch,
+#                               turnip-clear-unused-sp-xs-bases.patch, turnip-a8xx-no-fs-tex-prefetch.patch,
+#                               turnip-a8xx-bindless-invalidate.patch, turnip-gmem-mutable-swap.patch,
+#                               turnip-darwin-lazy-mappable-and-ro.patch,
+#                               turnip-descriptor-set-align.patch,
+#                               turnip-dynamic-feedback-gmem.patch) with the darwin virtio-gpu backend, a Mach-O dylib
+#                               (the A750 SYSMEM patches turnip-a750-sysmem-clear-coherency.patch and
+#                               turnip-a750-sysmem-prim-mode.patch, added for Batch 12 and rewritten in 180aad25,
+#                               were reverted 2026-12-03: both rewrites were corrupt (hunk line counts), the older
+#                               clear-coherency never applied to cecc0e9, and the older prim-mode regressed the
+#                               phone; TODO docs/TODO.md to re-land them as working patches)
 #   libadreno_metal_bridge.a    metal2vulkan (external/metal2vulkan 624bab3 + NativeMetal bridge/patches + Droid-VM-UniXNU
 #                               patches/metal2vulkan + this folder's m2v-spare-command-pools.patch, m2v-idle-memory.patch and m2v-compile-deadline.patch) behind
 #                               NativeMetal's C ABI; Rust, arm64e-apple-ios, std from source
 #   NativeAdrenoMetal           external/NativeMetal b0d6a07: the plug-in and the Metal frontend, linked with the bridge
 #                               (GpuScanoutPresenter.h includes the wire header of external/NativeMobileDisplay)
 #   -> out/userland/NativeAdrenoMetal.bundle (Info.plist, NativeAdrenoMetal, libvulkan_freedreno.dylib, oneios-target)
-#      out/userland/NativeAdrenoMetal.gpuaddon and .gpuaddon.cdhashes: the boot sidecar and its owner-trust hashes
+#      out/userland/NativeAdrenoMetal.gpuaddon: the bundle as the kernel.kc.gpuaddon sidecar (build.sh addon makes it alone)
 #      out/userland/NativeAdrenoMetal.build.json: the SDK and stubs used, the pins, sizes and CDHashes
 #
 # How: the kernel base's own build scripts (Droid-VM-UniXNU scripts/build-turnip-darwin.py, build-adreno-metal-bridge.py,
@@ -29,9 +39,11 @@
 # siblings. On macOS ios-clang is Xcode's clang and ld, and xcrun's other answers are Xcode's; on Linux the cross toolchain.
 # The staged copies differ from upstream in the few lines `stage` prints. Before the compile, the plug-in's shared
 # cache addresses are replaced with this guest's (hooks/<product>-<build>.json) and OneiOS files are appended: for
-# backboardd drivers/brightness/BacklightMode.inc and DisplayWide.inc (half floats with oneios-display-wide=1); for every
-# client DisplayLinks.inc (UIKit's animation links at the panel's rate), KeepRoom.inc (the pools' room kept ahead) and
-# CompileDeadline.inc (a longer compile deadline, not in backboardd); for SpringBoard SnapshotFormat.inc (app snapshots
+# backboardd drivers/brightness/BacklightMode.inc, DisplayWide.inc (half floats with oneios-display-wide=1) and
+# ScreenRecord.inc (opt-in CPU scaler with oneios-screenrec=1); for every client DisplayLinks.inc (UIKit's animation
+# links at the panel's rate), KeepRoom.inc (the pools' room kept ahead), CompileDeadline.inc (a longer compile deadline,
+# not in backboardd), PrewarmSwitches.inc (opt-in oneios-prewarm=1, oneios-prewarm-archive=1, oneios-prewarm-max=N,
+# oneios-client-cache=temp), CommandPoolRow.inc and ShaderFix.inc; for SpringBoard SnapshotFormat.inc (app snapshots
 # JPEG or PNG, not ATX); `finish` then marks the bundle with
 # `oneios-target`, which is what lets the root tweaks (`oneios-tool image tweaks`) place it.
 #
@@ -63,7 +75,7 @@ esac
 [ "$TARGET_ID" = "iPhone18,2 24A446" ] || DEFAULT_OUT=$DEFAULT_OUT-${TARGET_ID#* }
 W=${METAL_WORK:-$DEFAULT_WORK}
 R=$W/root
-EXT=$ROOT/external
+EXT=${ONEIOS_METAL_EXT:-$ROOT/external}
 BASE=$EXT/Droid-VM-UniXNU
 OUT=${METAL_OUT:-$DEFAULT_OUT}
 JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
@@ -103,12 +115,21 @@ stage() {
   fi
   # Lasting debug tooling, off by default (each patch only logs when its environment variable is set:
   # ONEIOS_VK_INIT, ONEIOS_SURFACE_TRACE): the trace patches staged beside the base's own, applied by the
-  # `ios metal-stage-edit` below. Re-running stage is idempotent: the mesa-work copy is applied only once, after its
-  # clone below (a fresh METAL_WORK has no mesa-work yet: applied before the clone, stage stopped with git's status 128).
+  # `ios metal-stage-edit` below. Re-running stage is idempotent: the mesa-work copy is patched after its clone below,
+  # again from the pin only when a patch or the list changed (build/mesa-patches.stamp; a fresh METAL_WORK has no
+  # mesa-work yet: applied before the clone, stage stopped with git's status 128).
   cp "$HERE/trace-turnip-init.patch" "$R/patches/mesa/"
   cp "$HERE/turnip-idle-bo-cache.patch" "$R/patches/mesa/"
   cp "$HERE/turnip-submit-split.patch" "$R/patches/mesa/"
+  cp "$HERE/turnip-clear-unused-sp-xs-bases.patch" "$R/patches/mesa/"
+  cp "$HERE/turnip-a8xx-no-fs-tex-prefetch.patch" "$R/patches/mesa/"
+  cp "$HERE/turnip-a8xx-bindless-invalidate.patch" "$R/patches/mesa/"
   cp "$HERE/turnip-gmem-mutable-swap.patch" "$R/patches/mesa/"
+  cp "$HERE/turnip-darwin-lazy-mappable-and-ro.patch" "$R/patches/mesa/"
+  cp "$HERE/turnip-descriptor-set-align.patch" "$R/patches/mesa/"
+  cp "$HERE/turnip-dynamic-feedback-gmem.patch" "$R/patches/mesa/"
+  cp "$HERE/turnip-a750-sysmem-clear-coherency.patch" "$R/patches/mesa/"
+  cp "$HERE/turnip-a750-sysmem-prim-mode.patch" "$R/patches/mesa/"
   cp "$HERE/trace-metal-vulkan-init.patch" "$R/patches/metal2vulkan/"
   cp "$HERE/trace-metal-surfaces.patch" "$R/patches/"
   # Not a trace: spare command pools follow their recent use (docs/gpu.md, "Who keeps a blob"), applied after the trace
@@ -128,34 +149,54 @@ stage() {
   if [ "$IOS_HOST" = Darwin ] && [ -x "$(brew --prefix bison 2>/dev/null)/bin/bison" ]; then
     ln -sf "$(brew --prefix bison)/bin/bison" "$R/.cache/mesa-tools/bin/bison"
   fi
-  if [ ! -d "$R/.cache/mesa-work/.git" ]; then
-    git clone -q "$EXT/mesa-droidvm" "$R/.cache/mesa-work"
-    pins=$R/scripts/data/adreno-compiler-inputs.json
-    n=$("$ONEIOS_TOOL" json len "$pins" patches)
-    i=0
-    while [ "$i" -lt "$n" ]; do
-      git -C "$R/.cache/mesa-work" apply "$R/$("$ONEIOS_TOOL" json get "$pins" "patches.$i")"
-      i=$((i + 1))
-    done
-    say "Mesa $(git -C "$R/.cache/mesa-work" rev-parse --short HEAD) with the recorded patches in $R/.cache/mesa-work"
+  # Mesa's work tree: the pin, the base's recorded patches (adreno-compiler-inputs.json "patches", in its order), then
+  # this folder's, in the order `ios metal-stage-edit` appends them to that list (build-turnip-darwin.py checks the tree
+  # is the pin plus exactly that list):
+  #   trace-turnip-init.patch            lasting debug tooling, logs only with ONEIOS_VK_INIT set
+  #   turnip-idle-bo-cache.patch         the idle trim of Turnip's cached BOs (tu_darwin_bo_cache_trim_idle,
+  #                                      userland/metal/CommandPoolRow.inc; switch oneios-bo-cache-idle=0)
+  #   turnip-submit-split.patch          a kernel submission ends only where a command buffer begins (Droid-VM/UniXNU
+  #                                      fb9fb47: the GPU hang at 5-10% of backboardd's starts)
+  #   turnip-clear-unused-sp-xs-bases.patch  Mesa 78fd465c (CHIP >= A8XX): no stale shader bases on gen8 GPUs
+  #   turnip-a8xx-no-fs-tex-prefetch.patch   A8XX only: disable has_fs_tex_prefetch on a8xx_base (covers Adreno 830)
+  #   turnip-a8xx-bindless-invalidate.patch  A8XX only: emit SP_{GFX,CS}_BINDLESS_INVALIDATE on descriptor bind / init / r3d
+  #   turnip-gmem-mutable-swap.patch     GMEM mutable-view swap fixup, unpadded linear attachment load/store, lazy-BO GMEM
+  #                                      preference (needed for TU_DEBUG=nocb)
+  #   turnip-darwin-lazy-mappable-and-ro.patch  lazy BLOB_FLAG_MAPPABLE on BoAlloc + "map"/"idl"/"act" GEM_SET_NAME hints
+  #                                      and MSM_BO_GPU_READONLY propagation (no-op on drm2kgsl; cuts kgsl-svm sync copies)
+  #   turnip-descriptor-set-align.patch  Mesa cd38201d: 64-byte bindless descriptor-set alignment + alloc_high=false on reset
+  #   turnip-dynamic-feedback-gmem.patch  guard tu6_draw_common early exit with dynamic_graphics_state.dirty so A750 dynamic feedback loops always disable GMEM
+  #   turnip-a750-sysmem-clear-coherency.patch  A750 has_generic_clear: SYSMEM CCU flush before subpass clear + conditional FD_CCU_CLEAN_BLIT_CACHE at SYSMEM render end
+  #   turnip-a750-sysmem-prim-mode.patch  A750 has_coherent_ubwc_flag_caches: dynamic FLUSH_PER_OVERLAP override on dynamic feedback / input-attachment draws
+  # The list and every patch in it are remembered (a checksum in build/mesa-patches.stamp, as the translator's in
+  # m2v-patches.stamp below). Until 2026-11-29 each of ours was applied once ("not applied yet": git apply --reverse
+  # --check), so a patch edited after the first stage (turnip-gmem-mutable-swap.patch) left the old one in the tree, or
+  # failed to apply over it. Now, when the checksum differs (or no stage recorded one), the tree goes back to the pin and
+  # the whole list is applied again; Turnip is built again only if the tree's diff then differs (the build's own key).
+  local mesa=$R/.cache/mesa-work pins=$R/scripts/data/adreno-compiler-inputs.json mstamp=$R/build/mesa-patches.stamp
+  local mpatches=() n i mwant
+  n=$("$ONEIOS_TOOL" json len "$pins" patches)
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    mpatches+=("$R/$("$ONEIOS_TOOL" json get "$pins" "patches.$i")")
+    i=$((i + 1))
+  done
+  for p in trace-turnip-init turnip-idle-bo-cache turnip-submit-split turnip-clear-unused-sp-xs-bases turnip-a8xx-no-fs-tex-prefetch turnip-a8xx-bindless-invalidate turnip-gmem-mutable-swap turnip-darwin-lazy-mappable-and-ro turnip-descriptor-set-align turnip-dynamic-feedback-gmem turnip-a750-sysmem-clear-coherency turnip-a750-sysmem-prim-mode; do
+    mpatches+=("$R/patches/mesa/$p.patch")
+  done
+  mwant=$(cat "$pins" "${mpatches[@]}" | cksum)
+  if [ ! -d "$mesa/.git" ]; then
+    git clone -q "$EXT/mesa-droidvm" "$mesa"
+    rm -f "$mstamp"
+  elif [ ! -f "$mstamp" ] || [ "$(cat "$mstamp")" != "$mwant" ]; then
+    git -C "$mesa" checkout -q -- . && git -C "$mesa" clean -qfd
+    rm -f "$mstamp"
+    say "Mesa's patch list or a patch changed since the last stage: $mesa is back at the pin, the list is applied again"
   fi
-  if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$HERE/trace-turnip-init.patch" 2>/dev/null; then
-    git -C "$R/.cache/mesa-work" apply "$HERE/trace-turnip-init.patch"
-  fi
-  # Turnip's cached BOs that no allocation took for 30 s go back at the plug-in's call (tu_darwin_bo_cache_trim_idle,
-  # userland/metal/CommandPoolRow.inc; switch oneios-bo-cache-idle=0), applied once, as the trace patch.
-  if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$HERE/turnip-idle-bo-cache.patch" 2>/dev/null; then
-    git -C "$R/.cache/mesa-work" apply "$HERE/turnip-idle-bo-cache.patch"
-  fi
-  # A kernel submission ends only where a command buffer begins (Droid-VM/UniXNU fb9fb47: the GPU hang at 5-10% of
-  # backboardd's starts), after the idle one, applied once as well.
-  if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$HERE/turnip-submit-split.patch" 2>/dev/null; then
-    git -C "$R/.cache/mesa-work" apply "$HERE/turnip-submit-split.patch"
-  fi
-  # Adreno 750 GMEM mutable swap keeps the transient render target in GMEM when Turnip can safely do so.
-  # Apply it here as well as recording it in the clean-clone patch list, so resumed build trees receive it too.
-  if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$HERE/turnip-gmem-mutable-swap.patch" 2>/dev/null; then
-    git -C "$R/.cache/mesa-work" apply "$HERE/turnip-gmem-mutable-swap.patch"
+  if [ ! -f "$mstamp" ]; then
+    for p in "${mpatches[@]}"; do git -C "$mesa" apply "$p"; done
+    printf '%s\n' "$mwant" > "$mstamp"
+    say "Mesa $(git -C "$mesa" rev-parse --short HEAD) with ${#mpatches[@]} patches (the recorded ones and OneiOS's) in $mesa"
   fi
   [ -d "$R/.cache/gpu-reference/metal2vulkan/.git" ] || git clone -q "$EXT/metal2vulkan" "$R/.cache/gpu-reference/metal2vulkan"
   # The staged scripts and sources: what differs from upstream, each said.
@@ -164,7 +205,6 @@ stage() {
   local knows=0
   echo 'int x;' | "$IOS_DIR/ios-clang" -Werror -Wno-error=unused-but-set-global -x c -c - -o /dev/null 2>/dev/null && knows=1
   # macOS runners ship Bash 3.2, where expanding an empty array under `set -u` is an error.
-  # Keep the default invocation argument-free and pass the opt-in flag explicitly.
   if [ "$RUNTIME" = rt ]; then
     "$ONEIOS_TOOL" ios metal-stage-edit "$R" "$HOOKS" "$JOBS" "$knows" --rt
   else
@@ -196,6 +236,15 @@ stage() {
   # display-format=rgba16f) backboardd's framebuffer is half floats ('RGhA'), which the display path then keeps whole.
   cat "$HERE/DisplayWide.inc" >> "$R/drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm"
   say "staged NativeAdrenoMetalPlugin.mm: userland/metal/DisplayWide.inc appended (backboardd: CA_FORCE_FP16_FRAMEBUFFER with oneios-display-wide=1)"
+  # userland/metal/ScreenRecord.inc (owner: display): opt-in CPU IOSurfaceAccelerator scaler in backboardd for screen
+  # recording (oneios-screenrec=1, default OFF; skips cleanly if the target's hooks file lacks scaler gate addresses).
+  cat "$HERE/ScreenRecord.inc" >> "$R/drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm"
+  say "staged NativeAdrenoMetalPlugin.mm: userland/metal/ScreenRecord.inc appended (backboardd: opt-in CPU scaler for screen recording with oneios-screenrec=1)"
+  # userland/metal/PrewarmSwitches.inc (owner: gpu): opt-in switches for render pipeline prewarm (oneios-prewarm=1,
+  # default OFF), async binary-archive compile (oneios-prewarm-archive=1, default OFF), cap (oneios-prewarm-max=N),
+  # and client cache override (oneios-client-cache=temp).
+  cat "$HERE/PrewarmSwitches.inc" >> "$R/drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm"
+  say "staged NativeAdrenoMetalPlugin.mm: userland/metal/PrewarmSwitches.inc appended (opt-in oneios-prewarm=1, oneios-prewarm-archive=1, oneios-prewarm-max=N, oneios-client-cache=temp)"
   # userland/metal/DisplayLinks.inc (owner: display): UIKit's in-process animations at the panel's rate (oneios-dl-full=0: off).
   cat "$HERE/DisplayLinks.inc" >> "$R/drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm"
   say "staged NativeAdrenoMetalPlugin.mm: userland/metal/DisplayLinks.inc appended (UIKit's in-process animation links at the panel's rate; oneios-dl-full=0: off)"
@@ -216,8 +265,9 @@ stage() {
   # 0102 (90110-shader-fix-switch.patch), unless the boot argument oneios-m2v-shader-fix=0 (on by default since 2026-11-25).
   cat "$HERE/ShaderFix.inc" >> "$R/drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm"
   say "staged NativeAdrenoMetalPlugin.mm: userland/metal/ShaderFix.inc appended (METAL2VULKAN_SHADER_FIX=1 unless oneios-m2v-shader-fix=0)"
-  # userland/metal/rt/RtSwitches.inc (METAL_RUNTIME=rt): the boot words oneios-dont-care=0 and oneios-queue-priority=0
-  # turn rt patches 0005 and 0006 off (docs/switches.md).
+  # userland/metal/rt/RtSwitches.inc (METAL_RUNTIME=rt): the boot word oneios-dont-care=1 turns rt patch
+  # 0005 on (off by default since 2026-11-28: not sound where a pass splits), oneios-queue-priority=0 turns 0006 off
+  # (docs/switches.md).
   if [ "$RUNTIME" = rt ]; then
     cat "$ROOT/userland/metal/rt/RtSwitches.inc" >> "$R/drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm"
     say "staged NativeAdrenoMetalPlugin.mm: userland/metal/rt/RtSwitches.inc appended (the rt bridge's switches)"
@@ -246,6 +296,17 @@ turnip() {
 }
 
 plugin() {
+  # Restore OneiOSTurnipBuild.h from the Turnip build directory when stage() ran after turnip() (rsync --delete clears
+  # drivers/AdrenoMetal/), so PrimeShaders.h and the shader-cache proof line keep Turnip's -Dtu-build-id.
+  local tu_id_file=$R/build/mesa-tu-ios27/oneios-tu-build-id.txt tu_id
+  if [ -f "$tu_id_file" ]; then
+    tu_id=$(tr -d '\n' < "$tu_id_file")
+    case "$tu_id" in
+      ''|*[!0-9a-f]*) echo "metal: $tu_id_file is not a hex id: $tu_id" >&2; exit 1 ;;
+    esac
+    printf '#define ONEIOS_TURNIP_BUILD "%s"\n' "$tu_id" > "$R/drivers/AdrenoMetal/OneiOSTurnipBuild.h"
+    say "Turnip pipeline cache id $tu_id -> drivers/AdrenoMetal/OneiOSTurnipBuild.h"
+  fi
   # METAL_RUNTIME=rt: the bridge library is metal2vulkan-rt's, built into the place the plug-in script links (its stage
   # edit took the old bridge's build out).
   if [ "$RUNTIME" = rt ]; then

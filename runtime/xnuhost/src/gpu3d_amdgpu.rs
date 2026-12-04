@@ -43,7 +43,7 @@ mod fences;
 pub mod selftest;
 pub mod uapi;
 
-pub use addon::{gl_in_addon, kernel_knows_gl, plugin_in_addon, Plugin, GL_PLUGIN, PLUGIN};
+pub use addon::{bundle_targets, gl_in_addon, kernel_knows_gl, plugin_in_addon, Plugin, GL_PLUGIN, PLUGIN};
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -188,6 +188,7 @@ pub struct Probe {
     pub timelines: u32,
     pub capset: Vec<u8>,
     pub gb_addr_config: u32,
+    pub gfx_ver: (u32, u32),
     pub marketing: String,
 }
 
@@ -290,15 +291,32 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
     le::put_u64(&mut c, cap::SIZE_LOCAL, d.pte_fragment_size as u64); // libdrm's amdgpu_query_buffer_size_alignment
     le::put_u64(&mut c, cap::SIZE_REMOTE, d.gart_page_size as u64);
     // libdrm names the GPU from its amdgpu.ids table, which this host does not have: the driver's own name.
-    let marketing =
-        if driver == "sgpu" { "Samsung Xclipse".to_owned() } else { format!("AMD Radeon ({:04x})", d.device_id) };
+    let marketing = if driver == "sgpu" || d.family == AMDGPU_FAMILY_XCLIPSE {
+        if d.device_id == 0x73a0 {
+            "Samsung Xclipse 540 (73a0)".to_owned()
+        } else if driver == "sgpu" {
+            "Samsung Xclipse".to_owned()
+        } else {
+            format!("Samsung Xclipse ({:04x})", d.device_id)
+        }
+    } else {
+        format!("AMD Radeon ({:04x})", d.device_id)
+    };
     let n = marketing.len().min(cap::MARKETING_NAME_LEN - 1);
     c[cap::MARKETING_NAME..cap::MARKETING_NAME + n].copy_from_slice(&marketing.as_bytes()[..n]);
     // The rings (amdgpu_renderer_create: HW_IP_INFO of each IP type, instance 0).
     let mut rings = Vec::new();
+    let mut gfx_ver = (0u32, 0u32);
     for ip in 0..AMDGPU_HW_IP_NUM {
         let mut hw = InfoHwIp::default();
         if info(dev, fd, AMDGPU_INFO_HW_IP_INFO, [ip, 0, 0, 0], &mut hw).is_ok() && hw.available_rings != 0 {
+            if ip == AMDGPU_HW_IP_GFX {
+                gfx_ver = if hw.ip_discovery_version != 0 {
+                    ((hw.ip_discovery_version >> 16) & 0xff, (hw.ip_discovery_version >> 8) & 0xff)
+                } else {
+                    (hw.hw_ip_version_major, hw.hw_ip_version_minor)
+                };
+            }
             rings.push((ip, hw.available_rings.count_ones()));
         }
     }
@@ -306,7 +324,7 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
     if timelines == 0 {
         return Err("no IP has rings (AMDGPU_INFO_HW_IP_INFO)".into());
     }
-    Ok(Probe { driver, version, dev: d, rings, timelines, capset: c, gb_addr_config: gb[0], marketing })
+    Ok(Probe { driver, version, dev: d, rings, timelines, capset: c, gb_addr_config: gb[0], gfx_ver, marketing })
 }
 
 /// The heaps the guest is told of in its shmem (virglrenderer's update_heap_info_in_shmem through libdrm's
@@ -523,16 +541,19 @@ impl Amdgpu {
         log(
             1,
             &format!(
-                "gpu: amdgpu on {node}: {} {}.{}.{}, device 0x{:04x} rev 0x{:02x} family {}, GPU addresses 0x{:x}-0x{:x} \
-                 (high 0x{:x}-0x{:x}), GB_ADDR_CONFIG 0x{:08x}, rings {} ({} virtio rings); pool {} MiB; guest pages \
-                 in udmabufs of up to {} MiB and {} runs",
+                "gpu: amdgpu on {node}: {} {}.{}.{}, device 0x{:04x} rev 0x{:02x} ext_rev 0x{:02x} family {} gfx {}.{}, \
+                 GPU addresses 0x{:x}-0x{:x} (high 0x{:x}-0x{:x}), GB_ADDR_CONFIG 0x{:08x}, rings {} ({} virtio rings); \
+                 pool {} MiB; guest pages in udmabufs of up to {} MiB and {} runs",
                 probe.driver,
                 probe.version[0],
                 probe.version[1],
                 probe.version[2],
                 d.device_id,
                 d.pci_rev,
+                d.external_rev,
                 d.family,
+                probe.gfx_ver.0,
+                probe.gfx_ver.1,
                 d.virtual_address_offset,
                 d.virtual_address_max,
                 d.high_va_offset,
@@ -693,7 +714,48 @@ impl Amdgpu {
             query: le::u32(req, i + 12),
             arg: [le::u32(req, i + 16), le::u32(req, i + 20), le::u32(req, i + 24), le::u32(req, i + 28)],
         };
-        let r = neg(call(&*self.dev, Self::fd(c), DRM_IOCTL_AMDGPU_INFO, &mut q));
+        let mut r = neg(call(&*self.dev, Self::fd(c), DRM_IOCTL_AMDGPU_INFO, &mut q));
+        if r < 0 && q.query == AMDGPU_INFO_MEMORY {
+            let mut vg = InfoVramGtt::default();
+            if info(&*self.dev, Self::fd(c), AMDGPU_INFO_VRAM_GTT, [0; 4], &mut vg).is_ok() {
+                let usage = |uq: u32| {
+                    let mut v = 0u64;
+                    let _ = info(&*self.dev, Self::fd(c), uq, [0; 4], &mut v);
+                    v
+                };
+                let max = vg.vram_cpu_accessible_size;
+                let mem = MemoryInfo {
+                    vram: HeapInfo {
+                        total_heap_size: vg.vram_size,
+                        usable_heap_size: vg.vram_size,
+                        heap_usage: usage(AMDGPU_INFO_VRAM_USAGE),
+                        max_allocation: max,
+                    },
+                    cpu_accessible_vram: HeapInfo {
+                        total_heap_size: vg.vram_cpu_accessible_size,
+                        usable_heap_size: vg.vram_cpu_accessible_size,
+                        heap_usage: usage(AMDGPU_INFO_VIS_VRAM_USAGE),
+                        max_allocation: max,
+                    },
+                    gtt: HeapInfo {
+                        total_heap_size: vg.gtt_size,
+                        usable_heap_size: vg.gtt_size,
+                        heap_usage: usage(AMDGPU_INFO_GTT_USAGE),
+                        max_allocation: max,
+                    },
+                };
+                // SAFETY: MemoryInfo is repr(C) with plain integer fields, read as bytes for the response copy.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        (&mem as *const MemoryInfo).cast::<u8>(),
+                        std::mem::size_of::<MemoryInfo>(),
+                    )
+                };
+                let copy = value.len().min(bytes.len());
+                value[..copy].copy_from_slice(&bytes[..copy]);
+                r = 0;
+            }
+        }
         if r < 0 && q.query != AMDGPU_INFO_HW_IP_INFO {
             (self.log)(2, &format!("gpu: amdgpu: context {}: AMDGPU_INFO 0x{:x}: {}", c.name, q.query, Errno(-r)));
         }

@@ -73,10 +73,15 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
  - (void)countUse {if(_surface && !_counted && gCountsSurfaceUse){IOSurfaceIncrementUseCount(_surface);_counted=YES;}}
  - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
  // The word an argument buffer holds for the texture (MTLArgumentEncoder writes the same); a view has its own.
-@@ -4601,7 +4628,9 @@
-  NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
-  if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
-  if(gLogTextures)logTexture("iosurface",d,surface,plane,base,start-(uintptr_t)base,row,texture!=nil);
+@@ -4601,9 +4628,13 @@
+   if(gSurfacesByCommand++<4)NBLOG(@"native-metal: surface texture %lux%lu format %lu over a %c%c%c%c surface: in use while a command buffer reads it",
+    (unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,(char)(IOSurfaceGetPixelFormat(surface)>>24),
+    (char)(IOSurfaceGetPixelFormat(surface)>>16),(char)(IOSurfaceGetPixelFormat(surface)>>8),(char)IOSurfaceGetPixelFormat(surface));
+-  gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.commandUse=YES;return (id<MTLTexture>)texture;
++  gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.commandUse=YES;
++  traceSurface("texture-retain",surface,(__bridge const void *)texture);
++  return (id<MTLTexture>)texture;
+  }
 - gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);[texture countUse];return (id<MTLTexture>)texture;
 + gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);[texture countUse];
 + traceSurface("texture-retain",surface,(__bridge const void *)texture);

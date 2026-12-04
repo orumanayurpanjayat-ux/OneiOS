@@ -1224,6 +1224,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "oneios-a64"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "rayon",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "oneios-common"
 version = "0.1.0"
 dependencies = [
@@ -1244,6 +1255,17 @@ dependencies = [
  "libc",
  "oneios-common",
  "oneios-switches",
+]
+
+[[package]]
+name = "oneios-corefp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "apk-info-zip",
+ "clap",
+ "oneios-common",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -1417,6 +1439,7 @@ dependencies = [
  "flate2",
  "libc",
  "oneios-common",
+ "oneios-conf",
  "oneios-ioslog",
  "oneios-log",
  "regex",
@@ -1442,6 +1465,15 @@ dependencies = [
  "rayon",
  "sha2 0.10.9",
  "toml",
+]
+
+[[package]]
+name = "oneios-sapd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "oneios-common",
+ "oneios-tweaks",
 ]
 
 [[package]]
@@ -1503,8 +1535,10 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "libc",
+ "oneios-a64",
  "oneios-common",
  "oneios-conf",
+ "oneios-corefp",
  "oneios-image",
  "oneios-imagebuild",
  "oneios-ios",
@@ -1516,6 +1550,7 @@ dependencies = [
  "oneios-package",
  "oneios-phone",
  "oneios-prelink",
+ "oneios-sapd",
  "oneios-serve",
  "oneios-sym",
  "oneios-testkit",

@@ -308,6 +308,23 @@ pub fn cap_for(s: &State) -> u32 {
     }
 }
 
+/// The cap after the dwell (`thermal-cap-dwell-ms`, 0: off, today's behaviour). A raise applies at once (cooling later
+/// is never wrong); a drop applies only once the last applied cap has stood `dwell_ms` — until then the previous cap
+/// stays. The S24 Ultra rides its 48-50 C sleep threshold under a load that does not end: SLEEPING in at 50.0 C (the
+/// step pins the vCPUs to the E cores and the slow P domain, SoC 95 -> 61 C in one poll), out again under 48.0 C, the
+/// workload crowds back on the cores it lost and the case is back at 50.0 C within 30-60 s (2026-12-03 sessions:
+/// 15 SLEEPING-in and 12 out in four logs, periods of 60-90 s). Each toggle re-places every vCPU
+/// (`thermal_step`, `PLACE_EPOCH`), and the crowding it is meant to relieve is itself reload when it flips. The dwell
+/// keeps the step until the case has settled below its hysteresis for `dwell_ms` of polls; iOS still sees every level
+/// at once (only the host's own step is held).
+pub fn dwell_cap(dwell_ms: u32, applied: u32, ms_applied: u64, wanted: u32) -> u32 {
+    if dwell_ms == 0 || wanted >= applied || ms_applied >= u64::from(dwell_ms) {
+        wanted
+    } else {
+        applied
+    }
+}
+
 pub fn level_name(level: u32) -> &'static str {
     match level {
         NOMINAL => "nominal",
@@ -531,6 +548,128 @@ impl Sensors {
         raw.lrp = read_deci(&self.root, "/sys/class/power_supply/battery/lrp");
         raw.skin = if raw.lrp != UNKNOWN { raw.lrp } else { raw.ap };
         raw
+    }
+}
+
+/// A vendor-neutral thermal zone classified by [`crate::hw::treble::classify_thermal_zone`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrebleZone {
+    pub path: String,
+    pub kind: String,
+    pub class: crate::hw::treble::ThermalClass,
+}
+
+/// Generic Project Treble thermal zones across Qualcomm, Exynos, MediaTek, Google Tensor, and AOSP/Linux kernels.
+/// Used by the treble backend to supplement missing `IThermal` sensor types (`SKIN`, `BATTERY`) on non-Samsung phones
+/// or as a vendor-neutral sysfs fallback when AIDL `IThermal` is absent and `hw-backend-fallback=1`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrebleZones {
+    pub root: String,
+    pub zones: Vec<TrebleZone>,
+    pub battery_supply: Option<String>,
+    pub trip_first: i32,
+    pub trip_hot: i32,
+    pub trip_zones: usize,
+}
+
+impl TrebleZones {
+    /// Discovers multi-SoC thermal zones under `root/sys/class/thermal` and generic battery power supply temp.
+    /// Returns `None` if no classified sensor can be read.
+    pub fn find(root: &str) -> Option<TrebleZones> {
+        use crate::hw::treble::{classify_thermal_zone, discover_power_supplies};
+        let dir = format!("{root}/sys/class/thermal");
+        let (mut passive, mut hot, mut zones) = (Vec::new(), Vec::new(), Vec::new());
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if zones.len() >= MAX_ZONES {
+                break;
+            }
+            let Ok(name) = e.file_name().into_string() else { continue };
+            if !name.strip_prefix("thermal_zone").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit())) {
+                continue;
+            }
+            let Some(kind) = read_line(&format!("{dir}/{name}/type"), 63) else { continue };
+            let Some(class) = classify_thermal_zone(&kind) else { continue };
+            zones.push(TrebleZone {
+                path: format!("{dir}/{name}/temp"),
+                kind: crate::log::truncate(&kind, 23).to_owned(),
+                class,
+            });
+            if class.is_soc_die() {
+                let (p, h) = zone_trips(&format!("{dir}/{name}"));
+                if p != UNKNOWN {
+                    passive.push(p);
+                }
+                if h != UNKNOWN {
+                    hot.push(h);
+                }
+            }
+        }
+        let ps_dir = std::path::PathBuf::from(format!("{root}/sys/class/power_supply"));
+        let battery_supply = discover_power_supplies(&ps_dir).battery;
+        let tz = TrebleZones {
+            root: root.to_owned(),
+            zones,
+            battery_supply,
+            trip_zones: passive.len(),
+            trip_first: median(passive),
+            trip_hot: median(hot),
+        };
+        let (raw, _) = tz.read();
+        [raw.soc, raw.skin, raw.battery].iter().any(|&v| v != UNKNOWN).then_some(tz)
+    }
+
+    /// Reads all classified generic Treble zones and returns `(Raw, case_source_label)`.
+    pub fn read(&self) -> (Raw, &'static str) {
+        use crate::hw::treble::ThermalClass;
+        let mut raw = Raw::default();
+        let mut best_soc: Option<(i32, &str)> = None;
+        let mut skin_zone = UNKNOWN;
+        let mut batt_zone = UNKNOWN;
+        let hotter = |into: &mut i32, v: i32| {
+            if *into == UNKNOWN || v > *into {
+                *into = v;
+            }
+        };
+        for z in &self.zones {
+            let Some(v) = read_int(&z.path).filter(|v| (-40000..=200000).contains(v)) else { continue };
+            let deci = (v / 100) as i32;
+            match z.class {
+                ThermalClass::Cpu => hotter(&mut raw.cpu, deci),
+                ThermalClass::Gpu => hotter(&mut raw.gpu, deci),
+                ThermalClass::Ddr => hotter(&mut raw.ddr, deci),
+                ThermalClass::Xo => hotter(&mut raw.xo, deci),
+                ThermalClass::Skin => hotter(&mut skin_zone, deci),
+                ThermalClass::Battery => hotter(&mut batt_zone, deci),
+                ThermalClass::Soc => {}
+            }
+            if z.class.is_soc_die() && best_soc.is_none_or(|(b, _)| deci > b) {
+                best_soc = Some((deci, &z.kind));
+            }
+        }
+        if let Some((v, name)) = best_soc {
+            raw.soc = v;
+            raw.soc_zone = name.to_owned();
+        }
+        let ps_batt = match &self.battery_supply {
+            Some(name) => read_deci(&self.root, &format!("/sys/class/power_supply/{name}/temp")),
+            None => read_deci(&self.root, "/sys/class/power_supply/battery/temp"),
+        };
+        raw.battery = if ps_batt != UNKNOWN { ps_batt } else { batt_zone };
+        raw.ap = read_deci(&self.root, "/sys/class/sec/sec-ap-thermistor/temperature");
+        raw.lrp = read_deci(&self.root, "/sys/class/power_supply/battery/lrp");
+        let case_from = if skin_zone != UNKNOWN {
+            raw.skin = skin_zone;
+            "skin zone"
+        } else if raw.lrp != UNKNOWN {
+            raw.skin = raw.lrp;
+            "lrp"
+        } else if raw.ap != UNKNOWN {
+            raw.skin = raw.ap;
+            "ap thermistor"
+        } else {
+            "unknown"
+        };
+        (raw, case_from)
     }
 }
 

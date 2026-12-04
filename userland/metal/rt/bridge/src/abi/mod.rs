@@ -157,3 +157,39 @@ impl Options {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::stored;
+    use metal2vulkan_runtime::PixelFormat as P;
+
+    /// Each of Apple's forms rt makes no texture of is held in a format of the same bytes a pixel, but the extended-range
+    /// ones, which are all held in `RGBA16Float` (their CPU bytes converted: `texture.rs`'s `xr_replace`, `xr_get`); every
+    /// other format is held as it is.
+    #[test]
+    fn apple_forms_are_held_in_formats_of_their_size() {
+        let size = |p: P| match p {
+            P::RGB10A2UnormSRGB | P::RG10UnormX12 | P::RG10UnormX12SRGB | P::RG16Bfloat => 4,
+            P::RGB10A82PXR10 | P::RGB10A82PXR10SRGB | P::RGBA16Bfloat => 8,
+            P::R10UnormX6 | P::R10UnormX6SRGB | P::R16Bfloat => 2,
+            P::RG11B10Float | P::RGB10A2Unorm | P::RG16Unorm | P::RG16Float => 4,
+            P::RGBA16Float => 8,
+            P::R16Unorm | P::R16Float => 2,
+            _ => 0,
+        };
+        for p in [P::BGR10XR, P::BGR10XRSRGB, P::BGRA10XR, P::BGRA10XRSRGB, P::RGB10A82PXR10, P::RGB10A82PXR10SRGB] {
+            assert_eq!(stored(p), P::RGBA16Float, "{p:?}");
+        }
+        for p in [
+            P::RGB10A82PXR10, P::RGB10A82PXR10SRGB,
+            P::RGB10A2UnormSRGB, P::R10UnormX6, P::R10UnormX6SRGB, P::RG10UnormX12, P::RG10UnormX12SRGB,
+            P::R16Bfloat, P::RG16Bfloat, P::RGBA16Bfloat,
+        ] {
+            assert_ne!(stored(p), p, "{p:?}");
+            assert_eq!(size(stored(p)), size(p), "{p:?}");
+        }
+        for p in [P::BGRA8Unorm, P::BGRA8UnormSRGB, P::RGBA16Float, P::A8Unorm, P::R8Unorm, P::Depth32Float] {
+            assert_eq!(stored(p), p);
+        }
+    }
+}

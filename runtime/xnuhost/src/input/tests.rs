@@ -209,3 +209,90 @@ fn filter() {
     assert_eq!(POWER_PRESSES.load(Ordering::Relaxed), 1); // a release (and a resync) is no press
     set_power_key(None);
 }
+
+#[test]
+fn power_key_autorepeat_dropped() {
+    let mut g = Guest::new(46);
+    let (hz, counter, now) = (19_200_000u64, 1_000_000_000u64, 100_000_000_000i64);
+    let mut k = Source::new(g.dev.clone(), "keys", false);
+    POWER_PRESSES.store(0, Ordering::Relaxed);
+    set_power_key(Some(count_power_press));
+    k.feed(
+        &[
+            ev(now, EV_KEY, KEY_POWER, 1),
+            ev(now, EV_SYN, SYN_REPORT, 0),
+            ev(now + 10_000_000, EV_KEY, KEY_POWER, 2),
+            ev(now + 10_000_000, EV_SYN, SYN_REPORT, 0),
+            ev(now + 20_000_000, EV_KEY, KEY_POWER, 2),
+            ev(now + 20_000_000, EV_SYN, SYN_REPORT, 0),
+            ev(now + 30_000_000, EV_KEY, KEY_POWER, 0),
+            ev(now + 30_000_000, EV_SYN, SYN_REPORT, 0),
+        ],
+        now + 30_000_000,
+        counter,
+        hz,
+    );
+    assert_eq!(POWER_PRESSES.load(Ordering::Relaxed), 1);
+    assert_eq!(k.sent_keys, 0);
+    let got = g.take();
+    assert!(!got.contains(&(EV_KEY, KEY_POWER, 2)), "power autorepeat must be dropped: {got:?}");
+    let keys: Vec<_> = got.iter().copied().filter(|e| e.0 == EV_KEY).collect();
+    assert_eq!(keys, vec![(EV_KEY, KEY_POWER, 1), (EV_KEY, KEY_POWER, 0)]);
+    // Volume key autorepeat continues to pass unchanged.
+    k.feed(
+        &[ev(now + 40_000_000, EV_KEY, KEY_VOLUMEUP, 2), ev(now + 40_000_000, EV_SYN, SYN_REPORT, 0)],
+        now,
+        counter,
+        hz,
+    );
+    let got = g.take();
+    assert!(got.contains(&(EV_KEY, KEY_VOLUMEUP, 2)), "volume autorepeat stays forwarded: {got:?}");
+    set_power_key(None);
+}
+
+#[test]
+fn touch_log_reports_merged_counter() {
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let dev = virtio_input::create(0, 47).unwrap();
+    // Guest has no posted buffers yet, so queued motion reports coalesce while keeping the swipe-start sample.
+    let _d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0, 2, 16, ram.pa(0x10000)).unwrap();
+    let (hz, counter, now) = (19_200_000u64, 1_000_000_000u64, 100_000_000_000i64);
+    let mut s = Source::new(dev.clone(), "touch", true);
+    let ((), lines) = xh_core::log::capture(|| {
+        s.feed(
+            &[
+                ev(now, EV_ABS, ABS_MT_TRACKING_ID, 7),
+                ev(now, EV_ABS, ABS_MT_POSITION_X, 100),
+                ev(now, EV_ABS, ABS_MT_POSITION_Y, 200),
+                ev(now, EV_KEY, BTN_TOUCH, 1),
+                ev(now, EV_SYN, SYN_REPORT, 0),
+                // First motion (preserved for edge-swipe start)
+                ev(now + 8_000_000, EV_ABS, ABS_MT_POSITION_X, 110),
+                ev(now + 8_000_000, EV_ABS, ABS_MT_POSITION_Y, 205),
+                ev(now + 8_000_000, EV_SYN, SYN_REPORT, 0),
+                // Three subsequent motion reports: 120 and 130 coalesce into 140 (2 merged)
+                ev(now + 16_000_000, EV_ABS, ABS_MT_POSITION_X, 120),
+                ev(now + 16_000_000, EV_ABS, ABS_MT_POSITION_Y, 210),
+                ev(now + 16_000_000, EV_SYN, SYN_REPORT, 0),
+                ev(now + 24_000_000, EV_ABS, ABS_MT_POSITION_X, 130),
+                ev(now + 24_000_000, EV_ABS, ABS_MT_POSITION_Y, 215),
+                ev(now + 24_000_000, EV_SYN, SYN_REPORT, 0),
+                ev(now + 32_000_000, EV_ABS, ABS_MT_POSITION_X, 140),
+                ev(now + 32_000_000, EV_ABS, ABS_MT_POSITION_Y, 220),
+                ev(now + 32_000_000, EV_SYN, SYN_REPORT, 0),
+                // Lift
+                ev(now + 40_000_000, EV_ABS, ABS_MT_TRACKING_ID, -1),
+                ev(now + 40_000_000, EV_KEY, BTN_TOUCH, 0),
+                ev(now + 40_000_000, EV_SYN, SYN_REPORT, 0),
+            ],
+            now + 40_500_000,
+            counter,
+            hz,
+        );
+    });
+    assert!(
+        lines.iter().any(|(_, l)| l.starts_with("input: touch: 6 frames") && l.contains("; merged 2")),
+        "expected input: touch: line with merged 2, got: {lines:?}"
+    );
+}

@@ -34,10 +34,12 @@ for i in $(seq 1 "$N"); do
 done
 URLS=()
 for i in $(seq 1 "$N"); do
-  for _ in $(seq 1 45); do
-    u=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$ROOT/logs/serve-t$i.log" | head -1)
-    [ -n "$u" ] && break; sleep 1
-  done
+  u=$(timeout 45 bash -c '
+    exec 3< <(tail -n +1 -F "$1" 2>/dev/null)
+    pid=$!
+    trap "kill $pid 2>/dev/null || true" EXIT
+    grep --line-buffered -m1 -oE "https://[a-z0-9-]+\.trycloudflare\.com" <&3
+  ' _ "$ROOT/logs/serve-t$i.log" || true)
   [ -n "$u" ] && URLS+=("$u/$NAME") || echo "tunnel $i did not come up (logs/serve-t$i.log)"
 done
 printf '%s\n' "${URLS[@]}" > "$ROOT/logs/serve-urls.txt"

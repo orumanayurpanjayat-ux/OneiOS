@@ -504,3 +504,43 @@ fn health() {
         assert_eq!(from_health(&info).status, *name);
     }
 }
+
+/// Generic Project Treble power_supply discovery for non-Samsung devices (MediaTek / Pixel custom fuel gauge names
+/// and charger `type` detection with OTG and direct-charger bypass excluded).
+#[test]
+fn treble_power_supply_discovery() {
+    let root = Root::new("treble-psy");
+    let (r0, dir) = (&root.0, root.s());
+    for (supply, name, text) in [
+        ("mtk-gauge", "type", "Battery\n"),
+        ("mtk-gauge", "capacity", "81\n"),
+        ("mtk-gauge", "status", "Charging\n"),
+        ("mtk-gauge", "present", "1\n"),
+        ("mtk-gauge", "temp", "318\n"),
+        ("mtk-gauge", "voltage_now", "4150000\n"),
+        ("mtk-gauge", "current_now", "1400000\n"),
+        ("mtk-gauge", "cycle_count", "62\n"),
+        ("Mains", "type", "Mains\n"),
+        ("Mains", "online", "1\n"),
+        ("otg", "type", "USB\n"),
+        ("otg", "online", "1\n"),
+    ] {
+        write_node(r0, supply, name, text);
+    }
+    // Samsung fixed "battery" path finds nothing here.
+    assert!(read_raw(&dir, &SUPPLIES).is_none());
+
+    // Treble discovery finds mtk-gauge and Mains (skipping otg).
+    let (battery, chargers, raw) = read_raw_treble(&dir).unwrap();
+    assert_eq!(battery, "mtk-gauge");
+    assert_eq!(chargers, ["Mains"]);
+    assert_eq!(raw.capacity, Some(81));
+    assert_eq!(raw.cycles, Some(62));
+    assert!(raw.plugged);
+
+    // Unplug Mains while otg stays 1 -> not plugged.
+    write_node(r0, "Mains", "online", "0\n");
+    write_node(r0, "mtk-gauge", "status", "Discharging\n");
+    let (_, _, raw) = read_raw_treble(&dir).unwrap();
+    assert!(!raw.plugged);
+}

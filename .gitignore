@@ -29,3 +29,4 @@ build/
 !tools/oneios-tool/tests/kernelgen/golden/build/
 # The debug signing key and other private files of this machine (scripts/release/local-release.sh, docs/releases.md)
 secrets/
+tools/oneios-gui/target-*/

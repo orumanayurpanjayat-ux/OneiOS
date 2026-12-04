@@ -1,17 +1,18 @@
 # OneiOS's one workflow (docs/releases.md, "CI and releases"): the runtime package and the OneOS app (the fork,
-# submodule app/), with the runtime's Metal and capture plug-ins built on a Mac (or reused from a verified
-# `metal-plugin` run when a manual dispatch supplies `metal_run_id`).
+# submodule app/) built at the same time on two runners, and a release that carries both.
 #
-#   plan ──┬── metal (xcode-27) ─┬── runtime (ubuntu-24.04) package and checks
-#          │                    └── apk-macos (xcode-27), after apk completes
-#          ├── apk (ubuntu-24.04) ────────┘ app build, tests and APK
-#          └── release needs runtime and apk; a tag v* or a dispatch only
+#   plan ──┬── runtime    (ubuntu-24.04) script checks, host tests, runtime/package.sh, the Apple-file refusal,
+#          │                             elf-check, drm2kgsl, the package's members, bin/oneios-tool for the
+#          │                             phone and oneios-tool-VERSION-android-arm64 beside the package
+#          ├── apk        (ubuntu-24.04) app/ at the head of the fork's branch, JDK 21, tribalfs' packages,
+#          │                             ./gradlew test assembleFullDebug, the APK's assets checked
+#          ├── apk-macos  (xcode-27)     ./gradlew test of the same checkout on a Mac (core:root's script tests)
+#          └──────────────── release     needs runtime and apk; a tag v* or a dispatch only
 #
-# apk-macos waits for metal because both jobs use the limited xcode-27 runner pool.
-#
-# Triggers: a pull request or a push to main builds both and releases nothing. A tag vN.N.N[-suffix] on main builds
-# both and releases both. A dispatch (Actions, "build and release", Run workflow) on main takes a version,
-# "both", "runtime only" or "apk only", and optionally a successful `metal-plugin` run ID to reuse.
+# Triggers: a pull request or a push to main builds both and releases nothing (one that changes only the app/ pointer,
+# with docs/ or top-level *.md, skips the runtime job: plan). A tag vN.N.N[-suffix] on main builds
+# both and releases both. A dispatch (Actions, "build and release", Run workflow) on main takes a version and
+# "both", "runtime only" or "apk only".
 # The runtime job never checks out app/: the fork's tree cannot reach the package. Nothing of Apple's, Samsung's,
 # Google's or OPPO's is downloaded or uploaded here: runtime/package.sh refuses Apple files (`oneios-tool package`),
 # and .github/scripts/check-apk.sh refuses an APK that carries a package set, an image or firmware.
@@ -33,10 +34,6 @@ on:
         type: choice
         options: [both, runtime only, apk only]
         default: both
-      metal_run_id:
-        description: 'Optional successful metal-plugin run ID to reuse its iPhone18,2 24A446 artifact instead of rebuilding it'
-        required: false
-        type: string
 permissions:
   contents: read
 concurrency:
@@ -52,10 +49,6 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       runtime: ${{ steps.plan.outputs.runtime }}
       apk: ${{ steps.plan.outputs.apk }}
-      metal_run_id: ${{ steps.plan.outputs.metal_run_id }}
-    permissions:
-      actions: read
-      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,32 +61,17 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           IN_VERSION: ${{ inputs.version }}
           IN_BUILD: ${{ inputs.build }}
-          IN_METAL_RUN_ID: ${{ inputs.metal_run_id }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          release=false version=0.0.0-ci runtime=true apk=true metal_run_id=$IN_METAL_RUN_ID
+          release=false version=0.0.0-ci runtime=true apk=true
           if [ "$EVENT" = push ] && [[ $REF == refs/tags/* ]]; then
             release=true version=${REF_NAME#v}
           elif [ "$EVENT" = workflow_dispatch ]; then
             release=true version=${IN_VERSION#v}
             case "$IN_BUILD" in both) ;; "runtime only") apk=false ;; "apk only") runtime=false ;;
               *) echo "::error::build '$IN_BUILD' is not both, runtime only or apk only"; exit 1 ;; esac
-          fi
-          if [ -n "$metal_run_id" ]; then
-            [ "$EVENT" = workflow_dispatch ] || { echo "::error::metal_run_id is only accepted on a workflow dispatch"; exit 1; }
-            [[ "$IN_BUILD" != "apk only" ]] || { echo "::error::metal_run_id cannot be used with an APK-only build"; exit 1; }
-            [[ "$metal_run_id" =~ ^[0-9]+$ ]] || { echo "::error::metal_run_id must be a numeric Actions run ID"; exit 1; }
-            workflow_id=$(gh api "repos/$REPO/actions/workflows/metal-plugin.yml" --jq .id)
-            run=$(gh api "repos/$REPO/actions/runs/$metal_run_id")
-            jq -e --argjson workflow_id "$workflow_id" --arg repo "$REPO" '
-              .workflow_id == $workflow_id and .event == "workflow_dispatch" and
-              .status == "completed" and .conclusion == "success" and .head_branch == "main" and
-              .head_repository.full_name == $repo
-            ' <<< "$run" >/dev/null || { echo "::error::run $metal_run_id is not a successful manual metal-plugin run from this repository's main branch"; exit 1; }
-            artifacts=$(gh api "repos/$REPO/actions/runs/$metal_run_id/artifacts" --jq '[.artifacts[] | select(.name == "NativeAdrenoMetal" and .expired == false)] | length')
-            [ "$artifacts" = 1 ] || { echo "::error::run $metal_run_id has no live NativeAdrenoMetal artifact"; exit 1; }
           fi
           if [ "$release" = true ]; then
             [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.]*)?$ ]] || { echo "::error::version '$version' is not N.N.N[-suffix]"; exit 1; }
@@ -105,26 +83,47 @@ jobs:
             echo "release $REF_NAME exists already (published from a machine): this run builds and tests only"
             release=false
           fi
+          # The runtime job never checks out app/: a pull request or a push to a branch (never a tag, never a
+          # dispatch) that changes only the app/ submodule pointer, with docs/ or top-level *.md beside it, cannot
+          # change the runtime package, so its runtime job is skipped and the APK jobs still run
+          # (orumanayurpanjayat-ux/OneiOS 538c1174). Any other path, or commits git cannot compare, keep the runtime job.
+          if [ "$release" = false ] && { [ "$EVENT" = pull_request ] || { [ "$EVENT" = push ] && [[ $REF != refs/tags/* ]]; }; }; then
+            base= head= range=..
+            if [ "$EVENT" = pull_request ]; then
+              base=$(jq -r '.pull_request.base.sha // empty' "$GITHUB_EVENT_PATH")
+              head=$(jq -r '.pull_request.head.sha // empty' "$GITHUB_EVENT_PATH")
+              range=...
+            else
+              base=$(jq -r '.before // empty' "$GITHUB_EVENT_PATH")
+              head=$GITHUB_SHA
+            fi
+            if [[ $base =~ ^[0-9a-f]{40}$ && $head =~ ^[0-9a-f]{40}$ && $base != 0000000000000000000000000000000000000000 ]] &&
+               git cat-file -e "$base^{commit}" 2>/dev/null && git cat-file -e "$head^{commit}" 2>/dev/null &&
+               changed=$(git diff --name-only --no-renames "$base$range$head" 2>/dev/null) && [ -n "$changed" ]; then
+              app_changed=false other=false
+              while IFS= read -r path; do
+                case "$path" in
+                  app) app_changed=true ;;
+                  docs/*) ;;
+                  */*) other=true ;;
+                  *.md) ;;
+                  *) other=true ;;
+                esac
+              done <<< "$changed"
+              if [ "$app_changed" = true ] && [ "$other" = false ]; then
+                runtime=false
+                echo "only the app/ submodule pointer (and docs) changed: the runtime job is skipped, the APK jobs run"
+              fi
+            fi
+          fi
           echo "release=$release version=$version runtime=$runtime apk=$apk"
-          { echo "release=$release"; echo "version=$version"; echo "runtime=$runtime"; echo "apk=$apk"; echo "metal_run_id=$metal_run_id"; } >> "$GITHUB_OUTPUT"
-
-  metal:
-    needs: plan
-    if: needs.plan.outputs.runtime == 'true' && needs.plan.outputs.metal_run_id == ''
-    uses: ./.github/workflows/metal-plugin.yml
-    with:
-      target: 'iPhone18,2 24A446'
+          { echo "release=$release"; echo "version=$version"; echo "runtime=$runtime"; echo "apk=$apk"; } >> "$GITHUB_OUTPUT"
 
   runtime:
-    needs: [plan, metal]
-    if: >-
-      always() && needs.plan.outputs.runtime == 'true' &&
-      (needs.metal.result == 'success' || needs.plan.outputs.metal_run_id != '')
+    needs: plan
+    if: needs.plan.outputs.runtime == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    permissions:
-      actions: read
-      contents: read
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.plan.outputs.version }}
@@ -153,11 +152,13 @@ jobs:
           [ -z "$(ls -A app 2>/dev/null)" ] || { echo "::error::app/ has files: the runtime job must not check out the fork"; exit 1; }
       - name: No firmware, no large binaries and no Python in git
         run: .github/scripts/check-tracked-files.sh
+      - name: Key runtime, kernel, Metal and release invariants
+        run: .github/scripts/check-invariants.sh
       - name: Script syntax
         run: |
           set -euo pipefail
           git ls-files -z '*.sh' | xargs -0 -n1 bash -n
-          shellcheck -S error $(git ls-files 'kernel/*.sh' 'runtime/*.sh' '.github/*.sh')
+          shellcheck -S error $(git ls-files 'kernel/*.sh' 'runtime/*.sh' '.github/*.sh' 'scripts/release/*.sh')
       - name: NDK 28.2.13676358, the Rust target and oneios-tool
         run: .github/scripts/setup-build.sh
       - name: Sources the runtime links (Droid-VM's virglrenderer for drm2kgsl, the 3D GPU)
@@ -168,11 +169,6 @@ jobs:
           set -euo pipefail
           scripts/setup/get-references.sh virglrenderer
           test -f external/virglrenderer/src/drm/drm2kgsl/drm2kgsl_renderer.c || { echo "virglrenderer checkout has no drm2kgsl"; exit 1; }
-      - name: Pinned source licences for the guest plug-ins
-        run: |
-          set -euo pipefail
-          kernel/fetch.sh Droid-VM-UniXNU
-          scripts/setup/get-references.sh NativeMetal NativeAdreno NativeMobileDisplay AdrenoPM4 metal2vulkan mesa-droidvm
       - name: Host tests
         run: |
           set -euo pipefail
@@ -201,38 +197,7 @@ jobs:
           gh release download "$ktag" --repo "$krepo" --pattern 'xnu-*.tar.zst' --dir out/kernel/dl
           echo "$ksha  $(ls out/kernel/dl/xnu-*.tar.zst)" | sha256sum -c -
           zstd -dc out/kernel/dl/xnu-*.tar.zst | tar -x -C out/kernel/current
-      - name: Download the Metal and capture plug-ins
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: NativeAdrenoMetal
-          path: out/metal-guest
-          run-id: ${{ needs.plan.outputs.metal_run_id || github.run_id }}
-          github-token: ${{ github.token }}
-      - name: Verify the selected Metal artifact target
-        run: |
-          set -euo pipefail
-          bundle=out/metal-guest/NativeAdrenoMetal.bundle
-          addon=out/metal-guest/NativeAdrenoMetal.gpuaddon
-          record=out/metal-guest/NativeAdrenoMetal.build.json
-          manifest=out/metal-guest/NativeAdrenoMetal.sha256
-          runtime=out/metal-guest/NativeAdrenoMetal.runtime
-          for file in "$bundle/NativeAdrenoMetal" "$bundle/libvulkan_freedreno.dylib" "$bundle/oneios-target" "$addon" "$addon.cdhashes" "$record" "$manifest" "$runtime" out/metal-guest/camera/H9ISP.mediacapture; do
-            [ -s "$file" ] || { echo "::error::Required Metal artifact is missing or empty: $file"; exit 1; }
-          done
-          sed 's#out/userland/#out/metal-guest/#g' "$manifest" | sha256sum --check --strict -
-          [ "$(cat "$runtime")" = rt ] || { echo "::error::Metal artifact uses runtime '$(cat "$runtime")'; the S24 Ultra release requires rt"; exit 1; }
-          [ "$(cat "$bundle/oneios-target")" = 'iPhone18,2 24A446' ] || { echo "::error::Metal artifact is for a different guest target"; exit 1; }
-          grep -Fq '"target": "iPhone18,2 24A446"' "$record" || { echo "::error::Metal build record target does not match"; exit 1; }
-          grep -Fq '"arch": "arm64e"' "$record" || { echo "::error::Metal build record does not identify arm64e binaries"; exit 1; }
-          grep -Fq 'ios macho-check passed' "$record" || { echo "::error::Metal build record does not confirm Mach-O validation"; exit 1; }
-          # Actions artifacts are ZIPs and extract files as 0644; restore the two guest executables before packaging.
-          chmod 0755 "$bundle/NativeAdrenoMetal" out/metal-guest/camera/H9ISP.mediacapture
       - name: Package (refuses Apple files and what Android cannot load)
-        env:
-          METAL_DIR: out/metal-guest
-          CAMERA_DIR: out/metal-guest/camera
-          ONEIOS_GPUADDON: out/metal-guest/NativeAdrenoMetal.gpuaddon
-          REQUIRE_METAL: '1'
         run: runtime/package.sh "$VERSION"
       - name: The package's xnuhost and gpuctl have drm2kgsl
         run: |
@@ -256,14 +221,8 @@ jobs:
           set -euo pipefail
           a=out/release/oneios-runtime-$VERSION-arm64.tar.zst
           ( cd out/release && sha256sum -c "$(basename "$a").sha256" )
-          zstd -dc "$a" | tar -t | tee members.txt | grep -Ev '^(runtime\.json|NOTICE|LICENSE|(bin|lib|scripts)/[^/].*|kernel/([0-9A-Z]+/)?xnu\.macho(\.build\.json)?|kernel/gpuaddon(\.cdhashes)?)$' && { echo "::error::the package has members outside the runtime's folders (above)"; exit 1; }
+          zstd -dc "$a" | tar -t | tee members.txt | grep -Ev '^(runtime\.json|NOTICE|LICENSE|(bin|lib|scripts)/[^/].*|kernel/([0-9A-Z]+/)?xnu\.macho(\.build\.json)?)$' && { echo "::error::the package has members outside the runtime's folders (above)"; exit 1; }
           [ "$(head -n 1 members.txt)" = runtime.json ] || { echo "::error::runtime.json is not the first member"; exit 1; }
-          grep -qx 'lib/guest/NativeAdrenoMetal.bundle/NativeAdrenoMetal' members.txt || { echo "::error::runtime has no Metal executable"; exit 1; }
-          grep -qx 'lib/guest/camera/H9ISP.mediacapture' members.txt || { echo "::error::runtime has no capture plug-in"; exit 1; }
-          grep -qx 'kernel/gpuaddon' members.txt || { echo "::error::runtime has no packaged GPU boot add-on"; exit 1; }
-          grep -qx 'kernel/gpuaddon.cdhashes' members.txt || { echo "::error::runtime has no GPU add-on trust hashes"; exit 1; }
-          zstd -dc "$a" | tar -xO runtime.json > runtime.json
-          jq -e '.metal.target == "iPhone18,2 24A446" and .camera.path == "lib/guest/camera"' runtime.json >/dev/null || { echo "::error::runtime manifest does not name the expected Metal and camera plug-ins"; exit 1; }
           echo "$(wc -l < members.txt) members, runtime.json first"
       - name: The phone's oneios-tool is the package's bin/oneios-tool, stripped, with its .sha256
         # runtime/package.sh builds tools/oneios-tool for aarch64-linux-android into bin/oneios-tool and writes the
@@ -406,11 +365,10 @@ jobs:
   #
   # xcode-27, not macos-15: both are arm64 macOS images with the Android SDK and JDK 21, but the 3-core macos-15 pool
   # was starved ("The job was not acquired by Runner of type hosted even after multiple attempts") and GitHub
-  # cancelled the job after ~15 minutes, turning every push red while plan/runtime/apk had passed. xcode-27 also
-  # runs the Metal build; queue the app tests behind it so Metal does not expire waiting for the same runner.
+  # cancelled the job after ~15 minutes, turning every push red while plan/runtime/apk had passed.
   apk-macos:
-    needs: [plan, apk, metal]
-    if: always() && needs.plan.outputs.apk == 'true' && needs.apk.result == 'success'
+    needs: plan
+    if: needs.plan.outputs.apk == 'true'
     runs-on: xcode-27
     timeout-minutes: 60
     permissions:

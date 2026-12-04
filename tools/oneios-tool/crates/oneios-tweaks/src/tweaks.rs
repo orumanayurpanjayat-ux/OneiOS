@@ -308,6 +308,51 @@ fn launchd_jobs(cx: &mut Context) -> Result<()> {
     } else {
         cx.say("kept", "DisableAllowed", "none of the disabled jobs is marked DisableAllowed = false", None);
     }
+    if !cx.daemons.jetsam.is_empty() {
+        let floors = cx.daemons.jetsam.clone();
+        let floor_labels: Vec<String> = floors.iter().map(|f| f.label.clone()).collect();
+        if cx.rw {
+            let mut raised = BTreeSet::new();
+            for file in jetsam_files(cx)? {
+                let Some(mut jetsam) = cx.root.read_plist(&file, None)? else { continue };
+                let labels = launchd::raise_jetsam_limits(&mut jetsam, &floors);
+                if !labels.is_empty() {
+                    write_root_binary(cx, &file, &jetsam)?;
+                    raised.extend(labels);
+                }
+            }
+            let list: Vec<String> = raised.into_iter().collect();
+            let note = if list.is_empty() {
+                "all configured Metal-daemon jetsam floors already met".to_string()
+            } else {
+                format!("raised jetsam memory floors for {} jobs", list.len())
+            };
+            cx.say(if list.is_empty() { "kept" } else { "applied" }, "jetsam limits", &note, if list.is_empty() { None } else { Some(&list) });
+        } else {
+            let overlay = launchd::supplemental_jetsam_overlay(&floors);
+            cx.data.mkdir(&mut cx.m, launchd::SUPPLEMENTAL_JETSAM_DIR, ROOT, 0o755)?;
+            let changed = cx.data.write_plist(&mut cx.m, launchd::SUPPLEMENTAL_JETSAM, &overlay, ROOT, 0o644, false, None)?;
+            let summary = floors
+                .iter()
+                .map(|f| format!("{} ({}/{} MB)", f.label, f.active_soft_mb, f.inactive_hard_mb))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let note = format!("Supplemental jetsam overlay at {} (root:wheel 0644): {summary}", launchd::SUPPLEMENTAL_JETSAM_GUEST);
+            cx.say(if changed { "applied" } else { "kept" }, "jetsam limits", &note, None);
+            let overrides = dict(vec![
+                ("path", launchd::SUPPLEMENTAL_JETSAM_GUEST.into()),
+                ("data_path", format!("/private/var/{}", launchd::SUPPLEMENTAL_JETSAM).into()),
+                ("owner", "root:wheel".into()),
+                ("mode", "0644".into()),
+                ("labels", strings(&floor_labels)),
+                (
+                    "how",
+                    "merged by iOS 27 launchd (SupplementalJetsamProperties); /private/var/oneios/preboot is union-bound over /private/preboot by hosted 0004".into(),
+                ),
+            ]);
+            cx.policy().set("jetsam_overrides", overrides);
+        }
+    }
     if !cx.rw {
         // The line's wording is kept as it was first written: the report is a file of the seed.
         cx.say("contract", "launch policy", "the kernel writes the same override before launchd starts (launch_policy.disable_jobs), for a Data volume whose file owners it cannot trust", None);

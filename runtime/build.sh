@@ -1,10 +1,12 @@
 #!/bin/bash
 # Build the runtime's phone binaries from the Rust workspace (runtime/Cargo.toml, runtime/RUST.md) and leave them in
 # STAGE (runtime/package.sh calls this).
-#   runtime/build.sh STAGE        cargo build --release --target aarch64-linux-android, then stage, stripped:
+#   runtime/build.sh [--with-gunyah] STAGE
+#                                 cargo build --release --target aarch64-linux-android, then stage, stripped:
 #                                   static (crt-static): bin/xnuhost (the task stub is inside it), bin/gpuctl, and the
 #                                     phone checks bin/bridgectl, bin/wifictl, bin/brightctl, bin/batteryctl,
 #                                     bin/thermalctl, bin/sensorctl, bin/displayctl, and the display helper's launcher bin/oneios-display
+#                                     (plus bin/oneios-gunyah when --with-gunyah / WITH_GUNYAH=1 or runtime/gunyah/Cargo.toml is present)
 #                                   dynamic (they need Android's libraries): bin/oneios-audio (libaaudio), bin/oneios-camera
 #                                     and bin/camctl (camera2ndk, mediandk, binder_ndk), bin/oneios-encoder and bin/encctl
 #                                     (mediandk), bin/liboneios-display.so (the JNI library, -z defs)
@@ -12,6 +14,7 @@
 #                                 Then runtime/package/elf-check.sh STAGE: every dynamic ELF file of the stage must need
 #                                 only API 30 stubs of the NDK and find each undefined symbol in one of them, or the build
 #                                 fails (exit 1)
+#   runtime/build.sh gunyah [OUT] build only static bin/oneios-gunyah into OUT/bin/oneios-gunyah (default out/gunyah)
 #   runtime/build.sh --test       the host suite: runtime/host-tests.sh (cargo test --workspace, the qemu boots of the
 #                                 test kernel, the link checks; on a Mac in an arm64 Linux container)
 # Build hosts: Linux x86_64 and macOS (the NDK's darwin-x86_64 tools). Needs rustup's aarch64-linux-android and
@@ -32,11 +35,75 @@ export NDK=${NDK:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-$NDK_DEFAULT}}}
 TOOLS=$NDK/toolchains/llvm/prebuilt/$NDK_HOST/bin
 [ -x "$TOOLS/aarch64-linux-android30-clang" ] || { echo "build: no NDK at $NDK ($NDK_HOST)" >&2; exit 1; }
 STRIP=$TOOLS/llvm-strip
-if [ "${1:-}" = --test ]; then
-  exec "$ROOT/runtime/host-tests.sh"
+WITH_GUNYAH=${WITH_GUNYAH:-0}
+GUNYAH_ONLY=0
+STAGE=""
+GUNYAH_OUT=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --test)
+      exec "$ROOT/runtime/host-tests.sh"
+      ;;
+    --with-gunyah)
+      WITH_GUNYAH=1
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "usage: runtime/build.sh [--with-gunyah] STAGE | gunyah [OUT] | --test" >&2
+      exit 2
+      ;;
+    *)
+      if [ -z "$STAGE" ]; then
+        STAGE=$1
+      elif [ "$STAGE" = gunyah ] && [ -z "$GUNYAH_OUT" ]; then
+        GUNYAH_OUT=$1
+      else
+        echo "usage: runtime/build.sh [--with-gunyah] STAGE | gunyah [OUT] | --test" >&2
+        exit 2
+      fi
+      shift
+      ;;
+  esac
+done
+if [ -z "$STAGE" ] && [ $# -gt 0 ]; then STAGE=$1; shift; fi
+[ -n "$STAGE" ] || { echo "usage: runtime/build.sh [--with-gunyah] STAGE | gunyah [OUT] | --test" >&2; exit 2; }
+if [ "$STAGE" = gunyah ]; then
+  GUNYAH_ONLY=1
+  WITH_GUNYAH=1
+  STAGE=${GUNYAH_OUT:-${GUNYAH_STAGE:-$ROOT/out/gunyah}}
 fi
-STAGE=${1:?usage: runtime/build.sh STAGE | --test}
 [ -d "$HOME/.cargo/bin" ] && PATH=$HOME/.cargo/bin:$PATH
+GUNYAH_MANIFEST=$ROOT/runtime/gunyah/Cargo.toml
+if [ "$WITH_GUNYAH" = 1 ] && [ ! -f "$GUNYAH_MANIFEST" ]; then
+  echo "build: --with-gunyah / WITH_GUNYAH=1 / gunyah target requested, but $GUNYAH_MANIFEST is missing" >&2
+  exit 1
+fi
+A=aarch64-linux-android
+STATIC_DIR=$ROOT/runtime/target/android-static
+DYNAMIC_DIR=$ROOT/runtime/target/android
+cargo_static() {
+  CARGO_TARGET_DIR=$STATIC_DIR cargo build --release --locked --target $A \
+    --config "target.$A.rustflags=[\"-C\",\"target-feature=+crt-static\"]" "$@"
+}
+cargo_dynamic() { CARGO_TARGET_DIR=$DYNAMIC_DIR cargo build --release --locked --target $A "$@"; }
+stage() { # DIR NAME...: strip each built NAME into STAGE/bin
+  local dir=$1; shift
+  for name in "$@"; do "$STRIP" -o "$STAGE/bin/$name" "$dir/$A/release/$name"; chmod 0755 "$STAGE/bin/$name"; done
+}
+if [ "$GUNYAH_ONLY" = 1 ]; then
+  mkdir -p "$STAGE/bin"
+  STAGE=$(cd "$STAGE" && pwd)
+  cd "$ROOT/runtime"
+  cargo_static -p oneios-gunyah --bin oneios-gunyah
+  stage "$STATIC_DIR" oneios-gunyah
+  "$ROOT/runtime/package/elf-check.sh" "$STAGE/bin/oneios-gunyah"
+  echo "build: $STAGE/bin/oneios-gunyah ($(wc -c < "$STAGE/bin/oneios-gunyah" | tr -d ' ') bytes)"
+  exit 0
+fi
 # The phone's xnuhost needs the GPU's renderer (drm2kgsl, from external/virglrenderer). Without that checkout
 # drm2kgsl-sys builds without it and xnuhost says so only when it starts on the phone ("gpu: 2D only: this build has no
 # drm2kgsl"). Ported from YumikoHayamato/OneiOS (s25-ultra-sm8750, b7efdea): there external/ was a link into a tmpfs that
@@ -53,18 +120,6 @@ fi
 mkdir -p "$STAGE/bin" "$STAGE/lib"
 STAGE=$(cd "$STAGE" && pwd)
 cd "$ROOT/runtime"
-A=aarch64-linux-android
-STATIC_DIR=$ROOT/runtime/target/android-static
-DYNAMIC_DIR=$ROOT/runtime/target/android
-cargo_static() {
-  CARGO_TARGET_DIR=$STATIC_DIR cargo build --release --locked --target $A \
-    --config "target.$A.rustflags=[\"-C\",\"target-feature=+crt-static\"]" "$@"
-}
-cargo_dynamic() { CARGO_TARGET_DIR=$DYNAMIC_DIR cargo build --release --locked --target $A "$@"; }
-stage() { # DIR NAME...: strip each built NAME into STAGE/bin
-  local dir=$1; shift
-  for name in "$@"; do "$STRIP" -o "$STAGE/bin/$name" "$dir/$A/release/$name"; chmod 0755 "$STAGE/bin/$name"; done
-}
 
 # Static: xnuhost and gpuctl (runtime/xnuhost; docs/booter.md, docs/gpu.md), and the phone checks, which the OneOS fork's
 # Hardware checks screen runs with One UI up (as root): bridgectl (cpu, haptic, haptic-pattern, bt, audio), wifictl (status
@@ -75,6 +130,12 @@ stage() { # DIR NAME...: strip each built NAME into STAGE/bin
 cargo_static -p xnuhost --bins
 cargo_static -p onebridges --bin bridgectl --bin wifictl --bin brightctl --bin batteryctl --bin thermalctl --bin sensorctl
 stage "$STATIC_DIR" xnuhost gpuctl bridgectl wifictl brightctl batteryctl thermalctl sensorctl
+# Optional opt-in Gunyah/crosvm runner (docs/gunyah.md): built whenever runtime/gunyah/Cargo.toml is present or
+# --with-gunyah / WITH_GUNYAH=1 is passed; standard builds without runtime/gunyah stay completely unchanged.
+if [ "$WITH_GUNYAH" = 1 ] || [ -f "$GUNYAH_MANIFEST" ]; then
+  cargo_static -p oneios-gunyah --bin oneios-gunyah
+  stage "$STATIC_DIR" oneios-gunyah
+fi
 # Dynamic: the helpers that call Android's own libraries (AAudio, Camera2, MediaCodec) and their phone checks
 # (runtime/bridges/camera/README.md, runtime/bridges/encoder/README.md).
 cargo_dynamic -p onebridges --bin oneios-audio

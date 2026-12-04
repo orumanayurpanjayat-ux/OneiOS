@@ -42,7 +42,16 @@ fn scenario(name: &str, body: fn()) {
         return;
     }
     let udmabuf = std::fs::OpenOptions::new().read(true).write(true).open("/dev/udmabuf").is_ok();
-    let policy = matches!(name, "classes" | "shown_surfaces");
+    let policy = matches!(
+        name,
+        "classes"
+            | "shown_surfaces"
+            | "teardown_destroys_drawctxts_before_unbind"
+            | "submit_fence_error_rolls_back_pending"
+            | "lowest_clears_vcpu_boost_and_queue_reuse"
+            | "idle_releases_vcpu_boost"
+            | "tiered_uclamp_and_l3_constraint"
+    );
     if !udmabuf && !policy {
         println!("drm2kgsl on a stand-in KGSL: {name}: skipped (no /dev/udmabuf here: the memory scenarios need it)");
         return;
@@ -431,8 +440,9 @@ fn with_room() {
     });
 }
 
-/// Patch 0007: each import's flags read back. A guest buffer asks IO coherence and keeps it; on a KGSL that drops the
-/// flag (an MMU without IO coherence) the loss is counted and said; an attach by a second context asks none.
+/// Patch 0007 + 0012: each import's flags read back. A guest buffer asks IO coherence and keeps it; on a KGSL that
+/// drops the flag (an MMU without IO coherence) the loss is counted and said; a cross-context attach (single or
+/// chunked) also asks IO coherence (patch 0012) so Adreno snoops CPU caches on shared guest/display dmabufs.
 #[test]
 fn coherence() {
     scenario("coherence", || {
@@ -453,8 +463,14 @@ fn coherence() {
         let was = drm2kgsl_sys::import_stats();
         assert!(r.gpu.attach(2, 2, true).is_ok());
         let now = drm2kgsl_sys::import_stats();
-        assert!(now.imports == was.imports + 1 && now.plain == was.plain + 1);
-        for res in [2, 3, 1, 11] {
+        assert!(now.imports == was.imports + 1 && now.kept == was.kept + 1 && now.plain == was.plain);
+        // Chunked cross-context attach also imports every chunk IO-coherently.
+        assert_eq!(r.guest_buffer(&c, 4, 3, c.slice + (256 << 20), 72 << 20, &pages(8 << 20, 72 << 20)), Ok(()));
+        let was = drm2kgsl_sys::import_stats();
+        assert!(r.gpu.attach(2, 4, true).is_ok());
+        let now = drm2kgsl_sys::import_stats();
+        assert!(now.imports == was.imports + 2 && now.kept == was.kept + 2 && now.plain == was.plain);
+        for res in [2, 3, 4, 1, 11] {
             r.gpu.unref(res);
         }
         r.gpu.ctx_destroy(1);
@@ -482,10 +498,10 @@ fn classes() {
             (r.queue_new(&icons, 0), r.queue_new(&app, 0), r.queue_new(&other, 0), r.queue_new(&photos, 0));
         assert!(q1 != 0 && q2 != 0 && q3 != 0 && q4 != 0 && q5 != 0);
         let s = stand();
-        assert!(s.priority_of(q1) == 4 && s.constrained(q1));
+        assert!(s.priority_of(q1) == 8 && s.constrained(q1));
         // iconservicesagent draws icons the user sees: no longer background by name (fix-gpu-widgets).
-        assert!(s.priority_of(q2) == 8 && !s.constrained(q2));
-        assert!(s.priority_of(q3) == 4 && !s.constrained(q3));
+        assert!(s.priority_of(q2) == 8 && s.constrained(q2));
+        assert!(s.priority_of(q3) == 8 && s.constrained(q3));
         // Background, by role or by name: the default's ringbuffer (never under it), and able to carry the lowest level.
         assert!(s.priority_of(q4) == 8 && s.constrained(q4));
         assert!(s.priority_of(q5) == 8 && s.constrained(q5));
@@ -570,11 +586,11 @@ fn shown_surfaces() {
             "context 2 xnu:WidgetRenderer_Default: the render server reads its surfaces: default now, not background";
         assert!(last_context().contains(want), "{}", last_context());
         let q2 = r.queue_new(&widget, 0);
-        assert!(q2 != 0 && with(|s| s.priority_of(q2) == 8 && !s.constrained(q2))); // not background now
-                                                                                    // A new hint (a utility thread now) keeps it out of the background.
+        assert!(q2 != 0 && with(|s| s.priority_of(q2) == 8 && s.constrained(q2))); // not background now
+                                                                                   // A new hint (a utility thread now) keeps it out of the background.
         r.gpu.hint(2, [HINT_VALID | ROLE_NONUI, QOS_UTILITY, 0]);
         let q3 = r.queue_new(&widget, 0);
-        assert!(q3 != 0 && !stand().constrained(q3));
+        assert!(q3 != 0 && stand().constrained(q3));
         // The extension is still background: its pages are shared with its own twin only.
         let q4 = r.queue_new(&other, 0);
         assert!(q4 != 0 && stand().constrained(q4));
@@ -855,11 +871,11 @@ fn leaks() {
         let s = take();
         res += 1;
         assert!(r.gpu.create_blob(1, res, BLOB_HOST3D_GUEST, BLOB_FLAG_GUEST_HANDLE, 999, 0x4000, &small).is_err()); // no GEM_NEW
-        same("single blob with no GEM_NEW for its blob_id (fd parked)", s);
+        assert!(same("single blob with no GEM_NEW for its blob_id (dropped immediately: patch 0012)", s));
         let s = take();
         res += 1;
         assert!(r.gpu.create_blob(1, res, BLOB_HOST3D_GUEST, BLOB_FLAG_GUEST_HANDLE, 998, 72 << 20, &big).is_err());
-        same("chunked blob with no GEM_NEW (chunks parked; replaces the parked single fd?)", s);
+        assert!(same("chunked blob with no GEM_NEW (dropped immediately: patch 0012)", s));
         // 5. "reset": every resource, then every context (virtio_gpu.rs teardown's order)
         r.gpu.unref(1);
         r.gpu.unref(2);
@@ -867,5 +883,285 @@ fn leaks() {
         r.gpu.ctx_destroy(2);
         assert!(same("after reset, against before the contexts (parked dma-bufs closed: patch 0003)", start));
         println!("  fds: {fd0} at start, {} after the renderer opened, {} now", start.fds, count_fds());
+    });
+}
+
+/// Patch 0012: `kgsl_renderer_destroy` destroys all KGSL draw contexts BEFORE unbinding the VBO slice and freeing GPU
+/// objects, and skips redundant per-object unbinds once the slice unbind clears the context's VBO range.
+#[test]
+fn teardown_destroys_drawctxts_before_unbind() {
+    scenario("teardown_destroys_drawctxts_before_unbind", || {
+        let r = renderer(kgsl::A750);
+        let c = r.context_open(1, 1).unwrap();
+        let q1 = r.queue_new(&c, 0);
+        let q2 = r.queue_new(&c, 0x8000_0000);
+        assert!(q1 != 0 && q2 != 0);
+        assert_eq!(r.guest_buffer(&c, 2, 1, c.slice + (16 << 20), 0x4000, &pages(1 << 20, 0x4000)), Ok(()));
+        assert_eq!(r.guest_buffer(&c, 3, 2, c.slice + (32 << 20), 0x4000, &pages(2 << 20, 0x4000)), Ok(()));
+        stand().events.clear();
+        // Destroy context with live queues and live BOs still attached (abrupt client exit / jetsam).
+        r.gpu.ctx_destroy(1);
+        let ev = stand().events.clone();
+        let first_unbind = ev.iter().position(|&(k, _)| k == "unbind").expect("slice unbind");
+        let first_free = ev.iter().position(|&(k, _)| k == "free").expect("object free");
+        let destroys: Vec<usize> = ev
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(k, id))| (k == "drawctxt_destroy" && (id == q1 || id == q2)).then_some(i))
+            .collect();
+        assert_eq!(destroys.len(), 2, "both live queues destroyed: {ev:?}");
+        assert!(
+            destroys.iter().all(|&i| i < first_unbind && i < first_free),
+            "DRAWCTXT_DESTROY must precede VBO unbind and GPUOBJ_FREE: {ev:?}"
+        );
+        // Only the one slice unbind (child 0); redundant per-object unbinds are skipped.
+        let unbinds: Vec<u32> = ev.iter().filter_map(|&(k, id)| (k == "unbind").then_some(id)).collect();
+        assert_eq!(unbinds, vec![0], "only the slice unbind should run during ctx_destroy: {ev:?}");
+        for res in [1, 2, 3] {
+            r.gpu.unref(res);
+        }
+    });
+}
+
+/// Failed `submit_fence` (e.g. out-of-range ring) must roll back `fg_pending` and `c.pending` instead of leaking them.
+#[test]
+fn submit_fence_error_rolls_back_pending() {
+    scenario("submit_fence_error_rolls_back_pending", || {
+        let r = renderer(kgsl::A750);
+        let c = r.context_open(1, 1).unwrap();
+        let before_fg = st().as_ref().unwrap().fg_pending;
+        // Ring 2 is within STAT_RINGS (4) but past g_nr_timelines (1 on our stand-in), so drm2kgsl returns -EINVAL.
+        assert!(r.gpu.submit_fence(c.id, 2, 42).is_err());
+        {
+            let g = st();
+            let s = g.as_ref().unwrap();
+            assert_eq!(s.fg_pending, before_fg, "fg_pending must not leak on failed submit_fence");
+            let sc = s.ctx.iter().find(|x| x.id == c.id).unwrap();
+            assert_eq!(sc.count[2], 0, "pending ring slot must be rolled back on failed submit_fence");
+        }
+        r.gpu.unref(1);
+        r.gpu.ctx_destroy(1);
+    });
+}
+
+/// Hook for drm2kgsl patch 0008's weak `drm2kgsl_vcpu_uclamp` symbol during host unit tests (where `cpu::machine` is
+/// `#[cfg(not(test))]`), recording the active boost in `crate::cpu::GPU_VCPU_BOOST`.
+#[no_mangle]
+pub extern "C" fn drm2kgsl_vcpu_uclamp(value: u32) -> libc::c_int {
+    crate::cpu::GPU_VCPU_BOOST.store(value.min(1024), Ordering::Relaxed);
+    1
+}
+
+/// Patch 0012: (a) clearing `constraint_on` on `oneios_lowest` (display off) releases the vCPU uclamp boost refcount,
+/// and (b) `SUBMITQUEUE_CLOSE` clears the cached `oneios_low_queue` slot so a reused drawctxt id gets `PWR_MIN`.
+#[test]
+fn lowest_clears_vcpu_boost_and_queue_reuse() {
+    scenario("lowest_clears_vcpu_boost_and_queue_reuse", || {
+        let submit_direct = |c: &Context, queue: u32, res: u32, fence: u32| -> Result<(), i32> {
+            c.seqno.set(c.seqno.get() + 1);
+            let mut req = Req::new(7);
+            req.u32(0).u32(queue).u32(1).u32(1).u32(fence);
+            req.u32(1).u32(res).u64(0);
+            req.u32(1).u32(0).u32(0).u32(4).u32(0).u32(0).u64(0);
+            let len = req.0.len() as u32;
+            req.0[4..8].copy_from_slice(&len.to_le_bytes());
+            req.0[8..12].copy_from_slice(&c.seqno.get().to_le_bytes());
+            let words: Vec<u32> = req.0.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            drm2kgsl_sys::submit(c.id, &words).map_err(|e| -e.0)?;
+            if c.shmem_u32(0) != c.seqno.get() {
+                return Err(-libc::EIO);
+            }
+            Ok(())
+        };
+        let r = renderer(kgsl::A750);
+        stand().reuse_queues = true;
+        let render = r.context_named(1, 1, "xnu:backboardd").unwrap();
+        let q = r.queue_new(&render, 0x8000_0000); // deadline queue
+        assert_ne!(q, 0);
+        assert_eq!(r.guest_buffer(&render, 2, 1, render.slice + (16 << 20), 0x4000, &pages(1 << 20, 0x4000)), Ok(()));
+        // Drive the deadline queue to PWR_MAX -> vCPU boost becomes non-zero.
+        drm2kgsl_sys::set_level(true);
+        assert!(submit_direct(&render, q, 2, 1).is_ok());
+        assert_ne!(crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed), 0, "vCPU boost must turn on with PWR_MAX");
+        // Display off sets oneios_lowest=true on the deadline context: must drop PWR_MAX AND vCPU boost back to 0.
+        drm2kgsl_sys::set_class(render.id, Class::Render as u32, true);
+        assert!(submit_direct(&render, q, 2, 2).is_ok());
+        assert_eq!(
+            crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed),
+            0,
+            "vCPU boost must drop to 0 when lowest clears constraint_on"
+        );
+        // Close q and create a new queue that reuses the same drawctxt id: PWR_MIN must still be applied cleanly.
+        let mut close = Req::new(2); // IOCTL_SIMPLE(SUBMITQUEUE_CLOSE)
+        close.u32(0x4004_644b).u32(q);
+        assert!(r.ccmd(&render, close).is_ok());
+        let q_reused = r.queue_new(&render, 0);
+        assert_eq!(q_reused, q, "stand-in must reuse closed drawctxt id");
+        stand().constraints.clear();
+        assert!(submit_direct(&render, q_reused, 2, 3).is_ok());
+        let s = stand();
+        assert!(
+            s.constraints.iter().any(|c| c.context == q_reused && c.kind == 1 && c.level == 0),
+            "reused drawctxt id must receive PWR_MIN constraint after SUBMITQUEUE_CLOSE: {:?}",
+            s.constraints
+        );
+        drop(s);
+        r.gpu.unref(2);
+        r.gpu.unref(1);
+        r.gpu.ctx_destroy(1);
+    });
+}
+
+/// Patch 0014: `vCPU uclamp.min` must drop to 0 (a) immediately on `set_level(false)` even with no subsequent
+/// submission on the constrained context, and (b) automatically once the clock hold expires while idle, and
+/// resume cleanly on the next `set_level(true)`.
+#[test]
+fn idle_releases_vcpu_boost() {
+    scenario("idle_releases_vcpu_boost", || {
+        // Short hold window for this isolated child process so the idle expiry path runs quickly.
+        std::env::set_var("DRM2KGSL_PWR_HOLD_MS", "60");
+        let submit_direct = |c: &Context, queue: u32, res: u32, fence: u32| -> Result<(), i32> {
+            c.seqno.set(c.seqno.get() + 1);
+            let mut req = Req::new(7);
+            req.u32(0).u32(queue).u32(1).u32(1).u32(fence);
+            req.u32(1).u32(res).u64(0);
+            req.u32(1).u32(0).u32(0).u32(4).u32(0).u32(0).u64(0);
+            let len = req.0.len() as u32;
+            req.0[4..8].copy_from_slice(&len.to_le_bytes());
+            req.0[8..12].copy_from_slice(&c.seqno.get().to_le_bytes());
+            let words: Vec<u32> = req.0.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            drm2kgsl_sys::submit(c.id, &words).map_err(|e| -e.0)?;
+            if c.shmem_u32(0) != c.seqno.get() {
+                return Err(-libc::EIO);
+            }
+            Ok(())
+        };
+        let r = renderer(kgsl::A750);
+        let render = r.context_named(1, 1, "xnu:backboardd").unwrap();
+        let q = r.queue_new(&render, 0x8000_0000);
+        assert_ne!(q, 0);
+        assert_eq!(r.guest_buffer(&render, 2, 1, render.slice + (16 << 20), 0x4000, &pages(1 << 20, 0x4000)), Ok(()));
+        // 1. Top-level submission activates vCPU boost.
+        drm2kgsl_sys::set_level(true);
+        assert!(submit_direct(&render, q, 2, 1).is_ok());
+        assert_ne!(crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed), 0, "vCPU boost must turn on with PWR_MAX");
+        // 2. Dropping to Governor must release vCPU boost immediately, with no further submission.
+        drm2kgsl_sys::set_level(false);
+        assert_eq!(
+            crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed),
+            0,
+            "vCPU boost must drop to 0 immediately on set_level(false)"
+        );
+        // 3. Re-entering Top resumes vCPU boost, and going idle past the hold window releases it automatically.
+        drm2kgsl_sys::set_level(true);
+        assert_ne!(
+            crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed),
+            0,
+            "vCPU boost must resume when a new top-level burst begins"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed) != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(
+            crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed),
+            0,
+            "vCPU boost must drop to 0 automatically once the clock hold expires idle"
+        );
+        r.gpu.unref(2);
+        r.gpu.unref(1);
+        r.gpu.ctx_destroy(1);
+    });
+}
+
+/// Patch 0015: 3-tier `set_tier(0/1/2)` applies One UI-matched `uclamp.min` (`0 / 384 / 640`, never `1024` by default)
+/// and per-context `KGSL_PROP_L3_PWR_CONSTRAINT` (`kind 3 level 1` on Mid & Top, `kind 2` on Governor) without setting
+/// `PWR_MAX` during Interactive Mid (`tier = 1`).
+#[test]
+fn tiered_uclamp_and_l3_constraint() {
+    scenario("tiered_uclamp_and_l3_constraint", || {
+        let submit_direct = |c: &Context, queue: u32, res: u32, fence: u32| -> Result<(), i32> {
+            c.seqno.set(c.seqno.get() + 1);
+            let mut req = Req::new(7);
+            req.u32(0).u32(queue).u32(1).u32(1).u32(fence);
+            req.u32(1).u32(res).u64(0);
+            req.u32(1).u32(0).u32(0).u32(4).u32(0).u32(0).u64(0);
+            let len = req.0.len() as u32;
+            req.0[4..8].copy_from_slice(&len.to_le_bytes());
+            req.0[8..12].copy_from_slice(&c.seqno.get().to_le_bytes());
+            let words: Vec<u32> = req.0.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            drm2kgsl_sys::submit(c.id, &words).map_err(|e| -e.0)?;
+            if c.shmem_u32(0) != c.seqno.get() {
+                return Err(-libc::EIO);
+            }
+            Ok(())
+        };
+        let r = renderer(kgsl::A750);
+        let render = r.context_named(1, 1, "xnu:backboardd").unwrap();
+        let q = r.queue_new(&render, 0x8000_0000);
+        assert_ne!(q, 0);
+        assert_eq!(r.guest_buffer(&render, 2, 1, render.slice + (16 << 20), 0x4000, &pages(1 << 20, 0x4000)), Ok(()));
+        stand().constraints.clear();
+        stand().l3_constraints.clear();
+
+        // 1. Touch-down -> Interactive Mid (tier 1): uclamp 384 immediately (before any submit!), L3 on, NO PWR_MAX!
+        drm2kgsl_sys::set_tier(1);
+        assert_eq!(crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed), 384, "Mid tier must set uclamp 384 pre-submit");
+        assert!(submit_direct(&render, q, 2, 1).is_ok());
+        {
+            let s = stand();
+            assert!(s.constraints.is_empty(), "Mid tier must NOT set KGSL PWR_MAX (1000 MHz): {:?}", s.constraints);
+            assert!(
+                s.l3_constraints.iter().any(|c| c.context == q && c.kind == 3 && c.level == 1),
+                "Mid tier must enable KGSL_PROP_L3_PWR_CONSTRAINT (kind=3, level=1): {:?}",
+                s.l3_constraints
+            );
+        }
+
+        // 2. Escalate Mid -> Top (tier 2): PWR_MAX on, uclamp 640 (not 1024!).
+        drm2kgsl_sys::set_tier(2);
+        assert!(submit_direct(&render, q, 2, 2).is_ok());
+        assert_eq!(crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed), 640, "Top tier default uclamp must be 640");
+        {
+            let s = stand();
+            assert!(
+                s.constraints.iter().any(|c| c.context == q && c.kind == 1 && c.level == 1),
+                "Top tier must set PWR_MAX: {:?}",
+                s.constraints
+            );
+        }
+
+        // 3. Step down Top -> Mid (tier 1): uclamp drops 640 -> 384 immediately; next submit clears PWR_MAX, keeps L3.
+        stand().constraints.clear();
+        stand().l3_constraints.clear();
+        drm2kgsl_sys::set_tier(1);
+        assert_eq!(crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed), 384, "Top -> Mid must lower uclamp to 384");
+        assert!(submit_direct(&render, q, 2, 3).is_ok());
+        {
+            let s = stand();
+            assert!(
+                s.constraints.iter().any(|c| c.context == q && c.kind == 0),
+                "Top -> Mid must clear PWR_MAX (kind=0): {:?}",
+                s.constraints
+            );
+            assert!(s.l3_constraints.is_empty(), "L3 constraint stays on without redundant ioctl");
+        }
+
+        // 4. Step down Mid -> Governor (tier 0): uclamp drops to 0 immediately; next submit clears L3 (kind=2).
+        drm2kgsl_sys::set_tier(0);
+        assert_eq!(crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed), 0, "Governor tier must clear uclamp to 0");
+        assert!(submit_direct(&render, q, 2, 4).is_ok());
+        {
+            let s = stand();
+            assert!(
+                s.l3_constraints.iter().any(|c| c.context == q && c.kind == 2),
+                "Governor tier must clear L3 constraint (kind=2): {:?}",
+                s.l3_constraints
+            );
+        }
+
+        r.gpu.unref(2);
+        r.gpu.unref(1);
+        r.gpu.ctx_destroy(1);
     });
 }

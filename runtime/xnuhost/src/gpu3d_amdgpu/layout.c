@@ -28,6 +28,7 @@ static const uint64_t layout[] = {
   sizeof(struct drm_amdgpu_cs_chunk_dep), sizeof(struct drm_amdgpu_cs_chunk_sem), sizeof(union drm_amdgpu_wait_cs),
   sizeof(struct drm_amdgpu_gem_metadata), sizeof(union drm_amdgpu_vm), sizeof(struct drm_amdgpu_info_device),
   sizeof(struct drm_amdgpu_info_hw_ip), sizeof(struct drm_amdgpu_info_vram_gtt),
+  sizeof(struct drm_amdgpu_heap_info), sizeof(struct drm_amdgpu_memory_info),
   // offsets
   offsetof(struct drm_version, name_len), offsetof(struct drm_version, desc),
   offsetof(struct drm_syncobj_handle, fd), offsetof(struct drm_amdgpu_info, query),
@@ -63,7 +64,8 @@ static const uint64_t layout[] = {
   AMDGPU_VM_PAGE_READABLE, AMDGPU_VM_PAGE_EXECUTABLE, AMDGPU_VM_PAGE_PRT, AMDGPU_HW_IP_GFX, AMDGPU_HW_IP_NUM,
   AMDGPU_CHUNK_ID_IB, AMDGPU_CHUNK_ID_FENCE, AMDGPU_CHUNK_ID_DEPENDENCIES, AMDGPU_CHUNK_ID_SYNCOBJ_OUT,
   AMDGPU_CHUNK_ID_BO_HANDLES, AMDGPU_INFO_HW_IP_INFO, AMDGPU_INFO_VRAM_USAGE, AMDGPU_INFO_GTT_USAGE,
-  AMDGPU_INFO_VRAM_GTT, AMDGPU_INFO_READ_MMR_REG, AMDGPU_INFO_DEV_INFO, AMDGPU_INFO_VIS_VRAM_USAGE, AMDGPU_FAMILY_AI,
+  AMDGPU_INFO_VRAM_GTT, AMDGPU_INFO_READ_MMR_REG, AMDGPU_INFO_DEV_INFO, AMDGPU_INFO_VIS_VRAM_USAGE, AMDGPU_INFO_MEMORY,
+  AMDGPU_FAMILY_AI,
   AMDGPU_FAMILY_CI, AMDGPU_TIMEOUT_INFINITE, AMDGPU_QUERY_FENCE_TIMEOUT_IS_ABSOLUTE,
   // the guest's protocol: the commands, then each request's size and fields
   AMDGPU_CCMD_QUERY_INFO, AMDGPU_CCMD_GEM_NEW, AMDGPU_CCMD_BO_VA_OP, AMDGPU_CCMD_CS_SUBMIT, AMDGPU_CCMD_SET_METADATA,

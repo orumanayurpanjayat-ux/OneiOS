@@ -142,8 +142,8 @@ They are idle when iOS does not use them [I]. They stay.
 
 ### 2.1 Display: DRM/KMS with surfaceflinger and the composer stopped
 
-xnuhost's `drm` back end (`runtime/xnuhost/src/display.rs`, `docs/booter.md` 2.8; written in C, ported to Rust on 2026-11-23) is written and never run [F]: DRM
-master, one dumb buffer, legacy `SETCRTC`, `DIRTYFB` per flush, `DROP_MASTER` at the close. What it needs before it
+xnuhost's `drm` back end (`runtime/xnuhost/src/display.rs`, `docs/booter.md` 2.8; written in C, ported to Rust on 2026-11-23) was written and never run [F] until the owner's takeover boots (reported 2026-11-27: a black panel; fixed 2026-11-27, docs/booter.md 2.8: two buffers, flips with their events): DRM
+master, legacy `SETCRTC`, then `PAGE_FLIP` a frame (waiting for each flip's event), `DROP_MASTER` at the close. What it needs before it
 can replace the surfaceflinger path:
 
 1. **The master.** Only one process is the DRM master: today the composer. `SET_MASTER` fails while the composer
@@ -262,7 +262,7 @@ so each candidate needs the same "nobody calls it" proof as a stop.
 | **1** (done here) | `oneios-tool phone procs`: the process list with CPU and RAM, read only | none: named files are read, nothing is written | unit tests, the stand-in phone; then the three captures of 1.3 on the phone | - |
 | **2a** (built, section 5b) | the fork's stop loop without 15 `getprop` a second: one long-lived wait on the three properties (a small `propwait` in the runtime: `__system_property_wait`, as `usb.c` reads serials), or the same loop at 1 s | a zygote that starts is stopped up to 1 s later | the fork's script tests; `phone procs`: the fork's group at about 0 % | the old loop |
 | **2b** (built for `session-mode=takeover`, section 5b) | the switch stops zygote's restart list where no bridge uses it: `cameraserver`, `mediaextractor`, `mediametrics`, `media.tuner`, `perfmond`, `wificond`; then `netd` (after a session's Wi-Fi join without it) and `media` (after one HEIC encode without it) | a kept HAL waits for a stopped service and spins or blocks [U] | stand-in tests of the fork's scripts (the record, the return's starts); a session: `phone procs` before and after, Wi-Fi join, a sound, a photo tile, the return in place | the return starts them; take the name off the list |
-| **3a** | `displayctl drm`: the read-only probe of 2.1 step 2, beside One UI | none: no master, nothing set | host test against a stand-in device; one run on the phone | - |
+| **3a** (built) | `displayctl drm [PATH]`: the read-only probe of 2.1 step 2, beside One UI (`runtime/display/src/drm_probe.rs`) | none: no master, nothing set | unit tests + `displayctl` test; one run on the phone (`displayctl drm`) | - |
 | **3b** | the fork's part alone: a session with `display=none` in which the switch stops surfaceflinger and the composer, 60 s, automatic return | the panel stays dark for the session (the dead-man timer and the chord return); the composer or surfaceflinger does not come back: the failsafe reboot | the fork's script tests; one session: `return.log` shows the composer and surfaceflinger started, One UI's screen back | `display=shm` (today's path) stays the default |
 | **3c** | xnuhost's KMS back end as the probe says (atomic, two buffers, flips), `display=drm` | a dark or wrong picture: return by the chord or the timer; nothing persists | host tests against a stand-in DRM device (vkms in the Linux container [U]); a session: the Apple logo, touch to frame, `display:` lines | `display=shm` |
 | **3d** | panel power at display off, the real vsync, then the import of the guest's surface (no copy) | as 3c | as 3c, the `display: 10 s` line with 0 rows copied | the copy path |

@@ -56,12 +56,16 @@ extern "C" const OSMetaClass *native_source_storage_parent(void)
   return storageParent;
 }
 
+// Require IOBSD so OneiOSHostedDisk does not start before bsd_autoconf publishes it; OneiOSHostedDisk::start
+// also waits for IOResourceMatched(IOBSD) before registerService() so AppleAPFSContainer::start never races
+// com_apple_filesystems_apfs::start on apfs_global_mtx / IOResources matching.
 static const char kPersonalities[] =
     "("
     "  {"
     "    'IOClass'         = OneiOSHostedDisk;"
     "    'IOProviderClass' = IOPlatformDevice;"
     "    'IOProbeScore'    = 1000:32;"
+    "    'IOResourceMatch' = IOBSD;"
     "  }"
     ")";
 

@@ -49,9 +49,11 @@ const IONET_REPOSITORY: &str = "https://github.com/apple-oss-distributions/IONet
 const IONET_FILES: [&str; 12] = ["IOEthernetController", "IOEthernetInterface", "IOKernelDebugger", "IOMbufMemoryCursor", "IONetworkController",
                                  "IONetworkData", "IONetworkInterface", "IONetworkMedium", "IONetworkStack", "IONetworkUserClient", "IOOutputQueue",
                                  "IOPacketQueue"];
-const REQUIRED: [&str; 9] = ["_oneios_net_start", "_droidvm_net_start", "_droidvm_net_tx_frame", "_droidvm_net_if_attach", "_droidvm_net_if_input",
-                             "__GLOBAL__sub_I_OneiOSWifi.cpp", "_oneios_net_set_subtype", "_oneios_net_controller_meta_link",
-                             "_oneios_net_interface_meta_link"];
+const REQUIRED: [&str; 12] = ["_oneios_net_start", "_droidvm_net_start", "_droidvm_net_tx_frame", "_droidvm_net_if_attach", "_droidvm_net_if_input",
+                              "__GLOBAL__sub_I_OneiOSWifi.cpp", "_oneios_net_set_subtype", "_oneios_net_controller_meta_link",
+                              "_oneios_net_interface_meta_link", "_oneios_awdl_init", "_oneios_awdl_vif_create", "_oneios_awdl_neighbor_update"];
+const AWDL_CORE_SOURCES: [&str; 8] = ["awdl_core.c", "awdl_wire.c", "awdl_data.c", "awdl_schedule.c",
+                                      "awdl_services.c", "awdl_tx.c", "awdl_radio.c", "awdl_apple80211.c"];
 /// The original classes: the record's key, the name as mangled, the probe class's vtable.
 const PARENTS: [(&str, &str, &str); 2] = [("IOEthernetController", "20IOEthernetController", "__ZTV24OneiOSNetCheckController"),
                                           ("IOEthernetInterface", "19IOEthernetInterface", "__ZTV23OneiOSNetCheckInterface")];
@@ -311,10 +313,15 @@ pub fn main() -> Result<()> {
     let xnu = ctx.tree.join(".cache/xnu-work");
     let package = ctx.repo.join("external/UniXNU-droidvm/package");
     let (transport_source, start, subtype_source) = (package.join("DroidVMVirtioNet.c"), here.join("OneiOSWifi.cpp"), here.join("OneiOSWifiLayout.cpp"));
+    let (awdl_cpp, awdl_neighbor_c) = (here.join("OneiOSAwdl.cpp"), here.join("OneiOSAwdlNeighbor.c"));
+    let awdl_dir = ctx.repo.join("drivers/net/awdl");
+    let awdl_core_sources: Vec<PathBuf> = AWDL_CORE_SOURCES.iter().map(|name| awdl_dir.join(name)).collect();
     let (layout_path, proto) = (ctx.layout(&here, "IONetworking")?, ctx.repo.join("drivers/net/oneios_wifi_proto.h"));
     // (the script also asked for build-oneios-hid.py here: it imported that script's Mach-O readers, macho_object.rs now)
-    for path in [ctx.repo.join("drivers/sources.txt"), transport_source.clone(), start.clone(), subtype_source.clone(), proto.clone(), layout_path.clone(),
-                 package.join("DroidVMDmaRegion.h"), ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"), xnu.join("bsd")] {
+    for path in [ctx.repo.join("drivers/sources.txt"), transport_source.clone(), start.clone(), subtype_source.clone(),
+                 awdl_cpp.clone(), awdl_neighbor_c.clone(), proto.clone(), layout_path.clone(),
+                 package.join("DroidVMDmaRegion.h"), ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"), xnu.join("bsd")]
+        .into_iter().chain(awdl_core_sources.iter().cloned()) {
         if !path.exists() {
             fail!("build-oneios-net: {} missing (scripts/setup/get-references.sh UniXNU-droidvm; kernel/fetch.sh)", path.display());
         }
@@ -358,7 +365,18 @@ pub fn main() -> Result<()> {
     let staged = out.join("DroidVMVirtioNet.c");
     gen::write_text(&staged, &staged_text(gen::read_text(&transport_source)?)?)?;
     let transport = compile_source("mach", &staged, out.join("DroidVMVirtioNet.o"), &["-DDROIDVM_DEVICE_DYNAMIC=1".to_string()])?;
-    let mut objects = vec![late.clone(), subtype, transport];
+    let awdl_cpp_flags: Vec<String> = universe.iter().cloned()
+        .chain(["-I".to_string(), gen::s(&awdl_dir), "-I".to_string(), gen::s(&here), "-DONEIOS_AWDL_IOS27=1".to_string()])
+        .collect();
+    let awdl_obj = compile_source("iokit", &awdl_cpp, out.join("OneiOSAwdl.o"), &awdl_cpp_flags)?;
+    let awdl_neighbor_obj = compile_source("bsd", &awdl_neighbor_c, out.join("OneiOSAwdlNeighbor.o"), &["-I".to_string(), gen::s(&here)])?;
+    let awdl_c_flags = ["-I".to_string(), gen::s(&awdl_dir), "-DONEIOS_AWDL_IOS27=1".to_string(), "-std=c11".to_string(),
+                        "-Wno-unused-parameter".to_string()];
+    let mut objects = vec![late.clone(), subtype, transport, awdl_obj, awdl_neighbor_obj];
+    for src in &awdl_core_sources {
+        let obj = out.join(format!("{}.o", gen::stem(src)));
+        objects.push(compile_source("mach", src, obj, &awdl_c_flags)?);
+    }
     let sections = gen::capture(&[gen::which("llvm-objdump", "objdump"), "-h".into(), gen::s(&late)], None, None)?.stdout;
     if sections.contains("__mod_init_func") {
         fail!("build-oneios-net: OneiOSWifi.late.o still has a __mod_init_func section: its classes would register twice");
@@ -387,7 +405,8 @@ pub fn main() -> Result<()> {
     gen::require_definitions(&ctx, &archive, &REQUIRED)?;
     // The staged source in the script's place (the module comment).
     let mut list = Value::list();
-    for path in [transport_source, start, subtype_source, proto, layout_path, staged] {
+    for path in [transport_source, start, subtype_source, awdl_cpp, awdl_neighbor_c, proto, layout_path, staged]
+        .into_iter().chain(awdl_core_sources.into_iter()) {
         list.push(gen::source_entry(ctx.relative(&path).unwrap_or_else(|_| gen::s(&path)), None, &path)?);
     }
     let mut headers = Value::dict();

@@ -60,6 +60,16 @@
 //!      a normal mixer track (libaudioclient takes FAST off a synchronous native writer; what LOW_LATENCY still sends
 //!      is AUDIO_OUTPUT_FLAG_RAW). ONEIOS_AUDIO_PERF=none: performance mode NONE (the path before 2026-11-15).
 //!
+//! A stream whose server takes no frames: on the S25's HAL an MMAP exclusive stream sometimes never leaves STARTING (no
+//! timestamp, every blocking write times out with 0, the DSP never reads: sessions 3, 4 and 5), and the writer would
+//! drop every guest period for as long as the track lingered. Two places notice and reopen the speaker on 3, once for
+//! the helper's run (mmap_dead below): the probe, when the writer says the stream is dead or after 1.5 s with no read
+//! (before the guest's boot, so iOS's first sound already finds the mixer track; the boot costs about a second more),
+//! and the writer, when three writes in a
+//! row take nothing (600 ms: the stream never started, so AAudio holds nothing) or AAudio holds frames the server has
+//! not read for 1 s (it stopped; the receive loop closes the stream and opens the mixer track while the guest's stream
+//! stays up: a gap of the ring's fill). The fallback is logged; after it no open asks for MMAP again.
+//!
 //! And a guard: every thread of the process is checked after each start and every 10 s, and one found SCHED_FIFO or
 //! SCHED_RR is set back to SCHED_OTHER (logged).
 //!
@@ -70,7 +80,9 @@
 //! presented).
 //!
 //! The probe (AU_PROBE, xnuhost before the boot): the speaker stream opened in silence, its latency measured and sent
-//! back, so the kernel publishes the host's measured latency as the device's output latency.
+//! back, so the kernel publishes the host's measured latency as the device's output latency. A stream that takes no
+//! frame (the writer's 600 ms, or the probe's 1.5 s) is reopened on 3 (above); a mixer track's silence is not measured
+//! (0: the guest's first period starts it).
 //!
 //!
 //! Log lines: "oneios-audio: ..." on stderr (xnuhost's log): each stream's open (its mode), the server's pulls once they
@@ -91,6 +103,9 @@ use xh_core::time;
 
 // ---- AAudio, as the helper sees it ----------------------------------------------------------------
 pub const AAUDIO_OK: i32 = 0;
+/// AAUDIO_ERROR_DISCONNECTED (aaudio/AAudio.h): route change, preemption, or HAL disconnect.
+/// A disconnected stream never recovers and must be closed and reopened.
+pub const AAUDIO_ERROR_DISCONNECTED: i32 = -899;
 pub const PERF_NONE: i32 = 10;
 pub const PERF_POWER_SAVING: i32 = 11;
 pub const PERF_LOW_LATENCY: i32 = 12;
@@ -175,6 +190,21 @@ pub const CHUNK: u32 = 240;
 pub const fn frames_ms(f: u32) -> u32 {
     (f as u64 * 1000 / RATE as u64) as u32
 }
+/// The largest magnitude of the S16 samples `pcm` and `peak` (0 to 32768: -32768 is 32768).
+pub fn pcm_peak(pcm: &[i16], peak: u32) -> u32 {
+    pcm.iter().fold(peak, |p, s| p.max(u32::from(s.unsigned_abs())))
+}
+
+/// The speaker report's guest signal: "guest PCM peak N/32768 in M frames", or that none came. A peak of 0 in frames
+/// that came is a silent guest (iOS sends zeros); a peak above 0 with nothing heard is the host's side.
+pub fn pcm_signal(frames: u64, peak: u32) -> String {
+    if frames == 0 {
+        "no guest PCM this interval".to_owned()
+    } else {
+        format!("guest PCM peak {peak}/32768 in {frames} frames")
+    }
+}
+
 pub const fn ms_frames(ms: u32) -> u32 {
     ms * (RATE / 1000)
 }
@@ -231,6 +261,11 @@ pub struct Settings {
     pub perf_mode: i32,
     /// ONEIOS_AUDIO_MMAP=exclusive|shared|off
     pub mmap_want: MmapWant,
+    /// ONEIOS_AUDIO_PROBE_PREFILL=1: the AU_PROBE speaker stream is filled with silence (non-blocking writes, its
+    /// whole buffer) before requestStart. Off by default (the S24 Ultra's probe is unchanged); the S26 Ultra's row of
+    /// the host table sets it: there a stream started underfilled took 480 of 576 frames and never moved FramesRead
+    /// or gave a timestamp (YMGPwcca/OneiOS 7cf70ce7, 4dd7242c). A guest START's stream is never prefilled.
+    pub probe_prefill: bool,
 }
 
 fn env_ms(name: &str, fallback: u32, low: u32, high: u32) -> u32 {
@@ -259,6 +294,7 @@ impl Settings {
                 "shared" => MmapWant::Shared,
                 _ => MmapWant::Off,
             },
+            probe_prefill: env_ms("ONEIOS_AUDIO_PROBE_PREFILL", 0, 0, 1) == 1,
         }
     }
 }
@@ -282,6 +318,11 @@ pub struct OutStats {
     pub target_peak: u32,
     /// AAudio's own underruns (AAudioStream_getXRunCount) seen by the writer
     pub xruns: u64,
+    /// The guest's PCM since the last report: its frames put in the ring, and their largest magnitude (of 32768): a
+    /// silent guest (0) from a silent host (AAudio playing frames that are not silent) in one line
+    /// (Clysmic590/OneIOS-s25plus 224aba7d).
+    pub pcm_frames: u64,
+    pub pcm_peak: u32,
     /// End to end, per guest period that arrived while AAudio had a timestamp: iOS's sample time to the speaker, and
     /// the guest's lateness in it (s).
     pub e2e_sum: f64,
@@ -300,11 +341,13 @@ struct GuestClock {
     now_min: f64,
     last_min: f64,
     since: f64,
+    /// Arrival time of the previous guest period (CLOCK_MONOTONIC_RAW, s; -1: none yet), for instantaneous gap lateness.
+    last_arrival: f64,
 }
 
 impl Default for GuestClock {
     fn default() -> GuestClock {
-        GuestClock { frames: 0, now_min: 1e30, last_min: 1e30, since: -1.0 }
+        GuestClock { frames: 0, now_min: 1e30, last_min: 1e30, since: -1.0, last_arrival: -1.0 }
     }
 }
 
@@ -380,6 +423,19 @@ impl Pulls {
     }
 }
 
+/// Why the speaker writer asked the receive loop to reopen the stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reopen {
+    #[default]
+    None,
+    /// The MMAP DSP never started (600 ms of timed-out writes) or stopped reading (1 s with frames queued): reopen on
+    /// the legacy mixer track once for the helper's run (`mmap_dead`).
+    FallbackLegacy,
+    /// AAudio returned `AAUDIO_ERROR_DISCONNECTED` or repeated negative write errors: close and reopen while keeping
+    /// the guest's session alive.
+    Reconnect,
+}
+
 /// The speaker's ring and everything the writer and the receive loop share (C: what ring_lock guards).
 pub struct Ring {
     ring: Vec<i16>,
@@ -408,6 +464,14 @@ pub struct Ring {
     pub out_path: OutPath,
     /// its reader (the DSP, AAudio's endpoint) takes frames all the time
     pub continuous: bool,
+    /// Writer asks the receive loop to reopen the speaker stream (`FallbackLegacy` or `Reconnect`).
+    reopen: Reopen,
+    /// When the target was last raised (CLOCK_MONOTONIC s, -1: not since the stream opened): raise_target's coalescing.
+    raised_at: f64,
+    /// Set by `put_pcm` when an overflow dropped frames: the writer crossfades the next chunk to avoid a click.
+    discontinuity: bool,
+    /// Set by `guest_period` when a near-miss raised `target` proactively: the writer resets its decay timer.
+    proactive_raised: bool,
 }
 
 impl Ring {
@@ -431,13 +495,23 @@ impl Ring {
             target_max_ms: 80,
             out_path: OutPath::Legacy,
             continuous: false,
+            reopen: Reopen::None,
+            raised_at: -1.0,
+            discontinuity: false,
+            proactive_raised: false,
         }
+    }
+
+    /// the ring's level and the writer's target, for the reports and the tests
+    pub fn playing(&self) -> bool {
+        self.guest_on
     }
 
     /// One guest period has come in: its lateness against the guest's schedule (the earliest arrival of the last one
     /// to two seconds less its sample time) plus what the ring and AAudio hold ahead of it (`ahead`, frames; None: no
-    /// timestamp yet) is its end to end, from iOS's sample time to the speaker.
-    fn guest_period(&mut self, frames: u32, ahead: Option<i64>) {
+    /// timestamp yet) is its end to end, from iOS's sample time to the speaker. `remaining` is `r.count + queued`
+    /// right before this period is appended, and `low` is the writer's underrun threshold on MMAP.
+    fn guest_period(&mut self, frames: u32, ahead: Option<i64>, remaining: i64, low: i64) {
         let now = time::seconds(libc::CLOCK_MONOTONIC_RAW);
         let c = &mut self.clock;
         let at = c.frames as f64 / f64::from(RATE);
@@ -450,11 +524,23 @@ impl Ring {
             c.now_min = offset;
         }
         c.frames += u64::from(frames);
+        let gap_late = if c.last_arrival >= 0.0 {
+            ((now - c.last_arrival) - f64::from(frames) / f64::from(RATE)).max(0.0)
+        } else {
+            0.0
+        };
+        c.last_arrival = now;
         let late = offset - c.now_min.min(c.last_min);
         if late > self.window_late_max {
             self.window_late_max = late; // what the target may come down to (the writer)
         }
         self.window_periods += 1;
+        // Proactive near-miss raise on MMAP: when a real guest stall (>= 4 ms gap) drained ring+AAudio to within 3 ms
+        // of the writer's underrun threshold `low` (without having already underrun into priming), step `target` up
+        // 5 ms BEFORE a slightly worse spike causes an audible dropout.
+        if self.continuous && self.guest_on && !self.priming {
+            self.maybe_proactive_raise(gap_late, remaining, low, time::monotonic_s());
+        }
         let Some(ahead) = ahead else { return };
         let e2e = late + ahead as f64 / f64::from(RATE);
         self.stats.e2e_sum += e2e;
@@ -465,6 +551,26 @@ impl Ring {
         }
     }
 
+    /// Proactive +5 ms target bump when a guest stall (`gap_late_s >= 4 ms`) drains `remaining` (`ring + queued`)
+    /// within 3 ms of `low`, coalesced by 100 ms so back-to-back events do not double-step.
+    pub fn maybe_proactive_raise(&mut self, gap_late_s: f64, remaining: i64, low: i64, now: f64) -> bool {
+        if !self.continuous || self.target >= ms_frames(self.target_max_ms) {
+            return false;
+        }
+        if gap_late_s < 0.004 || remaining >= low + i64::from(ms_frames(3)) {
+            return false;
+        }
+        if self.raised_at >= 0.0 && now - self.raised_at < 0.100 {
+            return false;
+        }
+        if self.raise_target(now) {
+            self.proactive_raised = true;
+            true
+        } else {
+            false
+        }
+    }
+
     fn silent(&self, at: u32, frames: u32) -> bool {
         (0..frames).all(|i| {
             let f = 2 * ((at + i) % RING_FRAMES) as usize;
@@ -472,19 +578,32 @@ impl Ring {
         })
     }
 
-    /// The target up by 5 ms (an underrun, AAudio's xrun), the level measured anew.
-    fn raise_target(&mut self) {
+    /// The target up by 5 ms (an underrun, AAudio's xrun), the level measured anew. One raise per guest period
+    /// (CHUNK, 5 ms) however many reports come in it: AAudio's MMAP xrun counter goes up on each write attempt while
+    /// its read is ahead of the write (18 increments in 0.3 ms on an SM8850, YMGPwcca/OneiOS c4d9e318), one starvation
+    /// and not 18 periods lost; raised for each, the level went to its ceiling (80 ms) at once and stayed there as
+    /// latency. The raw counts (stats.xruns, stats.underruns) still count every report. False: coalesced.
+    pub fn raise_target(&mut self, now: f64) -> bool {
+        if self.raised_at >= 0.0 && now - self.raised_at < f64::from(CHUNK) / f64::from(RATE) {
+            return false;
+        }
+        self.raised_at = now;
         self.target = (self.target + ms_frames(5)).min(ms_frames(self.target_max_ms));
         if self.target > self.stats.target_peak {
             self.stats.target_peak = self.target;
         }
         self.window_late_max = 0.0;
         self.window_periods = 0;
+        true
     }
 
     fn restart(&mut self) {
         self.guest_on = true;
+        self.raised_at = -1.0;
         self.generation += 1;
+        self.reopen = Reopen::None;
+        self.discontinuity = false;
+        self.proactive_raised = false;
         self.stats = OutStats::default();
         self.clock = GuestClock::default();
     }
@@ -544,6 +663,10 @@ pub struct Helper {
     in_thread: Mutex<Option<JoinHandle<()>>>,
     /// AAudio_setMMapPolicy(NEVER) worked
     mmap_refused: AtomicBool,
+    /// a stream's server took no frames (no timestamp, 600 ms of timed-out writes): no open asks for MMAP again
+    mmap_dead: AtomicBool,
+    /// consecutive disconnect/error reconnects on MMAP before any frame was read: 2 escalates to legacy mixer
+    reconnects_since_read: AtomicU32,
     /// the output latency iOS was told (AU_TOLD; 0: not known)
     told_frames: AtomicU32,
     host_volume: Mutex<HostVolume>,
@@ -608,6 +731,30 @@ fn system_server_up() -> bool {
     })
 }
 
+/// AAudio's advice for an output stream: its buffer filled before the asynchronous START (probe_prefill). Non-blocking
+/// writes of silence up to the buffer size; false (logged) when the buffer is unusable or a write comes back short:
+/// the stream is then not started.
+fn prefill_speaker(stream: &dyn AStream) -> bool {
+    let (size, capacity) = (stream.buffer_size(), stream.buffer_capacity());
+    if size <= 0 || capacity <= 0 || size > capacity || size > RING_FRAMES as i32 {
+        eprintln!("oneios-audio: speaker prefill: invalid buffer {size} of {capacity} frames");
+        return false;
+    }
+    let zeros = [0i16; CHUNK as usize * 2];
+    let mut filled = 0i32;
+    while filled < size {
+        let wanted = (size - filled).min(CHUNK as i32);
+        let n = stream.write(&zeros, wanted, 0);
+        if n <= 0 || n > wanted {
+            eprintln!("oneios-audio: speaker prefill: {filled}/{size} frames; write returned {n}");
+            return false;
+        }
+        filled += n;
+    }
+    eprintln!("oneios-audio: speaker prefill: {filled}/{size} frames before requestStart");
+    true
+}
+
 /// The latest burst size a stream reported as the writer's: 16..MAX_BURST, else 240.
 fn usable_burst(burst: i32) -> u32 {
     if (16..=MAX_BURST as i32).contains(&burst) {
@@ -640,6 +787,119 @@ pub fn resample(out: &mut [i16], want: u32, input: &[i16], take: u32) {
     }
 }
 
+/// Micro-ramp length (~1.33 ms at 48 kHz) to eliminate hard DC-step clicks/pops on underruns, stop tails,
+/// ring overflows, and resumption after silence without adding latency.
+pub const RAMP_FRAMES: usize = 64;
+
+/// Smooths waveform boundaries around silence, underruns, stop tails, and ring overflows. Steady-state audio
+/// (`!ending && take > 0 && !*need_fade_in && !discontinuity`, including +-1..3 frame slip chunks) is untouched
+/// (bit-exact); only `last` is recorded.
+pub fn declick_chunk(
+    chunk: &mut [i16],
+    length: u32,
+    take: u32,
+    ending: bool,
+    last: &mut [i16; 2],
+    need_fade_in: &mut bool,
+    discontinuity: bool,
+) {
+    let w = length as usize;
+    if w == 0 || chunk.len() < 2 * w {
+        return;
+    }
+    if take == 0 {
+        // Pure silence (priming, underrun on empty ring, or linger): ramp down from `last` if non-zero.
+        if *last != [0, 0] {
+            let ramp = w.min(RAMP_FRAMES);
+            for i in 0..ramp {
+                let num = (ramp - 1 - i) as i32;
+                let den = ramp as i32;
+                chunk[2 * i] = (i32::from(last[0]) * num / den) as i16;
+                chunk[2 * i + 1] = (i32::from(last[1]) * num / den) as i16;
+            }
+            *last = [0, 0];
+        }
+        *need_fade_in = true;
+        return;
+    }
+    if ending {
+        // Partial chunk (underrun or guest stop tail): optional fade-in on start, smooth ramp to zero on tail.
+        // Matches `resample`: when `take >= 2 && take + 4 >= length`, resample stretched `take` across all `w` frames;
+        // otherwise `resample` copied `take` frames and zero-padded `take..w`.
+        let t = (take as usize).min(w);
+        let valid = if take >= 2 && take + 4 >= length { w } else { t };
+        if *need_fade_in {
+            let ramp = valid.min(RAMP_FRAMES);
+            for i in 0..ramp {
+                let num = i as i32;
+                let den = ramp as i32;
+                chunk[2 * i] = (i32::from(chunk[2 * i]) * num / den) as i16;
+                chunk[2 * i + 1] = (i32::from(chunk[2 * i + 1]) * num / den) as i16;
+            }
+        }
+        let zeros = w - valid;
+        if zeros >= 16 {
+            let tail = [chunk[2 * valid - 2], chunk[2 * valid - 1]];
+            if tail != [0, 0] {
+                let ramp = zeros.min(RAMP_FRAMES);
+                for i in 0..ramp {
+                    let num = (ramp - 1 - i) as i32;
+                    let den = ramp as i32;
+                    chunk[2 * (valid + i)] = (i32::from(tail[0]) * num / den) as i16;
+                    chunk[2 * (valid + i) + 1] = (i32::from(tail[1]) * num / den) as i16;
+                }
+            }
+        } else {
+            let ramp = valid.min(16);
+            let start = valid - ramp;
+            for i in 0..ramp {
+                let num = (ramp - 1 - i) as i32;
+                let den = ramp as i32;
+                chunk[2 * (start + i)] = (i32::from(chunk[2 * (start + i)]) * num / den) as i16;
+                chunk[2 * (start + i) + 1] = (i32::from(chunk[2 * (start + i) + 1]) * num / den) as i16;
+            }
+        }
+        *last = [0, 0];
+        *need_fade_in = true;
+        return;
+    }
+    if *need_fade_in {
+        let ramp = w.min(RAMP_FRAMES);
+        for i in 0..ramp {
+            let num = i as i32;
+            let den = ramp as i32;
+            chunk[2 * i] = (i32::from(chunk[2 * i]) * num / den) as i16;
+            chunk[2 * i + 1] = (i32::from(chunk[2 * i + 1]) * num / den) as i16;
+        }
+        *need_fade_in = false;
+    } else if discontinuity {
+        let ramp = w.min(RAMP_FRAMES);
+        for i in 0..ramp {
+            let a = (ramp - i) as i32;
+            let b = i as i32;
+            let den = ramp as i32;
+            chunk[2 * i] = ((i32::from(last[0]) * a + i32::from(chunk[2 * i]) * b) / den) as i16;
+            chunk[2 * i + 1] = ((i32::from(last[1]) * a + i32::from(chunk[2 * i + 1]) * b) / den) as i16;
+        }
+    }
+    *last = [chunk[2 * w - 2], chunk[2 * w - 1]];
+}
+
+/// The maximum number of frames AAudio's own buffer can reliably hold during priming.
+/// On an MMAP stream (`continuous`), the DSP drains continuously in `burst` steps so `written - read` stays at most
+/// `buffer_size - burst` (and never above `buffer_capacity`); demanding `queued >= target` above this cap deadlocks
+/// priming in permanent silence whenever `target` exceeds `buffer_capacity` (e.g. `target >= 65 ms` on S24 Ultra's
+/// 3072-frame / 64 ms MMAP buffer). Any target headroom above `aaudio_prime_cap` is buffered in `r.ring`.
+pub fn aaudio_prime_cap(buf_size: i32, capacity: i32, burst: i64, continuous: bool) -> i64 {
+    let effective = if capacity > 0 && (buf_size <= 0 || buf_size > capacity) { capacity } else { buf_size };
+    let effective = i64::from(effective.max(0));
+    if continuous && effective > burst {
+        effective - burst
+    } else {
+        effective
+    }
+}
+
 impl Helper {
     /// The helper on socket `sock` (its end of xnuhost's pair) with `aaudio`; the settings from the environment.
     pub fn new(sock: OwnedFd, aaudio: Arc<dyn AAudio>) -> Arc<Helper> {
@@ -654,6 +914,8 @@ impl Helper {
             out_thread: Mutex::new(None),
             in_thread: Mutex::new(None),
             mmap_refused: AtomicBool::new(false),
+            mmap_dead: AtomicBool::new(false),
+            reconnects_since_read: AtomicU32::new(0),
             told_frames: AtomicU32::new(0),
             host_volume: Mutex::new(HostVolume::default()),
             idle_since: Mutex::new(0.0),
@@ -844,7 +1106,9 @@ impl Helper {
         let mut path = OutPath::Legacy;
         let mut why = String::new();
         let mut asked;
-        if s.perf_mode == PERF_LOW_LATENCY && s.mmap_want != MmapWant::Off {
+        if self.mmap_dead.load(Ordering::Relaxed) {
+            why = "an earlier MMAP stream's server took no frames".to_owned();
+        } else if s.perf_mode == PERF_LOW_LATENCY && s.mmap_want != MmapWant::Off {
             // Without AAudio_setMMapPolicy the system's aaudio.mmap_policy decides (2, AUTO, on the phone).
             let _ = self.mmap_policy(POLICY_AUTO);
             self.mmap_refused.store(false, Ordering::Relaxed);
@@ -880,8 +1144,10 @@ impl Helper {
                 return (stream, asked, why);
             }
         } else {
-            why = if s.perf_mode == PERF_LOW_LATENCY { "ONEIOS_AUDIO_MMAP=off" } else { "ONEIOS_AUDIO_PERF=none" }
-                .to_owned();
+            if why.is_empty() {
+                why = if s.perf_mode == PERF_LOW_LATENCY { "ONEIOS_AUDIO_MMAP=off" } else { "ONEIOS_AUDIO_PERF=none" }
+                    .to_owned();
+            }
         }
         self.mmap_off();
         asked = if self.mmap_refused.load(Ordering::Relaxed) { s.perf_mode } else { PERF_NONE };
@@ -900,7 +1166,7 @@ impl Helper {
         (stream, asked, why)
     }
 
-    fn open_stream(&self, output: bool, rate: u32, channels: u32) -> Option<Arc<dyn AStream>> {
+    fn open_stream(&self, output: bool, rate: u32, channels: u32, prefill: bool) -> Option<Arc<dyn AStream>> {
         // The speaker on its path; the microphone performance mode NONE, shared (AAudio tries MMAP only for LOW_LATENCY).
         let (stream, asked, why) = if output {
             self.open_speaker(rate, channels)
@@ -961,6 +1227,11 @@ impl Helper {
             why,
             if why.is_empty() { "" } else { ")" }
         );
+        // AAudio's START is asynchronous; a HAL that needs its buffer full first (probe_prefill) gets it before it.
+        if output && prefill && !prefill_speaker(&*stream) {
+            stream.close();
+            return None;
+        }
         let rc = stream.request_start();
         if rc != AAUDIO_OK {
             eprintln!(
@@ -985,6 +1256,8 @@ impl Helper {
             r.stats.e2e_max = 0.0;
             r.stats.late_sum = 0.0;
             r.stats.e2e_n = 0;
+            r.stats.pcm_frames = 0; // the guest's signal is per report too
+            r.stats.pcm_peak = 0;
             (s, r.count, r.target, r.pulls.size, r.pulls.period, r.continuous, r.out_path)
         };
         let dir = self.dir(true);
@@ -1016,12 +1289,13 @@ impl Helper {
         } else {
             format!("end-to-end not measured (no guest period with a timestamp; iOS is told {told})")
         };
+        let signal = pcm_signal(s.pcm_frames, s.pcm_peak);
         let started = dir.as_ref().map_or(time::monotonic_s(), |d| d.started());
         let ms_of = |q: Option<i64>| q.map_or(-1, |q| frames_ms(q as u32) as i64);
         eprintln!(
             "oneios-audio: speaker {when}: {:.1} s, {} frames in, {} played, {} underruns, {} overflows ({} frames \
              dropped), slips +{}/-{}, {} frames of silence cut, ring {} ms ({}..{}, target {}, peak {}), margin {} ms, \
-             {pulled}, AAudio {} ms queued, {xruns} xruns; latency about {} ms; {e2e}",
+             {pulled}, AAudio {} ms queued, {xruns} xruns; latency about {} ms; {e2e}; {signal}",
             time::monotonic_s() - started,
             s.r#in,
             s.played,
@@ -1072,6 +1346,17 @@ impl Helper {
         let mut phase = false;
         let mut xruns_seen = d.stream.xrun_count();
         let mut reported = d.started();
+        // The server's read and when it last moved: a stream AAudio holds frames for and that does not take them for a
+        // second is dead (an MMAP stream whose DSP never started, or stopped), and the receive loop replaces it.
+        let mut read_seen = d.stream.frames_read();
+        let mut read_moved = time::monotonic_s();
+        // writes in a row the server took nothing of (200 ms each): its DSP never started
+        let mut idle = 0u32;
+        // consecutive negative write errors (e.g. AAUDIO_ERROR_DISCONNECTED -> reopen)
+        let mut write_errors = 0u32;
+        // De-click state: last written stereo frame and whether the next real audio chunk needs a micro fade-in.
+        let mut last_sample = [0i16; 2];
+        let mut need_fade_in = true;
         self.boost_writer();
         let mut fitted = {
             let mut r = self.ring();
@@ -1080,13 +1365,44 @@ impl Helper {
         };
         self.buffer_fit(&d, fitted);
         while d.run.load(Ordering::Acquire) {
+            let want_fit = self.ring().target;
+            if want_fit != fitted {
+                fitted = want_fit;
+                self.buffer_fit(&d, fitted);
+            }
             let read = d.stream.frames_read();
             let queued = (d.stream.frames_written() - read).max(0);
             let xruns = d.stream.xrun_count();
+            let buf_sz = d.stream.buffer_size();
+            let buf_cap = d.stream.buffer_capacity();
             let now = time::monotonic_s();
+            // Its DSP never started (no timestamp; this phone's HAL does it now and then) or stopped: AAudio holds
+            // frames and takes none for a second. The receive loop reopens the speaker on the legacy path, once.
+            if read != read_seen {
+                read_seen = read;
+                read_moved = now;
+                if read > 0 {
+                    self.reconnects_since_read.store(0, Ordering::Relaxed);
+                }
+            } else if queued > 0 && now - read_moved >= 1.0 {
+                let mut r = self.ring();
+                if r.out_path != OutPath::Legacy {
+                    r.reopen = Reopen::FallbackLegacy;
+                    drop(r);
+                    eprintln!(
+                        "oneios-audio: speaker: the server took no frames in 1 s: the speaker is reopened as a mixer \
+                         track"
+                    );
+                    break;
+                }
+            }
             let (mut take, mut length) = (0u32, CHUNK);
-            let (mut play, mut cut) = (false, false);
+            let (mut play, mut cut, mut discontinuity) = (false, false, false);
             let mut r = self.ring();
+            if r.proactive_raised {
+                r.proactive_raised = false;
+                quiet_since = now;
+            }
             r.pulls.saw(read, now);
             // An MMAP reader (the DSP, or AAudio's endpoint every burst) takes frames all the time: what it takes
             // before the guest's next period comes in is a chunk, whatever the phase. A mixer takes a period at a time
@@ -1099,7 +1415,7 @@ impl Helper {
             if xruns > xruns_seen {
                 // AAudio ran dry (the writer was late): the level goes up
                 r.stats.xruns += (xruns - xruns_seen) as u64;
-                r.raise_target();
+                r.raise_target(now);
                 quiet_since = now;
                 (level, reference, settled) = (-1.0, -1.0, 0);
             }
@@ -1174,6 +1490,11 @@ impl Helper {
                 } else {
                     burst
                 };
+            // Cap AAudio's priming fill to what the stream's buffer can actually hold so `target` above
+            // `buffer_capacity` (e.g. >= 65 ms on S24 Ultra's 3072-frame MMAP buffer) never deadlocks priming in
+            // permanent silence; any remaining target headroom lives in `r.ring`.
+            let aaudio_cap = aaudio_prime_cap(buf_sz, buf_cap, burst, r.continuous);
+            let aaudio_need = if aaudio_cap > 0 { need.min(aaudio_cap) } else { need };
             // About to run dry: below what the next pull takes; for AAudio's endpoint below its burst; for the DSP below
             // 2 ms (the writer's wait and a write).
             let low = if r.out_path == OutPath::MmapShared {
@@ -1193,22 +1514,32 @@ impl Helper {
                 r.head = (r.head + CHUNK) % RING_FRAMES;
                 r.count -= CHUNK;
                 r.stats.silence += u64::from(CHUNK);
+                // Clamp the slow EMA to the post-cut reality instead of blindly subtracting CHUNK: a sudden burst
+                // of silent periods hasn't entered `level` yet, so subtracting CHUNK plunged `level` far below
+                // `target` and drove runaway `slips_up` into an already full AAudio queue.
                 if level >= 0.0 {
-                    level -= f64::from(CHUNK);
+                    let after = (margin - i64::from(CHUNK)) as f64;
+                    if level > after {
+                        level = after;
+                    }
                 }
-                ring_average -= f64::from(CHUNK);
+                ring_average = ring_average.min(f64::from(r.count));
             } else if r.priming {
-                // Before the guest's first chunk (and while it is stopped) AAudio is kept at the need with silence: a
-                // track left empty is disabled by the mixer, and the level the guest's audio starts on is that. An MMAP
-                // reader takes frames all the time: the guest's first chunk goes in only on top of the whole need in
-                // AAudio (counting the chunk let it start on whatever the reader had left of the silence, up to a burst
-                // under the target, and the first gap between periods ran dry: one underrun at each stream's start).
-                if r.count >= CHUNK && (if r.continuous { 0 } else { count }) + queued >= need {
+                // Before the guest's first chunk (and while it is stopped) AAudio is kept at `aaudio_need` with
+                // silence: a track left empty is disabled by the mixer, and the level the guest's audio starts on is
+                // that. On MMAP, the guest's first chunk goes in on top of `aaudio_need` in AAudio; when `need`
+                // exceeds `aaudio_cap`, the extra headroom accumulates in `r.ring` (`count + queued >= need`).
+                let prime_ready = if r.continuous {
+                    queued >= aaudio_need && (need <= aaudio_cap || count + queued >= need)
+                } else {
+                    count + queued >= need
+                };
+                if r.count >= CHUNK && prime_ready {
                     r.priming = false;
-                } else if queued < need {
+                } else if queued < aaudio_need {
                     // silence, as much as is missing
                     play = true;
-                    let missing = need - queued;
+                    let missing = aaudio_need - queued;
                     length = if missing >= i64::from(CHUNK) {
                         CHUNK
                     } else if missing < 16 {
@@ -1221,6 +1552,8 @@ impl Helper {
             if play || r.priming || cut {
             } else if r.count >= CHUNK {
                 play = true;
+                discontinuity = r.discontinuity;
+                r.discontinuity = false;
                 let now_level = margin as f64;
                 level = if level < 0.0 { now_level } else { level + (now_level - level) / 200.0 };
                 ring_average += (f64::from(r.count) - ring_average) / 200.0;
@@ -1229,9 +1562,13 @@ impl Helper {
                 // A slip: the chunk's 240 ring frames are played as 239 or 237 (the level comes down by 1 or 3) or as
                 // 241 (up).
                 if phase {
+                    // On MMAP the downward deadband stays 1 ms at a 5 ms target (preventing sitting at 0) and scales
+                    // smoothly up to 5 ms at higher targets so minor jitter doesn't oscillate pitch.
+                    let low_band =
+                        if r.continuous { ms_frames(1).max(r.target / 4).min(ms_frames(5)) } else { ms_frames(5) };
                     // The level's aim is the target above what the next pull takes: one frame fewer per chunk while it
                     // is 5 ms above (drift), three while 10 ms above (a start: the track's start threshold and its first
-                    // pull's phase leave 20-40 ms; a backlog), one more while 5 ms below.
+                    // pull's phase leave 20-40 ms; a backlog), one more while below `target - low_band`.
                     if level > t + f64::from(ms_frames(10)) {
                         length = CHUNK - 3;
                         r.stats.slips_down += 3;
@@ -1240,9 +1577,7 @@ impl Helper {
                         length = CHUNK - 1;
                         r.stats.slips_down += 1;
                         level -= 1.0;
-                    // An MMAP reader's target is only a few ms: a level 1 ms under it already comes up (a 5 ms band
-                    // would let it sit at nothing).
-                    } else if level + f64::from(if r.continuous { ms_frames(1) } else { ms_frames(5) }) < t {
+                    } else if level + f64::from(low_band) < t {
                         length = CHUNK + 1;
                         r.stats.slips_up += 1;
                         level += 1.0;
@@ -1288,7 +1623,7 @@ impl Helper {
                 take = r.count;
                 r.priming = true;
                 r.stats.underruns += 1;
-                r.raise_target();
+                r.raise_target(now);
                 quiet_since = now;
                 (level, reference, settled) = (-1.0, -1.0, 0);
             }
@@ -1304,8 +1639,13 @@ impl Helper {
                 r.stats.fill_min = r.count;
             }
             if !play && !cut {
-                // nothing to do: wait for the guest's next period (or 2 ms)
-                r = self.ring_more.wait_timeout(r, Duration::from_millis(2)).unwrap_or_else(PoisonError::into_inner).0;
+                // nothing to do: wait for the guest's next period (1 ms when AAudio is getting thin on MMAP, else 2 ms)
+                let wait_ms = if r.guest_on && r.continuous && queued < low + i64::from(ms_frames(3)) { 1 } else { 2 };
+                r = self
+                    .ring_more
+                    .wait_timeout(r, Duration::from_millis(wait_ms))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
             }
             let aim = r.target;
             drop(r);
@@ -1315,16 +1655,64 @@ impl Helper {
             }
             if play {
                 resample(&mut chunk, length, &from, take);
+                declick_chunk(
+                    &mut chunk,
+                    length,
+                    take,
+                    take > 0 && take < CHUNK,
+                    &mut last_sample,
+                    &mut need_fade_in,
+                    discontinuity,
+                );
                 let mut done = 0u32;
                 while done < length && d.run.load(Ordering::Acquire) {
                     let n = d.stream.write(&chunk[2 * done as usize..], (length - done) as i32, 200_000_000); // 200 ms
                     if n < 0 {
+                        write_errors += 1;
                         eprintln!("oneios-audio: speaker write: {}", self.aaudio.result_text(n));
                         self.report(true, libc::EIO);
+                        if n == AAUDIO_ERROR_DISCONNECTED || write_errors >= 3 {
+                            let mut r = self.ring();
+                            let kind = if r.out_path != OutPath::Legacy && read_seen == 0 {
+                                Reopen::FallbackLegacy
+                            } else {
+                                Reopen::Reconnect
+                            };
+                            r.reopen = kind;
+                            drop(r);
+                            eprintln!(
+                                "oneios-audio: speaker: write error ({}): reopening the speaker stream{}",
+                                self.aaudio.result_text(n),
+                                if kind == Reopen::FallbackLegacy { " as a mixer track" } else { "" }
+                            );
+                            break;
+                        }
                         std::thread::sleep(Duration::from_millis(50));
                         break;
                     }
-                    done += n as u32; // 0: the server took nothing for 200 ms (a stall): again
+                    if n == 0 {
+                        // The server took nothing for 200 ms. Three in a row (600 ms) on a stream that is not the mixer
+                        // track: its DSP never started (no timestamp; this phone's HAL does it on some MMAP exclusive
+                        // opens) and no write will go in; AAudio holds nothing, so the read alone cannot tell. The
+                        // receive loop reopens the speaker on the legacy path, once.
+                        idle += 1;
+                        if idle >= 3 {
+                            let mut r = self.ring();
+                            if r.out_path != OutPath::Legacy {
+                                r.reopen = Reopen::FallbackLegacy;
+                                drop(r);
+                                eprintln!(
+                                    "oneios-audio: speaker: the server took nothing in 600 ms: the speaker is reopened \
+                                     as a mixer track"
+                                );
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    idle = 0;
+                    write_errors = 0;
+                    done += n as u32;
                     d.frames.fetch_add(n as u64, Ordering::Relaxed);
                 }
             }
@@ -1332,6 +1720,9 @@ impl Helper {
                 reported = time::monotonic_s();
                 self.out_report("running");
                 demote_realtime();
+            }
+            if self.ring().reopen != Reopen::None {
+                break; // the receive loop reopens the speaker (restart_speaker)
             }
         }
     }
@@ -1418,6 +1809,11 @@ impl Helper {
 
     /// A stream on (the guest's START); 0 or an errno.
     fn start_dir(self: &Arc<Helper>, output: bool, rate: u32, channels: u32) -> i32 {
+        self.start_dir_with(output, rate, channels, false)
+    }
+
+    /// start_dir; `prefill`: the speaker's stream is filled with silence before its start (the probe's, probe_prefill).
+    fn start_dir_with(self: &Arc<Helper>, output: bool, rate: u32, channels: u32, prefill: bool) -> i32 {
         if output {
             if let Some(d) = self.dir(true) {
                 if rate == d.stream.sample_rate() as u32 && channels == d.channels {
@@ -1442,7 +1838,7 @@ impl Helper {
             self.in_lost.store(0, Ordering::Relaxed);
             self.in_short.store(0, Ordering::Relaxed);
         }
-        let Some(stream) = self.open_stream(output, rate, channels) else { return libc::EIO };
+        let Some(stream) = self.open_stream(output, rate, channels, prefill) else { return libc::EIO };
         if output {
             self.host_volume_full(); // One UI's media volume to full scale, once a run
                                      // the path's floor (open_stream). On MMAP a new stream starts 5 ms above its floor: it comes down once a
@@ -1453,12 +1849,15 @@ impl Helper {
             r.window_late_max = 0.0;
             r.window_periods = 0;
         }
+        // what AAudio already holds (0 but for a prefilled probe stream, whose silence its timestamps count: without it
+        // pipeline_frames would come out short by the buffer)
+        let written = if output { stream.frames_written().max(0) as u64 } else { 0 };
         let d = Arc::new(Dir {
             burst: usable_burst(stream.frames_per_burst()),
             channels: stream.channel_count() as u32,
             stream,
             run: AtomicBool::new(true),
-            frames: AtomicU64::new(0),
+            frames: AtomicU64::new(written),
             started: Mutex::new(time::monotonic_s()),
         });
         *locked(if output { &self.out } else { &self.inp }) = Some(Arc::clone(&d));
@@ -1479,16 +1878,19 @@ impl Helper {
         0
     }
 
-    fn put_pcm(&self, pcm: &[i16], frames: u32) {
+    fn put_pcm(&self, dir: &Dir, pcm: &[i16], frames: u32) {
         // what AAudio holds that is not yet presented (None: no timestamp)
-        let pipeline = self.dir(true).and_then(|d| d.pipeline_frames());
+        let pipeline = dir.pipeline_frames();
+        let queued = (dir.stream.frames_written() - dir.stream.frames_read()).max(0);
         let mut r = self.ring();
         r.stats.r#in += u64::from(frames);
         if !r.guest_on {
             return;
         }
         let ahead = pipeline.map(|p| p + i64::from(r.count));
-        r.guest_period(frames, ahead);
+        let low = if r.out_path == OutPath::MmapShared { i64::from(dir.burst) } else { i64::from(ms_frames(2)) };
+        let remaining = i64::from(r.count) + queued;
+        r.guest_period(frames, ahead, remaining, low);
         // Before the server takes its first frames (a new track's stall, about 200 ms) the whole ring holds: the start
         // of a short sound is all there is of it.
         let limit =
@@ -1503,6 +1905,7 @@ impl Helper {
             r.head = (r.head + r.count - keep) % RING_FRAMES;
             r.stats.overflows += 1;
             r.generation += 1; // the level after a stall is no reference for the drift
+            r.discontinuity = true; // smooth across the skipped samples in the writer
             r.stats.dropped += u64::from(r.count - keep);
             r.count = keep;
         }
@@ -1511,6 +1914,8 @@ impl Helper {
             r.ring[at] = pcm[2 * i as usize];
             r.ring[at + 1] = pcm[2 * i as usize + 1];
         }
+        r.stats.pcm_peak = pcm_peak(&pcm[..2 * frames as usize], r.stats.pcm_peak);
+        r.stats.pcm_frames += u64::from(frames);
         r.count += frames;
         if r.count > r.stats.fill_max {
             r.stats.fill_max = r.count;
@@ -1519,58 +1924,129 @@ impl Helper {
         self.ring_more.notify_one();
     }
 
+    /// Reopens the speaker stream when the writer asked (`FallbackLegacy`: DSP never started or stopped reading ->
+    /// legacy mixer track for the rest of the run; `Reconnect`: `AAUDIO_ERROR_DISCONNECTED` / write errors -> reopen on
+    /// the current path, escalating to legacy after 2 disconnects without a read). Keeps `guest_on` and the adapted
+    /// target on `Reconnect`. 0 or `start_dir`'s errno.
+    fn restart_speaker(self: &Arc<Helper>, kind: Reopen) -> i32 {
+        let Some(d) = self.dir(true) else { return 0 };
+        let (rate, channels) = (d.stream.sample_rate().max(0) as u32, d.channels);
+        let (guest_on, prev_target, prev_path) = {
+            let mut r = self.ring();
+            r.reopen = Reopen::None;
+            (r.guest_on, r.target, r.out_path)
+        };
+        let fallback = match kind {
+            Reopen::FallbackLegacy => true,
+            Reopen::Reconnect => {
+                let n = self.reconnects_since_read.fetch_add(1, Ordering::Relaxed) + 1;
+                prev_path != OutPath::Legacy && n >= 2
+            }
+            Reopen::None => return 0,
+        };
+        if fallback {
+            self.mmap_dead.store(true, Ordering::Relaxed);
+        }
+        self.stop_dir(true);
+        let rc = self.start_dir(true, rate, channels);
+        if rc != 0 {
+            return rc;
+        }
+        let mut r = self.ring();
+        if kind == Reopen::Reconnect && r.out_path == prev_path {
+            let floor = ms_frames(r.target_ms);
+            let ceil = ms_frames(r.target_max_ms);
+            r.target = prev_target.clamp(floor, ceil);
+        }
+        r.guest_on = guest_on; // the guest's stream is up: its next period plays on the new track
+        drop(r);
+        if !guest_on {
+            *locked(&self.idle_since) = time::monotonic_s();
+        }
+        0
+    }
+
     /// AU_PROBE (xnuhost, before the guest boots): the speaker's stream opened now and kept in silence (it lingers, so
     /// iOS's first sound finds it open), and its latency for a guest period: what AAudio holds below its read (the
     /// median of 10 looks once the server reads and gives a timestamp, up to 1.5 s for that: a mixer track's start
     /// stall is about 200 ms) plus the level the writer holds when a period comes in (the target; on a mixer also half
     /// a pull). Frames (0: not measured).
     fn probe(self: &Arc<Helper>) -> u32 {
-        if self.dir(true).is_none() {
-            if self.start_dir(true, RATE, 2) != 0 {
-                eprintln!("oneios-audio: probe: the speaker did not open");
+        // Two tries: the stream on the configured path, then (when its server took no frame) one on the legacy path.
+        // The answer must come well within xnuhost's 2 s (session/bridges.rs): a dead stream is given up as soon as
+        // the writer says so (its 600 ms of timed-out writes or a second with AAudio's frames unread), and the legacy
+        // path is not waited on at all (its silence never reaches AudioFlinger's start threshold without the guest).
+        for attempt in 0..2 {
+            if self.dir(true).is_none() {
+                if self.start_dir_with(true, RATE, 2, self.settings.probe_prefill) != 0 {
+                    eprintln!("oneios-audio: probe: the speaker did not open");
+                    return 0;
+                }
+                self.ring().guest_on = false; // silence until the guest's START, then the linger
+                *locked(&self.idle_since) = time::monotonic_s();
+            }
+            let Some(d) = self.dir(true) else { return 0 };
+            if attempt != 0 {
+                eprintln!(
+                    "oneios-audio: probe: not measured on the mixer track (it starts on the guest's first period)"
+                );
                 return 0;
             }
-            self.ring().guest_on = false; // silence until the guest's START, then the linger
-            *locked(&self.idle_since) = time::monotonic_s();
-        }
-        let Some(d) = self.dir(true) else { return 0 };
-        let mut samples = Vec::with_capacity(10);
-        for _ in 0..150 {
-            if samples.len() >= 10 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-            if d.stream.frames_read() > 0 {
-                if let Some(below) = d.below_read() {
-                    samples.push(below);
+            let mut samples = Vec::with_capacity(10);
+            for _ in 0..150 {
+                if samples.len() >= 10 || self.ring().reopen != Reopen::None {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                if d.stream.frames_read() > 0 {
+                    if let Some(below) = d.below_read() {
+                        samples.push(below);
+                    }
                 }
             }
-        }
-        if samples.is_empty() {
-            eprintln!("oneios-audio: probe: no timestamp from the speaker's stream in 1.5 s: not measured");
-            return 0;
-        }
-        samples.sort_unstable();
-        let median = samples[samples.len() / 2] as u32;
-        let (level, path) = {
-            let r = self.ring();
-            let extra = match r.out_path {
-                OutPath::MmapShared => d.burst,
-                _ if r.continuous => 0,
-                _ => (if r.pulls.size != 0 { r.pulls.size } else { d.burst }) / 2,
+            if samples.is_empty() || self.ring().reopen != Reopen::None {
+                let path = self.ring().out_path;
+                if path != OutPath::Legacy {
+                    // The server never took a frame: the MMAP stream's DSP did not start (this phone's HAL does it
+                    // now and then). The writer would then wait 200 ms per write forever and drop every guest period:
+                    // the legacy mixer track instead.
+                    self.mmap_dead.store(true, Ordering::Relaxed);
+                    eprintln!(
+                        "oneios-audio: probe: the server took no frames on {}: reopened as a mixer track",
+                        path_name(path)
+                    );
+                    self.stop_dir(true);
+                    continue;
+                }
+                eprintln!(
+                    "oneios-audio: probe: no timestamp from the speaker's stream in 1.5 s: not measured (a mixer \
+                     track starts on the guest's first period)"
+                );
+                return 0;
+            }
+            samples.sort_unstable();
+            let median = samples[samples.len() / 2] as u32;
+            let (level, path) = {
+                let r = self.ring();
+                let extra = match r.out_path {
+                    OutPath::MmapShared => d.burst,
+                    _ if r.continuous => 0,
+                    _ => (if r.pulls.size != 0 { r.pulls.size } else { d.burst }) / 2,
+                };
+                (r.target + extra, r.out_path)
             };
-            (r.target + extra, r.out_path)
-        };
-        let frames = median + level;
-        eprintln!(
-            "oneios-audio: probe: speaker latency {frames} frames ({} ms) on {}: {} ms below AAudio's read + {} ms of level \
-             when a period comes in",
-            frames_ms(frames),
-            path_name(path),
-            frames_ms(median),
-            frames_ms(level)
-        );
-        frames
+            let frames = median + level;
+            eprintln!(
+                "oneios-audio: probe: speaker latency {frames} frames ({} ms) on {}: {} ms below AAudio's read + {} ms \
+                 of level when a period comes in",
+                frames_ms(frames),
+                path_name(path),
+                frames_ms(median),
+                frames_ms(level)
+            );
+            return frames;
+        }
+        0
     }
 
     /// The receive loop until xnuhost closes its end: 0.
@@ -1604,7 +2080,17 @@ impl Helper {
             s.linger_s
         );
         let mut packet = vec![0u8; AU_HEADER + AU_MAX_FRAMES as usize * 4];
+        let mut pcm_buf = Vec::with_capacity(AU_MAX_FRAMES as usize * 2);
         loop {
+            let reopen = self.ring().reopen;
+            if reopen != Reopen::None {
+                let rc = self.restart_speaker(reopen);
+                if rc != 0 {
+                    self.report(true, rc);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                continue;
+            }
             let mut wait = libc::pollfd { fd: self.sock.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: one valid pollfd.
             if unsafe { libc::poll(&mut wait, 1, 1000) } == 0 {
@@ -1637,6 +2123,9 @@ impl Helper {
             let output = h.output != 0;
             match h.kind {
                 AU_START => {
+                    if output {
+                        self.reconnects_since_read.store(0, Ordering::Relaxed);
+                    }
                     let rc = self.start_dir(output, h.value, h.channels.into());
                     if rc != 0 {
                         self.report(output, rc);
@@ -1651,10 +2140,12 @@ impl Helper {
                 }
                 AU_PCM => {
                     let frames = (((got - AU_HEADER) / 4) as u32).min(h.value);
-                    if output && self.dir(true).is_some() && frames != 0 {
-                        let pcm: Vec<i16> =
-                            super::proto::samples(&packet[AU_HEADER..AU_HEADER + frames as usize * 4]).collect();
-                        self.put_pcm(&pcm, frames);
+                    if output && frames != 0 {
+                        if let Some(dir) = self.dir(true) {
+                            pcm_buf.clear();
+                            pcm_buf.extend(super::proto::samples(&packet[AU_HEADER..AU_HEADER + frames as usize * 4]));
+                            self.put_pcm(&dir, &pcm_buf, frames);
+                        }
                     }
                 }
                 AU_PROBE => {
@@ -1687,8 +2178,298 @@ pub fn main_with(args: &[String], aaudio: Arc<dyn AAudio>) -> i32 {
         eprintln!("usage: oneios-audio SOCKET_FD (started by xnuhost)");
         return 2;
     }
+    // SAFETY: plain prctl(2): this process gets SIGTERM when xnuhost ends.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
     let fd: i32 = xh_core::parse::leading_i64(&args[1], 10).map_or(0, |(v, _)| v as i32);
     // SAFETY: the descriptor xnuhost handed this process (its end of the pair), owned from here.
     let sock = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
     Helper::new(sock, aaudio).run()
+}
+
+#[cfg(test)]
+mod raise_tests {
+    use super::*;
+
+    /// A burst of xrun/underrun reports inside one guest period raises the target once; the next period's raises
+    /// again; a new stream (restart) starts uncoalesced. The ceiling still holds.
+    #[test]
+    fn raise_target_coalesces_per_guest_period() {
+        let mut r = Ring::new();
+        r.target_ms = 5;
+        r.target_max_ms = 80;
+        r.target = ms_frames(5);
+        let t0 = 100.0;
+        assert!(r.raise_target(t0));
+        // 18 reports in 0.3 ms (the SM8850's MMAP counter): one starvation, one raise
+        for i in 1..18 {
+            assert!(!r.raise_target(t0 + f64::from(i) * 0.3e-3 / 18.0));
+        }
+        assert_eq!(r.target, ms_frames(10));
+        assert_eq!(r.stats.target_peak, ms_frames(10));
+        // a period later: a new episode
+        // just past a period (exactly 5 ms after t0 rounds to under it)
+        assert!(r.raise_target(t0 + f64::from(CHUNK) / f64::from(RATE) + 1e-6));
+        assert_eq!(r.target, ms_frames(15));
+        r.restart();
+        assert!(r.raise_target(t0 + 0.006));
+        for k in 0..40 {
+            r.raise_target(t0 + 1.0 + f64::from(k) * 0.01);
+        }
+        assert_eq!(r.target, ms_frames(80)); // the ceiling
+    }
+}
+
+#[cfg(test)]
+mod prefill_tests {
+    use super::*;
+
+    /// A stream whose buffer takes `room` frames before its start, then refuses (a non-blocking write: 0).
+    struct Room {
+        size: i32,
+        capacity: i32,
+        room: i32,
+        written: Mutex<i64>,
+        timeouts: Mutex<Vec<i64>>,
+    }
+
+    impl AStream for Room {
+        fn request_start(&self) -> i32 {
+            0
+        }
+        fn request_stop(&self) -> i32 {
+            0
+        }
+        fn close(&self) {}
+        fn write(&self, pcm: &[i16], frames: i32, timeout_ns: i64) -> i32 {
+            assert!(pcm.len() >= frames as usize * 2 && pcm.iter().all(|&v| v == 0));
+            locked(&self.timeouts).push(timeout_ns);
+            let mut w = locked(&self.written);
+            let n = (i64::from(self.room) - *w).clamp(0, i64::from(frames)) as i32;
+            *w += i64::from(n);
+            n
+        }
+        fn read(&self, _: &mut [i16], _: i32, _: i64) -> i32 {
+            0
+        }
+        fn set_buffer_size(&self, f: i32) -> i32 {
+            f
+        }
+        fn timestamp(&self) -> Option<(i64, i64)> {
+            None
+        }
+        fn frames_per_burst(&self) -> i32 {
+            192
+        }
+        fn buffer_size(&self) -> i32 {
+            self.size
+        }
+        fn buffer_capacity(&self) -> i32 {
+            self.capacity
+        }
+        fn sample_rate(&self) -> i32 {
+            RATE as i32
+        }
+        fn channel_count(&self) -> i32 {
+            2
+        }
+        fn device_id(&self) -> i32 {
+            0
+        }
+        fn session_id(&self) -> i32 {
+            0
+        }
+        fn xrun_count(&self) -> i32 {
+            0
+        }
+        fn sharing_mode(&self) -> i32 {
+            0
+        }
+        fn performance_mode(&self) -> i32 {
+            0
+        }
+        fn frames_written(&self) -> i64 {
+            *locked(&self.written)
+        }
+        fn frames_read(&self) -> i64 {
+            0
+        }
+        fn mmap_used(&self) -> i32 {
+            1
+        }
+    }
+
+    fn room(size: i32, capacity: i32, room: i32) -> Room {
+        Room { size, capacity, room, written: Mutex::new(0), timeouts: Mutex::new(Vec::new()) }
+    }
+
+    #[test]
+    fn prefill_fills_the_buffer_without_blocking() {
+        // the SM8850's MMAP shape: 576 frames of 3072, in chunks, every write non-blocking
+        let s = room(576, 3072, 3072);
+        assert!(prefill_speaker(&s));
+        assert_eq!(s.frames_written(), 576);
+        assert!(locked(&s.timeouts).iter().all(|&t| t == 0) && locked(&s.timeouts).len() == 3);
+        // a short write (the buffer full early): not started
+        assert!(!prefill_speaker(&room(576, 3072, 480)));
+        // an unusable buffer: nothing written
+        let bad = room(0, 3072, 3072);
+        assert!(!prefill_speaker(&bad) && bad.frames_written() == 0);
+        assert!(!prefill_speaker(&room(4096, 3072, 9999)));
+        assert!(!prefill_speaker(&room(RING_FRAMES as i32 + 1, 99999, 99999)));
+    }
+
+    #[test]
+    fn probe_prefill_is_off_unless_asked() {
+        let _g = crate::hw::testdir::env_lock();
+        std::env::remove_var("ONEIOS_AUDIO_PROBE_PREFILL");
+        assert!(!Settings::from_env().probe_prefill);
+        std::env::set_var("ONEIOS_AUDIO_PROBE_PREFILL", "1");
+        assert!(Settings::from_env().probe_prefill);
+        std::env::set_var("ONEIOS_AUDIO_PROBE_PREFILL", "0");
+        assert!(!Settings::from_env().probe_prefill);
+        std::env::remove_var("ONEIOS_AUDIO_PROBE_PREFILL");
+    }
+}
+
+#[cfg(test)]
+mod pcm_signal_tests {
+    use super::*;
+
+    /// The speaker report's guest PCM peak (Clysmic590/OneIOS-s25plus 224aba7d): the largest magnitude of both
+    /// channels, -32768 as 32768, kept across periods until the report, and "no guest PCM" when none came.
+    #[test]
+    fn peak_and_line() {
+        assert_eq!(pcm_peak(&[], 0), 0);
+        assert_eq!(pcm_peak(&[0, 0, 0, 0], 0), 0);
+        assert_eq!(pcm_peak(&[3, -7, 5, 2], 0), 7);
+        assert_eq!(pcm_peak(&[1, 2], 9), 9); // the earlier periods' peak stays
+        assert_eq!(pcm_peak(&[i16::MIN, 0], 0), 32768);
+        assert_eq!(pcm_peak(&[i16::MAX, -1], 0), 32767);
+        assert_eq!(pcm_signal(0, 0), "no guest PCM this interval");
+        assert_eq!(pcm_signal(480, 0), "guest PCM peak 0/32768 in 480 frames");
+        assert_eq!(pcm_signal(96000, 12000), "guest PCM peak 12000/32768 in 96000 frames");
+    }
+}
+
+#[cfg(test)]
+mod playback_fix_tests {
+    use super::*;
+
+    #[test]
+    fn prime_cap_bounds_mmap_and_keeps_legacy() {
+        // S24 Ultra MMAP exclusive: capacity 3072 (64 ms), burst 96 (2 ms) -> 2976 frames in AAudio.
+        assert_eq!(aaudio_prime_cap(3072, 3072, 96, true), 2976);
+        assert_eq!(aaudio_prime_cap(1920, 3072, 96, true), 1824);
+        assert_eq!(aaudio_prime_cap(4096, 3072, 96, true), 2976); // clamped to capacity
+        assert_eq!(aaudio_prime_cap(0, 3072, 96, true), 2976);
+        // Legacy AudioFlinger mixer: keep full buffer_size so priming reaches the start threshold.
+        assert_eq!(aaudio_prime_cap(2800, 4800, 1600, false), 2800);
+        assert_eq!(aaudio_prime_cap(0, 0, 96, true), 0);
+    }
+
+    #[test]
+    fn declick_steady_and_slip_are_bit_exact() {
+        let mut last = [1000i16, -1000];
+        let mut need_fade_in = false;
+        let orig: Vec<i16> = (0..2 * 241).map(|i| if i % 2 == 0 { 1000 } else { -1000 }).collect();
+        let mut chunk = orig.clone();
+        // Normal 240-frame chunk: bit-exact.
+        declick_chunk(&mut chunk, 240, 240, false, &mut last, &mut need_fade_in, false);
+        assert_eq!(chunk[..480], orig[..480]);
+        assert_eq!(last, [1000, -1000]);
+        assert!(!need_fade_in);
+        // Upward slip (take=240, length=241, ending=false): must also be bit-exact, NOT treated as a tail.
+        declick_chunk(&mut chunk, 241, 240, false, &mut last, &mut need_fade_in, false);
+        assert_eq!(chunk, orig);
+        assert!(!need_fade_in);
+    }
+
+    #[test]
+    fn declick_smooths_underrun_resume_tail_and_overflow() {
+        // 1. Pure silence after non-zero audio: ramps down smoothly from `last` to 0 and arms fade-in.
+        let mut last = [6400i16, -6400];
+        let mut need_fade_in = false;
+        let mut silence = vec![0i16; 2 * 240];
+        declick_chunk(&mut silence, 240, 0, false, &mut last, &mut need_fade_in, false);
+        assert_eq!(silence[0], 6300);
+        assert_eq!(silence[1], -6300);
+        assert_eq!(silence[2 * (RAMP_FRAMES - 1)], 0);
+        assert_eq!(last, [0, 0]);
+        assert!(need_fade_in);
+
+        // 2. First chunk after silence: fades in over RAMP_FRAMES, steady afterwards.
+        let mut resume = vec![6400i16; 2 * 240];
+        declick_chunk(&mut resume, 240, 240, false, &mut last, &mut need_fade_in, false);
+        assert_eq!(resume[0], 0);
+        assert_eq!(resume[2 * (RAMP_FRAMES / 2)], 3200);
+        assert_eq!(resume[2 * RAMP_FRAMES], 6400);
+        assert!(!need_fade_in);
+        assert_eq!(last, [6400, 6400]);
+
+        // 3. Zero-padded partial tail (take=100, length=240): ramps down into the trailing zero region.
+        let mut tail = vec![0i16; 2 * 240];
+        tail[..2 * 100].fill(6400);
+        declick_chunk(&mut tail, 240, 100, true, &mut last, &mut need_fade_in, false);
+        assert_eq!(tail[2 * 99], 6400);
+        assert_eq!(tail[2 * 100], 6300);
+        assert_eq!(tail[2 * (100 + RAMP_FRAMES - 1)], 0);
+        assert_eq!(last, [0, 0]);
+        assert!(need_fade_in);
+
+        // 4. Stretched near-full tail (take=238, length=240): fades out the final 16 frames to 0.
+        need_fade_in = false;
+        let mut stretched = vec![1600i16; 2 * 240];
+        declick_chunk(&mut stretched, 240, 238, true, &mut last, &mut need_fade_in, false);
+        assert_eq!(stretched[2 * 223], 1600);
+        assert_eq!(stretched[2 * 224], 1500);
+        assert_eq!(stretched[2 * 239], 0);
+        assert_eq!(last, [0, 0]);
+        assert!(need_fade_in);
+
+        // 5. Ring overflow discontinuity: crossfades from `last` to new chunk over RAMP_FRAMES.
+        last = [6400, -6400];
+        need_fade_in = false;
+        let mut jumped = vec![0i16; 2 * 240];
+        for i in 0..240 {
+            jumped[2 * i] = -6400;
+            jumped[2 * i + 1] = 6400;
+        }
+        declick_chunk(&mut jumped, 240, 240, false, &mut last, &mut need_fade_in, true);
+        assert_eq!(jumped[0], 6400);
+        assert_eq!(jumped[1], -6400);
+        assert_eq!(jumped[2 * (RAMP_FRAMES / 2)], 0);
+        assert_eq!(jumped[2 * RAMP_FRAMES], -6400);
+        assert_eq!(last, [-6400, 6400]);
+    }
+
+    #[test]
+    fn proactive_raise_triggers_on_near_miss_with_cooldown() {
+        let mut r = Ring::new();
+        r.continuous = true;
+        r.target_ms = 5;
+        r.target_max_ms = 80;
+        r.target = ms_frames(10);
+        let low = i64::from(ms_frames(2));
+        let t0 = 50.0;
+        // Small jitter (< 4 ms) even when remaining is thin: no proactive raise.
+        assert!(!r.maybe_proactive_raise(0.002, low + i64::from(ms_frames(1)), low, t0));
+        assert_eq!(r.target, ms_frames(10));
+        // Large gap (10 ms) when buffer still has plenty of headroom (>= low + 3 ms): no proactive raise.
+        assert!(!r.maybe_proactive_raise(0.010, low + i64::from(ms_frames(10)), low, t0 + 0.005));
+        assert_eq!(r.target, ms_frames(10));
+        // Real near-miss (8 ms gap AND remaining drained to < low + 3 ms): raises once to 15 ms.
+        assert!(r.maybe_proactive_raise(0.008, low + i64::from(ms_frames(2)), low, t0 + 0.010));
+        assert_eq!(r.target, ms_frames(15));
+        assert!(r.proactive_raised);
+        // Within 100 ms cooldown: suppressed so back-to-back events don't double-step.
+        assert!(!r.maybe_proactive_raise(0.025, low + i64::from(ms_frames(1)), low, t0 + 0.040));
+        assert_eq!(r.target, ms_frames(15));
+        // After 100 ms cooldown: raises again on a new near-miss.
+        assert!(r.maybe_proactive_raise(0.013, low + i64::from(ms_frames(1)), low, t0 + 0.120));
+        assert_eq!(r.target, ms_frames(20));
+        // Legacy mixer (!continuous): never proactively raises.
+        r.continuous = false;
+        assert!(!r.maybe_proactive_raise(0.040, low, low, t0 + 0.300));
+        assert_eq!(r.target, ms_frames(20));
+    }
 }

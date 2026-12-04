@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The Wi-Fi bridge's frame rules (docs/hardware.md section 3): which frames cross between the guest's en0 and the
-//! phone's wlan0, and how a frame that the receive path coalesced (GRO) is cut back into frames of the link's size.
+//! phone's wlan0, and how a frame that the receive path coalesced (GRO, or UDP_L4: a UDP flow the driver aggregated) is
+//! cut back into frames of the link's size (TCP segments, UDP datagrams); what a dropped frame was, for the counters.
 //! DHCP messages read for the log, a generic netlink family's groups and nl80211's bands. Pure functions.
 //! C: wifi/frames.c.
 
@@ -60,8 +61,11 @@ fn add(mut sum: u32, data: &[u8]) -> u32 {
     sum
 }
 
-/// The checksums of one IPv4 or IPv6 TCP segment: the IPv4 header (when IPv4) and TCP over the pseudo-header.
-fn tcp_checksums(l3: &mut [u8], v6: bool, l3_len: usize, tcp_len: usize) {
+/// The checksums of one IPv4 or IPv6 TCP segment or UDP datagram: the IPv4 header (when IPv4) and the transport's
+/// over the pseudo-header (`protocol` 6 or 17; the checksum at 16 or 6 of the transport header). A UDP sum of 0 is
+/// sent as 0xffff (RFC 768: 0 says "no checksum", which IPv6 does not allow).
+fn l4_checksums(l3: &mut [u8], v6: bool, l3_len: usize, l4_len: usize, protocol: u8) {
+    let at = if protocol == 17 { 6 } else { 16 };
     let mut sum = if v6 {
         add(0, &l3[8..40]) // source and destination
     } else {
@@ -70,11 +74,135 @@ fn tcp_checksums(l3: &mut [u8], v6: bool, l3_len: usize, tcp_len: usize) {
         be::put_u16(l3, 10, h);
         add(0, &l3[12..20])
     };
-    sum += 6 + tcp_len as u32; // protocol, TCP length
-    let tcp = &mut l3[l3_len..l3_len + tcp_len];
-    be::put_u16(tcp, 16, 0);
-    let t = fold(add(sum, tcp));
-    be::put_u16(tcp, 16, t);
+    sum += u32::from(protocol) + l4_len as u32; // protocol, transport length
+    let l4 = &mut l3[l3_len..l3_len + l4_len];
+    be::put_u16(l4, at, 0);
+    let c = fold(add(sum, l4));
+    be::put_u16(l4, at, if protocol == 17 && c == 0 { 0xffff } else { c });
+}
+
+/// The checksums of one IPv4 or IPv6 TCP segment.
+fn tcp_checksums(l3: &mut [u8], v6: bool, l3_len: usize, tcp_len: usize) {
+    l4_checksums(l3, v6, l3_len, tcp_len, 6);
+}
+
+/// virtio-net's GSO type of a UDP frame the receive path coalesced (linux/virtio_net.h `VIRTIO_NET_HDR_GSO_UDP_L4`):
+/// UDP GRO, or a Wi-Fi driver's own flow aggregation (Qualcomm's), on a kernel that can describe it (6.2 and later).
+pub const GSO_UDP_L4: u8 = 5;
+
+/// A coalesced UDP frame (GSO type [`GSO_UDP_L4`], IPv4 or IPv6) cut back into its datagrams of `size` payload bytes
+/// (the virtio header's gso_size; the last one the rest), each with its UDP length and checksum and its IP length made
+/// again (IPv4: the identifier counted on from the first's, the header checksum). Always cut, also when the whole
+/// fits the link: two datagrams handed on as one would be one bad datagram (QUIC drops it). A datagram cannot be cut
+/// smaller, so a datagram that does not fit the link is a drop; so is a frame that is not UDP, an IPv4 fragment, or
+/// IPv6 with extension headers. `out` gets each datagram. The datagrams given (0: dropped).
+///
+/// Ported from YumikoHayamato/OneiOS `01a98305` (take18, wifi/frames.c `br_wifi_segment_udp`): its take17 session
+/// lost 15 % of the frames for iOS, QUIC (YouTube, Google's and Cloudflare's sites) aggregated past the link's size.
+pub fn segment_udp(frame: &[u8], size: u16, mut out: impl FnMut(&[u8])) -> usize {
+    let length = frame.len();
+    if length < 14 + 20 + 8 || size == 0 {
+        return 0;
+    }
+    let kind = ethertype(frame);
+    let l3 = &frame[14..];
+    let (v6, l3_len) = if kind == 0x0800 && l3[0] >> 4 == 4 && l3[9] == 17 {
+        if be::u16(l3, 6) & 0x3fff != 0 {
+            return 0; // a fragment (MF or an offset): no UDP header of its own to cut by
+        }
+        (false, (l3[0] & 15) as usize * 4)
+    } else if kind == 0x86dd && length >= 14 + 40 + 8 && l3[0] >> 4 == 6 && l3[6] == 17 {
+        (true, 40)
+    } else {
+        return 0;
+    };
+    let headers = 14 + l3_len + 8;
+    if l3_len < 20 || length <= headers {
+        return 0;
+    }
+    let payload = &frame[headers..];
+    let size = size as usize;
+    // the largest datagram: `size`, or the whole when it is one (a gso_size past the link's with one datagram fits)
+    if headers + size.min(payload.len()) > FRAME {
+        return 0;
+    }
+    let id = if v6 { 0 } else { be::u16(l3, 4) };
+    let mut seg = [0u8; FRAME];
+    let mut count = 0;
+    for part in payload.chunks(size) {
+        seg[..headers].copy_from_slice(&frame[..headers]);
+        seg[headers..headers + part.len()].copy_from_slice(part);
+        let udp_len = 8 + part.len();
+        let o3 = &mut seg[14..];
+        if v6 {
+            be::put_u16(o3, 4, udp_len as u16);
+        } else {
+            be::put_u16(o3, 2, (l3_len + udp_len) as u16);
+            be::put_u16(o3, 4, id.wrapping_add(count as u16));
+        }
+        be::put_u16(&mut o3[l3_len..], 4, udp_len as u16);
+        l4_checksums(o3, v6, l3_len, udp_len, 17);
+        out(&seg[..headers + part.len()]);
+        count += 1;
+    }
+    count
+}
+
+/// What a frame for the guest that could not be handed on was ([`drop_kind`]), for the bridge's counters, its
+/// `wifi: 60 s:` line and the first such frames' own lines: a coalesced UDP frame [`segment_udp`] could not cut,
+/// another coalesced frame (a GSO type the bridge does not cut, or a TCP one it could not parse), or a frame longer
+/// than the link that is UDP, other IP, or not IP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RxDrop {
+    UdpGso,
+    OtherGso,
+    Udp,
+    Ip,
+    NotIp,
+}
+
+impl RxDrop {
+    pub const COUNT: usize = 5;
+    pub const ALL: [RxDrop; RxDrop::COUNT] = [RxDrop::UdpGso, RxDrop::OtherGso, RxDrop::Udp, RxDrop::Ip, RxDrop::NotIp];
+
+    /// As the log names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            RxDrop::UdpGso => "UDP aggregated not cut",
+            RxDrop::OtherGso => "other aggregated not cut",
+            RxDrop::Udp => "too long UDP",
+            RxDrop::Ip => "too long IP",
+            RxDrop::NotIp => "too long not IP",
+        }
+    }
+}
+
+/// What a dropped frame was; `gso_type` is the virtio header's without its ECN bit (0: not coalesced).
+pub fn drop_kind(frame: &[u8], gso_type: u8) -> RxDrop {
+    if gso_type == GSO_UDP_L4 {
+        return RxDrop::UdpGso;
+    }
+    if gso_type != 0 {
+        return RxDrop::OtherGso;
+    }
+    let kind = ethertype(frame);
+    let n = frame.len();
+    if kind == 0x0800 && n >= 14 + 20 && frame[14] >> 4 == 4 {
+        return if frame[14 + 9] == 17 { RxDrop::Udp } else { RxDrop::Ip };
+    }
+    if kind == 0x86dd && n >= 14 + 40 && frame[14] >> 4 == 6 {
+        return if frame[14 + 6] == 17 { RxDrop::Udp } else { RxDrop::Ip };
+    }
+    RxDrop::NotIp
+}
+
+/// The IP protocol of a frame for a dropped frame's line (0: not IPv4 or IPv6, or too short).
+pub fn ip_protocol(frame: &[u8]) -> u8 {
+    match ethertype(frame) {
+        0x0800 if frame.len() >= 14 + 20 => frame[14 + 9],
+        0x86dd if frame.len() >= 14 + 40 => frame[14 + 6],
+        _ => 0,
+    }
 }
 
 /// A frame for the guest: as it is when it fits the link and the receive path did not coalesce it; a coalesced TCP
@@ -850,5 +978,155 @@ pub(crate) mod tests {
         s.clear();
         assert!(segment(&udp[..3000], 1448, true, |x| s.push(x.to_vec())) == 0 && s.is_empty());
         assert!(segment(&udp[..600], 1448, true, |x| s.push(x.to_vec())) == 1 && s.len() == 1 && s[0] == udp[..600]);
+    }
+
+    /// A UDP frame with the addresses of [`make_tcp`]'s: port 443 to 54321, `payload` bytes of a pattern.
+    fn make_udp(v6: bool, payload: usize) -> Vec<u8> {
+        let l3 = if v6 { 40 } else { 20 };
+        let mut f = make_tcp(v6, 0, 0);
+        f.truncate(14 + l3);
+        f[14 + if v6 { 6 } else { 9 }] = 17;
+        f.extend_from_slice(&[0x01, 0xbb, 0xd4, 0x31, 0, 0, 0, 0]);
+        f.extend((0..payload).map(|i| (i * 13 + 5) as u8));
+        f
+    }
+    // The IP length (and IPv4 header checksum) and the UDP length and checksum of a datagram are right.
+    fn udp_ok(f: &[u8], v6: bool) -> bool {
+        let l3 = if v6 { 40 } else { 20 };
+        let ip = &f[14..];
+        let udp = &ip[l3..];
+        let udp_len = f.len() - 14 - l3;
+        if be::u16(udp, 4) as usize != udp_len || be::u16(udp, 6) == 0 {
+            return false;
+        }
+        if v6 {
+            return be::u16(ip, 4) as usize == udp_len
+                && sum_ok(sum16(sum16(0, &ip[8..40]) + 17 + udp_len as u32, udp));
+        }
+        be::u16(ip, 2) as usize == f.len() - 14
+            && sum_ok(sum16(0, &ip[..20]))
+            && sum_ok(sum16(sum16(0, &ip[12..20]) + 17 + udp_len as u32, udp))
+    }
+
+    // YumikoHayamato/OneiOS 01a98305's test_udp_segments, and more: UDP datagrams the receive path aggregated (QUIC
+    // through Qualcomm's flow aggregation) cut back into datagrams.
+    #[test]
+    fn udp_l4_segments_ipv4() {
+        let mut s: Vec<Vec<u8>> = Vec::new();
+        // 3700 bytes of 1252-byte datagrams: 1252, 1252 and the short rest 1196; lengths, identifiers, checksums,
+        // the payload in order, the ports kept.
+        let big = make_udp(false, 3700);
+        assert_eq!(segment_udp(&big, 1252, |x| s.push(x.to_vec())), 3);
+        assert_eq!(s.iter().map(Vec::len).collect::<Vec<_>>(), [42 + 1252, 42 + 1252, 42 + 1196]);
+        assert!(s.iter().all(|x| udp_ok(x, false)));
+        assert!(s[0][19] == 0x34 && s[1][19] == 0x35 && s[2][19] == 0x36); // the identifiers counted on
+        assert_eq!(s[0][42..], big[42..42 + 1252]);
+        assert_eq!(s[1][42..], big[42 + 1252..42 + 2504]);
+        assert_eq!(s[2][42..], big[42 + 2504..]);
+        assert!(s.iter().all(|x| x[34..38] == [0x01, 0xbb, 0xd4, 0x31]));
+        // Two datagrams that fit the link together are still two.
+        let two = make_udp(false, 1000);
+        s.clear();
+        assert_eq!(segment_udp(&two, 500, |x| s.push(x.to_vec())), 2);
+        assert!(s[0].len() == 542 && s[1].len() == 542 && udp_ok(&s[0], false) && udp_ok(&s[1], false));
+        // Payload an exact multiple of the size: no empty datagram at the end.
+        s.clear();
+        assert_eq!(segment_udp(&make_udp(false, 2504), 1252, |x| s.push(x.to_vec())), 2);
+        // The identifier wraps.
+        let mut wrap = make_udp(false, 900);
+        wrap[18..20].copy_from_slice(&[0xff, 0xff]);
+        s.clear();
+        assert_eq!(segment_udp(&wrap, 300, |x| s.push(x.to_vec())), 3);
+        assert!(s[0][18..20] == [0xff, 0xff] && s[1][18..20] == [0, 0] && s[2][18..20] == [0, 1]);
+        assert!(s.iter().all(|x| udp_ok(x, false)));
+    }
+
+    #[test]
+    fn udp_l4_segments_ipv6() {
+        let mut s: Vec<Vec<u8>> = Vec::new();
+        let big = make_udp(true, 2600);
+        assert_eq!(segment_udp(&big, 1350, |x| s.push(x.to_vec())), 2);
+        assert!(s[0].len() == 62 + 1350 && s[1].len() == 62 + 1250);
+        assert!(udp_ok(&s[0], true) && udp_ok(&s[1], true));
+        assert_eq!(s[1][62..], big[62 + 1350..]);
+        assert!(s.iter().all(|x| x[14..18] == big[14..18] && x[20..54] == big[20..54]));
+        // only the payload length changed
+    }
+
+    #[test]
+    fn udp_l4_checksum_zero_is_sent_as_ffff() {
+        for v6 in [false, true] {
+            let l3 = if v6 { 40 } else { 20 };
+            let at = 14 + l3 + 8; // the payload's first word
+            let mut f = make_udp(v6, 64);
+            let mut s: Vec<Vec<u8>> = Vec::new();
+            assert_eq!(segment_udp(&f, 1200, |x| s.push(x.to_vec())), 1);
+            let c = be::u16(&s[0], 14 + l3 + 6);
+            assert!(c != 0 && c != 0xffff);
+            // Add the checksum to the payload's first word (in ones' complement): the sum becomes 0xffff, and the
+            // checksum computed 0, which UDP sends as 0xffff.
+            let w = u32::from(be::u16(&f, at)) + u32::from(c);
+            be::put_u16(&mut f, at, ((w & 0xffff) + (w >> 16)) as u16);
+            s.clear();
+            assert_eq!(segment_udp(&f, 1200, |x| s.push(x.to_vec())), 1);
+            assert_eq!(be::u16(&s[0], 14 + l3 + 6), 0xffff, "v6 {v6}");
+            assert!(udp_ok(&s[0], v6));
+        }
+    }
+
+    #[test]
+    fn udp_l4_malformed_and_oversized() {
+        let mut s: Vec<Vec<u8>> = Vec::new();
+        // A datagram larger than the link, no size, headers only, cut short, not UDP: nothing is handed on.
+        let big = make_udp(false, 3000);
+        assert_eq!(segment_udp(&big, 1480, |x| s.push(x.to_vec())), 0);
+        assert_eq!(segment_udp(&big, 0, |x| s.push(x.to_vec())), 0);
+        assert_eq!(segment_udp(&big[..42], 1252, |x| s.push(x.to_vec())), 0);
+        assert_eq!(segment_udp(&big[..30], 1252, |x| s.push(x.to_vec())), 0);
+        assert_eq!(segment_udp(&make_tcp(false, 3000, 0x10), 1252, |x| s.push(x.to_vec())), 0);
+        // An IPv4 fragment; IPv6 with an extension header (next header 0, hop-by-hop); a bad IHL.
+        let mut frag = make_udp(false, 2000);
+        frag[20] = 0x20; // MF
+        assert_eq!(segment_udp(&frag, 1000, |x| s.push(x.to_vec())), 0);
+        let mut ext = make_udp(true, 2000);
+        ext[14 + 6] = 0;
+        assert_eq!(segment_udp(&ext, 1000, |x| s.push(x.to_vec())), 0);
+        let mut ihl = make_udp(false, 2000);
+        ihl[14] = 0x44;
+        assert_eq!(segment_udp(&ihl, 1000, |x| s.push(x.to_vec())), 0);
+        assert!(s.is_empty());
+        // One datagram under a gso_size past the link's: it fits, so it goes (its checksum made).
+        let one = make_udp(false, 1200);
+        assert_eq!(segment_udp(&one, 9000, |x| s.push(x.to_vec())), 1);
+        assert!(s[0].len() == one.len() && udp_ok(&s[0], false));
+        // What a dropped frame was.
+        let tcp = make_tcp(false, 3000, 0x10);
+        assert_eq!(drop_kind(&tcp, GSO_UDP_L4), RxDrop::UdpGso);
+        assert_eq!(drop_kind(&tcp, 3), RxDrop::OtherGso); // TCPV4 that could not be cut
+        assert_eq!(drop_kind(&tcp, 0), RxDrop::Ip);
+        let mut udp6 = make_udp(true, 3000);
+        assert_eq!(drop_kind(&udp6, 0), RxDrop::Udp);
+        assert_eq!(drop_kind(&make_udp(false, 3000), 0), RxDrop::Udp);
+        assert!(ip_protocol(&udp6) == 17 && ip_protocol(&tcp) == 6);
+        udp6[12..14].copy_from_slice(&[0x81, 0x00]); // a VLAN tag
+        assert_eq!(drop_kind(&udp6, 0), RxDrop::NotIp);
+        assert_eq!(ip_protocol(&udp6), 0);
+        assert_eq!(RxDrop::ALL.iter().map(|k| k.name()).collect::<std::collections::HashSet<_>>().len(), RxDrop::COUNT);
+    }
+
+    // TCP GSO is not changed by the UDP path: the same segments as before for a coalesced TCP frame, and segment()
+    // still drops a too-long UDP frame (wlan.rs gives a UDP_L4 frame to segment_udp, never to segment).
+    #[test]
+    fn tcp_gso_unchanged() {
+        let big = make_tcp(true, 4000, 0x19);
+        let mut s: Vec<Vec<u8>> = Vec::new();
+        assert_eq!(segment(&big, 1428, true, |x| s.push(x.to_vec())), 3);
+        assert!(s.iter().all(|x| tcp6_ok(x)));
+        assert!(s[0][67] == 0x10 && s[2][67] == 0x19);
+        let v4 = make_tcp(false, 2896, 0x18);
+        s.clear();
+        assert_eq!(segment(&v4, 1448, true, |x| s.push(x.to_vec())), 2);
+        assert!(s.iter().all(|x| tcp4_ok(x) && x.len() == 54 + 1448));
+        assert_eq!(segment(&make_udp(false, 3000), 1448, true, |_| {}), 0);
     }
 }

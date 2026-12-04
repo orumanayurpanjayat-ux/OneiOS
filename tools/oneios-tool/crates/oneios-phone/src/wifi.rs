@@ -119,7 +119,7 @@ pub fn wonder(adb: &Adb, w: &Wonder) -> Result<()> {
         println!("note: a session is open: Wonder's vdev shares the radio with the wlan0 iOS uses (wifictl checks wlan0's link after)");
     }
     println!("wonder: {} s on {} MHz, on the phone: {cmd}", w.seconds, w.freq);
-    let mut child = adb.exec_out(&format!("su -c '{cmd}'"))?;
+    let mut child = adb.exec_out(&adb.root_cmd(&cmd))?;
     let mut out = String::new();
     let reader = BufReader::new(child.stdout.take().context("no output from adb")?);
     let stdout = std::io::stdout();

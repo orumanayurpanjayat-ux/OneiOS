@@ -169,7 +169,7 @@ pub fn cpu(adb: &Adb, trace: Option<u64>, out: Option<&str>) -> Result<()> {
         let local = out.unwrap_or("oneios-cpu.pftrace");
         println!("trace: {seconds} s of sched, freq and idle (perfetto) ...");
         adb.root_ok(&format!("perfetto -o {TRACE_FILE} -t {seconds}s sched freq idle >/dev/null 2>&1; ls -l {TRACE_FILE}\n"), "perfetto")?;
-        let mut child = adb.exec_out(&format!("su -c 'cat {TRACE_FILE}'"))?;
+        let mut child = adb.exec_out(&adb.root_cmd(&format!("cat {TRACE_FILE}")))?;
         let mut file = File::create(local).with_context(|| format!("cannot write {local}"))?;
         let n = copy(child.stdout.as_mut().context("no output from adb")?, &mut file)?;
         child.wait()?;

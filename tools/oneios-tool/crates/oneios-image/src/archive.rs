@@ -64,7 +64,12 @@ pub fn pack(setdir: &str, out: &str) -> Result<String, Fail> {
     need_zstd()?;
     let mut files = vec!["manifest.json".to_string()];
     for f in m.get("files").and_then(Value::as_list).unwrap_or(&[]) {
-        files.push(f.get("path").and_then(Value::as_str).unwrap_or("").to_string());
+        let rel = f.get("path").and_then(Value::as_str).unwrap_or("");
+        // Session config is exempt from verification and may be removed from disk after manifest creation.
+        if manifest::is_session_config(rel) && !std::path::Path::new(&py::join(setdir, rel)).is_file() {
+            continue;
+        }
+        files.push(rel.to_string());
     }
     let tmp = format!("{out}.part");
     let raw = std::fs::File::create(&tmp).map_err(|e| crash!("{}", py::os_error(&e, &tmp)))?;
@@ -112,6 +117,21 @@ impl Seen {
             }
             return self.take_manifest(entry);
         }
+        // Session config files are mutable and never verified against manifest.json (both new archives that omit them
+        // and legacy archives whose manifest still lists overlay/userland/xnuhost.conf).
+        if manifest::is_session_config(&name) {
+            if !self.seen.insert(name.clone()) {
+                return Err(err!("{path}: {name} is not in the manifest, or is there twice"));
+            }
+            let mut block = vec![0u8; 1 << 16];
+            loop {
+                let got = entry.read(&mut block).map_err(|_| err!("{path}: unexpected end of data"))?;
+                if got == 0 {
+                    break;
+                }
+            }
+            return Ok(());
+        }
         let Some((_, size, sha256)) = self.listed.iter().find(|f| f.0 == name).filter(|_| !self.seen.contains(&name)) else {
             return Err(err!("{path}: {name} is not in the manifest, or is there twice"));
         };
@@ -133,9 +153,11 @@ impl Seen {
 
     /// manifest.json (its first 16 MiB), checked as a set's manifest is; then its list of files.
     fn take_manifest(&mut self, entry: &mut impl Read) -> Result<(), Fail> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         let mut text = Vec::new();
         entry.take(16 << 20).read_to_end(&mut text).map_err(|e| crash!("{e}"))?;
-        let tmp = std::env::temp_dir().join(format!("oneios-manifest.{}.json", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("oneios-manifest.{}.{}.json", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         let tmp_path = tmp.to_string_lossy().into_owned();
         std::fs::write(&tmp, &text).map_err(|e| crash!("{}", py::os_error(&e, &tmp_path)))?;
         let loaded = manifest::load_manifest(&tmp_path);
@@ -176,7 +198,12 @@ pub fn verify_archive(path: &str) -> Result<Value, Fail> {
         return Err(err!("{path}: zstd could not read it"));
     }
     let Some(manifest) = seen.manifest else { return Err(err!("{path}: no manifest.json")) };
-    let mut missing: Vec<&str> = seen.listed.iter().map(|f| f.0.as_str()).filter(|name| !seen.seen.contains(*name)).collect();
+    let mut missing: Vec<&str> = seen
+        .listed
+        .iter()
+        .map(|f| f.0.as_str())
+        .filter(|name| !manifest::is_session_config(name) && !seen.seen.contains(*name))
+        .collect();
     missing.sort_unstable();
     missing.dedup();
     if !missing.is_empty() {

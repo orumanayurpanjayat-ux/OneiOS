@@ -276,11 +276,26 @@ fn virtio_device() {
     assert_eq!(g.wait_frame().map(|w| w.1), Some(OC_FRAME_DATA));
     let f = frame_at(buffer(0));
     assert!(f.status == libc::ENODEV as u32 && f.bytes == 0);
-    // A guest that resets the device with the camera on: the camera is stopped.
+    // Switching cameras directly without an intermediate stop yields only the new camera's frames.
     g.post_frame(buffer(1), OC_BUFFER_BYTES);
     let (len, reply) = g.command(&start(OC_ROLE_FRONT, 640, 480, 60));
     assert!(len == Some(8) && reply.status == 0);
-    assert!(g.wait_frame().is_some_and(|w| w.1 > OC_FRAME_DATA));
+    let (pa, n) = g.wait_frame().expect("front frame arrives");
+    assert!(n > OC_FRAME_DATA);
+    assert_eq!(frame_at(pa).role, OC_ROLE_FRONT);
+    g.post_frame(buffer(1), OC_BUFFER_BYTES);
+    let (len, reply) = g.command(&start(OC_ROLE_WIDE, 640, 480, 60));
+    assert!(len == Some(8) && reply.status == 0);
+    let (pa, n) = g.wait_frame().expect("wide frame arrives after camera switch");
+    assert!(n > OC_FRAME_DATA);
+    assert_eq!(frame_at(pa).role, OC_ROLE_WIDE);
+    // Torch control over Queue 0 (on, off, and reset cleanup).
+    let (len, reply) =
+        g.command(&OcRequest { code: OC_CMD_TORCH, role: OC_ROLE_WIDE, width: 750, ..Default::default() });
+    assert!(len == Some(8) && reply.status == 0);
+    let (len, reply) = g.command(&OcRequest { code: OC_CMD_TORCH, role: 0, width: 0, ..Default::default() });
+    assert!(len == Some(8) && reply.status == 0);
+    // A guest that resets the device with the camera on: the camera is stopped.
     g.driver.write(0x70, 0);
     nap(150);
     let mut none = OcFrame::default();

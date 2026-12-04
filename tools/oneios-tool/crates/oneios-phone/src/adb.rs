@@ -14,6 +14,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const STAGE: &str = "/data/local/tmp/oneios";
 /// KernelSU's busybox: `gzip`, `setsid`, `nsenter`.
@@ -22,6 +23,8 @@ pub const BUSYBOX: &str = "/data/adb/ksu/bin/busybox";
 pub struct Adb {
     program: String,
     pub serial: String,
+    /// True when `adbd` itself runs as uid 0 (`adb root`, e.g. LineageOS Rooted debugging) so `su -c` is not needed.
+    direct_root: AtomicBool,
 }
 
 /// What a command on the phone gave: its exit status and its output without carriage returns.
@@ -77,7 +80,7 @@ impl Adb {
         if state != "device" {
             bail!("the phone {name} is \"{state}\" on adb, not ready (unlock it and allow USB debugging)");
         }
-        Ok(Adb { program, serial: name })
+        Ok(Adb { program, serial: name, direct_root: AtomicBool::new(false) })
     }
 
     fn adb(&self) -> Command {
@@ -104,10 +107,19 @@ impl Adb {
         self.ran(c, None)
     }
 
-    /// A script run by root's shell (`su -c 'sh -s'`, the script on stdin: scripts/phone/stage.sh's `root`).
+    /// Formats a single-line root shell command (`su -c 'CMD'`, or `CMD` directly when `adb root` is active).
+    pub fn root_cmd(&self, cmd: &str) -> String {
+        if self.direct_root.load(Ordering::Relaxed) {
+            cmd.to_owned()
+        } else {
+            format!("su -c '{cmd}'")
+        }
+    }
+
+    /// A script run by root's shell (`su -c 'sh -s'`, or `sh -s` directly when `adb root` is active).
     pub fn root(&self, script: &str) -> Result<Ran> {
         let mut c = self.adb();
-        c.arg("shell").arg("su -c 'sh -s'");
+        c.arg("shell").arg(if self.direct_root.load(Ordering::Relaxed) { "sh -s" } else { "su -c 'sh -s'" });
         self.ran(c, Some(script))
     }
 
@@ -146,15 +158,23 @@ impl Adb {
     }
 
     /// Root first: every command that needs it says plainly when it is missing.
+    /// Supports both KernelSU/Magisk (`su -c`) and LineageOS/AOSP `adb root` (shell already uid 0).
     pub fn need_root(&self) -> Result<()> {
         let r = self.shell("su -c 'id -u'")?;
         if r.ok() && r.out.trim() == "0" {
+            self.direct_root.store(false, Ordering::Relaxed);
             return Ok(());
+        }
+        if let Ok(direct) = self.shell("id -u") {
+            if direct.ok() && direct.out.trim() == "0" {
+                self.direct_root.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
         }
         let said = last_lines(&format!("{}{}", r.out, r.err), 2);
         bail!(
             "no root on the phone {}: `su -c id -u` gave {} (status {}). KernelSU's root does not survive a restart of \
-             the phone: root it again and allow the shell in the manager, then repeat. Nothing was changed",
+             the phone: root it again and allow the shell in the manager (or run `adb root` on LineageOS), then repeat. Nothing was changed",
             self.serial,
             if said.is_empty() { "nothing".to_string() } else { format!("\"{said}\"") },
             r.status

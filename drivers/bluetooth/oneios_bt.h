@@ -101,11 +101,14 @@ int obt_qca_baud_index(uint32_t baud);
 struct obt_shim {
 	bool mask_known, err_rd, err_wr;
 	bool vsc_empty;
+	bool dup_bypass;
+	bool awdl_active;                       /* test/override: LE scan coex shaping active (or oneios_awdl_active()) */
 };
 extern bool obt_vsc_empty;                      /* oneios_bt.c: the mode of every new client's shim */
+int oneios_awdl_active(void);                   /* weak default 0; overridden by OneiOSAwdl.cpp while Wonder runs */
 unsigned obt_local_answer(struct obt_shim *s, const uint8_t *cmd, size_t n, uint8_t ev[OBT_LOCAL_EVENT_MAX]);
 unsigned obt_fix_event(struct obt_shim *s, uint8_t *e, size_t n);     /* bit 0 mask seen, bit 1 status rewritten */
-int obt_fix_command(uint8_t *c, size_t n);                             /* 1 if changed */
+int obt_fix_command(const struct obt_shim *s, uint8_t *c, size_t n);  /* 1 if changed */
 
 /* ---- iOS transport (oneios_bt_ios.c, oneios_bt_ctl.c, oneios_bt_dev.c) ------------------------ */
 

@@ -467,6 +467,140 @@ pub const AUDIO: &[(&str, &str)] = &[
              "// the step iOS set, in tenths below 0 dB (OneiOSAudio.c's report reads both).\n",
              "uint32_t oneios_audio_curve = 1;\n",
              "volatile uint32_t oneios_speaker_db10;\n")),
+    // oneios-audio-zero-step (default 0: S24 Ultra default unchanged; oneios-audio-zero-step=12 silences VirtualAudio's
+    // -58 dB slider floor where its software mute has no DSP to act on) and the Mic's input data sources ('dsrc'/'ssrc':
+    // VirtualAudio's RoutingHandler_PlaybackAndRecord_GenericConfig1 queries ['ssrc', 'inpt', 0] and fails the recording
+    // route with AURemoteIO -10851 / Safari -66637 when the Mic publishes no 'dsrc' control).
+    ("extern \"C\" { volatile uint64_t oneios_actuator_frames; }\n",
+     "extern \"C\" { volatile uint64_t oneios_actuator_frames; void proc_selfname(char *, int); int proc_selfpid(void); }\n"),
+    ("uint32_t oneios_audio_curve = 1;\n",
+     concat!("uint32_t oneios_audio_curve = 1;\n",
+             "// OneiOS (oneios-audio-zero-step): step floor silenced to gain 0 (default 0: only step 0 is silent;\n",
+             "// oneios-audio-zero-step=N silences steps 0..N under either oneios-audio-curve=0 or 1).\n",
+             "uint32_t oneios_speaker_zero_step = 0;\n")),
+    ("uint32_t oneiosGain(uint32_t v) { return oneios_audio_curve ? oneios_volume_gain_sheng[v] : oneios_volume_gain[v]; }\n",
+     "uint32_t oneiosGain(uint32_t v) { return v <= oneios_speaker_zero_step ? 0 : (oneios_audio_curve ? oneios_volume_gain_sheng[v] : oneios_volume_gain[v]); }\n"),
+    ("                  \"(the host plays at full scale; curve %s)\\n\", v, (unsigned)OneiosVolumeSteps, v == 0 ? \"silent, -\" : down ? \"-\" : \"\",\n",
+     "                  \"(the host plays at full scale; curve %s)\\n\", v, (unsigned)OneiosVolumeSteps, oneios_speaker_gain == 0 ? \"silent, -\" : down ? \"-\" : \"\",\n"),
+    ("    if (oneios_audio_curve > 1) oneios_audio_curve = 1;\n",
+     concat!("    if (oneios_audio_curve > 1) oneios_audio_curve = 1;\n",
+             "    // OneiOS (oneios-audio-zero-step): default 0 (only step 0 silent); clamped to 0..127 so full volume stays audible.\n",
+             "    PE_parse_boot_argn(\"oneios-audio-zero-step\", &oneios_speaker_zero_step, sizeof(oneios_speaker_zero_step));\n",
+             "    if (oneios_speaker_zero_step >= OneiosVolumeSteps) oneios_speaker_zero_step = OneiosVolumeSteps - 1;\n")),
+    (concat!("void oneiosVolume(int16_t *s, uint32_t n) {\n",
+             "    const int32_t g = int32_t(oneios_speaker_gain);\n",
+             "    if (g >= 65536) return;\n",
+             "    for (uint32_t i = 0; i < n; i++) s[i] = int16_t((int32_t(s[i]) * g) >> 16);\n",
+             "}\n"),
+     concat!("void oneiosVolume(int16_t *s, uint32_t n) {\n",
+             "    const int32_t g = int32_t(oneios_speaker_gain);\n",
+             "    if (g >= 65536) return;\n",
+             "    for (uint32_t i = 0; i < n; i++) s[i] = int16_t((int32_t(s[i]) * g) >> 16);\n",
+             "}\n",
+             "// OneiOS: the Mic's input data sources ('dsrc'/'ssrc'), as an iPhone's built-in microphone has them.\n",
+             "// VirtualAudio's Recording route (RoutingHandler_PlaybackAndRecord_GenericConfig1) queries ['ssrc', 'inpt', 0]\n",
+             "// and fails with AURemoteIO -10851 / Safari -66637 when the device publishes none. 24A446's HAL serves 'ssrc'\n",
+             "// from the scope's 'dsrc' selector control ('slct' / 'dsrc' / 'inpt', multi-selector with items 'mc01'..'mc04').\n",
+             "// Every ID maps to the single mono stream here; SetControlValue (sel 2) and SetMultiControlValue (sel 8) accept all.\n",
+             "enum : uint32_t { OneiosMicSourceID = 2, OneiosMicSources = 4 };\n",
+             "const uint32_t oneios_mic_source_ids[OneiosMicSources] = { 0x6d633031, 0x6d633032, 0x6d633033, 0x6d633034 };   // 'mc01'..'mc04'\n",
+             "const char *const oneios_mic_source_names[OneiosMicSources] = { \"Bottom\", \"Front\", \"Back\", \"Bottom 2\" };\n",
+             "volatile uint32_t oneios_mic_selected[OneiosMicSources] = { 0x6d633031 }, oneios_mic_selected_count = 1, oneios_mic_source_sets;\n",
+             "OSArray *oneiosMicControls() {\n",
+             "    OSArray *list = OSArray::withCapacity(1), *items = OSArray::withCapacity(OneiosMicSources), *value = OSArray::withCapacity(OneiosMicSources);\n",
+             "    OSDictionary *c = OSDictionary::withCapacity(12);\n",
+             "    if (list && items && value && c) {\n",
+             "        setNumber(c, \"control ID\", OneiosMicSourceID);\n",
+             "        setNumber(c, \"base class\", 0x736c6374);   // 'slct'\n",
+             "        setNumber(c, \"class\", 0x64737263);        // 'dsrc'\n",
+             "        setNumber(c, \"scope\", 0x696e7074);        // 'inpt'\n",
+             "        setNumber(c, \"element\", 0);\n",
+             "        c->setObject(\"read only\", kOSBooleanFalse);\n",
+             "        c->setObject(\"multi-selector\", kOSBooleanTrue);\n",
+             "        for (uint32_t i = 0; i < OneiosMicSources; i++) {\n",
+             "            OSDictionary *item = OSDictionary::withCapacity(2);\n",
+             "            OSString *name = OSString::withCString(oneios_mic_source_names[i]);\n",
+             "            if (item && name) { setNumber(item, \"value\", oneios_mic_source_ids[i]); item->setObject(\"name\", name); items->setObject(item); }\n",
+             "            OSSafeReleaseNULL(item); OSSafeReleaseNULL(name);\n",
+             "        }\n",
+             "        const uint32_t n = oneios_mic_selected_count < OneiosMicSources ? oneios_mic_selected_count : OneiosMicSources;\n",
+             "        for (uint32_t i = 0; i < n; i++)\n",
+             "            if (OSNumber *id = OSNumber::withNumber(uint64_t(oneios_mic_selected[i]), 32)) { value->setObject(id); id->release(); }\n",
+             "        c->setObject(\"selectors\", items);\n",
+             "        c->setObject(\"value\", value);\n",
+             "        list->setObject(c);\n",
+             "    }\n",
+             "    OSSafeReleaseNULL(items); OSSafeReleaseNULL(value); OSSafeReleaseNULL(c);\n",
+             "    return list;\n",
+             "}\n")),
+    ("    if (OSArray *a = oneiosControls(speakerEngine())) { e->setProperty(\"controls\", a); a->release(); }   // OneiOS: the speaker's volume\n",
+     concat!("    // OneiOS: the speaker's volume; the Mic's input data sources ('dsrc'/'ssrc')\n",
+             "    if (OSArray *a = isInput ? oneiosMicControls() : oneiosControls(speakerEngine())) { e->setProperty(\"controls\", a); a->release(); }\n")),
+    ("    uint32_t oneiosSetVolume(uint64_t value, IORegistryEntry *client);   // OneiOS: the speaker's volume control\n",
+     concat!("    uint32_t oneiosSetVolume(uint64_t value, IORegistryEntry *client);   // OneiOS: the speaker's volume control\n",
+             "    uint32_t oneiosSetMicSources(const uint32_t *ids, uint32_t count, IORegistryEntry *client);   // OneiOS: the Mic's input data sources\n")),
+    ("    }\n    return v;\n}\n",
+     concat!("    }\n",
+             "    return v;\n",
+             "}\n",
+             "\n",
+             "// OneiOS: the Mic's selected input data sources, as the HAL sets them (SetControlValue: one; SetMultiControlValue:\n",
+             "// a list, at most 4 kept). Every ID is accepted because all map to the single mono stream here; refusing an ID\n",
+             "// would abort VirtualAudio's recording route. The first 16 changes are logged with the caller, then every 64th.\n",
+             "uint32_t DroidVMAudioDevice::oneiosSetMicSources(const uint32_t *ids, uint32_t count, IORegistryEntry *client) {\n",
+             "    const uint32_t n = count < OneiosMicSources ? count : OneiosMicSources;\n",
+             "    bool changed = n != oneios_mic_selected_count;\n",
+             "    for (uint32_t i = 0; i < n; i++) {\n",
+             "        if (oneios_mic_selected[i] != ids[i]) changed = true;\n",
+             "        oneios_mic_selected[i] = ids[i];\n",
+             "    }\n",
+             "    oneios_mic_selected_count = n;\n",
+             "    if (OSArray *a = oneiosMicControls()) {\n",
+             "        setProperty(\"controls\", a);\n",
+             "        if (client) client->setProperty(\"controls\", a);\n",
+             "        a->release();\n",
+             "    }\n",
+             "    const uint32_t sets = oneios_mic_source_sets + 1;   // no read of a volatile assignment (C++20)\n",
+             "    oneios_mic_source_sets = sets;\n",
+             "    if (changed && (sets <= 16 || sets % 64 == 0)) {\n",
+             "        char list[OneiosMicSources * 5 + 1], who[24] = \"?\";   // 'mc01 mc02 ...'\n",
+             "        uint32_t at = 0;\n",
+             "        for (uint32_t i = 0; i < n; i++) {\n",
+             "            if (i) list[at++] = ' ';\n",
+             "            for (int shift = 24; shift >= 0; shift -= 8) {\n",
+             "                const char c = char(ids[i] >> shift);\n",
+             "                list[at++] = c >= ' ' && c <= '~' ? c : '?';\n",
+             "            }\n",
+             "        }\n",
+             "        list[at] = 0;\n",
+             "        proc_selfname(who, sizeof who);\n",
+             "        IOLog(\"DroidVMAudio: mic: data sources %s (%u) set by %s[%d], set %u: all of them the one mono stream\\n\",\n",
+             "              n ? list : \"none\", n, who, proc_selfpid(), sets);\n",
+             "    }\n",
+             "    return n;\n",
+             "}\n")),
+    ("    case 2: {                                              // SetControlValue: the speaker's volume (OneiOS)\n",
+     concat!("    case 2: {                                              // SetControlValue: the speaker's volume or Mic's data source (OneiOS)\n",
+             "        if (device->isInput && a->scalarInputCount >= 2 && a->scalarInput[0] == OneiosMicSourceID) {\n",
+             "            const uint32_t id = uint32_t(a->scalarInput[1]);\n",
+             "            device->oneiosSetMicSources(&id, 1, this);\n",
+             "            if (a->scalarOutputCount >= 1) { a->scalarOutput[0] = id; a->scalarOutputCount = 1; }\n",
+             "            return kIOReturnSuccess;\n",
+             "        }\n")),
+    ("    case 6: case 12:                                       // SetStreamActive, SetClientDescription\n",
+     concat!("    case 8: {                                              // SetMultiControlValue: the Mic's data sources (OneiOS)\n",
+             "        const uint32_t *in = static_cast<const uint32_t *>(a->structureInput);\n",
+             "        if (!device->isInput || !in || a->structureInputSize < 4 || a->structureInputSize % 4 || in[0] != OneiosMicSourceID)\n",
+             "            return kIOReturnBadArgument;\n",
+             "        const uint32_t n = device->oneiosSetMicSources(in + 1, a->structureInputSize / 4 - 1, this);\n",
+             "        if (uint32_t *out = static_cast<uint32_t *>(a->structureOutput)) {\n",
+             "            const uint32_t room = a->structureOutputSize / 4, k = n < room ? n : room;\n",
+             "            for (uint32_t i = 0; i < k; i++) out[i] = in[1 + i];\n",
+             "            a->structureOutputSize = k * 4;\n",
+             "        }\n",
+             "        return kIOReturnSuccess;\n",
+             "    }\n",
+             "    case 6: case 12:                                       // SetStreamActive, SetClientDescription\n")),
 ];
 
 #[cfg(test)]
@@ -499,5 +633,43 @@ mod tests {
         assert_eq!((db10[43], db10[64], db10[128]), (159, 90, 0));
         let old = table("oneios_volume_gain[");
         assert_eq!((old.len(), old[70], old[128]), (129, 2325, 65536));
+    }
+
+    #[test]
+    fn zero_step_defaults_to_zero_and_works_with_curve() {
+        let synthetic = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/kernelgen/golden/synthetic/audio.in"),
+        ).unwrap();
+        let staged = crate::build_oneios_audio::staged_text(synthetic).unwrap();
+        assert!(staged.contains("uint32_t oneios_speaker_zero_step = 0;"), "S24 Ultra default must stay 0");
+        assert!(staged.contains("PE_parse_boot_argn(\"oneios-audio-zero-step\", &oneios_speaker_zero_step, sizeof(oneios_speaker_zero_step));"));
+        assert!(staged.contains("if (oneios_speaker_zero_step >= OneiosVolumeSteps) oneios_speaker_zero_step = OneiosVolumeSteps - 1;"));
+        assert!(staged.contains("uint32_t oneiosGain(uint32_t v) { return v <= oneios_speaker_zero_step ? 0 : (oneios_audio_curve ? oneios_volume_gain_sheng[v] : oneios_volume_gain[v]); }"));
+        assert!(staged.contains("oneios_speaker_gain == 0 ? \"silent, -\" : down ? \"-\" : \"\""));
+    }
+
+    #[test]
+    fn mic_data_source_controls_and_selectors_are_staged() {
+        let synthetic = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/kernelgen/golden/synthetic/audio.in"),
+        ).unwrap();
+        let staged = crate::build_oneios_audio::staged_text(synthetic).unwrap();
+        for needle in [
+            "enum : uint32_t { OneiosMicSourceID = 2, OneiosMicSources = 4 };",
+            "0x6d633031, 0x6d633032, 0x6d633033, 0x6d633034",
+            "setNumber(c, \"base class\", 0x736c6374);",
+            "setNumber(c, \"class\", 0x64737263);",
+            "setNumber(c, \"scope\", 0x696e7074);",
+            "c->setObject(\"multi-selector\", kOSBooleanTrue);",
+            "isInput ? oneiosMicControls() : oneiosControls(speakerEngine())",
+            "a->scalarInput[0] == OneiosMicSourceID",
+            "case 8: {",
+            "in[0] != OneiosMicSourceID",
+        ] {
+            assert!(staged.contains(needle), "missing staged mic fragment: {needle}");
+        }
+        let decl = staged.find("void proc_selfname(char *, int); int proc_selfpid(void);").unwrap();
+        let call = staged.find("proc_selfname(who, sizeof who);").unwrap();
+        assert!(decl < call, "proc_selfname/proc_selfpid must be declared before oneiosSetMicSources");
     }
 }

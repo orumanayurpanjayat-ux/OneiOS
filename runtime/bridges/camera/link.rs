@@ -222,6 +222,21 @@ impl Camera {
         self.shared.send(&Msg::new(Kind::Stop))
     }
 
+    /// Asks the helper to set the rear camera torch / flashlight level (`0` = off, `1..=1000` = on).
+    pub fn set_torch(&self, role: u32, level_milli: u32) -> Result<(), i32> {
+        self.shared.send(&Msg { a: role, b: level_milli.min(1000), ..Msg::new(Kind::Torch) })
+    }
+
+    /// True when the ring holds an unread frame matching `role` (discarding stale frames from a prior camera).
+    pub fn has_new_for_role(&self, role: u32) -> bool {
+        let mut state = self.shared.lock();
+        let state = &mut *state;
+        match &state.ring {
+            Some(ring) => ring.has_new_for_role(&mut state.last, role),
+            None => false,
+        }
+    }
+
     /// Copies the newest frame not read yet: its header to `frame`, the picture to `dst` (`br_camera_frame`).
     /// [`ReadError::Again`] when there is none (or no ring yet).
     pub fn frame(&self, frame: &mut OcFrame, dst: &mut [u8]) -> Result<(), ReadError> {
@@ -229,6 +244,16 @@ impl Camera {
         let state = &mut *state;
         match &state.ring {
             Some(ring) => ring.read(&mut state.last, frame, dst),
+            None => Err(ReadError::Again),
+        }
+    }
+
+    /// Copies the newest unread frame whose role matches `role`, discarding stale frames from another camera.
+    pub fn frame_for_role(&self, role: u32, frame: &mut OcFrame, dst: &mut [u8]) -> Result<(), ReadError> {
+        let mut state = self.shared.lock();
+        let state = &mut *state;
+        match &state.ring {
+            Some(ring) => ring.read_for_role(&mut state.last, Some(role), frame, dst),
             None => Err(ReadError::Again),
         }
     }

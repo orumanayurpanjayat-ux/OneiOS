@@ -127,9 +127,9 @@ bool native_hid_input_requested(void);
 }
 
 static uint32_t oneios_hid_log = 1;
-// oneios-hid-buttons-builtin=1 (fix-power-key, 2026-11-14; off by default, not proven): the buttons' event service as an
-// iPhone's built-in buttons (native_hid_live_checkpoint).
-static uint32_t oneios_hid_buttons_builtin = 0;
+// oneios-hid-buttons-builtin=1 (default 1; 0 restores externalKeyboard for A/B): publish the buttons' device, interface
+// and event service as built-in Consumer Control (0x0C, 1) with matching DeviceUsagePairs (native_hid_live_checkpoint).
+static uint32_t oneios_hid_buttons_builtin = 1;
 // oneios-pen=1 (spen, 2026-11-15; off by default until a phone session shows it): the pen digitizer is published when the
 // transport found xnuhost's pen device.
 static uint32_t oneios_pen = 0;
@@ -189,6 +189,7 @@ struct DeviceState {
 	IOService *device;
 	IORegistryEntry *driver;
 	bool published;
+	unsigned lockKeyDelaySets;      // how often LockKeyDelay was put into the event service's properties (setLockKeyDelay)
 	unsigned clients;
 	uint64_t reports;
 	unsigned long long queued;
@@ -309,6 +310,42 @@ setQueueSize(IORegistryEntry *driver, const char *what)
 	    open ? "; already open: theirs stays 16 KiB until they open again" : "");
 }
 
+// The power key's 150 ms (YumikoHayamato/OneiOS b4619f8b). iOS's keyboard service filter (IOHIDKeyboardFilter, in
+// backboardd; read in 24A446's shared cache) holds a Consumer/Power key-down for its "lock key delay" when the HID
+// service conforms to a keyboard (usage page 1, usage 6): IOHIDKeyboardFilter::processLockKeyDelay arms a timer of
+// _lockKeyDelayMS (default 150 ms) unless the service's HIDEventServiceProperties has "LockKeyDelay" = 0. The buttons'
+// device is such a keyboard (1, 6), so every press of power reached SpringBoard 150 ms late; an iPhone's own buttons
+// are Consumer Control and never held. oneios-hid-lock-key-delay=N (ms) sets another value; 150 is iOS's own.
+static uint32_t oneios_hid_lock_key_delay = 0;
+
+static bool
+hasLockKeyDelay(IORegistryEntry *driver)
+{
+	OSObject *have = driver->copyProperty("HIDEventServiceProperties");
+	OSDictionary *properties = OSDynamicCast(OSDictionary, have);
+	OSNumber *delay = properties ? OSDynamicCast(OSNumber, properties->getObject("LockKeyDelay")) : nullptr;
+	const bool there = delay && delay->unsigned32BitValue() == oneios_hid_lock_key_delay;
+	OSSafeReleaseNULL(have);
+	return there;
+}
+
+static void
+setLockKeyDelay(IORegistryEntry *driver)
+{
+	OSObject *have = driver->copyProperty("HIDEventServiceProperties");
+	OSDictionary *old = OSDynamicCast(OSDictionary, have);
+	OSDictionary *properties = old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(1);
+	OSNumber *delay = OSNumber::withNumber((unsigned long long)oneios_hid_lock_key_delay, 32);
+	const bool set = properties && delay && properties->setObject("LockKeyDelay", delay) &&
+	    driver->setProperty("HIDEventServiceProperties", properties);
+	OSSafeReleaseNULL(delay);
+	OSSafeReleaseNULL(properties);
+	OSSafeReleaseNULL(have);
+	IOLog("oneios-hid: buttons: LockKeyDelay %u ms %s the event service's HIDEventServiceProperties (iOS's keyboard "
+	    "filter holds a keyboard's power key-down for 150 ms without it)\n", oneios_hid_lock_key_delay,
+	    set ? "published in" : "NOT published in");
+}
+
 // The motion devices' line, every 60 s while the host sends frames: frames and reports since the last line, the SPU channel's
 // opens and commands since the boot. From the touch screen's 1 s tick (no timer of its own).
 static void
@@ -341,6 +378,27 @@ motionMinute(void)
 	}
 }
 
+static OSArray *
+makeConsumerControlUsagePairs(void)
+{
+	OSArray *pairs = OSArray::withCapacity(1);
+	OSDictionary *pair = OSDictionary::withCapacity(2);
+	OSNumber *page = OSNumber::withNumber((unsigned long long)0x0c, 32);
+	OSNumber *usage = OSNumber::withNumber((unsigned long long)1, 32);
+	const bool ok = pairs && pair && page && usage &&
+	    pair->setObject("DeviceUsagePage", page) &&
+	    pair->setObject("DeviceUsage", usage) &&
+	    pairs->setObject(pair);
+	OSSafeReleaseNULL(page);
+	OSSafeReleaseNULL(usage);
+	OSSafeReleaseNULL(pair);
+	if (!ok) {
+		OSSafeReleaseNULL(pairs);
+		return nullptr;
+	}
+	return pairs;
+}
+
 // Called by each NativeHidInput once a second, on its work loop (its tick).
 //
 // backboardd classifies a digitizer by the event service it opened, not by the HID device below it: it drops a
@@ -356,9 +414,10 @@ native_hid_live_checkpoint(IOService *device)
 	if (!state) {
 		return;
 	}
-	// The pen device is Built-In too; only it has a hover range (staged/hid_pen.rs).
+	// Both touch screen and pen are DisplayIntegrated; only the pen has a hover range (staged/hid_pen.rs).
+	// Do not distinguish touch from buttons by Built-In alone because the buttons device is also Built-In.
 	const bool pen = device->getProperty("MaxHoverHeight") != nullptr;
-	const bool touch = !pen && device->getProperty("Built-In") != nullptr;
+	const bool touch = !pen && device->getProperty("DisplayIntegrated") != nullptr;
 	const char *what = pen ? "pen" : touch ? "touch screen" : "buttons";
 	if (touch) {
 		motionMinute();
@@ -367,6 +426,7 @@ native_hid_live_checkpoint(IOService *device)
 	if (driver && driver != state->driver) {
 		state->driver = driver;
 		state->published = false;
+		state->lockKeyDelaySets = 0;
 		state->clients = 0;
 		IOLog("oneios-hid: %s: event driver %s attached (registry id 0x%llx)\n", what, driver->getMetaClass()->getClassName(),
 		    driver->getRegistryEntryID());
@@ -418,23 +478,40 @@ native_hid_live_checkpoint(IOService *device)
 		IOLog("oneios-hid: pen: Digitizer/Stylus, Built-In, DisplayIntegrated, MaxHoverHeight, AccurateMaxDigitizerPressureValue "
 		    "published on the event service; edge wrapper %u\n", native_touch_edge_install[0]);
 	}
-	// The buttons (oneios-hid-buttons-builtin=1; fix-power-key, docs/hardware.md 5). backboardd lists them as
-	// "eventSource: externalKeyboard; primaryUsagePage: 0x1; primaryUsage: 0x6; transport: Virtual" (the PC boot of
-	// 2026-11-14) and logs each volume press with "source:externalKeyboard ... destinations:<none>": the boot keyboard
-	// collection that holds report 2 makes the service a keyboard that is not built in. An iPhone's buttons are a
-	// built-in Consumer Control service. Built-In and the Consumer Control pair on the event service and its interface,
-	// as for the touch screen; the device's usage pair (1, 6), which the personality matches, stays.
+	// The buttons' power key is not held back by iOS's keyboard filter (setLockKeyDelay).
+	if (!touch && !pen && state->lockKeyDelaySets < 5 && (!state->lockKeyDelaySets || !hasLockKeyDelay(driver))) {
+		state->lockKeyDelaySets++;
+		setLockKeyDelay(driver);
+	}
+	// The buttons (oneios-hid-buttons-builtin=1, default 1; fix-power-key, docs/hardware.md 5). Without this,
+	// backboardd lists them as "eventSource: externalKeyboard; primaryUsagePage: 0x1; primaryUsage: 0x6; transport:
+	// Virtual" and SpringBoard registers a phantom external hardware keyboard (BKSHIDKeyboardDevice): the boot keyboard
+	// collection that holds report 2 makes the service conform to Generic Desktop / Keyboard (1, 6). An iPhone's
+	// buttons are a built-in Consumer Control (0x0C, 1) service. Publish Built-In on the device, interface and event
+	// service, and replace PrimaryUsagePage/PrimaryUsage and DeviceUsagePairs on the interface and event service with
+	// Consumer Control (0x0C, 1) once the event driver has attached (the device's own (1, 6) pair, which the personality
+	// matches, stays).
 	if (!touch && !pen && oneios_hid_buttons_builtin && !state->published) {
 		state->published = true;
-		driver->setProperty("Built-In", kOSBooleanTrue);
-		driver->setProperty("PrimaryUsagePage", (unsigned long long)0x0c, 32);
-		driver->setProperty("PrimaryUsage", (unsigned long long)1, 32);
-		if (IORegistryEntry *interface = driver->getParentEntry(gIOServicePlane)) {
-			interface->setProperty("Built-In", kOSBooleanTrue);
-			interface->setProperty("PrimaryUsagePage", (unsigned long long)0x0c, 32);
-			interface->setProperty("PrimaryUsage", (unsigned long long)1, 32);
+		OSArray *pairs = makeConsumerControlUsagePairs();
+		const bool hasPairs = pairs != nullptr;
+		device->setProperty("Built-In", kOSBooleanTrue);
+		IORegistryEntry *interface = driver->getParentEntry(gIOServicePlane);
+		IORegistryEntry *const services[] = {driver, interface};
+		for (IORegistryEntry *service : services) {
+			if (!service) {
+				continue;
+			}
+			service->setProperty("Built-In", kOSBooleanTrue);
+			service->setProperty("PrimaryUsagePage", (unsigned long long)0x0c, 32);
+			service->setProperty("PrimaryUsage", (unsigned long long)1, 32);
+			if (pairs) {
+				service->setProperty("DeviceUsagePairs", pairs);
+			}
 		}
-		IOLog("oneios-hid: buttons: Consumer Control, Built-In published on the event service (oneios-hid-buttons-builtin=1)\n");
+		OSSafeReleaseNULL(pairs);
+		IOLog("oneios-hid: buttons: Consumer Control, Built-In%s published on the event service (oneios-hid-buttons-builtin=1)\n",
+		    hasPairs ? ", DeviceUsagePairs" : "");
 	}
 	if (!oneios_hid_log) {
 		return;
@@ -901,6 +978,7 @@ oneios_hid_input_start(void)
 	PE_parse_boot_argn("oneios-hid", &enabled, sizeof(enabled));
 	PE_parse_boot_argn("oneios-hid-log", &oneios_hid_log, sizeof(oneios_hid_log));
 	PE_parse_boot_argn("oneios-hid-buttons-builtin", &oneios_hid_buttons_builtin, sizeof(oneios_hid_buttons_builtin));
+	PE_parse_boot_argn("oneios-hid-lock-key-delay", &oneios_hid_lock_key_delay, sizeof(oneios_hid_lock_key_delay));
 	PE_parse_boot_argn("oneios-hid-queue-kib", &oneios_hid_queue_kib, sizeof(oneios_hid_queue_kib));
 	PE_parse_boot_argn("oneios-pen", &oneios_pen, sizeof(oneios_pen));
 	PE_parse_boot_argn("oneios-motion", &oneios_motion, sizeof(oneios_motion));

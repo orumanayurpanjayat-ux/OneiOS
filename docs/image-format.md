@@ -16,9 +16,25 @@ owner fetches from Apple and builds.
 ```sh
 scripts/fetch/fetch.sh --list 'profiles/ios-27.0.1-iPhone18,2.toml'      # compare the profile with Apple's file, about 1 MiB
 scripts/bg.sh fetch scripts/fetch/fetch.sh 'profiles/ios-27.0.1-iPhone18,2.toml'    # 10.6 GiB -> inputs/24A446/
-scripts/bg.sh image scripts/image/build.sh 'profiles/ios-27.0.1-iPhone18,2.toml'    # -> out/image/24A446/ and the .tar.zst
+scripts/bg.sh image scripts/image/build.sh 'profiles/ios-27.0.1-iPhone18,2.toml'    # -> out/image/24A446/ and the .tar.zst (hosted xnuhost default)
 scripts/image/verify.sh out/image/OneiOS_iOS27.0.1_24A446_iPhone18-2.tar.zst
 ```
+
+For unlocked Android devices using the opt-in native-EL1 VM + Project Treble path (`/dev/kvm` primary, `/dev/gunyah`
+Qualcomm/Samsung workaround; [gunyah.md](gunyah.md), **host-tested only — not yet booted on a phone**), the same
+Format 1 image set can be built with `--vm-backend kvm|auto|gunyah` and a native VM kernel (`kernel/build-native-vm.sh`,
+`oneios_defconfig`, without `CONFIG_XNU_HOSTED=y`):
+
+```sh
+scripts/bg.sh image scripts/image/build.sh 'profiles/ios-27.0.1-iPhone18,2.toml' \
+  --vm-backend kvm --kernel out/kernel-native-vm/24A446/kernel.kc
+```
+
+With `--vm-backend` omitted (or `xnuhost`), behavior is unchanged. For `auto`, `kvm`, or `gunyah`, `build.sh` checks the
+sibling kernel build record (`xnu.macho.build.json` / `${kernel%.kc}.build.json`) and refuses a hosted
+`oneios_hosted_defconfig` kernel unless `--allow-hosted-kernel` is passed, and writes `vm-backend=<val>` and
+`hw-backend=auto` into `overlay/userland/xnuhost.conf` (which is excluded from `manifest.json` hashing and still
+overridden at runtime by `/data/local/tmp/oneios/config/xnuhost.conf`).
 
 ## 1. What is in a set
 
@@ -187,9 +203,14 @@ phone boot of 24B156 passes.
 
 Rules:
 
-- `files` lists every file of the set except `manifest.json`, sorted by `path`. `path`, `size` and `sha256`
-  are always there; these three and the top-level `format`, `name`, `os`, `version`, `build`, `device` are
-  what the OneOS fork's verifier reads (`oneos/interface.md`, section 2).
+- `files` lists every verified file of the set except `manifest.json` and image-root `xnuhost.conf`, sorted by `path`.
+  `path`, `size` and `sha256` are always there; these three and the top-level `format`, `name`, `os`, `version`,
+  `build`, `device` are what the OneOS fork's verifier reads (`oneos/interface.md`, section 2). Mutable session config
+  (`xnuhost.conf`, `overlay/userland/xnuhost.conf`) is exempt from image verification (`image verify`, archive verify,
+  and `phone image-check` all skip it so editing or removing it never breaks verification or bootability). Since
+  2026-11-30 (issue #109), `image manifest` keeps recording `overlay/userland/xnuhost.conf` in `manifest.json` when
+  present on disk so OneOS app `<= 0.5.104` (`oneios_root.sh` `manifest_refile`) can still edit switches without
+  refusing the set; `image pack` includes it when present on disk and skips it if removed after manifest creation.
 - A path is relative, `/`-separated, each segment `[A-Za-z0-9_][A-Za-z0-9._+-]*`. Regular files only.
 - `role` says what the file is for: `os`, `systemos`, `app`, `trust-*`, `roothash-*`, `data-seed`, `kernel`,
   `overlay`, `hashes`. `hashes` on an entry names its chunk hash list, which is itself a listed file.
@@ -317,6 +338,24 @@ first, with the capture plug-in of that target. With no `xnu` or `kb` in the req
 image's build (`runtime.json` `kernels`, by the profile's `[os] build`) and `<stage>/kb-<build>/`; a build with no
 `kernels` entry (24A446, the A56's 20F66) gets `kernel` and `kb/` as before.
 
+**The optional FairPlay kit (`--patch-fairplay`, 2026-12-03).** Off by default (the default build is
+byte-for-byte unchanged): `build.sh --patch-fairplay` (or, on an **already-built** set,
+`oneios-tool image fairplay-patch SET [--libs DIR|APK] [--kernel P] [--seed-tree DATA] [--overlay O]`,
+from the `scripts/image/corefp-stage.sh` wrapper) verifies that the local materials are present
+(`inputs/corefp` or `out/corefp`, both git-ignored — nothing is downloaded at patch time and the repo
+never carries Apple binaries), and hands them to the guest as
+`overlay/userland/corefp/{lib/arm64-v8a, corefp.json, STAGED.txt}` — the overlay files the runtime
+hands to the guest — while `--seed-tree` (build.sh passes `$WORK/data`) also puts the same files into
+the Data seed's `/private/var/oneios/corefp`. The actual FairPlay piece is the kernel-side
+**FairPlayIOKit bridge** (kernel series 0118, `oneios-tool kernel gen fairplay`, default off,
+`oneios-fairplay=1`): with `--kernel P` the patch verifies a kernel.kc built with the archive and its
+`.hashes` and stages them beside the set for the phone's kernel swap (the repo's documented
+test-boot step). Offline verification afterwards: `corefp deps --check` on the staged
+`libCoreFP.so`, the record's SHA-256, and the kernel's hashes. Honest limits, stated in the staged
+`STAGED.txt` and in [userland.md](userland.md) 4a: the .so (an ARM64 Android ELF, bionic-only) is
+the audit artifact of the selector mapping, no FairPlay DRM key operations are claimed (no Apple
+device key/SE), and the acceptance proxy after a staged boot is `oneios-tool corefp boot LOG`.
+
 CDHashes in `overlay/userland/owner-trust.json`. The build says where its plug-in came from in one line, `Metal
 plug-in: ...`, and in its `ok` event's `metal` field:
 
@@ -331,9 +370,11 @@ plug-in: ...`, and in its `ok` event's `metal` field:
 Why a phone-made image without a bundle is still not refused (decided 2026-11-24): the phone cannot build the
 bundle, so a refusal would stop Make iOS image on every runtime without one, while the image without it boots and
 composites on the CPU, as every phone-made image did before. The line above and the `ok` event's `metal` say it.
-A runtime update with a new plug-in reaches an image made before it only by making the image again, or by the boot
-add-on (`oneios-tool phone addon`, [gpu.md](gpu.md)); the switch does not stage the runtime's plug-in as the add-on
-(gpu.md says why).
+A runtime update with a new plug-in reaches an image made before it without a new image (issue #86, 2026-11-28): the
+release packs the plug-in also as the runtime's boot addon (`kernel/gpuaddon`, `kernel/<build>/gpuaddon`), and xnuhost
+hands it to the kernel when the set has no `kernel.kc.gpuaddon` of its own and the plug-in's `oneios-target` names the
+set's build, with its CDHashes in that boot's trust cache; the set's files are not changed ([gpu.md](gpu.md), "A
+runtime update brings its plug-in"). A set's own add-on (`oneios-tool phone addon`) still wins.
 
 `oneios-tool image tweaks hook` also reads `ONEIOS_OS_IMAGE`: the OS volume's raw image, read with the tool's own
 APFS reader instead of the mounted `ONEIOS_OS_ROOT` (the phone mounts nothing; the same seed). The hooks read only
@@ -465,7 +506,9 @@ the image tool's own tests on generated stand-in files (a ZIP laid out like an I
 image build in one process (`make-image`) and the root tweaks. Since 2026-11-23 also `apfs::decmpfs::tests::layout_as_ios_reads_it`
 (Apple's resource map passes, the other fork's header copy in it fails, the chunk tables) and `udif::tests` (the UDIF
 converter); the stand-in volumes of `fixtures.rs` have a root folder now, so `verify` reads them. `scripts/image/tests/run.sh` (23 tests of the
-Python `imagetool.py`, `build.sh` from stand-in inputs among them) went with that script on 2026-11-21; `build.sh`
-itself is checked by a run on the real inputs (24A446 on 2026-11-21, after its Python blocks were replaced:
+Python `imagetool.py`, `build.sh` from stand-in inputs among them) went with that script on 2026-11-21; `build.sh` itself is checked by a run on the real inputs (24A446 on 2026-11-21, after its Python blocks were replaced:
 `data.seed` `27ec4e10...`, the overlay and `manifest.json` byte for byte as with the Python record writer;
-`tools/oneios-tool/README.md` "image tweaks").
+`tools/oneios-tool/README.md` "image tweaks"). Its `--vm-backend` CLI validation, hosted-kernel build-record guard,
+`--allow-hosted-kernel` override, `overlay/userland/xnuhost.conf` writer, and `kernel/build-native-vm.sh --check`
+preflight are tested with mock fixtures (zero Apple files) by `bash scripts/image/test-vm-backend.sh` (**host-tested
+only — not yet booted on a phone**).

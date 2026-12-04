@@ -12,8 +12,21 @@ scripts/bg.sh kernel kernel/build-linux.sh       # Linux, no Mac. Or: kernel/bui
 scripts/bg.sh -s kernel                          # state; log in logs/kernel.log
 ```
 
-This is the VM kernel. The kernel xnuhost runs is the **hosted** one (`build-hosted.sh`, the same base plus
-`patches/oneios-hosted/series`), which builds on Linux and on a Mac with the same command:
+For unlocked Android devices using the opt-in native-EL1 VM path (`/dev/kvm` primary generic path, or `/dev/gunyah`
+Qualcomm/Samsung workaround; [docs/gunyah.md](../docs/gunyah.md), **host-tested only — not yet booted on a phone**),
+`kernel/build-native-vm.sh` wraps the non-hosted virtio build (`KERNEL_DEFCONFIG=oneios_defconfig`, strictly without
+`CONFIG_XNU_HOSTED=y`) into its own isolated output tree (`out/kernel-native-vm/`, never clobbering `out/kernel` or
+`out/kernel-hosted*`):
+
+```sh
+kernel/build-native-vm.sh --check                # dry-run preflight (host tools, non-hosted defconfig, Gunyah compat status)
+scripts/bg.sh kernel-native-vm kernel/build-native-vm.sh
+# -> out/kernel-native-vm/builds/<build id>/{xnu.macho, xnu.macho.build.json, series.txt}, linked as out/kernel-native-vm/current
+```
+
+This is the VM kernel. The kernel xnuhost runs (the default on the locked Galaxy S24 Ultra) is the **hosted** one
+(`build-hosted.sh`, the same base plus `patches/oneios-hosted/series`, untouched by `build-native-vm.sh`), which builds
+on Linux and on a Mac with the same command:
 
 ```sh
 scripts/bg.sh kernel-hosted env HOSTED_OUT=lead ALLOW_XCODE=1 XNU_FILESET_REFERENCE=1 kernel/build-hosted.sh
@@ -75,8 +88,9 @@ The driver stops before the prelink (`--skip-prelink`): no kernelcache is read.
 
 ### Linux (`build-linux.sh`)
 
-Host packages: `clang lld llvm git make cmake ninja python3 flex bison m4 autoconf automake pkg-config bubblewrap`,
-libdispatch with BlocksRuntime (Arch: `swift` or `libdispatch`; Debian: `libdispatch-dev libblocksruntime-dev`),
+Host packages: `clang lld llvm git make cmake ninja python3 flex bison m4 autoconf automake pkg-config bubblewrap libncurses-dev`,
+libdispatch with BlocksRuntime (Arch: `swift` or `libdispatch`; Debian: `libdispatch-dev libblocksruntime-dev`;
+Ubuntu 26.04: `swiftlang libblocksruntime-dev`, its libdispatch under `/usr/libexec/swift`),
 `libbsd`, `libuuid`, and Rust (`cargo`, for `tools/oneios-tool`). No root, no SDK, no KDK. `python3` is for other
 projects' scripts the build runs as they are (UniXNU's `./unixnu` driver and its scripts, xnu-linux-toolchain's
 `iig`, Droid-VM's `build-droidvm-gpu.py`); this repository has no Python of its own since 2026-11-21.
@@ -88,7 +102,12 @@ projects' scripts the build runs as they are (UniXNU's `./unixnu` driver and its
   (`out/toolchain/unixnu`), with the host's clang in place of the clang UniXNU builds from LLVM. Its links name the
   real path of `out/toolchain` (since 2026-11-25: a worktree whose `out/` linked to the main checkout's wrote its own
   path, and every link broke when that worktree was removed), and `build-hosted.sh` makes the layout again when its
-  `ld` link is broken.
+  `ld` link is broken or the layout is older than `unixnu-layout.sh` or `clang-wrapper`. Since 2026-11-29 (from
+  `YMGPwcca/OneiOS` `5d5ed36b`, a clean Linux checkout): `build-hosted.sh` fetches `Droid-VM-UniXNU` (the shims' source,
+  `scripts/linux/`) before the layout, the layout fetches it itself when run by hand on a checkout without it, and it
+  checks every input (UniXNU's shims, the wrapper, the toolchain's tools and libraries) before it removes the old layout:
+  a missing one stops it with the old layout kept (`UNIXNU_LAYOUT_SRC=DIR` takes the shims from another UniXNU checkout;
+  `kernel/tests/host.sh` runs it on a made-up toolchain to check that).
 - `linux/clang-wrapper` is the compiler xnu's makefiles get: the arm64e triple, the ptrauth and destructor flags
   Apple's clang has by default, ARMv8.5 for the assembler, ld64 for links, warnings off. The PAC ABI flags
   (`-fptrauth-intrinsics -fptrauth-calls -fptrauth-returns`, from the A56 fork, 2026-11-21) are explicit: clang 23

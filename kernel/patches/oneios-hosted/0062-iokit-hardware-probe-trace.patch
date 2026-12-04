@@ -26,7 +26,7 @@ diff --git a/bsd/kern/kern_control.c b/bsd/kern/kern_control.c
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -2728,6 +2728,237 @@
+@@ -2728,6 +2728,238 @@
  	return internal_io_service_match_property_table(service, matching, matchingCnt, matches);
  }
  
@@ -159,15 +159,15 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 +}
 +
 +static void
-+hosted_iokit_match(const char *what, const OSDictionary *dict, IORegistryEntry *found, IOReturn ret)
++hosted_iokit_match(const char *what, const char *detail, const OSDictionary *dict, io_object_t found_obj, IOReturn ret)
 +{
 +	char name[33];
 +	if (!hosted_iokit_traced(name, sizeof(name))) {
 +		return;
 +	}
++	IORegistryEntry *found = OSDynamicCast(IORegistryEntry, found_obj);
 +	char request[320], answer[96];
-+	strlcpy(request, what, sizeof(request));
-+	strlcat(request, " ", sizeof(request));
++	snprintf(request, sizeof(request), "%s%s%s ", what, detail ? " " : "", detail ? detail : "");
 +	hosted_iokit_dict(dict, request, sizeof(request), 0);
 +	if (ret != kIOReturnSuccess && !found) {
 +		snprintf(answer, sizeof(answer), "none (0x%x)", ret);
@@ -217,8 +217,9 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 +	if (!hosted_iokit_traced(name, sizeof(name))) {
 +		return;
 +	}
++	IORegistryEntry *entry = OSDynamicCast(IORegistryEntry, object);
 +	char request[160], where[96], answer[32];
-+	hosted_iokit_service_text(OSDynamicCast(IORegistryEntry, object), where, sizeof(where));
++	hosted_iokit_service_text(entry, where, sizeof(where));
 +	snprintf(request, sizeof(request), "open %s type %u", where, type);
 +	snprintf(answer, sizeof(answer), "0x%x", ret);
 +	hosted_iokit_say(name, request, ret, answer);
@@ -269,7 +270,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  		*existing = IOUserIterator::withIterator(IOService::getMatchingServices( dict ));
  		kr = kIOReturnSuccess;
 +#if XNU_HOSTED
-+		hosted_iokit_match("match all", dict, NULL, *existing ? kIOReturnSuccess : kIOReturnNotFound);
++		hosted_iokit_match("match all", NULL, dict, NULL, *existing ? kIOReturnSuccess : kIOReturnNotFound);
 +#endif
  	} else {
  		kr = kIOReturnBadArgument;
@@ -279,21 +280,17 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  		*service = IOService::copyMatchingService( dict );
  		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
 +#if XNU_HOSTED
-+		hosted_iokit_match("match", dict, OSDynamicCast(IORegistryEntry, *service), kr);
++		hosted_iokit_match("match", NULL, dict, *service, kr);
 +#endif
  	} else {
  		kr = kIOReturnBadArgument;
  	}
-@@ -2963,6 +3182,13 @@
+@@ -2963,6 +3182,9 @@
  
  		notify = IOService::addMatchingNotification( sym, dict,
  		    &userNotify->_handler, userNotify );
 +#if XNU_HOSTED
-+		{
-+			char what[64];
-+			snprintf(what, sizeof(what), "notify %s", notification_type);
-+			hosted_iokit_match(what, dict, NULL, notify ? kIOReturnSuccess : kIOReturnUnsupported);
-+		}
++		hosted_iokit_match("notify", notification_type, dict, NULL, notify ? kIOReturnSuccess : kIOReturnUnsupported);
 +#endif
  		if (notify) {
  			*notification = userNotify;

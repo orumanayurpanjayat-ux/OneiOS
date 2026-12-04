@@ -52,9 +52,12 @@ Units are normalized, because drivers disagree. On the owner's phone (2026-11-11
   µAh, the cycles, plugged = any of `chargerAc/Usb/Wireless/DockOnline`. The same mapping, change rule and worker
   follow. Read only, as before: `update()` and the callbacks are never called.
 - Not registered (or SELinux denies the lookup): `hw: battery: treble: missing:
-  android.hardware.health.IHealth/default (no service: ...); the bridge stays off (hw-backend-fallback=0)`, or the
-  nodes with `hw-backend-fallback=1`. A HAL that dies during the session: the read fails, iOS keeps the last level,
-  one error line (`battery: the health HAL's getHealthInfo failed ...`).
+  android.hardware.health.IHealth/default (no service: ...); the bridge stays off (hw-backend-fallback=0)`, or with
+  `hw-backend-fallback=1` the standard `battery` node first and then generic Treble `power_supply` discovery
+  (`read_raw_treble` / `hw::treble::discover_power_supplies`: discovers `type == "Battery"` gauges such as `mtk-gauge`
+  or `maxfg` and charger `type` supplies while excluding `otg`, `reverse`, `boost`, and `dc`; `docs/treble.md`). A HAL
+  that dies during the session: the read fails, iOS keeps the last level, one error line (`battery: the health HAL's
+  getHealthInfo failed ...`).
 
 `batteryctl` takes `ONEIOS_HW_BACKEND`, `ONEIOS_HW_BACKEND_BATTERY`, `ONEIOS_HW_FALLBACK`, and off the phone
 `ONEIOS_BATTERY_DIR` (the class folder) and `ONEIOS_BINDER`; it prints `backend: samsung|treble`. Tests:

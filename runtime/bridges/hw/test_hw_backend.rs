@@ -45,10 +45,12 @@ fn host_device() {
 
     // The table: the home device first; names unique; every entry matches by a model; its xnuhost settings are only the
     // keys the config merges as device defaults (gpu, panel-fallback, hz, width, height, scale, return-graceful-ms, astc,
-    // hw-backend*), its environment ones only
-    // variables a bridge reads. The S24 Ultra's entry holds nothing: its behaviour is today's.
+    // pen, encoder, ram-gpu-reserve, ram-tasks, ram-tasks-awake, ram-task-cost, ram-session-reserve, hw-backend*), its
+    // environment ones only
+    // variables a bridge (or the audio helper, which inherits them) reads. The S24 Ultra's entry holds no environment
+    // default: its bridges behave as today.
     let t = host_table();
-    assert!(t.len() == 5 && t[0].name == "galaxy-s24-ultra");
+    assert!(t.len() == 10 && t[0].name == "galaxy-s24-ultra");
     for (i, e) in t.iter().enumerate() {
         assert!(!e.name.is_empty() && !e.label.is_empty() && !e.models.is_empty());
         assert!(std::ptr::eq(host_find(e.name).unwrap(), e));
@@ -57,7 +59,26 @@ fn host_device() {
             let key = c.split('=').next().unwrap_or("");
             let device_key = matches!(
                 key,
-                "gpu" | "panel-fallback" | "hz" | "width" | "height" | "scale" | "return-graceful-ms" | "astc"
+                "gpu"
+                    | "panel-fallback"
+                    | "corner-radius"
+                    | "artwork-subtype"
+                    | "boot-args-add"
+                    | "thermal-cap"
+                    | "hz"
+                    | "width"
+                    | "height"
+                    | "scale"
+                    | "return-graceful-ms"
+                    | "astc"
+                    | "pen"
+                    | "encoder"
+                    | "ram-gpu-reserve"
+                    | "ram-tasks"
+                    | "ram-tasks-awake"
+                    | "ram-task-cost"
+                    | "ram-session-reserve"
+                    | "sensors-hz"
             );
             assert!(device_key || key.starts_with("hw-backend"), "{c}");
         }
@@ -65,14 +86,21 @@ fn host_device() {
             assert!(
                 v.starts_with("ONEIOS_BRIGHT_MAX=")
                     || v.starts_with("ONEIOS_THERMAL_SOC_TRIPS=")
-                    || v.starts_with("ONEIOS_THERMAL_SOC_SAMPLES="),
+                    || v.starts_with("ONEIOS_THERMAL_SOC_SAMPLES=")
+                    || v.starts_with("ONEIOS_AUDIO_PROBE_PREFILL="),
                 "{v}"
             );
         }
     }
-    assert!(t[0].config.is_empty() && t[0].env.is_empty());
-    assert!(std::ptr::eq(host_find("GALAXY-A56").unwrap(), &t[4]) && host_find("pixel").is_none());
-    assert_eq!(host_names(), "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s26-ultra, galaxy-a56");
+    // The home device: its S Pen and its hardware codecs only (2026-11-28), no environment.
+    assert!(t[0].config == ["pen=auto", "encoder=auto"] && t[0].env.is_empty());
+    assert!(std::ptr::eq(host_find("GALAXY-A56").unwrap(), &t[7]) && host_find("pixel").is_none());
+    assert!(std::ptr::eq(host_find("XIAOMI-MI-A3").unwrap(), &t[8]));
+    assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[9]) && host_find("pixel").is_none());
+    assert_eq!(
+        host_names(),
+        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, xiaomi-mi-a3, galaxy-s23"
+    );
 
     // Each known phone by its model (the phone gates' properties).
     let p = phone(&tmp, "s24u", "SM-S928B", "e3q", "pineapple", "SM8650", "QTI");
@@ -100,16 +128,54 @@ fn host_device() {
     for (name, model, device, platform, soc, maker, want) in [
         ("s25u", "SM-S938B", "pa3q", "sun", "SM8750", "QTI", "galaxy-s25-ultra"),
         ("s25", "SM-S931B", "pa1q", "sun", "SM8750", "QTI", "galaxy-s25"),
+        ("s25plus", "SM-S936B", "pa2q", "sun", "SM8750", "QTI", "galaxy-s25-plus"),
+        ("s25plus-u", "SM-S936U", "pa2q", "sun", "SM8750", "QTI", "galaxy-s25-plus"),
         ("s26u", "SM-S948B", "", "", "SM8850", "QTI", "galaxy-s26-ultra"),
+        ("s26-sc51g", "SC-51G", "m1q", "canoe", "SM8850", "QTI", "galaxy-s26"),
+        ("s26-snap", "SM-S942B", "m1q", "canoe", "SM8850", "QTI", "galaxy-s26"),
+        ("s26-exynos", "SM-S942B", "m1s", "s5e9965", "s5e9965", "Samsung", "galaxy-s26-exynos"),
         ("a56", "SM-A566E", "a56x", "s5e8855", "s5e8855", "Samsung", "galaxy-a56"),
+        ("mia3", "Mi A3", "laurel_sprout", "trinket", "SM6125", "QTI", "xiaomi-mi-a3"),
+        ("s23", "SM-S911B", "dm1q", "kalama", "SM8550", "QTI", "galaxy-s23"),
+        ("s23-plat", "", "", "kalama", "", "", "galaxy-s23"),
     ] {
         let p = phone(&tmp, name, model, device, platform, soc, maker);
         let (got, why) = detect(&p, &empty);
         assert!(got == want && why.contains(model), "{name}: {got} {why}");
     }
+    // Xiaomi Mi A3 (laurel_sprout) on 4.14 / LineageOS where ro.soc.model is often empty: matched by model, codename, or platform.
+    let p = phone(&tmp, "mia3-nosoc", "", "laurel_sprout", "trinket", "", "");
+    assert_eq!(detect(&p, &empty), ("xiaomi-mi-a3", "matched by ro.product.device=laurel_sprout".to_owned()));
+    let p = phone(&tmp, "mia3-plat", "", "", "trinket", "", "");
+    let (got, why) = detect(&p, &empty);
+    assert!(got == "xiaomi-mi-a3" && why.contains("ro.board.platform=trinket"), "{got} {why}");
+    let mia3 = host_find("xiaomi-mi-a3").unwrap();
+    assert!(mia3.config.contains(&"hw-backend=treble") && mia3.config.contains(&"hw-backend-fallback=1"));
+    assert!(mia3.config.contains(&"panel-fallback=720x1560@60") && mia3.env == ["ONEIOS_BRIGHT_MAX=2047"]);
+    assert!(
+        mia3.config.contains(&"ram-gpu-reserve=1024M")
+            && mia3.config.contains(&"ram-tasks=200")
+            && mia3.config.contains(&"ram-tasks-awake=100")
+            && mia3.config.contains(&"ram-task-cost=2M")
+            && mia3.config.contains(&"ram-session-reserve=512M")
+    );
+    assert!(!mia3.takeover);
     // Then the codename, then the SoC (a phone of the same SoC gets its entry: the S24 on SM8650 the home device's).
     let p = phone(&tmp, "codename", "", "pa1q", "", "", "");
     assert_eq!(detect(&p, &empty), ("galaxy-s25", "matched by ro.product.device=pa1q".to_owned()));
+    // The S25+ by its codename alone (a ROM that renames the model), and by its model when the codename is renamed: never
+    // the S25 Ultra's SoC entry it had before its row (1440x3120 either way, but its own buttons and fallback).
+    let p = phone(&tmp, "codename-s25plus", "", "pa2q", "", "", "");
+    assert_eq!(detect(&p, &empty), ("galaxy-s25-plus", "matched by ro.product.device=pa2q".to_owned()));
+    let p = phone(&tmp, "s25plus-rom", "SM-S936B", "custom", "sun", "SM8750", "QTI");
+    assert_eq!(detect(&p, &empty), ("galaxy-s25-plus", "matched by ro.product.model=SM-S936B".to_owned()));
+    let s25p = host_find("galaxy-s25-plus").unwrap();
+    assert!(
+        s25p.config.contains(&"panel-fallback=1440x3120@120") && !s25p.config.iter().any(|c| c.contains("1080x2340"))
+    );
+    assert!(s25p.config.contains(&"boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1"));
+    assert!(s25p.config.contains(&"encoder=auto"));
+    assert!(s25p.env == ["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"] && !s25p.takeover);
     let p = phone(&tmp, "s24", "SM-S921B", "e1q", "pineapple", "SM8650", "QTI");
     assert_eq!(detect(&p, &empty), ("galaxy-s24-ultra", "matched by ro.soc.model=SM8650 (the SoC's entry)".to_owned()));
     let p = phone(&tmp, "platform", "", "", "SUN", "", "");
@@ -150,7 +216,7 @@ fn host_device() {
     // Forced and off: a name wins over what the phone says; none reads nothing; a bad name is refused.
     let p = phone(&tmp, "s24u", "SM-S928B", "e3q", "pineapple", "SM8650", "QTI");
     let (e, f, why) = host_choose("galaxy-a56", &p, &empty).unwrap();
-    assert!(e == Some(&t[4]) && why == "host-device=galaxy-a56 (forced)" && f.model == "SM-S928B");
+    assert!(e == Some(&t[7]) && why == "host-device=galaxy-a56 (forced)" && f.model == "SM-S928B");
     let (e, f, why) = host_choose("none", &p, &empty).unwrap();
     assert!(e.is_none() && why == "host-device=none: detection off" && !f.props);
     assert!(host_choose("pixel", &p, &empty).unwrap_err().contains("host-device=pixel is not a known phone"));
@@ -158,15 +224,22 @@ fn host_device() {
 
     // The environment's defaults: taken when unset, a variable already set wins (the S26 Ultra's brightness cap).
     env::remove_var("ONEIOS_BRIGHT_MAX");
+    env::remove_var("ONEIOS_AUDIO_PROBE_PREFILL");
     let s26 = host_find("galaxy-s26-ultra").unwrap();
-    assert_eq!(host_env_describe(s26), "ONEIOS_BRIGHT_MAX=2300");
+    assert_eq!(host_env_describe(s26), "ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1");
     host_env_apply(s26);
     assert_eq!(env::var("ONEIOS_BRIGHT_MAX").as_deref(), Ok("2300"));
+    assert_eq!(env::var("ONEIOS_AUDIO_PROBE_PREFILL").as_deref(), Ok("1"));
+    env::remove_var("ONEIOS_AUDIO_PROBE_PREFILL");
     env::set_var("ONEIOS_BRIGHT_MAX", "1000");
-    assert_eq!(host_env_describe(s26), "ONEIOS_BRIGHT_MAX=2300 not taken (the environment's 1000)");
+    assert_eq!(
+        host_env_describe(s26),
+        "ONEIOS_BRIGHT_MAX=2300 not taken (the environment's 1000), ONEIOS_AUDIO_PROBE_PREFILL=1"
+    );
     host_env_apply(s26);
     assert_eq!(env::var("ONEIOS_BRIGHT_MAX").as_deref(), Ok("1000"));
     env::remove_var("ONEIOS_BRIGHT_MAX");
+    env::remove_var("ONEIOS_AUDIO_PROBE_PREFILL");
     host_env_apply(&t[0]);
     assert!(env::var("ONEIOS_BRIGHT_MAX").is_err()); // the S24 Ultra's entry sets nothing
     assert_eq!(host_env_describe(&t[0]), "");
@@ -184,10 +257,11 @@ fn host_device() {
         line,
         "host: galaxy-s26-ultra, matched by ro.product.model=SM-S948B; read: ro.product.model=SM-S948B \
          ro.product.device=(none) ro.board.platform=(none) ro.soc.model=SM8850 ro.soc.manufacturer=QTI; defaults: \
-         ONEIOS_BRIGHT_MAX=2300"
+         ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1"
     );
     assert!(hw.one[Bridge::Backlight as usize] == Backend::Treble && hw.all == Backend::Unset);
     env::remove_var("ONEIOS_BRIGHT_MAX");
+    env::remove_var("ONEIOS_AUDIO_PROBE_PREFILL");
     env::set_var("ONEIOS_HOST_PROPS", phone(&tmp, "s24u", "SM-S928B", "e3q", "pineapple", "SM8650", "QTI"));
     let (e, line) = host_tool(&mut hw).unwrap();
     assert!(e == Some(&t[0]) && line.contains("host: galaxy-s24-ultra, matched by ro.product.model=SM-S928B;"));

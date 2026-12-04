@@ -446,3 +446,56 @@ fn a56_gpu_plugins_that_do_not_agree_are_refused() {
     let gl_only: Vec<(String, Vec<u8>)> = files.into_iter().filter(|(p, _)| !p.starts_with(A56_METAL_BUNDLE) && p != A56_METAL_RECORD).collect();
     assert_eq!(refusal_of("a56-gl-alone", &gl_only), format!("{A56_GL_BUNDLE}: the A56's OpenGL ES without its Metal plug-in ({A56_METAL_BUNDLE})"));
 }
+
+#[test]
+fn gunyah_runner_is_omitted_when_absent_and_recorded_when_present() {
+    // Absent: runtime.json omits "gunyah_runner" completely (backward-compatible manifest).
+    let root = stage("gunyah-absent", &[("bin/xnuhost", b"#!/bin/sh\n"), ("NOTICE", b"n")]);
+    std::fs::set_permissions(root.join("bin/xnuhost"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    manifest(&root, "0.1.0", "00", "0", "0.4.80", "0").unwrap();
+    let document = json::load(root.join(MANIFEST)).unwrap();
+    assert!(document.get("gunyah_runner").is_none(), "gunyah_runner must be omitted when bin/oneios-gunyah is absent");
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Present but not executable: refused.
+    let root = stage("gunyah-noexec", &[("bin/xnuhost", b"#!/bin/sh\n"), (GUNYAH_RUNNER, b"#!/bin/sh\n")]);
+    std::fs::set_permissions(root.join("bin/xnuhost"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        manifest(&root, "0.1.0", "00", "0", "0.4.80", "0"),
+        Err(Stop::Refused(m)) if m == "bin/oneios-gunyah is present but not executable"
+    ));
+
+    // Present and executable: included in files (0755) and emitted as "gunyah_runner": "bin/oneios-gunyah".
+    std::fs::set_permissions(root.join(GUNYAH_RUNNER), std::fs::Permissions::from_mode(0o755)).unwrap();
+    manifest(&root, "0.1.0", "00", "0", "0.4.80", "0").unwrap();
+    let document = json::load(root.join(MANIFEST)).unwrap();
+    assert_eq!(document.get("gunyah_runner").and_then(Value::as_str), Some(GUNYAH_RUNNER));
+    let files = document.get("files").and_then(Value::as_list).unwrap();
+    let listed: Vec<(&str, &str)> =
+        files.iter().map(|f| (f.get("path").and_then(Value::as_str).unwrap(), f.get("mode").and_then(Value::as_str).unwrap())).collect();
+    assert_eq!(listed, [(GUNYAH_RUNNER, "0755"), ("bin/xnuhost", "0755")]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn kernel_modules_are_refused() {
+    let modules = [
+        ("gunyah_host_share.ko", "*.ko"),
+        ("lib/modules/gunyah_kvcalloc.ko", "*.ko"),
+        ("gh_unmovable.ko.zst", "*.ko.zst"),
+        ("udmabuf.ko.xz", "*.ko.xz"),
+        ("host.ko.gz", "*.ko.gz"),
+        ("UPPER.KO", "*.ko"),
+    ];
+    for pattern in KERNEL_MODULE_NAMES {
+        assert!(modules.iter().any(|(_, p)| *p == pattern), "{pattern}");
+    }
+    for (path, pattern) in modules {
+        assert_eq!(
+            refusal("kmod", &[(path, b"\x7fELF")]),
+            format!("{path}: the name matches {pattern} (Linux kernel module; not permitted in runtime package)")
+        );
+    }
+    // Non-.ko filenames are not falsely rejected.
+    assert_eq!(refusal("kmod-ok", &[("bin/oneios-gunyah", b"\x7fELF"), ("notes/ko.txt", b"ok"), ("foo.kobj", b"ok")]), "");
+}

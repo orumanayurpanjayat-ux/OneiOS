@@ -51,6 +51,12 @@ jobs:
             echo "::error::Target must be '<product> <build>': $ONEIOS_METAL_TARGET"
             exit 1
           fi
+          # The Galaxy A56 guest uses OneiOSRadeonMetal, not this Adreno plug-in.
+          case "$ONEIOS_METAL_TARGET" in
+            *iPhone10,3*|*20F66*)
+              echo "::error::$ONEIOS_METAL_TARGET is the Galaxy A56's guest: build OneiOSRadeonMetal with userland/metal-amd/build.sh instead."
+              exit 1 ;;
+          esac
           hooks="userland/metal/hooks/$target_slug.json"
           [ -s "$hooks" ] || { echo "::error::No checked-in shared-cache hooks for $ONEIOS_METAL_TARGET ($hooks)"; exit 1; }
           echo "Using target $ONEIOS_METAL_TARGET with $hooks"

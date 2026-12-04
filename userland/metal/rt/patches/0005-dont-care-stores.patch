@@ -129,21 +129,22 @@ index 94375e8d0..291ee3cd6 100644
 +        assert!(made == store_op, "{store:?} with DONT_CARE stores");
 +    }
  }
-
+ 
  /// A pass over images that render as linear colour attachments alone (marked) renders where every
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
 index ef71a2753..176345c24 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -4726,5 +4726,11 @@ impl Texture {
+@@ -4726,6 +4726,12 @@ impl Texture {
          TextureObject::gpu_resource_id(self)
      }
-+
+ 
 +    /// Its device's [`DeviceOptions::dont_care_stores`](crate::DeviceOptions::dont_care_stores)
 +    /// (rt patch 0005).
 +    pub(crate) fn dont_care_stores(&self) -> bool {
 +        self.device.core().dont_care_stores
 +    }
++
      /// `textureType`, `pixelFormat`, `width` and the rest, as made. A view's `usage` is its base
      /// texture's, which is what the view may be used with, where Metal's `usage` answers only
      /// `ShaderRead` and `PixelFormatView` of a base of those, `ShaderWrite` and `RenderTarget`,

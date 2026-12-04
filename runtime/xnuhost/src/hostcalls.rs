@@ -211,7 +211,12 @@ mod calls {
             return 0;
         }
         // SAFETY: the kernel passes `size` bytes of user text it owns, 4-aligned (checked).
-        xh_core::insn::text_fixup(unsafe { std::slice::from_raw_parts_mut(text as *mut u32, (size / 4) as usize) })
+        let words = unsafe { std::slice::from_raw_parts_mut(text as *mut u32, (size / 4) as usize) };
+        if crate::arm64_emu::is_active() {
+            crate::arm64_emu::user_text_fixup(text as u64, words)
+        } else {
+            xh_core::insn::text_fixup(words)
+        }
     }
 
     pub(crate) unsafe extern "C" fn task_create(_cpu: *mut XhCpu, out: *mut u64) -> i64 {

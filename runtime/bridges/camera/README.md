@@ -13,7 +13,7 @@ run on a phone yet**.
 
 ```sh
 cd runtime
-cargo test -p onecamera     # 27 unit tests, the helper process and the device (tests/camera.rs, 2), the headers
+cargo test -p onecamera     # 32 unit tests, the helper process and the device (tests/camera.rs, 2), the headers
                             # against a C probe (2) and the NDK's (1); no phone, no Apple files
 ./build.sh STAGE            # STAGE/bin/oneios-camera and STAGE/bin/camctl (dynamic), with the rest of the runtime
 cargo build --release --target aarch64-linux-android -p onecamera --bins   # the two alone: target/aarch64-linux-android/release/
@@ -33,7 +33,7 @@ tests/host.sh               # the whole workspace; CI runs it
 |---|---|
 | `helper.rs` -> `bin/oneios-camera.rs` -> `oneios-camera` | the helper process: xnuhost is static, Android's camera libraries are shared, so (like `oneios-audio`) a small dynamic executable opens the camera. It holds a camera only between START and STOP |
 | `backend_ndk.rs` | Camera2 NDK (`ACameraManager`, `AImageReader`, YUV_420_888) through cameraserver; starts the process's binder threads (`android.rs`); a logical camera's hidden physical cameras (the telephotos) as physical streams; every callback counted and printed |
-| `backend_hal.rs`, `backend_hal/ffi.rs` | the provider HAL (`android.hardware.camera.provider.ICameraProvider/internal/0`, AIDL) called over binder the way cameraserver calls it: libbinder_ndk's C API (`ffi.rs`), parcels written by hand to the AIDL files (over a `Parcel` trait, host-tested), our own gralloc buffers (`AHardwareBuffer`) |
+| `backend_hal.rs`, `backend_hal/ffi.rs` | the provider HAL (`android.hardware.camera.provider.ICameraProvider/*`, AIDL) discovered from VINTF manifests (`internal/0` first, then VINTF instances, then `legacy/0`, `default`, `external/0`; `ONEIOS_CAMERA_PROVIDER` overrides; `docs/treble.md`), called over binder the way cameraserver calls it: libbinder_ndk's C API (`ffi.rs`), parcels written by hand to the AIDL files (over a `Parcel` trait, host-tested), our own gralloc buffers (`AHardwareBuffer`) |
 | `android.rs` | the platform symbols found with `dlsym` (`platform_symbol`), the binder thread pool (`binder_threads`) |
 | `core.rs` | one stream: the back end's picture converted to NV12 straight into the ring; the test back end (a moving picture) |
 | `ring.rs` | the frame ring: a memfd, 4 places of 1920x1080 NV12, a lock per place so a reader never takes a torn frame |
@@ -301,5 +301,30 @@ are at the top of this file.
   NDK back end's names and its `stopped at:` diagnosis are plain functions, tested too. The binder and camera calls
   themselves have not run on the phone in Rust.
 - Changes from the C, on purpose: the helper sleeps in poll(2) until a message, a stream error (an eventfd) or a
-  signal (the C woke every 200 ms); the ring's seqlock has the reader's acquire fence; `Camera::close` is explicit
-  (the device holds the bridge); the HAL's stream lock is never held across a binder call.
+  signal (the C woke every 200 ms); the ring's seqlock has the reader's acquire fence (including retrying on torn
+  `header.bytes` before reporting `TooBig`) and `has_new_for_role`/`read_for_role` so camera switches discard stale
+  frames from a prior role without consuming a guest buffer; `Camera::close` is explicit (the device holds the bridge);
+  the HAL's stream lock is never held across a binder call or across `AHardwareBuffer_lockPlanes`/NV12 conversion/unlock
+  (with plane stride checks, one-shot drop logging on `AHardwareBuffer_lockPlanes`/plane failure, a `monotonic_ns()`
+  fallback when a result arrives before its shutter notify, and teardown waiting on in-flight copies).
+- **AIDL v2 HAL fixes (2026-12-03, host-tested + Android cross-built, not yet phone-booted):**
+  - `meta.rs`: `ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION` (`0x150002`) enables camera-wide HAL buffer management
+    only for `HIDL_DEVICE_3_5` (`0`), not `SESSION_CONFIGURABLE` (`1`, AIDL v2+), where `HalStream.enableHalBufferManager`
+    from `configureStreams()` decides per stream (previously any presence of tag `0x150002` forced `hal_buffers = true`,
+    sending `bufferId = 0` even when the HAL expected client-managed buffers).
+  - `backend_hal.rs` / `backend_hal/ffi.rs`: `resolve_alloc_format()` falls back to `YCbCr_420_888` (`0x23`) when
+    `HalStream.overrideFormat` is `0`, and `AHardwareBuffer_allocate` retries with `YCbCr_420_888` / `CAMERA_OUTPUT |
+    CPU_READ_OFTEN` if a vendor override format or private usage bit is rejected, logging the exact status/format/usage
+    on failure. In `session-mode=takeover` on S24 Ultra, `takeover-stops=default` already stops `cameraserver` and keeps
+    `sec-camera-provider` (`ICameraProvider/internal/0`) running, so `oneios-camera` uses `HalBackend` directly (`hal: 5
+    cameras` -> `the helper has 3 cameras`).
+- **Torch / Flashlight support (2026-12-03, host-tested + Android cross-built, not yet phone-booted):**
+  - Protocol & transport: `OC_CMD_TORCH = 4` (`proto.rs`, `virtio_camera.rs`), `Kind::Torch = 7` (`msg.rs`, `link.rs`,
+    `helper.rs`), `Core::set_torch` (`core.rs`), and `camctl torch off|1..100` (`camctl.rs`, with `camctl list` showing
+    `flash(1..N)` from `ANDROID_FLASH_INFO_AVAILABLE` / `ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL`).
+  - `backend_hal.rs` / `backend_hal/ffi.rs`: calls AIDL v2 `ICameraDevice::turnOnTorchWithStrengthLevel` (method 7,
+    vtable-verified in S24 Ultra `camx.device-impl.so`) or `setTorchMode` (method 6) when idle, patches
+    `ANDROID_FLASH_MODE` (`0x40002`) in capture request settings when the rear camera is streaming, and falls back to
+    Qualcomm `pm8350c-flash-led` (`/sys/class/leds/led:torch_0/brightness`) or `/sys/class/camera/flash/rear_flash`.
+  - Cleanup guarantee: `HalBackend::drop`, `NdkBackend::drop`, `Core::drop`, `helper.rs` exit, and `virtio_camera::reset`
+    all turn torch OFF so returning to One UI never leaves the flashlight stuck on.

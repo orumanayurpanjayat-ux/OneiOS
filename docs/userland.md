@@ -93,6 +93,7 @@ and vphone-cli 2.14.2's `Research/Guest` notes, which were measured on iOS 27.0/
 | `version` | Reads the build from `SystemVersion.plist`; refuses another iOS version | - |
 | `launchd-jobs` | Disables the jobs of the daemon policy (section 4): `db/com.apple.xpc.launchd/disabled.plist` = `{label: true}`, root:wheel 0644, with the empty `disabled.migrated` beside it. Labels the root does not have are reported, not written (the real root has all 142). launchd reads the file once per boot, after the boot task `finish-demo-restore`, and only when uid 0 owns it and neither group nor others can write it (read in `/sbin/launchd` of 24A446; section 10). `rw`: also takes them out of `System/Library/xpc/launchd.plist` | vphone-cli `GuestServiceProfile.swift`, `service_trimming.md`; droidvm `package/DroidVMLaunchPolicy.c`, `scripts/seed-data-disable-jobs.py`; UniXNU `scripts/check-launchd-watchdog-policy.py` (launchd honours the file only when root owns it) |
 | DisableAllowed | iOS 27 marks some jobs `DisableAllowed = false` in `com.apple.jetsamproperties.V54.plist`; launchd runs them although disabled. `sealed`: the affected labels are named in the report and the contract, and the hosted kernel answers it (0098, `oneios-disable-allowed`, 2026-11-24): before launchd it renames the mark in a copy of the plist that 0031 shows over `/System/Library/LaunchDaemons`; 24A446 marks 19 jobs, osanalyticshelper among them, which ran at 31-85 % of a CPU although disabled (session of 2026-11-24 01:17). `rw`: the mark is removed | vphone-cli `service_trimming.md` "iOS 27 and DisableAllowed" (`patch-jetsam-disable-allowed`) |
+| Jetsam limits | Metal-using daemons (`com.apple.iconservices.iconservicesagent`, `com.apple.MapKit.SnapshotService`) exceed iOS's stock 15 MB per-process daemon limit once `NativeAdrenoMetal` + Turnip load (`JETSAM_REASON_MEMORY_PERPROCESSLIMIT` kills at 16–29 MB in v0.1.44/v0.1.46 phone logs). `daemons.toml` `[[jetsam]]` raises their `ActiveSoftMemoryLimit` and `InactiveHardMemoryLimit` floors to 128 MB: on `sealed` roots via the iOS 27 Supplemental cryptex jetsam overlay at `oneios/preboot/Cryptexes/Supplemental/System/Library/JetsamProperties/com.apple.jetsamproperties.cryptex.plist` (root:wheel 0644; exposed at `/private/preboot/Cryptexes/Supplemental/...` by hosted 0004's union mount and recorded under `launch_policy.jetsam_overrides`); on `rw` roots in-place in `com.apple.jetsamproperties.*.plist` without lowering higher stock values | phone v0.1.44/v0.1.46 `ioslog.txt`; iOS 27 `SupplementalJetsamProperties` |
 | `launchd-crash-policy` | `rw` only: `_PanicOnCrash` renamed, `RecoverOnCrash` removed for backboardd, SpringBoard, configd, runningboardd, so a crash loop does not restart the guest during bring-up | iOSPlus10 `scripts/laurel/ios26-root-spec.py`, `docs/laurel_sprout/ios26-backboardd.md` |
 | `host-services` | Places `/private/var/oneios`: `bin/` (helpers), `services.d/*.conf`, `enabled/`, `identity.expect`. `sealed`: the kernel starts `bin/oneios-init`. `rw`: a launchd job `com.oneios.init` | ownervisor (the manager outside launchd), droidvm `add-ownervisor-data.py`; job keys from iOSPlus10 `scripts/net/root-add-ssh.py` |
 | `metal-plugin` | Places a built plugin bundle with `<Name>.clients` (who gets the device) and `<Name>.publish`. `sealed`: `/private/var/oneios/addons/Extensions`, shown over `/System/Library/Extensions` by a kernel bind mount. `rw`: in `/System/Library/Extensions` | UniXNU `scripts/add-gpu-plugin-data.py`, `patches/xnu-12377/zzy-native-gpu-addon-mount.patch`; droidvm `build-droidvm-data-seed.py` (client list); iOSPlus10 `scripts/laurel/root-add-metal-ios26.sh` |
@@ -114,7 +115,7 @@ Written as files before the first boot (mobile's 501:501 0600). `--no-GROUP` lea
 |---|---|---|---|
 | setup | `com.apple.purplebuddy`: SetupDone, SetupFinishedAllSteps, SetupVersion 11, daemonizeNeedsToRun false; `.notbackedup`: the seven mini-buddy flags false; `com.apple.managedconfiguration.notbackedup` | Lock screen instead of Setup Assistant | UniXNU `scripts/seed-data-skip-setup.py`; vphone-cli `setup_assistant_skip.md` (the three keys alone give the home screen on 27.0) |
 | migration | `com.apple.migration`: LastSystemVersion = build, DMUserDataDisposition, DMLastMigrationResults | No data migration at each boot | UniXNU; iOSPlus10 `ios26-root-spec.py` |
-| watchdogs | `com.apple.springboard`: BKNoWatchdogs, FBLaunchWatchdogExceptions, FBLaunchWatchdogScale 4; `com.apple.frontboard`: the scale | Slow first launches are not killed | UniXNU; vphone `prefs.rs` (scale 4); iOSPlus10 (scale 3, and why not 20) |
+| watchdogs | `com.apple.springboard`, `com.apple.frontboard`, `com.apple.PosterBoard`: `BKNoWatchdogs = true`, `FBLaunchWatchdogScale = 4.0`, and `FBLaunchWatchdogExceptions` (`com.apple.purplebuddy` on SpringBoard, plus `com.apple.WallpaperKit.CollectionsPoster` and `com.apple.MercuryPoster` = 100.0 on all three) | Slow first launches and Lock Screen poster scene creation are not killed: SpringBoard ignored `scene-create` 10 s watchdogs because of `BKNoWatchdogs`, whereas `PosterBoard` had no preference file and killed `CollectionsPoster` 5x with `0x8BADF00D` (v0.1.44/v0.1.46 phone logs, 2026-11-28) | UniXNU; vphone `prefs.rs` (scale 4); iOSPlus10 (scale 3, and why not 20); phone v0.1.44/v0.1.46 `ioslog.txt` |
 | awake | `com.apple.springboard`: SBDisableAutoDim, SBDontDimOrLockOnAC, SBDisableIdleSleep, SBMinimumLockscreenIdleTime | The screen stays on while input may not work yet. `--no-awake` once it does | UniXNU `--no-auto-dim`; vphone-cli `lock_screen_idle_timer.md` (27.0: the lock screen goes dark after 6 s) |
 | coreanimation | CAEnableDeepFramebuffer, CAEnableFramebufferCompression, CAEnableIOSurfaceCompression false in `com.apple.backboardd` and `.GlobalPreferences` of mobile and root and in the any-user file; CAEnableMedina false in `com.apple.coreanimation` | The render server otherwise picks a 10-bit compressed framebuffer the host cannot show; with Medina on, SpringBoard aborted on the camera-indicator layer | UniXNU `add-gpu-plugin-data.py`; vphone `prefs.rs`; droidvm `build-droidvm-data-seed.py` |
 | dictation | `com.apple.assistant.support`: `Offline Dictation Status` = `{}` | AssistantServices caches the installed offline dictation languages of this key and posts "availability changed" each time it fills the cache; with no value (assistantd, which writes it, is disabled) the cache stays nil and the keyboard dock asks again on each post: a main-thread loop in every app with a keyboard when there is no network (Spotlight 105% and no keyboard, Settings busy 389 s while typing, 2026-11-22). A store from an older seed gets it from the kernel (hosted 0083). `--no-dictation` leaves it out | read in AssistantServices and UIKitCore of 24A446 (`kernel/patches/oneios-hosted/README.md`, 0083) |
@@ -132,10 +133,10 @@ The file holds every label with its reason; `roottweak daemons` prints it. Summa
 
 | Class | Count | What | Where it was measured |
 |---|---|---|---|
-| keep | 58 | Never disabled: the boot chain (SpringBoard, backboardd, runningboardd, lsd, containermanagerd, cfprefsd, notifyd, configd, powerd, securityd, AMFI, keybagd, mobileactivationd, logd, cryptexd, ...), installs and debugging, and the jobs that make things worse when off: sleepd, CommCenter and its helpers, cloudd, nanoregistryd, siriactionsd, passd, financed, generativeexperiencesd, bluetoothd, navd (2026-11-22: the Maps widget reconnects to it with no back-off), duetexpertd (2026-11-23: PosterBoard's Add New Wallpaper gallery waits on it) | vphone-cli `neverDisable`, iPhone guest, iOS 27.0; vphone-android `services.rs`; droidvm (bluetoothd) |
+| keep | 59 | Never disabled: the boot chain (SpringBoard, backboardd, runningboardd, lsd, containermanagerd, cfprefsd, notifyd, configd, powerd, securityd, AMFI, keybagd, mobileactivationd, logd, cryptexd, ...), installs and debugging, and the jobs that make things worse when off: sleepd, CommCenter and its helpers, cloudd, nanoregistryd, siriactionsd, passd, financed, generativeexperiencesd, bluetoothd, navd (2026-11-22: the Maps widget reconnects to it with no back-off), duetexpertd (2026-11-23: PosterBoard's Add New Wallpaper gallery waits on it), email.maild (2026-11-29, out of group base: without it MobileMail's EMRemoteConnection retried without end, about 300,000 log lines in one session on YumikoHayamato/OneiOS take18; a store from an older seed gets it enabled by the kernel, hosted 0092) | vphone-cli `neverDisable`, iPhone guest, iOS 27.0; vphone-android `services.rs`; droidvm (bluetoothd) |
 | idle | 11 | Run without their hardware and must rest: CommCenter (no baseband node), bluetoothd (virtual transport), cameracaptured, locationd, keybagd (key-store stand-in), biometrickitd, thermalmonitord, wifid, audiomxd | reasons per label in the file |
 | replace | 5 | Disabled; the host does the job: watchdogd (no watchdog device; the switch has its dead-man timer), the four OTA jobs (updates are a new image set) | UniXNU `docs/guide/skip-setup.md`; droidvm |
-| group base (off by default since 2026-11-23) | 110 | Siri and intelligence, Find My, Wallet/NFC/SE, Watch, Home, Maps background, iCloud and iMessage sync, ads, accessory firmware (its 16 analytics and telemetry jobs went to the group telemetry): they run; `--group base` disables them again | vphone-cli `base27`: -29 % memory, -26 % idle CPU, -60 % idle writes, "no feature lost" (not so here: the wallpaper gallery, `kvsd`, Mail's and the widgets' services were missing on the phone, 2026-11-23) |
+| group base (off by default since 2026-11-23) | 109 | Siri and intelligence, Find My, Wallet/NFC/SE, Watch, Home, Maps background, iCloud and iMessage sync, ads, accessory firmware (its 16 analytics and telemetry jobs went to the group telemetry): they run; `--group base` disables them again | vphone-cli `base27`: -29 % memory, -26 % idle CPU, -60 % idle writes, "no feature lost" (not so here: the wallpaper gallery, `kvsd`, Mail's and the widgets' services were missing on the phone, 2026-11-23) |
 | groups extra and signin (off by default since 2026-11-23), disable: hardware | 4 + 2, 1 | momentsd, coreduetd, modelcatalogd, mstreamd and the sign-in prompts run; aned (no Neural Engine) stays disabled. fairplayd.H2 runs since 2026-11-23 (the owner: App Store apps need it); droidvm saw its services hang lockdownd and the apps behind it on the iPad without the FairPlayIOKit kext, which this kernel does not carry either: watch its first boot | vphone-android; droidvm `DroidVMBootArgs27.c`; iOSPlus10 |
 | disable: loops | 3 | aonsensed and prngseedd (respawn loops, 2026-11-22: section 11); axassetsd: it lists the speech synthesis audio units (SiriAUSP, MacinTalkAUSP, MauiAUSP, KonaSynthesizer), which were started four at a time and killed by SIGKILL 3-4 s later, still in dyld, every 8-10 s; their corpses filled the kernel's limit. Cost: Accessibility's downloadable assets. A Data store from an older seed gets it from the kernel (hosted 0053) | this phone, 2026-11-12 (`kernel/patches/oneios-hosted/README.md`, 0053) |
 | disable: telemetry (on by default since 2026-11-23) | 18 | osanalyticshelper (out of keep) and its second job osanalyticshelper.agent (its "agent-init", started by a Trial notification after the network comes up: with only the first disabled it still ran at 15-49% of a CPU, 2026-11-23 20:23; hosted 0094) and the analytics, telemetry and diagnostics uploaders of vphone's base list (analyticsagent, audio, ecosystem, geo, input and wifi analytics, wirelessinsightsd, cloud, hang, USB and SQLite telemetry, diagnosticextensionsd, diagnosticspushd, symptomsd-diag, rtcreportingd, perfpowermetricd). In the session of 2026-11-23 18:24 osanalyticshelper used 55-103 % of a CPU for minutes after the Wi-Fi join (70895 page faults in 10.4 s of its 13.7 s), every guest CPU busy. ReportCrash stays: a crash still gets its `.ips` (OSALog with a writing block does not use the helper); nothing is submitted. A Data store from an older seed gets it from the kernel (hosted 0093, 0053's list; 0092's enable list no longer has them). Both osanalyticshelper jobs, diagnosticextensionsd and symptomsd-diag are `DisableAllowed = false` (row DisableAllowed above): on the sealed root launchd ran them although disabled until hosted 0098 (osanalyticshelper at 31-85 % in the session of 2026-11-24 01:17, with 0093 and 0094 in) | this phone, 2026-11-23 (`kernel/patches/oneios-hosted/README.md`, 0093) |
@@ -153,6 +154,149 @@ vphone's iPad guest of 24A446: analyticsd, OTATaskingAgent, diagnosticextensions
 symptomsd-diag [F, the report of the real root]. In the PC boot of 2026-11-11 none of the five was started in
 the 7 minutes after launchd came up, launchd logged no such line, and backboardd's lookup of
 `com.apple.analyticsd` found no service; whether one of them starts later is [U].
+
+## 4a. App Store and FairPlay (the FairPlayIOKit bridge, `--patch-fairplay`)
+
+What the App Store/FairPlay chain needs on this device, what is already there, and what the FairPlay
+kit of 2026-12-03 does and does not change. Acceptance proxy (docs/plan.md): "one App Store app
+installed from an IPA runs".
+
+**Already there.** `fairplayd.H2` runs since 2026-11-23 (the owner: "App Store apps need it"; daemon
+policy group extra, above) [F, section 4 and the handoff of 2026-11-23]. The kernel's enabling list
+keeps it on for a Data store from an older seed (hosted 0092). The session of 2026-11-23 18:24
+(`out/session-logs/2026-11-23-mac-s1824/`, before any bridge) shows it alive but restarting: 22 distinct
+fairplayd.H2 PIDs in ~7 guest minutes, each re-unnesting the same `0x1e8a00000->0x1eaa00000` DYLD shared
+region, at 17-18 % CPU in the busiest 10 s window — the shape of a daemon that finds no `FairPlayIOKit`
+service and is relaunched, not a happy channel (the unnest is a host-map artifact, not the FairPlay
+channel) [F for the lines; the restart reading is [U]]. The bridge has never booted: there is no
+`oneios-fairplay:` line anywhere in `out/` (checked 2026-12-03), so the selector map below is provisional
+until the first staged boot (kernel/patches/oneios-hosted/fairplay/README.md "The first staged boot").
+
+**The blocker this kit fixes (its IOKit channel, not a Foundation library).** The kernel collection
+carries **no FairPlayIOKit kext** — `com.apple.driver.FairPlayIOKit` is `FORCE_OUT` (obfuscated calls
+through computed tables; kernel/prelink/README.md "Which kexts") [F]. fairplayd looks the service up
+through IOKit and found nothing, and droidvm saw its services hang `lockdownd` and `accountsd` — the
+apps behind them — without it (2026-11-23 handoff; the same shape here [U]).
+`oneios-disable-jobs=` with 0053's three labels and `com.apple.fairplayd.H2` remains the off-switch
+for a boot. It was never about Apple Music's `libCoreFP.so`: that library is Apple Music Android's
+CoreFoundation port — an ARM64 **Android ELF** (BIND_NOW+SYMBOLIC) importing only 31 bionic `@LIBC`
+functions and exporting `JNI_OnLoad` (`oneios-tool corefp deps`, reading the real file) [F] — which
+iOS's dyld cannot load (Mach-O) and which contains no FairPlay key code.
+
+**The kit (2026-12-03).** A hosted **FairPlayIOKit bridge** in the kernel, in the exact shape of the
+software `AppleKeyStore` (keystore/, 0022). Its purpose is a **working FairPlay channel** on this boot:
+fairplayd and the daemons behind it find the service, open it, and carry the software device-identity surface —
+no content decryption, no playback licenses, no purchase bypass (those stay refused; "Honest limits"
+below):
+
+- `kernel/patches/oneios-hosted/fairplay/OneiOSFairPlay.cpp` + series **0118**: an `IOService` of
+  class **`FairPlayIOKit`** (with the `CFBundleIdentifier` property `com.apple.driver.FairPlayIOKit`)
+  in the exact shape of the software `AppleKeyStore` (keystore/0022). Its user client answers selectors
+  0-5 as the open handshake and then the **device-identity provisioning** surface in software, under the
+  RECOVERED wire shapes of the shipped fairplayd.H2 binary (ABI-fairplayd.md: `IOConnectCallStructMethod`
+  only, 209 call sites; selectors 21/22/23/26 spilled as immediates) — the shapes are facts, the semantic
+  assignment of our operations onto them is ours `[U]` until a staged boot maps the real per-operation
+  numbers:
+  - selector **21** (the recovered 552-byte in-place workhorse) scoped identity sign: a self-signed,
+    per-device identity bound to a caller scope label — device root derived from the Data store's identity,
+    so stable across boots and per phone; the `OFS1` blob is written at the frame's head, length by
+    reference (published in the registry as `OneiOSFairPlayDeviceId`/`OneiOSFairPlaySelfSigned`);
+  - selector **22** (recovered NULL-input/byref-out query) device identity: the self-signed `OFP1`
+    certificate, 104 bytes;
+  - selector **23** (recovered NULL-input/byref-out query) hardware info: the **NEW** operation the
+    AppleMediaServices evidence demands — `AMSFairPlayGetHardwareInfo` copies a 24-byte kind-tagged struct,
+    kind in 1..20, and the global FairPlay context refuses to initialize without it. The 24-byte `OHW1`
+    record answers with **OneiOS's own kind allocation** (never an Apple number no evidence names);
+  - selector **26** (recovered 16-byte in-place control op) device type: the OneiOS device-type code as the
+    first word (first-word compatible with the bare-`uint32` `AMSFairPlayGetDeviceType` consumer), model
+    prefix when a full frame is offered — OneiOS's own enum, never an Apple type code
+    (`OneiOSFairPlayDeviceType(Model)` in the registry);
+  - selectors **7** keyseed and **8** verify identity: the OneiOS numbers are kept [U] — their shapes (a
+    32-byte per-device per-label key out; a whole presented blob in for verification) fit none of the
+    recovered frames and no recovered immediate contradicts the small numbers;
+  - every other selector `0xe00002c7` "not answered by this service", logged once per selector and
+    process (`oneios-fairplay: selector N from NAME: 0x...`) so the channel completes instead of
+    hanging and the boot log maps what remains (the first table's provisional 6/9/10 are retired there —
+    the bridge never booted, so no client ever used them). **Never `0xE00002BD`** on any path: a
+    lockdownd-style struct-method wrapper treats it as reopen (ABI-identityd-lockdownd.md §2.1), so shape
+    mismatches answer `kIOReturnBadArgument`/`kIOReturnNoSpace` and the happy-path handshake (0-5)
+    succeeds unconditionally. A start self-test (RFC 4231 HMAC vector, derivation
+    determinism, blob sign/verify, tamper rejection — identity blob, scoped blob and all twenty
+    hardware-info kinds) starts nothing if it fails. All **three entitled user-client spellings** register
+    as classes sharing the table (`com_apple_driver_FairPlayIOKitUserClient` served by default,
+    `AvpFairPlayUserClient`, `com_apple_driver_TestIOKitUserClient` — identityd is entitled to all three
+    and forks on `kern.hv_vmm_present` toward the AVP spelling; which one a client drove is logged once per
+    spelling). Where the scoped-sign shape comes from: Apple's own Android client produces its FairPlay
+    device identity in software with **no Secure Enclave and no platform keychain** — a self-contained
+    local FPDI library self-signs device-local material with a bag-configured session, and the result
+    rides Apple requests as `X-Apple-FPDISignature` (kernel/patches/oneios-hosted/fairplay/README.md "What
+    Apple Music does on Android", from the 7.1.0-beta bundle);
+- `oneios-tool kernel gen fairplay` (the archive, force-loaded like keystore), wired into
+  `kernel/build-hosted.sh`; **default off — `oneios-fairplay=1` starts it** (no booted A/B
+  comparison exists yet; an S24 Ultra default is not flipped without one; `kernel/tests/host.sh`
+  enforces the off default and that the gate precedes the identity crypto).
+- **Honest limits — a working channel, not content decryption.** This is not a security boundary and not the
+  real FairPlay. The goal is that fairplayd and the daemons behind it find `FairPlayIOKit`, open it, and carry
+  the software device-identity surface (device identity, keyseed, verify, device type) — the channel works
+  instead of hanging or restart-looping. **No content decryption, no playback-license emulation, no App Store
+  purchase bypass**: the DRM key/attestation operations (content keys, playback licenses, the SEP/attestation)
+  need Apple's server-issued keys for a recognized device — per-device key material sealed in a Secure Enclave
+  this phone has no path to — so they are not claimed and answer `0xe00002c7`, logged. The device certificate
+  is self-signed, not Apple-issued, and there is no RSA keypair (kernel `rsa.h` is pub-only).
+
+**How the tooling installs it.** Local materials only, opt-in, default image byte-for-byte unchanged:
+
+- kernel: build with the fairplay archive (series 0118; or the standalone kernel build that
+  `image fairplay-patch --kernel` verifies).
+- `scripts/image/build.sh --patch-fairplay` (make-image) and `oneios-tool image fairplay-patch SET`
+  (an **already-built** set, in place): verify the local materials, inject
+  `overlay/userland/corefp` (the overlay files the runtime hands to the guest —
+  docs/image-format.md section 6) and the seed tree's `/private/var/oneios/corefp`, and with
+  `--kernel /path/kernel.kc` verify + stage the fairplay kernel beside the set and print the phone
+  swap commands (the repo's documented kernel-swap step; the old kernel's sha256 is kept in
+  `phone sums`). Not a release payload; no S24 Ultra default changes.
+- `oneios-tool corefp boot LOG` is the acceptance proxy between boots: from a text log of a staged
+  boot (`phone log --save FILE`, a pulled ioslog.txt) it counts the chain — fairplayd spawn lines,
+  fairplayd `error = 3`, `Hang detected` on lockdownd/accountsd, `AMSErrorDomain` (Code=205: no
+  storefront/network), itunescloudd and amsengagementd — and it reports the bridge's own
+  `oneios-fairplay: selector N from NAME: 0x...` lines as the **selector map** (the software
+  surface's names when it is one of ours, else "not answered"). What a staged boot must show for the
+  bridge: `oneios-fairplay: FairPlayIOKit started in software: ...`, then the selector lines (which of
+  the recovered surface's selectors 21/22/23/26 + 7/8 fairplayd reaches and what else it asks), and the report free
+  of fairplayd's `error = 3` and the lockdownd/accountsd hang.
+- Everything above is host-tested (2026-12-03: `cargo test`, `kernel/tests/host.sh` incl. the 0118
+  invariants for the selectors, self-test and mirrored table, `tools/oneios-tool/tests/corefp/run.sh`,
+  on the real cores from Apple Music 7.1.0-beta (`inputs/corefp`, git-ignored) and a fake already-built
+  set, plus a synthetic fairplay boot-log check); the kernel archive itself compiles inside a kernel build
+  (`kernel gen fairplay`, the
+  `iokit` record's flags) and **nothing is booted on a phone yet** [F]. The .so stays in git-ignored
+  `inputs/`/`out/`; only the tooling and these docs are in git.
+
+### 4b. The storefront-signing kit (`sapd`, `--patch-sapd`)
+
+Administered **beside** the FairPlayIOKit bridge above: the kernel bridge keeps fairplayd's IOKit channel
+complete, and `sapd` (docs/sapd.md) makes the `X-Apple-ActionSignature` the App Store / Weather chain's
+requests must carry, by running Apple's x86-64 CoreFP under Unicorn **on the phone**. On the boot it
+listens on `127.0.0.1:8099` (loopback only) and answers `POST /sign`, so storefront / catalog / Today /
+Weather browse as content **without an Apple ID**. It is a OneiOS-native port (Rust, `tools/sapd`, built
+by `scripts/sapd/build.sh` into `out/sapd`) of ipatool v2.7.0's SAP engine; hakios's `inject_mescal.m` /
+`inject_store.c` (built from a pinned hakios commit) hook the AMS Mescal classes in the store/AMS
+daemons and delegate signing to sapd, falling back to the phone's own path when sapd is absent.
+
+- `scripts/image/build.sh --patch-sapd` and `oneios-tool image sapd-patch` / `scripts/image/sapd-stage.sh`
+  stage it (opt-in, local materials only, default image unchanged): a `oneios-init` service
+  (`oneios/services.d/sapd.conf` + `enabled/sapd`) under `/private/var/oneios` starts `sapd-ios` at boot;
+  the binary, the four Apple files (under `sapd-home`, read-only) and the dylibs land in the seed tree /
+  overlay; the inject library is added to the store daemons through the launchd cache (`--os-root`) via
+  `EnvironmentVariables: DYLD_INSERT_LIBRARIES` (opt-in, not a default).
+- **Boundary (docs/sapd.md): sapd signs; it does not decrypt or bypass.** The signature has no Secure
+  Enclave and no Apple-issued per-device key; Apple's servers decide what it may buy. Content/install/
+  streaming stay server-gated. This is the design, not a secret.
+- Host-tested (2026-12-03): the Rust unit tests, the four pinned assets fetched + SHA-256 verified, and a
+  **real signature against Apple's servers** (`scripts/sapd/host-test.sh`) — a 501-byte
+  `X-Apple-ActionSignature`. The iOS cross-link and the inject dylib need the SDK/ld64/ldid (docs/sapd.md
+  "The build"); nothing is booted on a phone yet [F]. Nothing of Apple's is committed (out/ is
+  git-ignored).
 
 ## 5. iPadOS to iOS: what differs from UniXNU and droidvm
 
@@ -248,7 +392,7 @@ MobileGestalt reads them from `/product`. Without an identity tree the guest's `
 
 The loader (`runtime/loader/src/machine.rs`, `Machine::tree`; `machine.c`'s `xl_machine_tree` when this was written) now writes, without an identity, the values of 24A446's
 V54 device tree (`out/kernel-inputs/24A446/devicetree.bin`, read with `xnuloader-inspect adt`): `artwork-device-idiom`
-"phone", `artwork-device-subtype` 2868, `artwork-dynamic-displaymode` "0", `graphics-featureset-class` "APPLE10",
+"phone", `artwork-device-subtype` 2868 (or 2340 on a 1080x2340 panel, the iPhone 12/13 mini 360x780-point grid; `artwork-subtype=N` overrides either; ported from `NoNameBuilder/OneiOS` `2a021be7`), `display-corner-radius` when `corner-radius=N` is non-zero (two little-endian u32s, radius and 1; 34 on `galaxy-s25`, `120df342`), `artwork-dynamic-displaymode` "0", `graphics-featureset-class` "APPLE10",
 `graphics-featureset-fallbacks` "APPLE9:APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE1:GLES2,0" (APPLE2
 taken out, as with an identity; since 2026-11-25 only with xnuhost's `astc=0`: at the default `astc=1` APPLE2 and MTL2,2 stay, MobileGestalt
 answers DeviceSupportsASTC, and SpringBoard's snapshots are kept JPEG or PNG by the Metal plug-in's `SnapshotFormat.inc`, which
@@ -681,7 +825,7 @@ of `os.img`). The cache's keys are obfuscated: a key is the first 22 characters 
 | `prngseedd` (`seputil --daemonize-reseed`) respawn loop | `live5.log`: 16 starts, about every 10 s; `Successfully spawned seputil because xpc event` (activity `com.apple.prngseedd.reseed`, interval 1800 s). No SEP here | the same per start | **Done**: as above |
 | HWModelStr `oneios,xnuhost` | cache `/YYygAofPDbhrwToVsXdeA` = `oneios,xnuhost` (also `GGIIDN/ANr8X2WrgS6nBYQ`); audiomxd `Device tuning directory not found: /Library/Audio/Tunings/oneios,xnuhost`, `Cannot find preset file oneios,xnuhost/Sidetone/...`; atc `deviceModel=oneios,xnuhost` | per-board tables are not found (audio tunings, VAD strips) | Not changed: the board name stays out of `compatible` on purpose (`docs/hardware.md`, "Why not the board name"); hosted 0078 links only the haptics folder (since 0086 also the Actuator's VAD strip, `oneios,xnuhost/VAD/d42_actuator_general` -> `AID8022/VAD/actuator_general`: docs/hardware.md section 5). This boot's audiomxd still had no `/Library/Audio/Tunings/oneios,xnuhost`: check that its kernel had 0078 |
 | marketing name `OneiOS guest` | cache `marketing-name` (`Z/dqyWS6OZTRy10UcmUAhw`) and `PhysicalHardwareNameString` (`bbtR9jQx50Fv5Af/affNtA`) = `OneiOS guest`; the iPhone tree's `product-name` is `iPhone 17 Pro Max` | Settings' About; apps that read the name | Proposed (the no-identity `/product`, the parent's) |
-| `/product` keys of the iPhone the guest lacks | not in xnuhost's tree without an identity: `oled-display` 1, `display-corner-radius` 8 bytes (u32 62, u32 1: the Pro Max's 62-point corners [I]), `island-notch-location` 144, `device-perf-memory-class` 12, `compatible-device-fallback` `iPhone17,2`, `supports-burnin-mitigation` 1, `thin-bezel` 1, `ui-background-quality` 100, `ui-weather-quality` 100, `display-workgroup-interval` 1, `hid-workgroup-interval` 1, `unique-model` `V54AP` (given since 2026-11-22 with the cameras, as "OneiOSAP" since 2026-11-23: with "V54AP" AVGestalt's webcam answer stopped all audio, docs/hardware.md section 7), `sub-product-type` and `fdr-product-type` `iPhone18,2` | per key: corner mask, Dynamic Island, cache sizes by memory class [I] | Proposed (the parent's; values in the report of 2026-11-22). The S24 Ultra's own corner radius is [U]: the display helper can read it from Android (`Display.getRoundedCorner`) |
+| `/product` keys of the iPhone the guest lacks | not in xnuhost's tree without an identity: `oled-display` 1, `display-corner-radius` 8 bytes (u32 62, u32 1: the Pro Max's 62-point corners [I]), `island-notch-location` 144, `device-perf-memory-class` 12 (since 2026-11-29 the opt-in `ONEIOS_MEMORY_CLASS=auto` or a class number writes CoreUI's class of the VM's RAM instead: [booter.md](booter.md) 2.1), `compatible-device-fallback` `iPhone17,2`, `supports-burnin-mitigation` 1, `thin-bezel` 1, `ui-background-quality` 100, `ui-weather-quality` 100, `display-workgroup-interval` 1, `hid-workgroup-interval` 1, `unique-model` `V54AP` (given since 2026-11-22 with the cameras, as "OneiOSAP" since 2026-11-23: with "V54AP" AVGestalt's webcam answer stopped all audio, docs/hardware.md section 7), `sub-product-type` and `fdr-product-type` `iPhone18,2` | per key: corner mask, Dynamic Island, cache sizes by memory class [I] | Proposed (the parent's; values in the report of 2026-11-22). The S24 Ultra's own corner radius is [U]: the display helper can read it from Android (`Display.getRoundedCorner`) |
 | DeviceColor, DeviceEnclosureColor `unknown` | cache `mumHZHMLEfAuTkkd28fHlQ`, `JhEU414EIaDvAz8ki5DSqw` = `unknown` (iBoot fills them from syscfg; there is none) | colour-keyed defaults [I] | Proposed, low |
 | analyticsd retries triald | 23 failed lookups of `com.apple.triald.namespace-management` by analyticsd; 45 `[TrialStateRelay] No sandbox extensions present, attempting to retry`; 138 `Namespace resolver file not present`; triald is in group `base` | analyticsd 10-147 % in the `oneios-cpu` lines; the retry's share [U] | Proposed: an A/B boot with `oneios-enable-jobs=com.apple.analyticsd,com.apple.triald` |
 | MobileMail without maild | 1213 errors `EMRemoteConnection ... will re-attempt on daemon re-launch`, 1211 of them in one minute (15:08); Spotlight 5 failed lookups of `com.apple.mobilemail.services.xpc`; maild is in `base` | each send fails at once (no timeout) | none now |
@@ -695,3 +839,38 @@ of `os.img`). The cache's keys are obfuscated: a key is the first 22 characters 
 | cfprefsd `Couldn't open ... No such file or directory` | 4287 in the first 11 minutes of the boot, from 791 a minute down to 16 | first reads of absent plists | nothing to do |
 | Most threads on the two E vCPUs (s9, 2026-11-22) | `perf: cpuN:` vCPU 0-1 0% idle, vCPU 2-7 85-99% idle in every period; the render server at 20-32 frames a second with 1.4-5.6 ms of GPU time; iOS's log (`s9b-ioslog`): SpringBoard 90 hangs (214.9 s), chronod 126 watchdog kills of widget extensions (`getAllDescriptors`, timelines) | launch and Control Center lag, blank widgets | Hosted `0085`: the Edge scheduler's E -> P edges opened (kernel/patches/oneios-hosted/README.md, "0085") |
 | Fitness's first screen is black for about 80-90 s with no network | SpringBoard `scene content state changed: ready` (a first frame), Fitness `Waiting to show onboarding until initial queries complete`; fitcored's Fitness+ queries through AppleMediaServices fail slowly with no network and no storefront (`queryActiveWorkoutPlan ended in 82.3 s`, `fetchServiceSubscription ended in 93.3 s`, `AMSErrorDomain Code=205`), then `is presenting onboarding: 1`. Its failed lookups (amsengagementd, itunescloudd's in-app messages, fairplayd: groups base and hardware) end at once (`error = 3`) | the app looks dead at first launch | Not a render or policy fault. `0085` takes the CPU part out (fitcored and healthd at default and utility QoS were on the E vCPUs); with Wi-Fi the bag loads can answer (not tested) |
+
+### 11.1 LaunchServices' first-boot seeding on a slow phone (Xiaomi Mi A3, 2026-12-01)
+
+Inputs: `out/logs/treble-mia3-0320` (not in git): the Mi A3's Treble standalone session of 2026-11-30 19:33 (24B156,
+2.3 h), its `xnuhost.log` and iOS's log (219733 entries), and the earlier `treble-slotb-*` and `laurel*` pulls.
+
+- **What looked like a loop is the first registration, never finished.** lsd ran at 100-155% for the whole session.
+  No session on the Mi A3 has ever saved a LaunchServices database (every `oneios-ls-state:` line: the app protection
+  store only, or `no LaunchServices database`), so each boot starts lsd's seeding from nothing (`Seeding database with
+  UID: 501`): every system app and plug-in is inspected, given its data container (`container_recreate_structure`,
+  `container_set_code_signing_info_for_identifier`) and registered. By 21:25 it had 347 apps and 495 extensions,
+  about 6 s each; the PC's 24A446 count was 346 apps and 928 plug-ins (kernel/patches/oneios-hosted/README.md "0060"),
+  so it needs about 3 h, and a session that ends sooner leaves nothing (lsd saves at the end). Once one session
+  finishes, hosted `0043` and `0060` keep the database and the next boots load it.
+- **`set_data_protection ... 3→(72) UNSUPPORTED` is not the cause.** It comes once per new container (843 lines for 843
+  different containers), from containermanagerd's own check of the volume (`Data protection not supported for
+  containers at [/private/var/mobile/Containers/Data/Application]`): the Data volume is mounted without `MNT_CPROTECT`,
+  as on the S24 Ultra (the same reason as sqlite's `volume does not support data protection`). MobileInstallation logs
+  it and goes on (`Registered bundle status = success`). Per-file classes are kept as an attribute by hosted `0022`
+  (`owner-dataprotect`). `Failed to enable fast disk stats ... Code=45` beside it is the same kind (ENOTSUP), once per
+  container. No change.
+- **The lsd "crash" is a diagnostic.** The corpse at 19:40:38 follows `process lsd [124] crossed memory high watermark
+  (16 MB); EXC_RESOURCE`: a report, not a death (lsd kept pid 124). `caught burning CPU` lines (lsd, and spindump
+  sampling it) come from the same seeding.
+- **Where it ran (the fix).** The seeding is one default-class thread: it ran on the E vCPUs (the A53s, capacity 572)
+  while the A73s were 34-77% idle. Since 2026-12-01 xnuhost adds hosted `0115`'s `oneios-cpufreq-classes=0x3c8` on
+  this phone only: default and user-initiated threads start on the P cluster (`docs/hardware.md` 1). Proof on the
+  phone: `oneios-cpufreq: classes on the P cluster and boosted 0x3c8`, `perf: qos:` default work on cpu4-7, lsd's
+  `registered app bundle` lines closer together, and in a later boot `oneios-ls-state:` naming a
+  `com.apple.LaunchServices-*.csstore`. Not booted.
+- **backboardd at 60% all session** was the motion stream (`docs/hardware.md` 7i): the Mi A3 row now says `sensors-hz=25`.
+- Left: the seeding still has to finish once on each new Data store; keep the first session on a new store up until
+  iOS's log has lsd's `Noting rebuild statistics` (or `oneios-ls-state:` shows a `.csstore`), and do not return or
+  stop it before. Why each bundle costs about 6 s of a core (3 s inspect, 3 s after `Generating identifiers for
+  vendor`) is not known; a stack sample of lsd during the seeding (`oneios-tool log stacks --proc lsd`) would say.

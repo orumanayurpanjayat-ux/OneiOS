@@ -16,8 +16,8 @@
 
 use crate::hw::{self, Backend, Bridge};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::atomic::{AtomicI8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicI8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use xh_core::evdev::{self, codes::*, FfEffect, InputEvent};
@@ -103,6 +103,38 @@ pub struct HapticStats {
 // Native impacts (docs/hardware.md 5): -1, ONEIOS_HAPTIC_NATIVE_IMPACTS decides (bridgectl, a manual run); 0 or 1,
 // xnuhost's haptics-native-impacts setting does (set_native_impacts, before the bridge opens: no setenv in xnuhost).
 static NATIVE_IMPACTS: AtomicI8 = AtomicI8::new(-1);
+
+/// The most ONEIOS_HAPTIC_MIN_INTENSITY may say (the full scale of a request's intensity).
+pub const MIN_INTENSITY_MAX: u32 = 1000;
+
+/// ONEIOS_HAPTIC_MIN_INTENSITY's value: unset, empty, not a number or <= 0 is 0 (off: every request is played, the
+/// default on every phone); above 1000 is 1000. Port of YumikoHayamato/OneiOS 6b1b1976 (haptic.c), off by default.
+pub(crate) fn parse_min_intensity(value: Option<&str>) -> u32 {
+    match value.map(str::trim).filter(|v| !v.is_empty()).and_then(|v| v.parse::<i64>().ok()) {
+        Some(v) => v.clamp(0, i64::from(MIN_INTENSITY_MAX)) as u32,
+        None => 0,
+    }
+}
+
+/// The intensity floor, read once from ONEIOS_HAPTIC_MIN_INTENSITY (docs/hardware.md 5, "Intensity floor").
+fn min_intensity() -> u32 {
+    static MIN: OnceLock<u32> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        let min = parse_min_intensity(std::env::var("ONEIOS_HAPTIC_MIN_INTENSITY").ok().as_deref());
+        if min != 0 {
+            crate::br_info!(
+                "haptics: requests weaker than {min} of {MIN_INTENSITY_MAX} are not played (ONEIOS_HAPTIC_MIN_INTENSITY)"
+            );
+        }
+        min
+    })
+}
+
+/// Whether a vibrate request of `on_ms` at `intensity` is dropped by the floor `min` (0 = off). A stop (on_ms 0 or
+/// intensity 0) always passes.
+pub(crate) fn under_floor(min: u32, on_ms: u32, intensity: u32) -> bool {
+    min != 0 && on_ms != 0 && intensity != 0 && intensity < min
+}
 
 /// Whether a bridge opened after this asks for native impacts: Some (xnuhost's haptics-native-impacts), or None (the
 /// default): the environment's ONEIOS_HAPTIC_NATIVE_IMPACTS=1 decides, as for bridgectl.
@@ -317,6 +349,10 @@ fn worker(shared: Arc<Shared>, mut dev: Device) {
 pub struct Haptic {
     shared: Arc<Shared>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// The intensity floor (ONEIOS_HAPTIC_MIN_INTENSITY, 0 = off): weaker vibrate requests are not played.
+    min_intensity: AtomicU32,
+    /// Vibrate requests dropped under the floor (logged on each power of two).
+    under_floor: AtomicU64,
 }
 
 impl std::fmt::Debug for Haptic {
@@ -358,7 +394,12 @@ impl Haptic {
             Device { backend, effect: -1, playing: false, active: None, impact_until: Instant::now(), failures: 0 };
         let for_worker = Arc::clone(&shared);
         let thread = std::thread::Builder::new().name("haptics".into()).spawn(move || worker(for_worker, dev)).ok()?;
-        Some(Haptic { shared, thread: Mutex::new(Some(thread)) })
+        Some(Haptic {
+            shared,
+            thread: Mutex::new(Some(thread)),
+            min_intensity: AtomicU32::new(min_intensity()),
+            under_floor: AtomicU64::new(0),
+        })
     }
 
     /// Finds the force-feedback device under `dev_dir` (None: /dev/input) and starts the worker; the backend as
@@ -410,6 +451,19 @@ impl Haptic {
     /// Vibrate from now for on_ms (0 = stop) at intensity 0..1000 and frequency_hz (0 = resonance). Never blocks: the
     /// newest request replaces one that has not started.
     pub fn vib(&self, on_ms: u32, intensity: u32, frequency_hz: u32) {
+        let min = self.min_intensity.load(Ordering::Relaxed);
+        if under_floor(min, on_ms, intensity) {
+            // Counted as a vibrate request, never queued: the worker is not woken and a pending request stays.
+            self.shared.lock().stats.vib += 1;
+            let n = self.under_floor.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                crate::br_info!(
+                    "haptics: {n} request(s) under the floor not played (the last: {on_ms} ms, intensity {intensity} of \
+                     {MIN_INTENSITY_MAX}, floor {min})"
+                );
+            }
+            return;
+        }
         self.ask(|st| {
             if on_ms != 0 {
                 st.stats.vib += 1;
@@ -423,6 +477,16 @@ impl Haptic {
 
     pub fn stop(&self) {
         self.vib(0, 0, 0);
+    }
+
+    /// Vibrate requests dropped so far by the intensity floor (ONEIOS_HAPTIC_MIN_INTENSITY).
+    pub fn under_floor_count(&self) -> u64 {
+        self.under_floor.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn set_min_intensity(&self, min: u32) {
+        self.min_intensity.store(min.min(MIN_INTENSITY_MAX), Ordering::Relaxed);
     }
 
     pub fn impacts_available(&self) -> bool {
@@ -608,4 +672,55 @@ fn open_evdev(dev_dir: Option<&str>) -> Option<Haptic> {
 #[cfg(test)]
 pub(crate) fn ff_effect_size() -> usize {
     std::mem::size_of::<FfEffect>()
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::*;
+
+    #[test]
+    fn parse_min_intensity_defaults_and_clamps() {
+        assert_eq!(parse_min_intensity(None), 0); // unset: off, every request played
+        assert_eq!(parse_min_intensity(Some("")), 0);
+        assert_eq!(parse_min_intensity(Some("0")), 0);
+        assert_eq!(parse_min_intensity(Some("abc")), 0);
+        assert_eq!(parse_min_intensity(Some("150")), 150);
+        assert_eq!(parse_min_intensity(Some(" 150\n")), 150);
+        assert_eq!(parse_min_intensity(Some("-5")), 0);
+        assert_eq!(parse_min_intensity(Some("1000")), 1000);
+        assert_eq!(parse_min_intensity(Some("5000")), 1000);
+        assert_eq!(parse_min_intensity(Some("99999999999999999999")), 0); // not an i64: off
+    }
+
+    #[test]
+    fn under_floor_rule() {
+        // The default 0 passes every intensity.
+        assert!((0..=1000).all(|i| !under_floor(0, 20, i)));
+        // A floor of 150: below is dropped, 150 and up is played, stops always pass.
+        assert!(under_floor(150, 20, 1) && under_floor(150, 20, 149));
+        assert!(!under_floor(150, 20, 150) && !under_floor(150, 20, 1000));
+        assert!(!under_floor(150, 0, 100) && !under_floor(150, 20, 0));
+    }
+
+    #[test]
+    fn floor_drops_weak_requests() {
+        let h = Haptic::open_sim().unwrap();
+        h.set_min_intensity(0);
+        h.vib(20, 10, 0); // the default: played
+        h.flush();
+        assert_eq!((h.stats().played, h.under_floor_count()), (1, 0));
+        h.set_min_intensity(150);
+        for _ in 0..5 {
+            h.vib(20, 120, 0); // a UIKit tick: dropped, never queued
+        }
+        h.flush();
+        let st = h.stats();
+        assert_eq!((st.vib, st.played, st.replaced, h.under_floor_count()), (6, 1, 0, 5));
+        h.vib(20, 150, 0); // at the floor: played
+        h.flush();
+        assert_eq!(h.stats().played, 2);
+        h.stop(); // a stop passes the floor
+        h.flush();
+        assert_eq!(h.stats().stop, 1);
+    }
 }

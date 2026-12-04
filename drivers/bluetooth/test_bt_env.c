@@ -65,11 +65,94 @@ vsc(void)
 	}
 }
 
+static void
+dup_bypass(void)
+{
+	struct obt_shim s = { 0 };
+	uint8_t ev[OBT_LOCAL_EVENT_MAX];
+	const uint8_t bypass_on[] = { 1, 0xe2, 0xfc, 8, 0x1e, 0, 0, 0, 0x01, 0, 0, 0 };
+	const uint8_t bypass_off[] = { 1, 0xe2, 0xfc, 8, 0x1e, 0, 0, 0, 0x00, 0, 0, 0 };
+	uint8_t scan_leg[] = { 1, 0x0c, 0x20, 2, 0x01, 0x01 };
+	uint8_t scan_ext[] = { 1, 0x42, 0x20, 6, 0x01, 0x01, 0, 0, 0, 0 };
+	uint8_t le_host[] = { 1, 0x6d, 0x0c, 2, 0x01, 0x01 };
+
+	s.vsc_empty = true;
+	/* Without bypass, Filter_Duplicates stays untouched; 0x0c6d still clears Simultaneous_LE_Host. */
+	assert(obt_fix_command(&s, scan_leg, sizeof(scan_leg)) == 0 && scan_leg[5] == 1);
+	assert(obt_fix_command(&s, scan_ext, sizeof(scan_ext)) == 0 && scan_ext[5] == 1);
+	assert(obt_fix_command(&s, le_host, sizeof(le_host)) == 1 && le_host[5] == 0);
+
+	/* 0xfce2 sub-op 0x1e non-zero mask enables bypass; both legacy and extended scan clear Filter_Duplicates. */
+	assert(obt_local_answer(&s, bypass_on, sizeof(bypass_on), ev) == 7 && ev[6] == 0 && s.dup_bypass);
+	assert(obt_fix_command(&s, scan_leg, sizeof(scan_leg)) == 1 && scan_leg[5] == 0);
+	assert(obt_fix_command(&s, scan_ext, sizeof(scan_ext)) == 1 && scan_ext[5] == 0);
+
+	/* Zero mask turns bypass back off. */
+	scan_leg[5] = 1;
+	scan_ext[5] = 1;
+	assert(obt_local_answer(&s, bypass_off, sizeof(bypass_off), ev) == 7 && ev[6] == 0 && !s.dup_bypass);
+	assert(obt_fix_command(&s, scan_leg, sizeof(scan_leg)) == 0 && scan_leg[5] == 1);
+	assert(obt_fix_command(&s, scan_ext, sizeof(scan_ext)) == 0 && scan_ext[5] == 1);
+
+	/* HCI Reset (0x0c03) clears dup_bypass while still letting Reset reach the controller (returns 0). */
+	const uint8_t reset[] = { 1, 0x03, 0x0c, 0 };
+	assert(obt_local_answer(&s, bypass_on, sizeof(bypass_on), ev) == 7 && s.dup_bypass);
+	assert(obt_local_answer(&s, reset, sizeof(reset), ev) == 0 && !s.dup_bypass);
+}
+
+static void
+coex_le_scan(void)
+{
+	struct obt_shim s = { 0 };
+	/* Legacy LE Set Scan Parameters (0x200b): passive (0), interval 64 (40 ms), window 48 (30 ms) -> 75% duty */
+	uint8_t passive_75[] = { 1, 0x0b, 0x20, 7, 0x00, 0x40, 0x00, 0x30, 0x00, 0x00, 0x00 };
+	/* Legacy LE Set Scan Parameters (0x200b): active (1), interval 48 (30 ms), window 48 (30 ms) -> 100% duty */
+	uint8_t active_100[] = { 1, 0x0b, 0x20, 7, 0x01, 0x30, 0x00, 0x30, 0x00, 0x00, 0x00 };
+	/* Legacy passive 30/600 ms (48/960 slots, 5%): window clamped to 16 slots, interval scaled to 320 (keeps 5%) */
+	uint8_t passive_5[] = { 1, 0x0b, 0x20, 7, 0x00, 0xc0, 0x03, 0x30, 0x00, 0x00, 0x00 };
+	/* Legacy passive already compliant: 10/100 ms (16/160 slots, 10%) */
+	uint8_t ok_10[] = { 1, 0x0b, 0x20, 7, 0x00, 0xa0, 0x00, 0x10, 0x00, 0x00, 0x00 };
+	/* Extended LE Set Extended Scan Parameters (0x2041): PHYs = 0x05 (1M + Coded),
+	 *   PHY 0 (1M): passive 48/64 -> 16/160
+	 *   PHY 2 (Coded): active 48/48 -> 16/80 */
+	uint8_t ext_dual[] = {
+		1, 0x41, 0x20, 13,
+		0x01, 0x00, 0x05,
+		0x00, 0x40, 0x00, 0x30, 0x00,
+		0x01, 0x30, 0x00, 0x30, 0x00,
+	};
+
+	/* While AWDL is inactive, scan parameters are untouched. */
+	assert(obt_fix_command(&s, passive_75, sizeof(passive_75)) == 0);
+	assert(obt_le16(passive_75 + 5) == 64 && obt_le16(passive_75 + 7) == 48);
+	assert(obt_fix_command(&s, ext_dual, sizeof(ext_dual)) == 0);
+
+	/* While AWDL is active, windows clamp to <=16 slots (10 ms) and <=10% passive / <=20% active. */
+	s.awdl_active = true;
+	assert(obt_fix_command(&s, passive_75, sizeof(passive_75)) == 1);
+	assert(obt_le16(passive_75 + 5) == 160 && obt_le16(passive_75 + 7) == 16);
+
+	assert(obt_fix_command(&s, active_100, sizeof(active_100)) == 1);
+	assert(obt_le16(active_100 + 5) == 80 && obt_le16(active_100 + 7) == 16);
+
+	assert(obt_fix_command(&s, passive_5, sizeof(passive_5)) == 1);
+	assert(obt_le16(passive_5 + 5) == 320 && obt_le16(passive_5 + 7) == 16);
+
+	assert(obt_fix_command(&s, ok_10, sizeof(ok_10)) == 0);
+	assert(obt_le16(ok_10 + 5) == 160 && obt_le16(ok_10 + 7) == 16);
+
+	assert(obt_fix_command(&s, ext_dual, sizeof(ext_dual)) == 1);
+	assert(obt_le16(ext_dual + 8) == 160 && obt_le16(ext_dual + 10) == 16);
+	assert(obt_le16(ext_dual + 13) == 80 && obt_le16(ext_dual + 15) == 16);
+}
+
 int
 main(void)
 {
 	env();
 	vsc();
-	printf("drivers: bluetooth env and vendor answers ok\n");
+	dup_bypass();
+	coex_le_scan();
+	printf("drivers: bluetooth env, vendor answers, BLE dup-bypass, and AWDL coex scan shaping ok\n");
 	return 0;
 }

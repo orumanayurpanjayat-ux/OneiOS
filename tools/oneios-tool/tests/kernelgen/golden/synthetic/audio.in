@@ -81,4 +81,6 @@ uint64_t absolute(uint64_t frames) { uint64_t t; nanoseconds_to_absolutetime(fra
 // (before anchor 38)
         if (mach_absolute_time() > deadline + absolute(PeriodFrames)) droidvm_audio_late = droidvm_audio_late + 1;
         else clock_delay_until(deadline);
+// (before anchor 39)
+    case 6: case 12:                                       // SetStreamActive, SetClientDescription
 // (the end)

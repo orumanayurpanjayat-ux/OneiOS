@@ -399,6 +399,8 @@ kern_return_t task_info(task_t, task_flavor_t, task_info_t, mach_msg_type_number
 void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
 // hosted 0075 (hosted_user.c): the time all processors have idled since boot, up to now, and how many there are
 uint64_t hosted_processors_idle_mach(uint32_t *count) __attribute__((weak));
+// storage/OneiOSHostedDisk.cpp: one oneios-disk line per disk that worked since its last one (weak: a kernel without it)
+void oneios_disk_report(uint32_t every) __attribute__((weak));
 }
 #include "cpu_window.h"
 namespace cpu {
@@ -1104,6 +1106,7 @@ void report(void *, wait_result_t)
     for (uint32_t round = 1;; round++) {
         IOSleep(every * 1000);
         cpu::report(every, round);
+        if (oneios_disk_report) oneios_disk_report(every);
         uint64_t now[8], rs[3], h[10], cl[3], lv[4];
         for (unsigned i = 0; i < 8; i++) now[i] = droidvm_virtgpu_stats[i];
         for (unsigned i = 0; i < 3; i++) rs[i] = droidvm_virtgpu_rs_fences[i];

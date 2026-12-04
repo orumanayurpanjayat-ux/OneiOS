@@ -39,6 +39,10 @@ struct FakeState {
     post_rect: [u32; 4],
     post_seq: u64,
     post_done: Option<Done>,
+    /// the DRM back end's next buffer (16 pixels a row), when the display has one: scanout_write writes it
+    kms: Option<Box<[u8]>>,
+    kms_damage: [u32; 4],
+    kms_writes: u32,
 }
 
 #[derive(Default)]
@@ -76,6 +80,20 @@ impl Board for FakeBoard {
     }
     fn direct(&self) -> bool {
         self.st().direct
+    }
+    fn scanout_write(&self, damage: [u32; 4], write: &mut dyn FnMut(&Frame, [u32; 4]) -> bool) -> Option<bool> {
+        let view = {
+            let mut s = self.st();
+            let f = s.frame?;
+            let buf = s.kms.as_mut()?;
+            // SAFETY: the buffer is kept in the fake for the test's life.
+            let view =
+                unsafe { Frame::new(NonNull::new(buf.as_mut_ptr()).unwrap(), buf.len(), f.width, f.height, 64, BGRX8) };
+            (s.kms_damage, s.kms_writes) = (damage, s.kms_writes + 1);
+            view
+        };
+        // a buffer that was never written: all of the frame (display.rs's Chain says what it missed)
+        Some(write(&view, [0, 0, view.width, view.height]))
     }
     fn post(
         &self,
@@ -382,6 +400,8 @@ struct FakeGpu {
     hints: u32,
     hint_ctx: u32,
     hint: [u8; 3],
+    shutdowns: u32,
+    events: Vec<(&'static str, u32)>,
 }
 
 /// The lanes' test: blob 0x5105 (bit 0), 0x5106 (bit 1) made once their bit is 0.
@@ -393,6 +413,9 @@ static BLOB_IN: AtomicU64 = AtomicU64::new(0);
 struct Fake {
     st: Mutex<FakeGpu>,
     retire: Mutex<Option<gpu3d::Retire>>,
+    /// Per-instance blob hold bitmask (for `blob_id == 0x5205 | 0x5206`), isolated across parallel tests.
+    hold: AtomicI32,
+    in_blob: AtomicU64,
 }
 
 impl Fake {
@@ -436,6 +459,7 @@ impl Gpu3d for Arc<Fake> {
     }
     fn ctx_destroy(&self, ctx: u32) {
         let mut s = self.st();
+        s.events.push(("ctx_destroy", ctx));
         for i in 0..8 {
             if s.live[i] == ctx {
                 s.live[i] = 0;
@@ -443,11 +467,12 @@ impl Gpu3d for Arc<Fake> {
             }
         }
     }
-    fn submit(&self, _ctx: u32, commands: &[u8]) -> Result<(), Errno> {
+    fn submit(&self, ctx: u32, commands: &[u8]) -> Result<(), Errno> {
         if commands.len() >= 4 && commands[..4] == [0xad, 0xde, 0, 0] {
             return Err(Errno(libc::EINVAL));
         }
         let mut s = self.st();
+        s.events.push(("submit", ctx));
         s.submits += 1;
         s.last = commands[..commands.len().min(256)].to_vec();
         Ok(())
@@ -483,6 +508,13 @@ impl Gpu3d for Arc<Fake> {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         BLOB_IN.store(0, Ordering::Release);
+        while (blob_id == 0x5205 || blob_id == 0x5206)
+            && self.hold.load(Ordering::Acquire) & (1 << (blob_id - 0x5205)) != 0
+        {
+            self.in_blob.store(blob_id, Ordering::Release);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        self.in_blob.store(0, Ordering::Release);
         let mut s = self.st();
         s.blobs += 1;
         (s.blob_ctx, s.blob_mem, s.blob_flags, s.blob_id, s.blob_size) = (ctx, mem, flags, blob_id, size);
@@ -501,8 +533,9 @@ impl Gpu3d for Arc<Fake> {
         self.st().attaches += if on { 1 } else { 100 };
         Ok(())
     }
-    fn unref(&self, _res: u32) {
+    fn unref(&self, res: u32) {
         let mut s = self.st();
+        s.events.push(("unref", res));
         s.unrefs += 1;
         s.blobs -= 1;
     }
@@ -514,6 +547,9 @@ impl Gpu3d for Arc<Fake> {
     }
     fn set_retire(&self, retire: gpu3d::Retire) {
         *self.retire.lock().unwrap() = Some(retire);
+    }
+    fn shutdown(&self) {
+        self.st().shutdowns += 1;
     }
 }
 
@@ -860,6 +896,48 @@ fn three_d() {
             && board.pixels()[3 * 32 + 3 * 4] == 33
     );
     (board.st().direct, board.st().refuse) = (false, false);
+    {
+        // The DRM back end (2026-11-28): the rows go from the guest's pages straight into the panel's buffer, xnuhost's
+        // frame is not written and flush is not called (one copy a frame).
+        board.st().kms = Some(vec![0u8; 64 * 4].into_boxed_slice());
+        board.pixels().fill(0);
+        let flushes = board.st().flushes;
+        g.clear();
+        for (i, v) in [(0, 0x104), (6, 1), (7, 2), (8, 3), (9, 2), (10, 20)] {
+            g.cmd(i, v); // flush (1,2) 3x2
+        }
+        assert!(g.g(12, 0, 24) == 1 && g.resp(0) == 0x1100);
+        let s = board.st();
+        assert!(s.kms_writes == 1 && s.kms_damage == [1, 2, 3, 2] && s.flushes == flushes);
+        let k = s.kms.as_ref().unwrap();
+        for row in 0..4usize {
+            for x in 0..8usize {
+                assert_eq!(k[row * 64 + x * 4], (row * 10 + x) as u8, "row {} x {}", row, x);
+                // B = the guest's index
+            }
+            assert_eq!(k[row * 64 + 8 * 4], 0); // past the frame's width: untouched
+        }
+        drop(s);
+        assert!(board.pixels().iter().all(|&b| b == 0));
+        board.st().kms = None;
+        // display.rs's DRM copy thread copies a posted frame with blob_rows_bgrx: the same rows, clipped to the scanout
+        // and to the buffer
+        let mut buf = vec![0u8; 64 * 4];
+        // SAFETY: buf lives to the end of the block.
+        let view = unsafe { Frame::new(NonNull::new(buf.as_mut_ptr()).unwrap(), buf.len(), 8, 4, 64, BGRX8) };
+        let seg = [Entry { addr: g.pa(0x40000), length: 0x1000, pad: 0 }];
+        assert!(blob_rows_bgrx(&seg, 0, 40, (8, 4), [1, 1, 100, 100], &view));
+        assert!(buf[64 + 4] == 11 && buf[3 * 64 + 7 * 4] == 37 && buf[4] == 0 && buf[64] == 0);
+        // a blob shorter than the scanout's rows: refused, nothing read past it
+        assert!(!blob_rows_bgrx(
+            &[Entry { addr: g.pa(0x40000), length: 64, pad: 0 }],
+            0,
+            40,
+            (8, 4),
+            [0, 0, 8, 4],
+            &view
+        ));
+    }
     {
         // Half floats (display-format=rgba16f, oneios-display-wide=1): a 'RGhA' scanout's rows go to a half-float
         // display as they are, and a B,G,R,X one is decoded to linear light; onto the 8-bit display half floats are
@@ -1313,12 +1391,15 @@ fn lanes(g: &mut Guest) {
     BLOB_HELD.store(3, Ordering::Release);
     let pa = |o: usize| g.ram.pa(o);
     let (pca, pra, pcc, prc, pcb, prb) = (pa(ca), pa(ra), pa(cc), pa(rc), pa(cb), pa(rb));
-    g.d.send(0, &[(pca, 14 * 4, false), (pra, 24, true)], true);
-    g.d.send(0, &[(pcc, 14 * 4, false), (prc, 24, true)], true);
-    g.d.send_at(0, 2, &[(pcb, 10 * 4, false), (prb, 24, true)], true); // three chains at once: 0, 4, 2
-                                                                       // The submit is answered while both blobs wait; or, when the slow lane took the first blob's turn before the
-                                                                       // submit came, right after that one blob and before the second (the fast lane's turn at the lock), however the
-                                                                       // threads run.
+    // Post all three chains and kick once: a kick of its own would reap a response here (send_at's reap), and the
+    // count below must see all three.
+    g.d.send(0, &[(pca, 14 * 4, false), (pra, 24, true)], false);
+    g.d.send(0, &[(pcc, 14 * 4, false), (prc, 24, true)], false);
+    g.d.send_at(0, 2, &[(pcb, 10 * 4, false), (prb, 24, true)], false); // three chains at once: 0, 4, 2
+    g.d.kick(0);
+    // The submit is answered while both blobs wait; or, when the slow lane took the first blob's turn before the
+    // submit came, right after that one blob and before the second (the fast lane's turn at the lock), however the
+    // threads run.
     let mut released = false;
     for _ in 0..20000 {
         if g.ram.u32(rb) == 0x1100 {
@@ -1333,11 +1414,577 @@ fn lanes(g: &mut Guest) {
     assert!(g.ram.u32(rb) == 0x1100 && g.ram.u32(rc) == 0xeeee_eeee && (released || g.ram.u32(ra) == 0xeeee_eeee));
     BLOB_HELD.store(0, Ordering::Release);
     idle(&dev);
-    assert!(g.ram.u32(ra) == 0x1100 && g.ram.u32(rc) == 0x1100 && g.returned() == 3);
+    assert_eq!(g.ram.u32(ra), 0x1100, "the first blob's chain");
+    assert_eq!(g.ram.u32(rc), 0x1100, "the second blob's chain");
+    assert_eq!(g.returned(), 3, "the chains returned");
     g.clear();
     g.cmd(0, 0x201);
     g.cmd(4, 40);
     assert!(g.g(6, 0, 24) == 1 && g.resp(0) == 0x1100);
     g.cmd(4, 41);
     assert!(g.g(6, 0, 24) == 1 && g.resp(0) == 0x1100);
+}
+
+/// Slow-lane `CMD_RESOURCE_UNREF` ordering and reset teardown order:
+/// 1. When a slow context queues `[SUBMIT_3D, RESOURCE_UNREF(slow_res)]`, the ctx-0 `RESOURCE_UNREF` must NOT overtake
+///    the slow lane's `SUBMIT_3D` and unbind/free the BO mid-flight.
+/// 2. Meanwhile, `backboardd`'s own `RESOURCE_UNREF(fast_res)` stays on the fast lane without waiting for `l.slow`.
+/// 3. A fast-created blob that a slow context attaches (`CTX_ATTACH_RESOURCE`) also orders its `RESOURCE_UNREF` after
+///    the slow context's queued `SUBMIT_3D`.
+/// 4. On device reset (`teardown`), live contexts are destroyed BEFORE blobs are unreffed.
+#[test]
+fn slow_lane_unref_order_and_reset_teardown() {
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let board = Arc::new(FakeBoard::default());
+    board.st().frame_answer = true;
+    let fake = Arc::new(Fake::default());
+    let dev = create_with(0, 44, 8, 4, Some(Box::new(fake.clone())), board.clone()).unwrap();
+    let d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0, 2, 16, ram.pa(0x10000)).unwrap();
+    let mut g = Guest { ram, d, board, dev: dev.clone() };
+
+    // Create slow ctx 50 ("test") and fast ctx 51 ("xnu:backboardd").
+    g.clear();
+    for (i, v) in [(0, 0x200), (4, 50), (6, 4), (7, 6)] {
+        g.cmd(i, v);
+    }
+    g.cmd_bytes(8, b"test");
+    assert!(g.g(24, 0, 24) == 1 && g.resp(0) == 0x1100);
+    g.clear();
+    for (i, v) in [(0, 0x200), (4, 51), (6, 14), (7, 6)] {
+        g.cmd(i, v);
+    }
+    g.cmd_bytes(8, b"xnu:backboardd");
+    assert!(g.g(24, 0, 24) == 1 && g.resp(0) == 0x1100);
+
+    // Create slow blob 700 (ctx 50), fast blob 701 (ctx 51), and shared fast blob 702 (ctx 51).
+    for &(ctx, res, bid) in &[(50u32, 700u32, 1u32), (51, 701, 2), (51, 702, 3)] {
+        g.clear();
+        for (i, v) in [(0, 0x10c), (4, ctx), (6, res), (7, 2), (10, bid), (12, 4096)] {
+            g.cmd(i, v);
+        }
+        assert!(g.g(14, 0, 24) == 1 && g.resp(0) == 0x1100);
+    }
+
+    fake.st().events.clear();
+    // Queue in one kick while slow lane is held on blob 0x5105:
+    //  c0: slow CREATE_BLOB(ctx=50, res=703, blob_id=0x5105) [held]
+    //  c1: slow SUBMIT_3D(ctx=50)
+    //  c2: RESOURCE_UNREF(ctx=0, res=700) [slow blob -> must wait on slow lane behind c1]
+    //  c3: slow CTX_ATTACH_RESOURCE(ctx=50, res=702) [marks fast blob 702 slow_used]
+    //  c4: slow SUBMIT_3D(ctx=50)
+    //  c5: RESOURCE_UNREF(ctx=0, res=702) [must wait on slow lane behind c4]
+    //  c6: RESOURCE_UNREF(ctx=0, res=701) [fast-only blob -> must run immediately on fast lane]
+    let base_c = 0x40000usize;
+    let base_r = 0x50000usize;
+    let slot_c = |k: usize| base_c + k * 0x100;
+    let slot_r = |k: usize| base_r + k * 0x40;
+    for k in 0..7 {
+        g.ram.fill(slot_c(k), 0, 0x100);
+        g.ram.fill(slot_r(k), 0xee, 0x40);
+    }
+    let write_words = |ram: &GuestRam, off: usize, pairs: &[(usize, u32)]| {
+        for &(i, v) in pairs {
+            ram.set_u32(off + 4 * i, v);
+        }
+    };
+    write_words(&g.ram, slot_c(0), &[(0, 0x10c), (4, 50), (6, 703), (7, 2), (10, 0x5105), (12, 4096)]);
+    write_words(&g.ram, slot_c(1), &[(0, 0x207), (4, 50), (6, 4), (8, 0x1111_1111)]);
+    write_words(&g.ram, slot_c(2), &[(0, 0x102), (4, 0), (6, 700)]);
+    write_words(&g.ram, slot_c(3), &[(0, 0x202), (4, 50), (6, 702)]);
+    write_words(&g.ram, slot_c(4), &[(0, 0x207), (4, 50), (6, 4), (8, 0x2222_2222)]);
+    write_words(&g.ram, slot_c(5), &[(0, 0x102), (4, 0), (6, 702)]);
+    write_words(&g.ram, slot_c(6), &[(0, 0x102), (4, 0), (6, 701)]);
+
+    BLOB_HELD.store(1, Ordering::Release);
+    let lens = [14u32 * 4, 9 * 4, 8 * 4, 8 * 4, 9 * 4, 8 * 4, 8 * 4];
+    for (k, &len) in lens.iter().enumerate() {
+        let (pc, pr) = (g.ram.pa(slot_c(k)), g.ram.pa(slot_r(k)));
+        g.d.send_at(0, (k * 2) as u16, &[(pc, len, false), (pr, 24, true)], false);
+    }
+    g.d.kick(0);
+
+    // Fast-only blob 701 must unref immediately while slow lane is still blocked on 0x5105.
+    for _ in 0..5000 {
+        if g.ram.u32(slot_r(6)) == 0x1100 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(g.ram.u32(slot_r(6)), 0x1100, "fast-only RESOURCE_UNREF must not stall on slow lane");
+    assert_eq!(g.ram.u32(slot_r(2)), 0xeeee_eeee, "slow blob RESOURCE_UNREF must wait behind slow SUBMIT_3D");
+    assert_eq!(g.ram.u32(slot_r(5)), 0xeeee_eeee, "slow-attached blob RESOURCE_UNREF must wait behind slow SUBMIT_3D");
+
+    BLOB_HELD.store(0, Ordering::Release);
+    idle(&dev);
+    for k in 0..7 {
+        assert_eq!(g.ram.u32(slot_r(k)), 0x1100, "command {k} failed");
+    }
+    assert_eq!(g.returned(), 7);
+
+    let ev = fake.st().events.clone();
+    let submits: Vec<usize> =
+        ev.iter().enumerate().filter_map(|(i, &(k, c))| (k == "submit" && c == 50).then_some(i)).collect();
+    let unref_700 = ev.iter().position(|&e| e == ("unref", 700)).expect("unref 700");
+    let unref_702 = ev.iter().position(|&e| e == ("unref", 702)).expect("unref 702");
+    assert_eq!(submits.len(), 2, "two slow submits expected: {ev:?}");
+    assert!(submits[0] < unref_700, "slow SUBMIT_3D must precede UNREF(700): {ev:?}");
+    assert!(submits[1] < unref_702, "slow SUBMIT_3D must precede UNREF(702): {ev:?}");
+
+    // Reset teardown must destroy contexts BEFORE unreffing remaining blobs (703 is still live).
+    fake.st().events.clear();
+    dev.mmio_write(0x70, 4, 0); // VIRTIO_MMIO_STATUS = 0 (device reset)
+    idle(&dev);
+    let ev = fake.st().events.clone();
+    let first_unref = ev.iter().position(|&(k, _)| k == "unref").expect("reset unref");
+    let destroys: Vec<usize> =
+        ev.iter().enumerate().filter_map(|(i, &(k, _))| (k == "ctx_destroy").then_some(i)).collect();
+    assert_eq!(destroys.len(), 2, "both contexts destroyed on reset: {ev:?}");
+    assert!(
+        destroys.iter().all(|&i| i < first_unref),
+        "reset teardown must destroy contexts before unreffing blobs: {ev:?}"
+    );
+}
+
+#[test]
+fn flush_note_reuses_timestamps_and_logs_display_damage() {
+    let mut note = FlushNote::default();
+    let base = 100_000_000_000u64; // 100 s in ns
+    let ((), lines) = xh_core::log::capture(|| {
+        // Invalid timestamps are ignored without poisoning the window.
+        note.note_damage(0, 1000, 4096, true, true);
+        note.note_damage(base + 5000, base + 1000, 4096, true, true);
+        // One full, one partial, one invalid flush spanning 10 s.
+        note.note_damage(base, base + 200_000, 2 << 20, true, true);
+        note.note_damage(base + 5_000_000_000, base + 5_000_400_000, 1 << 20, true, false);
+        note.note_damage(base + 9_999_400_000, base + 10_000_000_000, 0, false, false);
+    });
+    assert!(
+        lines.iter().any(|(_, l)| l == "display: 10 s: flushes 3, copy mean 400 us max 600 us (3 MiB)"),
+        "expected display flush line: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|(_, l)| {
+            l == "display-damage: mono_ms=110000 window_ms=10000 blob_full=1 blob_partial=1 blob_invalid_or_empty=1"
+        }),
+        "expected display-damage telemetry line: {lines:?}"
+    );
+    // Counters reset cleanly for the next 10 s window.
+    let ((), next_lines) = xh_core::log::capture(|| {
+        note.note_damage(base + 15_000_000_000, base + 15_000_100_000, 1 << 20, true, false);
+        note.note_damage(base + 19_999_900_000, base + 20_000_000_000, 1 << 20, true, false);
+    });
+    assert!(
+        next_lines.iter().any(|(_, l)| {
+            l == "display-damage: mono_ms=120000 window_ms=10000 blob_full=0 blob_partial=2 blob_invalid_or_empty=0"
+        }),
+        "expected reset display-damage counts: {next_lines:?}"
+    );
+}
+
+/// Full-width matching-layout, matching-stride `rows_into` copies all rows in one contiguous pass per guest segment,
+/// preserving intermediate row padding and leaving the last row's trailing stride padding untouched
+/// (`Clysmic590/OneIOS-s25plus` `e5b1ccdc`).
+#[test]
+fn full_width_contiguous_rows_into() {
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+
+    // 1. Padded-stride BGRX 8x4 (stride 40 = 32 px bytes + 8 pad bytes), flush (0, 1) 8x3 -> 112 contiguous bytes.
+    let mut guest_buf = [0u8; 4 * 40];
+    for (i, b) in guest_buf.iter_mut().enumerate() {
+        *b = (0x10u8).wrapping_add(i as u8);
+    }
+    ram.write(0x40000, &guest_buf);
+    let mut dst_buf = vec![0u8; 4 * 40];
+    // SAFETY: `dst_buf` stays alive for the duration of the test.
+    let dst = unsafe { Frame::new(NonNull::new(dst_buf.as_mut_ptr()).unwrap(), dst_buf.len(), 8, 4, 40, BGRX8) };
+    let scan = Scan { width: 8, height: 4, format: FMT_BGRX, stride: 40, offset: 0 };
+    // Exact-end guest backing omitting the final row's 8 trailing padding bytes (152 bytes total).
+    let exact_seg = [Entry::new(ram.pa(0x40000), 152)];
+    assert_eq!(Gpu::rows_into(&scan, &exact_seg, &Rect { x: 0, y: 1, w: 8, h: 3 }, &dst, BGRX8), RESP_OK_NODATA);
+    assert_eq!(&dst_buf[..40], &[0u8; 40], "row 0 outside rect must stay untouched");
+    assert_eq!(&dst_buf[40..152], &guest_buf[40..152], "112 bytes of rows 1..4 must match guest");
+    assert_eq!(&dst_buf[152..160], &[0u8; 8], "last row trailing stride padding must stay untouched");
+
+    // A blob 1 byte shorter than needed is rejected.
+    let short_seg = [Entry::new(ram.pa(0x40000), 151)];
+    assert_eq!(
+        Gpu::rows_into(&scan, &short_seg, &Rect { x: 0, y: 1, w: 8, h: 3 }, &dst, BGRX8),
+        RESP_ERR_INVALID_PARAMETER
+    );
+
+    // 2. Multi-segment guest backing across a page boundary with non-zero offset: byte-identical to row-by-row copy.
+    let off = 4096 - 60; // crosses segment boundary inside row 1
+    for (i, &byte) in guest_buf.iter().enumerate() {
+        let at = off + i;
+        let p = if at < 4096 { 0x42000 + at } else { 0x44000 + (at - 4096) };
+        ram.write(p, &[byte]);
+    }
+    let multi_seg = [Entry::new(ram.pa(0x42000), 4096), Entry::new(ram.pa(0x44000), 4096)];
+    let multi_scan = Scan { width: 8, height: 4, format: FMT_BGRA, stride: 40, offset: off as u32 };
+    let mut fast_buf = vec![0x55u8; 4 * 40];
+    // SAFETY: `fast_buf` stays alive for the duration of the test.
+    let fast_dst = unsafe { Frame::new(NonNull::new(fast_buf.as_mut_ptr()).unwrap(), fast_buf.len(), 8, 4, 40, BGRX8) };
+    assert_eq!(
+        Gpu::rows_into(&multi_scan, &multi_seg, &Rect { x: 0, y: 0, w: 8, h: 4 }, &fast_dst, BGRX8),
+        RESP_OK_NODATA
+    );
+    // Compare every visible pixel against a row-by-row copy (forced by a wider destination stride).
+    let mut slow_buf = vec![0x55u8; 4 * 48];
+    // SAFETY: `slow_buf` stays alive for the duration of the test.
+    let slow_dst = unsafe { Frame::new(NonNull::new(slow_buf.as_mut_ptr()).unwrap(), slow_buf.len(), 8, 4, 48, BGRX8) };
+    assert_eq!(
+        Gpu::rows_into(&multi_scan, &multi_seg, &Rect { x: 0, y: 0, w: 8, h: 4 }, &slow_dst, BGRX8),
+        RESP_OK_NODATA
+    );
+    for y in 0..4usize {
+        assert_eq!(
+            &fast_buf[y * 40..y * 40 + 32],
+            &slow_buf[y * 48..y * 48 + 32],
+            "row {y} pixels must be byte-identical"
+        );
+    }
+    assert_eq!(&fast_buf[3 * 40 + 32..4 * 40], &[0x55u8; 8], "last row trailing padding untouched");
+
+    // 3. Half-float RGBA16F -> RGBA16F padded stride (8x4, stride 72 = 64 px bytes + 8 pad bytes), flush (0, 1) 8x3.
+    let mut f16_guest = [0u8; 4 * 72];
+    for (i, b) in f16_guest.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(13) ^ 0x3c) as u8;
+    }
+    ram.write(0x46000, &f16_guest);
+    let f16_seg = [Entry::new(ram.pa(0x46000), 3 * 72 + 64)]; // exact end, no last-row padding
+    let f16_scan = Scan { width: 8, height: 4, format: FMT_RGBA16F, stride: 72, offset: 0 };
+    let mut f16_dst_buf = vec![0xaau8; 4 * 72];
+    // SAFETY: `f16_dst_buf` stays alive for the duration of the test.
+    let f16_dst =
+        unsafe { Frame::new(NonNull::new(f16_dst_buf.as_mut_ptr()).unwrap(), f16_dst_buf.len(), 8, 4, 72, RGBA16F) };
+    assert_eq!(
+        Gpu::rows_into(&f16_scan, &f16_seg, &Rect { x: 0, y: 1, w: 8, h: 3 }, &f16_dst, RGBA16F),
+        RESP_OK_NODATA
+    );
+    assert_eq!(&f16_dst_buf[..72], &[0xaau8; 72], "row 0 untouched");
+    assert_eq!(&f16_dst_buf[72..72 + 2 * 72 + 64], &f16_guest[72..72 + 2 * 72 + 64], "208 RGBA16F bytes copied");
+    assert_eq!(&f16_dst_buf[3 * 72 + 64..4 * 72], &[0xaau8; 8], "last row trailing padding untouched");
+}
+
+/// Parallel 4-strip `blob_rows_bgrx` (`xh-drm-copy` + `xh-drm-cp1..3`) matches single-threaded `Gpu::rows_into`
+/// byte-for-byte across S24 Ultra dimensions/mismatched strides (`1440x3120`, `scan.stride 5888 != d.stride 5760`),
+/// multi-segment guest backings including mid-pixel segment splits, partial dirty rects, matching strides with
+/// non-zero offset, repeated dispatches, and truncated blobs.
+#[test]
+fn parallel_striped_blob_rows_bgrx_matches_reference() {
+    testing::install();
+    drm_copy_init();
+
+    // Helper: fill a linear byte stream into non-contiguous guest segments of varied lengths (including non-4-byte
+    // aligned lengths so segments split rows mid-pixel!).
+    let build_segmented = |ram: &GuestRam, base_off: usize, data: &[u8], chunk_lens: &[usize]| -> Vec<Entry> {
+        let mut entries = Vec::new();
+        let mut pos = 0usize;
+        let mut ram_off = base_off;
+        let mut ci = 0usize;
+        while pos < data.len() {
+            let len = chunk_lens[ci % chunk_lens.len()].min(data.len() - pos);
+            ci += 1;
+            ram.write(ram_off, &data[pos..pos + len]);
+            entries.push(Entry::new(ram.pa(ram_off), len as u32));
+            pos += len;
+            // Leave a 64-byte gap between segments so contiguous-memory accidents would read wrong bytes.
+            ram_off += len + 64;
+        }
+        entries
+    };
+
+    // 1. S24 Ultra full-frame dimensions with mismatched strides (1440x3120, scan.stride=5888, d.stride=5760)
+    //    over multi-segment guest backing including mid-pixel splits (e.g. 16381, 16387, 4093 bytes).
+    {
+        let (w, h) = (1440u32, 3120u32);
+        let scan_stride = w * 4 + 128; // 5888
+        let dst_stride = w * 4; // 5760
+        let total_guest = (scan_stride as usize) * (h as usize);
+        let mut guest_linear = vec![0u8; total_guest];
+        for (i, b) in guest_linear.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31)) ^ (i >> 9) ^ 0x5a) as u8;
+        }
+        // ~1200 segments with 64-byte inter-segment gaps fits comfortably in 20 MiB.
+        let ram = GuestRam::new(total_guest + 2 * 1024 * 1024);
+        let entries = build_segmented(&ram, 0, &guest_linear, &[16381, 16387, 4093, 32768, 8191]);
+
+        let mut par_buf = vec![0x33u8; (dst_stride as usize) * (h as usize)];
+        let mut ref_buf = vec![0x33u8; (dst_stride as usize) * (h as usize)];
+        // SAFETY: `par_buf` stays alive for this block.
+        let par_dst =
+            unsafe { Frame::new(NonNull::new(par_buf.as_mut_ptr()).unwrap(), par_buf.len(), w, h, dst_stride, BGRX8) };
+        // SAFETY: `ref_buf` stays alive for this block.
+        let ref_dst =
+            unsafe { Frame::new(NonNull::new(ref_buf.as_mut_ptr()).unwrap(), ref_buf.len(), w, h, dst_stride, BGRX8) };
+
+        let scan = Scan { width: w, height: h, format: FMT_BGRX, stride: scan_stride, offset: 0 };
+        assert!(blob_rows_bgrx(&entries, 0, scan_stride, (w, h), [0, 0, w, h], &par_dst));
+        assert_eq!(Gpu::rows_into(&scan, &entries, &Rect { x: 0, y: 0, w, h }, &ref_dst, BGRX8), RESP_OK_NODATA);
+        assert_eq!(par_buf, ref_buf, "1440x3120 mismatched-stride parallel copy must match single-threaded reference");
+    }
+
+    // 2. Partial dirty rect (x=73, y=111, w=900, h=400 -> 360_000 px >= 262_144) on 1024x600 with mismatched strides,
+    //    mid-pixel segment splits, non-zero blob offset, plus repeated back-to-back dispatches.
+    {
+        let (w, h) = (1024u32, 600u32);
+        let scan_stride = w * 4 + 128; // 4224
+        let dst_stride = w * 4 + 64; // 4160 (also padded differently from scan_stride)
+        let blob_offset = 173u32; // non-zero, non-4-byte-aligned offset into first segment
+        let total_guest = blob_offset as usize + (scan_stride as usize) * (h as usize);
+        let mut guest_linear = vec![0u8; total_guest];
+        for (i, b) in guest_linear.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(17)).wrapping_add(i >> 7) ^ 0xa5) as u8;
+        }
+        let ram = GuestRam::new(total_guest + 512 * 1024);
+        let entries = build_segmented(&ram, 128, &guest_linear, &[4093, 4099, 12287, 2045]);
+
+        let rect = [73u32, 111, 900, 400];
+        let scan = Scan { width: w, height: h, format: FMT_BGRX, stride: scan_stride, offset: blob_offset };
+        let mut ref_buf = vec![0x77u8; (dst_stride as usize) * (h as usize)];
+        // SAFETY: `ref_buf` stays alive for this block.
+        let ref_dst =
+            unsafe { Frame::new(NonNull::new(ref_buf.as_mut_ptr()).unwrap(), ref_buf.len(), w, h, dst_stride, BGRX8) };
+        assert_eq!(
+            Gpu::rows_into(&scan, &entries, &Rect { x: rect[0], y: rect[1], w: rect[2], h: rect[3] }, &ref_dst, BGRX8,),
+            RESP_OK_NODATA
+        );
+
+        // Run 4 consecutive parallel dispatches to exercise pool generation cycling and wakeup reuse.
+        for iter in 0..4 {
+            let mut par_buf = vec![0x77u8; (dst_stride as usize) * (h as usize)];
+            // SAFETY: `par_buf` stays alive for this iteration.
+            let par_dst = unsafe {
+                Frame::new(NonNull::new(par_buf.as_mut_ptr()).unwrap(), par_buf.len(), w, h, dst_stride, BGRX8)
+            };
+            assert!(
+                blob_rows_bgrx(&entries, blob_offset as u64, scan_stride, (w, h), rect, &par_dst),
+                "partial dirty rect dispatch {iter} should succeed"
+            );
+            assert_eq!(par_buf, ref_buf, "partial dirty rect dispatch {iter} must match reference (including borders)");
+        }
+    }
+
+    // 3. Matching stride (1024x512, scan.stride == d.stride == 4224) with exact-end backing omitting final trailing
+    //    stride padding, plus truncated-blob rejection in a later strip.
+    {
+        let (w, h) = (1024u32, 512u32);
+        let stride = w * 4 + 128; // 4224
+        let exact_bytes = (h as usize - 1) * (stride as usize) + (w as usize) * 4;
+        let mut guest_linear = vec![0u8; exact_bytes];
+        for (i, b) in guest_linear.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(29)) ^ 0xc3) as u8;
+        }
+        let ram = GuestRam::new(exact_bytes + 512 * 1024);
+        let entries = build_segmented(&ram, 0, &guest_linear, &[16384, 8191, 16385]);
+
+        let mut par_buf = vec![0xeeu8; (stride as usize) * (h as usize)];
+        let mut ref_buf = vec![0xeeu8; (stride as usize) * (h as usize)];
+        // SAFETY: `par_buf` stays alive for this block.
+        let par_dst =
+            unsafe { Frame::new(NonNull::new(par_buf.as_mut_ptr()).unwrap(), par_buf.len(), w, h, stride, BGRX8) };
+        // SAFETY: `ref_buf` stays alive for this block.
+        let ref_dst =
+            unsafe { Frame::new(NonNull::new(ref_buf.as_mut_ptr()).unwrap(), ref_buf.len(), w, h, stride, BGRX8) };
+
+        let scan = Scan { width: w, height: h, format: FMT_BGRX, stride, offset: 0 };
+        assert!(blob_rows_bgrx(&entries, 0, stride, (w, h), [0, 0, w, h], &par_dst));
+        assert_eq!(Gpu::rows_into(&scan, &entries, &Rect { x: 0, y: 0, w, h }, &ref_dst, BGRX8), RESP_OK_NODATA);
+        assert_eq!(par_buf, ref_buf, "matching-stride parallel copy must match single-threaded reference");
+        // Final row's 128 trailing padding bytes must stay untouched.
+        assert!(par_buf[exact_bytes..].iter().all(|&b| b == 0xee), "last row trailing padding must stay untouched");
+
+        // Drop the last segment so strip 3 runs past the end of the blob -> must return false cleanly.
+        let short_entries = &entries[..entries.len() - 1];
+        assert!(
+            !blob_rows_bgrx(short_entries, 0, stride, (w, h), [0, 0, w, h], &par_dst),
+            "truncated blob in parallel strip must be rejected"
+        );
+    }
+}
+
+/// Issue #109 teardown: `virtio_gpu::shutdown` stops fast/slow worker threads, invokes `Gpu3d::shutdown()`, destroys
+/// all open 3D contexts before unreffing blobs, and ignores subsequent guest kicks.
+#[test]
+fn shutdown_stops_workers_and_tears_down_gpu() {
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let fake = Arc::new(Fake::default());
+    let board = Arc::new(FakeBoard::default());
+    board.st().frame_answer = true;
+    board.display(8, 4, 32, 0);
+    let dev = create_with(0, 44, 8, 4, Some(Box::new(fake.clone())), board.clone()).unwrap();
+    let d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 8, ram.pa(0x10000)).unwrap();
+    let mut g = Guest { ram, d, board, dev: dev.clone() };
+
+    // Create one context (ctx 5, "test") and one host3d blob (res 10) inside it.
+    g.clear();
+    for (i, v) in [(0, CMD_CTX_CREATE), (4, 5), (6, 4), (7, 6)] {
+        g.cmd(i, v);
+    }
+    g.cmd_bytes(8, b"test");
+    assert_eq!(g.g(24, 0, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+
+    g.clear();
+    for (i, v) in [(0, CMD_RESOURCE_CREATE_BLOB), (4, 5), (6, 10), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 16384)] {
+        g.cmd(i, v);
+    }
+    assert_eq!(g.g(14, 0, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+    assert_eq!(fake.st().contexts, 1);
+    assert_eq!(fake.st().blobs, 1);
+
+    // Shutdown must call renderer shutdown, destroy ctx 5 BEFORE unreffing blob 10, and stop workers cleanly.
+    shutdown(&dev);
+    assert_eq!(fake.st().shutdowns, 1);
+    assert_eq!(fake.st().contexts, 0);
+    assert_eq!(fake.st().blobs, 0);
+    let events = fake.st().events.clone();
+    let destroy_pos = events.iter().position(|&e| e == ("ctx_destroy", 5)).expect("ctx_destroy called");
+    let unref_pos = events.iter().position(|&e| e == ("unref", 10)).expect("unref called");
+    assert!(destroy_pos < unref_pos, "contexts must be destroyed before blobs are unreffed");
+
+    // Subsequent guest kick after shutdown is ignored and does not create new contexts.
+    g.clear();
+    for (i, v) in [(0, CMD_CTX_CREATE), (4, 6), (6, 4), (7, 6)] {
+        g.cmd(i, v);
+    }
+    g.cmd_bytes(8, b"test");
+    g.d.send(0, &[(g.pa(0x30000), 24 * 4, false), (g.pa(0x31000), 24, true)], false);
+    g.d.kick(0);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(fake.st().contexts, 0, "stopped workers must not process commands after shutdown");
+}
+
+/// Fast-lane `backboardd` waiting on a slow-lane resource must wake as soon as THAT specific `res_id` is registered,
+/// without stalling behind unrelated slow-lane `create_blob` jobs queued after it (and must still fall back cleanly
+/// to `slow_done >= before` if the `res_id` never appears).
+#[test]
+fn fast_lane_wakes_on_target_resource_without_waiting_for_unrelated_slow_blobs() {
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let fake = Arc::new(Fake::default());
+    let board = Arc::new(FakeBoard::default());
+    board.st().frame_answer = true;
+    board.display(8, 4, 32, 0);
+    let dev = create_with(0, 45, 8, 4, Some(Box::new(fake.clone())), board.clone()).unwrap();
+    let d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
+    let mut g = Guest { ram, d, board, dev: dev.clone() };
+
+    // Create slow app context (ctx 1, "test") and fast render-server context (ctx 2, "xnu:backboardd").
+    for (ctx, name) in [(1u32, b"test".as_slice()), (2u32, b"xnu:backboardd".as_slice())] {
+        g.clear();
+        for (i, v) in [(0, CMD_CTX_CREATE), (4, ctx), (6, name.len() as u32), (7, 6)] {
+            g.cmd(i, v);
+        }
+        g.cmd_bytes(8, name);
+        assert_eq!(g.g(24, 0, 24), 1);
+        assert_eq!(g.resp(0), RESP_OK_NODATA);
+    }
+
+    // Hold BOTH slow blobs (0x5205 for res 50, 0x5206 for res 51) before kicking the ring.
+    fake.hold.store(0b11, Ordering::Release);
+    fake.in_blob.store(0, Ordering::Release);
+
+    // Build three commands in disjoint request/response slots and kick them together:
+    //   slot 0: slow ctx 1 CREATE_BLOB res=50 (blob_id=0x5205)
+    //   slot 1: slow ctx 1 CREATE_BLOB res=51 (blob_id=0x5206)
+    //   slot 2: fast ctx 2 CTX_ATTACH_RESOURCE res=50 (depends ONLY on res=50, NOT res=51!)
+    let mut put_blob = |slot: usize, res: u32, blob_id: u32| {
+        let req = 0x30000 + slot * 0x400;
+        let resp = 0x31000 + slot * 0x100;
+        g.ram.fill(req, 0, 64);
+        g.ram.fill(resp, 0xee, 32);
+        for (i, v) in [
+            (0, CMD_RESOURCE_CREATE_BLOB),
+            (4, 1),
+            (6, res),
+            (7, gpu3d::BLOB_HOST3D),
+            (8, 1),
+            (10, blob_id),
+            (12, 4096),
+        ] {
+            g.ram.set_u32(req + i * 4, v);
+        }
+        g.d.send_at(0, (slot * 2) as u16, &[(g.pa(req), 14 * 4, false), (g.pa(resp), 24, true)], false);
+    };
+    put_blob(0, 50, 0x5205);
+    put_blob(1, 51, 0x5206);
+
+    let attach_req = 0x30000 + 2 * 0x400;
+    let attach_resp = 0x31000 + 2 * 0x100;
+    g.ram.fill(attach_req, 0, 64);
+    g.ram.fill(attach_resp, 0xee, 32);
+    for (i, v) in [(0, CMD_CTX_ATTACH_RESOURCE), (4, 2), (6, 50)] {
+        g.ram.set_u32(attach_req + i * 4, v);
+    }
+    g.d.send_at(0, 4, &[(g.pa(attach_req), 8 * 4, false), (g.pa(attach_resp), 24, true)], false);
+    g.d.kick(0);
+
+    // Wait until slow worker is blocked inside blob 0x5205 (proving fast worker already dropped `fast_want` to wait).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while fake.in_blob.load(Ordering::Acquire) != 0x5205 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(fake.in_blob.load(Ordering::Acquire), 0x5205);
+
+    // Release ONLY blob 0x5205 (res 50); keep blob 0x5206 (res 51) held!
+    fake.hold.store(0b10, Ordering::Release);
+
+    // Fast-lane attach(res=50) (descriptor head 4) MUST be pushed to the used ring with RESP_OK_NODATA while
+    // unrelated slow blob 0x5206 (res 51, descriptor head 2) is STILL blocked!
+    let mut reaped_heads = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !reaped_heads.contains(&4) && std::time::Instant::now() < deadline {
+        if let Some((h, _)) = g.d.reap(0) {
+            reaped_heads.push(h);
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    assert!(
+        reaped_heads.contains(&4),
+        "fast-lane attach(res=50) must be returned on used ring while res=51 is still blocked; got {reaped_heads:?}"
+    );
+    assert_eq!(
+        g.ram.u32(attach_resp),
+        RESP_OK_NODATA,
+        "fast-lane attach(res=50) must succeed once res=50 exists without waiting for res=51"
+    );
+    assert!(
+        !reaped_heads.contains(&2),
+        "unrelated slow blob res=51 must still be blocked when fast-lane attach(res=50) finishes"
+    );
+
+    // Release res 51 and let the slow lane drain cleanly.
+    fake.hold.store(0, Ordering::Release);
+    idle(&g.dev);
+    assert_eq!(g.ram.u32(0x31000 + 0x100), RESP_OK_NODATA);
+    while let Some((h, _)) = g.d.reap(0) {
+        reaped_heads.push(h);
+    }
+    assert_eq!(reaped_heads.len(), 3, "all 3 commands must complete: {reaped_heads:?}");
+
+    // Fallback bound: attach for a nonexistent res_id (999) while a slow blob is pending must not hang.
+    g.clear();
+    for (i, v) in [(0, CMD_RESOURCE_CREATE_BLOB), (4, 1), (6, 52), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)] {
+        g.cmd(i, v);
+    }
+    g.d.send_at(0, 0, &[(g.pa(0x30000), 14 * 4, false), (g.pa(0x31000), 24, true)], false);
+    let bad_req = 0x30400;
+    let bad_resp = 0x31100;
+    g.ram.fill(bad_req, 0, 64);
+    g.ram.fill(bad_resp, 0xee, 32);
+    for (i, v) in [(0, CMD_CTX_ATTACH_RESOURCE), (4, 2), (6, 999)] {
+        g.ram.set_u32(bad_req + i * 4, v);
+    }
+    g.d.send_at(0, 2, &[(g.pa(bad_req), 8 * 4, false), (g.pa(bad_resp), 24, true)], false);
+    g.d.kick(0);
+    idle(&g.dev);
+    assert_eq!(g.ram.u32(bad_resp), RESP_ERR_INVALID_RESOURCE_ID);
+    assert_eq!(g.returned(), 2);
+    shutdown(&dev);
 }

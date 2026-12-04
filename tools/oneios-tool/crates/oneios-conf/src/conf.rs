@@ -79,7 +79,7 @@ pub fn parse(cat: &Catalog, text: &str) -> Parsed {
         let Some((key, value)) = kv else {
             p.errors.push(Note {
                 line: n,
-                message: format!("{line:?} is not KEY=VALUE: xnuhost refuses the file"),
+                message: format!("{line:?} is not KEY=VALUE (ignored with a warning by xnuhost; older xnuhost refuses the file)"),
             });
             p.unknown.push(line.to_string());
             continue;
@@ -89,7 +89,7 @@ pub fn parse(cat: &Catalog, text: &str) -> Parsed {
                 p.errors.push(Note {
                     line: n,
                     message: format!(
-                        "{key} is a kernel switch, a word of boot-args-add= (`conf set` puts it there); as a key xnuhost refuses the file"
+                        "{key} is a kernel switch, a word of boot-args-add= (`conf set` puts it there); as a key xnuhost ignores it with a warning"
                     ),
                 });
                 p.unknown.push(key.to_string());
@@ -102,7 +102,7 @@ pub fn parse(cat: &Catalog, text: &str) -> Parsed {
                 p.errors.push(Note {
                     line: n,
                     message: format!(
-                        "{key} is not a key of xnuhost.conf: xnuhost refuses the file"
+                        "{key} is not a key of xnuhost.conf (ignored with a warning by xnuhost; older xnuhost refuses the file)"
                     ),
                 });
                 p.unknown.push(key.to_string());

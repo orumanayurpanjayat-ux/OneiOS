@@ -70,15 +70,15 @@ else echo "skipped status (no fork root script)"; fi
 # the host phone (crates/oneios-phone/src/host.rs, runtime/bridges/hw/host_device.rs's table): the line xnuhost's start
 # would log, from getprop and soc0 (with or without the fork's root script: the line comes before it)
 hs() { sh -c "'$TOOL' phone status 2>&1; true"; }
-check "status: host S24 Ultra (the default stand-in)" 0 "^host: galaxy-s24-ultra \(Galaxy S24 Ultra \(SM-S928, SM8650\)\), matched by ro.product.model=SM-S928B; defaults: none \(today's\)$" hs
+check "status: host S24 Ultra (the default stand-in)" 0 "^host: galaxy-s24-ultra \(Galaxy S24 Ultra \(SM-S928, SM8650\)\), matched by ro.product.model=SM-S928B; defaults: pen=auto, encoder=auto$" hs
 printf '[ro.product.model]: [SM-S928W]\n[ro.product.vendor.model]: [SM-S928U]\n[ro.bootloader]: [S928USQU6EZIF]\n[ro.product.device]: [e3q]\n[ro.board.platform]: [pineapple]\n[ro.soc.model]: [SM8650]\n' > "$P/.fake/props"
-check "status: host S24 Ultra SM-S928W (Canada, the US vendor model)" 0 "^host: galaxy-s24-ultra \(Galaxy S24 Ultra \(SM-S928, SM8650\)\), matched by ro.product.model=SM-S928W; defaults: none \(today's\)$" hs
+check "status: host S24 Ultra SM-S928W (Canada, the US vendor model)" 0 "^host: galaxy-s24-ultra \(Galaxy S24 Ultra \(SM-S928, SM8650\)\), matched by ro.product.model=SM-S928W; defaults: pen=auto, encoder=auto$" hs
 printf '[ro.product.model]: [SM-S948B]\n[ro.soc.model]: [SM8850]\n' > "$P/.fake/props"
-check "status: host S26 Ultra" 0 "^host: galaxy-s26-ultra .*matched by ro.product.model=SM-S948B; defaults: ONEIOS_BRIGHT_MAX=2300$" hs
+check "status: host S26 Ultra" 0 "^host: galaxy-s26-ultra .*matched by ro.product.model=SM-S948B; defaults: ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1$" hs
 printf '[ro.product.model]: [SM-A566E]\n[ro.product.device]: [a56x]\n[ro.soc.model]: [s5e8855]\n' > "$P/.fake/props"
-check "status: host A56" 0 "^host: galaxy-a56 .*matched by ro.product.model=SM-A566E; defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, hw-backend-haptics=treble, hw-backend-fallback=1$" hs
+check "status: host A56" 0 "^host: galaxy-a56 .*matched by ro.product.model=SM-A566E; defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend-haptics=treble, hw-backend-fallback=1$" hs
 printf '[ro.product.model]: [SM-S938B]\n' > "$P/.fake/props"
-check "status: host S25 Ultra" 0 "^host: galaxy-s25-ultra .*defaults: ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3$" hs
+check "status: host S25 Ultra" 0 "^host: galaxy-s25-ultra .*defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1, pen=auto, encoder=auto, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3$" hs
 printf '[ro.product.model]: [Pixel 11 Pro]\n[ro.soc.model]: [Tensor G5]\n' > "$P/.fake/props"
 check "status: host unknown" 0 "^host: unknown phone \(ro.product.model=Pixel 11 Pro ro.product.device=\(none\) .*ro.soc.model=Tensor G5 .*\): xnuhost keeps today's defaults" hs
 : > "$P/.fake/props"; mkdir -p "$P/sys/devices/soc0"; echo SM8750 > "$P/sys/devices/soc0/machine"
@@ -155,8 +155,18 @@ check "manifest DIR: a file that is not in the set is refused" 1 "other.bin is n
 phone manifest "$I" --out "$W/manifest.json" > /dev/null 2>&1
 [ "$("$TOOL" json lines "$W/manifest.json" files path | paste -sd' ')" = "data.seed kernel.kc kernel.kc.hashes overlay/userland/xnuhost.conf" ] \
   && [ "$("$TOOL" json get "$W/manifest.json" build)" = 24A446 ] && ok "manifest --out: every entry and key kept, in order" || bad "manifest --out: the file"
-check "manifest DIR --stage: the files and their manifest, then the check" 0 "image: manifest.json and the 4 files it lists agree" phone manifest "$I" --stage
-check "image-check: the set agrees again" 0 "image: manifest.json and the 4 files it lists agree" phone image-check
+check "manifest DIR --stage: the files and their manifest, then the check" 0 "image: manifest.json and the 3 files it lists agree" phone manifest "$I" --stage
+check "image-check: the set agrees again" 0 "image: manifest.json and the 3 files it lists agree" phone image-check
+# Editing overlay/userland/xnuhost.conf alone never breaks image-check even on a legacy manifest that lists it.
+IC=$W/onlyconf; mkdir -p "$IC/overlay/userland"; echo "pen=off" > "$IC/overlay/userland/xnuhost.conf"
+check "stage image of xnuhost.conf alone: image-check still agrees" 0 "image: manifest.json and the 3 files it lists agree" sh -c "'$TOOL' phone stage image '$IC' 2>&1"
+check "image-check after xnuhost.conf edit: still agrees" 0 "image: manifest.json and the 3 files it lists agree" phone image-check
+# Separate mutable user config at STAGE/config/xnuhost.conf via `phone conf`: never touches manifest.json or image/.
+check "phone conf set: writes STAGE/config/xnuhost.conf" 0 "staged [0-9a-f]{64}  config/xnuhost.conf" phone conf set pen=off encoder=auto
+check "phone conf show: shows the separate config" 0 "pen=off" phone conf show
+check "phone conf unset: removes one key" 0 "staged [0-9a-f]{64}  config/xnuhost.conf" phone conf unset pen
+check "phone conf clear: removes STAGE/config/xnuhost.conf" 0 "removed config/xnuhost.conf" phone conf clear
+check "image-check after phone conf: still agrees" 0 "image: manifest.json and the 3 files it lists agree" phone image-check
 
 # ---- phone addon (hosted 0090): a boot addon beside the set, its CDHashes in owner-trust.json; on a copy of the phone
 # whose set lists an owner-trust.json, as a real set does
@@ -169,7 +179,7 @@ cam=$W/camera-out; mkdir -p "$cam"; echo "a capture plug-in (stand-in)" > "$cam/
 "$TOOL" ios addon "$W/cam.gpuaddon" --camera "$cam" > /dev/null
 echo "3927e183aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa camera/MediaCapture/H9ISP.mediacapture" > "$W/cam.gpuaddon.cdhashes"
 pa() { FAKE_PHONE=$PA "$TOOL" phone "$@"; }
-check "addon: staged with the new CDHash, the set agrees" 0 "image: manifest.json and the 5 files it lists agree" sh -c "FAKE_PHONE='$PA' '$TOOL' phone addon '$W/cam.gpuaddon' 2>&1"
+check "addon: staged with the new CDHash, the set agrees" 0 "image: manifest.json and the 4 files it lists agree" sh -c "FAKE_PHONE='$PA' '$TOOL' phone addon '$W/cam.gpuaddon' 2>&1"
 cmp -s "$W/cam.gpuaddon" "$SA/image/kernel.kc.gpuaddon" && grep -q "  kernel.kc.gpuaddon$" "$SA/image.sha256" && grep -q " kernel.kc.gpuaddon$" "$SA/image.ids" \
   && ok "addon: image/kernel.kc.gpuaddon and its two list lines" || bad "addon: the sidecar" "$(tail -n 3 "$SA/image.sha256" | tr '\n' '|')"
 OT=$SA/image/overlay/userland/owner-trust.json
@@ -179,7 +189,7 @@ OT=$SA/image/overlay/userland/owner-trust.json
 check "addon: again, nothing new" 0 "1 CDHashes of the addon, 0 new" pa addon "$W/cam.gpuaddon"
 [ "$(grep -c "  kernel.kc.gpuaddon$" "$SA/image.sha256")" = 1 ] && ok "addon: staged twice, one list line" || bad "addon: staged twice"
 check "addon: a file that is not an addon is refused" 1 "not a boot addon" pa addon "$cam/H9ISP.mediacapture"
-check "addon --remove: gone, the set agrees" 0 "image: manifest.json and the 5 files it lists agree" pa addon --remove
+check "addon --remove: gone, the set agrees" 0 "image: manifest.json and the 4 files it lists agree" pa addon --remove
 [ ! -e "$SA/image/kernel.kc.gpuaddon" ] && ! grep -q "kernel.kc.gpuaddon" "$SA/image.sha256" "$SA/image.ids" && ok "addon --remove: the file and its lines" || bad "addon --remove"
 check "addon: a set without owner-trust.json is refused" 1 "lists no overlay/userland/owner-trust.json" phone addon "$W/cam.gpuaddon"
 

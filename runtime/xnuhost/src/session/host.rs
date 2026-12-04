@@ -154,7 +154,15 @@ pub fn host_facts() {
 /// --selftest: what must hold on a phone before anything else is worth trying. The process's exit code: 0 or 1.
 pub fn selftest(config: &Config) -> i32 {
     let info = hostcalls::info();
-    let mut ok = info.host_page_size <= 16384 && info.user_va_bits >= 39 && info.features & XH_FEATURE_PAC != 0;
+    let has_hw_pac = info.features & XH_FEATURE_PAC != 0;
+    let pac_ok = has_hw_pac || crate::arm64_emu::resolve_active(config.non_pac_emu, has_hw_pac);
+    if !has_hw_pac && pac_ok {
+        logi!(
+            "selftest: PAC: none in hardware; software SIGILL emulation active (non-pac-emu={})",
+            config.non_pac_emu.as_str()
+        );
+    }
+    let mut ok = info.host_page_size <= 16384 && info.user_va_bits >= 39 && pac_ok;
     let mapped = (|| -> std::io::Result<()> {
         let file = std::fs::File::from(xh_core::fd::memfd(c"xnuhost-selftest", 0)?);
         file.set_len(16384)?;

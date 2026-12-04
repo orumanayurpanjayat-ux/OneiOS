@@ -108,7 +108,9 @@ otherwise:
   GB_ADDR_CONFIG by `AMDGPU_INFO_READ_MMR_REG` 0x263e (a refusal fails the probe: the guest's addrlib needs it), the
   pre-Vega registers only below family 141. `address32_hi` as libdrm computes it from the high VA range;
   `alignments` = pte_fragment_size, gart_page_size. The marketing name is not libdrm's table (the host has no
-  `amdgpu.ids`): `AMD Radeon (DEVICE_ID)`, or `Samsung Xclipse` on an `sgpu` driver.
+  `amdgpu.ids`): `Samsung Xclipse 540 (73a0)` / `Samsung Xclipse (DEVICE_ID)` on `sgpu` or `FAMILY_XCLIPSE` (147),
+  otherwise `AMD Radeon (DEVICE_ID)`. `AMDGPU_INFO_MEMORY` falls back to `AMDGPU_INFO_VRAM_GTT` + usage queries if the
+  host kernel rejects `AMDGPU_INFO_MEMORY`. The probe log line includes `ext_rev` and `gfx M.N`.
 
 **The driver name is a guess in part.** The node is taken when DRM_IOCTL_VERSION says `amdgpu` ([F] the A56 fork's
 `docs/a56-guide.md`: "amdgpu (v3.49.0) over /dev/dri/renderD128") or `sgpu` (Samsung's own name for its Xclipse driver:
@@ -208,8 +210,9 @@ shows it); a per-context GPU policy like KGSL's 2.2b (none).
 
 ## 3. Guest: Mesa radeonsi for Darwin over the virtio amdgpu context
 
-**What is built (2026-11-24, build laptop):** Mesa `mesa-droidvm` cecc0e9 with `userland/metal-amd/patches/mesa`
-(0001-0006; 0001-4999 are this stage's, `5xxx-air-*.patch` the Metal layer's, applied after them), cross-built by
+**What is built (2026-11-24, updated 2026-11-29 for Issue #98):** Mesa `mesa-droidvm` cecc0e9 with
+`userland/metal-amd/patches/mesa` (0001-0007; 0001-4999 are this stage's, `5xxx-air-*.patch` the Metal layer's, applied
+after them), cross-built by
 `userland/metal-amd/build.sh` for `arm64-apple-ios16.5` (K4: the 20F66 stubs in `out/ios16-tbd`, SDK 26.5 from xtool,
 ld64-956.6, clang 23): `-Dgallium-drivers=radeonsi -Damdgpu-virtio=true -Dllvm=disabled -Damd-use-llvm=false
 -Doneios-radeonsi-screen=true`, release, no GL, EGL, GBM or Vulkan. Out of it, in `out/metal-amd/ios`:
@@ -268,11 +271,15 @@ WAIT_FENCE) before it is sent; on its own ring the host keeps the order. Binary 
 `vdrm_bo_wait` (the winsys's wait for a BO it did not fence itself) waits for everything submitted on every ring:
 the ABI names no BOs in a submission.
 
-**amdgpu winsys and screen (0004, 0005).** The amdgpu winsys on Darwin compares two GPU descriptors as equal only when
+**amdgpu winsys and screen (0004, 0005, 0007).** The amdgpu winsys on Darwin compares two GPU descriptors as equal only when
 they are the same descriptor (Darwin cannot compare file descriptions; it logged a warning for each screen).
 `oneios_radeonsi_screen_create` opens the GPU descriptor, parses Gallium's and radeonsi's option tables (as the pipe
-loader merges them), calls `radeonsi_screen_create` (the virtio path) and closes its descriptor (the winsys keeps a
-duplicate); NULL with the reason in `why`, from `vdrm_darwin_last_error()` when the connection failed. On Linux the
+loader merges them), captures Mesa's `stderr` during `radeonsi_screen_create` (via a non-blocking pipe under the screen
+lock, re-emitting it to `stderr`, forwarding every non-vdrm line to `os_log`/`mesa_log`, and populating `why` with the
+most specific `amdgpu:`/`radeonsi:` line if creation fails), and closes its descriptor (the winsys keeps a duplicate);
+NULL with the reason in `why`, from `vdrm_darwin_last_error()` or the captured Mesa `stderr`. Patch `0007` adds Samsung
+Xclipse 540 (`FAMILY_XCLIPSE = 0x93`, DRM 3.49 over virtio, custom GFX 11.x/10.x minors, addrlib, non-fatal FW queries,
+`AMDGPU_INFO_MEMORY` fallback, and zero-cache/CU/attribute-ring guards). On Linux the
 same file opens the first `virtio_gpu` render node instead (for the host build). The library's sources and exported
 names are lists in `src/gallium/targets/oneios-radeonsi/meson.build` (`oneios_radeonsi_sources`,
 `oneios_radeonsi_exports`) that the Metal layer's 5xxx patches may extend; `build.sh mesa` then runs
@@ -394,7 +401,7 @@ bundle inside iOS, the guest Mesa stage's library (not built yet).
 
 | Area | State |
 |---|---|
-| Discovery, device | `-initWithAcceleratorPort:` makes the device, opens the screen; feature profile 1 (Apple1, Apple2, Common1: the lowest MPS accepts); `-name`, limits, `registryID` |
+| Discovery, device | `-initWithAcceleratorPort:` makes the device, opens the screen (returning `nil` cleanly if the compiler library or `radeonsi` screen fails instead of leaving a broken stub); feature profile 1 (Apple1, Apple2, Common1: the lowest MPS accepts); `-name`, limits, `registryID` |
 | Buffers | Mesa buffers, CPU-visible (shared storage); `newBufferWithBytesNoCopy:` as a mirror copied in and back; `gpuAddress` 0; no buffer without a screen |
 | Textures | 42 pixel formats, 10 texture types, views, mipmaps, readback; multisample textures but **no resolve** (`supportsSampleCount:` answers 1 only); a texture over a buffer needs the driver's handle export (`resource_get_handle`, an FD): **not known to work on radeonsi over vdrm** |
 | IOSurface textures (CAMetalLayer drawables, the compositor's surfaces) | **as copies**: a texture of ours filled from the surface when its seed moves, and written back after the GPU when it was a render target (not after a compute or blit write). Jesvi imported in place through its kernel (kRedwoodSurface); the A56 has no such import. A 720x1560 BGRA drawable is 4.5 MB each way a frame (a cost, not measured) |
@@ -919,7 +926,10 @@ places them at Update the kernel.
    The activation runs `bin/oneios-tool image a56-gpu-place` on the 20F66 set and moves in `image/kernel.kc.gpuaddon`,
    the merged `overlay/userland/owner-trust.json` and `manifest.json`, with `image.sha256` and `image.ids` rewritten;
    the page then says "The A56's GPU addon (Metal and OpenGL ES for iOS 16.5) is in place too: ...". An iOS 27 set
-   never runs this step. Make iOS image (a new 20F66 image) places the same addon before its lists.
+   never runs this step. Make iOS image (a new 20F66 image) places the same addon before its lists: owner-trust.json
+   and its manifest entry before the `verify` step, `kernel.kc.gpuaddon` after it (the sidecar is not in the
+   manifest, which `verify` refuses: issue #87, fixed 2026-11-28, `a56gpu::place_listed` then `write_sidecar`; unit
+   test `make_image_places_the_sidecar_after_the_verify`; not yet booted on an A56).
 3. **Switch to iOS 16.5**: xnuhost finds the addon, runs its amdgpu self-test, and turns the GPU path on.
 
 **On and off.** On: the addon in the set and `gpu=auto` (the `galaxy-a56` row's default) with the self-test passing;
@@ -1004,3 +1014,64 @@ on the 20F66 set's manifest and owner-trust, the app's parse, `gpuctl addon`) pa
    stated licence) was refused by the permission check; the owner sets it in docs/references.md section 5 directly.
 
 No tmux job of this work is running (the `hold` session keeps the server alive). Logs: `out/a56-gpu-helpers/`.
+
+## 7. Issue #98: first real A56 (`SM-A566E`) boot failure and fixes (2026-11-29)
+
+Real-device logs from `@MRDinar` (`v0.1.50`, `SM-A566E`, Exynos 1580 `s5e8855`, Samsung Xclipse 540, iOS 16.5 `20F66`,
+saved in `out/session-logs/2026-11-29-a56-issue98/`) proved the host and transport stages work on real hardware and
+exposed why guest `radeonsi` screen creation failed:
+
+- **What passed on the A56:** `gpu3d_amdgpu.rs` passed both the raw ioctl and full renderer self-tests on
+  `/dev/dri/renderD128` with real probe values `amdgpu 3.49.0, device 0x73a0 rev 0x00 family 147, GPU addresses
+  0x8000000-0x800000000000 (high 0xffff800000000000-0xfffffffff8000000), GB_ADDR_CONFIG 0x00000142, rings GFXx4
+  COMPUTEx3 (7 virtio rings)` (0 SDMA rings). Guest `vdrm-darwin` connected cleanly in both `backboardd`
+  (`OneiOSRadeonGL`) and `chronod` (`OneiOSRadeonMetal`).
+- **What failed on the A56:** immediately after `vdrm-darwin` connected (11 ring-0 `QUERY_INFO` fences per process),
+  both `OneiOSRadeonGL` and `OneiOSRadeonMetal` failed with `oneios-radeonsi: radeonsi: no screen`, with zero
+  `"amdgpu:"` lines in `ioslog` (Mesa writes them to `stderr`, which goes to `/dev/null` on iOS). `OneiOSRadeonMetal`
+  then returned a stub `OneiOSRadeon(noGPUscreen)` `MTLDevice` instead of `nil`, causing `chronod` to abort 5 times
+  with `SIGABRT` (`RM E RES a buffer of 36 bytes needs the GPU screen`).
+
+**Root causes fixed (host-tested only; not yet phone-booted on an A56):**
+
+1. **DRM minor gate (`0007-amdgpu-xclipse540.patch`, `ac_gpu_info.c`):** Mesa rejected `drm_minor < 54`, immediately
+   failing on Samsung's Android 15 kernel (`amdgpu 3.49.0`). Over virtio (`info->is_virtio`), the minimum is now `3.49`;
+   every other `drm_minor` check in Mesa already has safe fallbacks for `3.49`.
+2. **Unrecognized Samsung Xclipse family 147 (`0007-amdgpu-xclipse540.patch`, `amdgpu_asic_addr.h`, `ac_gpu_info.c`,
+   `ac_surface.c`, `addrlib.cpp`, `gfx11addrlib.cpp`):** `family = 147` (`0x93`, `external_rev = 0x00`) was absent from
+   `amdgpu_asic_addr.h`, `ac_identify_chip`, and `addrlib`. Added `FAMILY_XCLIPSE = 0x93`, mapped GFX 11.x (including
+   custom Samsung minors such as `11.4`) to `CHIP_PHOENIX`/`GFX11` (and GFX 10.x to `CHIP_REMBRANDT`/`GFX10_3`), and
+   mapped `FAMILY_XCLIPSE` in `ac_addrlib_create` and `Gfx11Lib` (with `GB_ADDR_CONFIG = 0x00000142` decoding cleanly
+   to 4 pipes, 256B interleave, 2 packers).
+3. **Kernel 3.49 / `sgpu` query & field guards (`0007-amdgpu-xclipse540.patch`, `gpu3d_amdgpu.rs`):** made
+   `AMDGPU_INFO_FW_VERSION` (`ME`/`MEC`/`PFP`, unused on GFX11) non-fatal on virtio `< 3.54` or `FAMILY_XCLIPSE`; added
+   `AMDGPU_INFO_MEMORY` -> `AMDGPU_INFO_VRAM_GTT` fallback in both `gpu3d_amdgpu.rs` and `ac_gpu_info.c`; guarded zero
+   `gl2c_cache_size`/`mall_size`/`num_shader_engines`/`cu_bitmap` so `l2_cache_size`, `num_cu`, and GFX11
+   `attribute_ring_size_per_se` never divide by zero or allocate a 0-byte `attribute_pos_prim_ring`. Updated
+   `gpu3d_amdgpu.rs` to report `Samsung Xclipse 540 (73a0)` for `FAMILY_XCLIPSE` and log `ext_rev` and `gfx M.N` on
+   probe.
+4. **Lasting `stderr` diagnostic capture (`0005-oneios-radeonsi-screen.patch`, `air_metal.c`, `gl_core.c`):**
+   `oneios_radeonsi_screen_create` now captures Mesa's `stderr` during `radeonsi_screen_create` via a non-blocking pipe,
+   re-emits it to `stderr`, forwards every non-vdrm line to `os_log`/`mesa_log`, and returns the most specific
+   `amdgpu:`/`radeonsi:` line in `why` (and therefore in `oneios-gpu-text` in `xnuhost.log`).
+5. **Clean `nil` return on screen failure (`plugin/redwoodmetal.m`):** `OneiOSRadeonMetalDevice -initWithAcceleratorPort:`
+   now releases itself and returns `nil` when `libOneiOSRadeonAir.dylib` or the `radeonsi` screen cannot be opened, so
+   processes like `chronod` gracefully take their no-Metal path instead of crashing on a `(noGPUscreen)` stub.
+
+**Host tests verified (2026-11-29, Linux build laptop; not yet booted on an A56):**
+- `cargo test -p xnuhost --lib gpu3d_amdgpu` (including `galaxy_a56_xclipse_540_probe_capset_memory_fallback_and_selftest`
+  with exact A56 `SM-A566E` hardware values and `the_layout_is_the_headers` against `mesa-droidvm` + system `libdrm`).
+- `userland/metal-amd/host-test.sh`: `patches` (`0001`–`0007`, `5001`–`5002`), `linux`, `vdrm` (51/51), and `screen`
+  (`tests/radeonsi_screen_test.c`: full Mesa `radeonsi` + `amdgpu_winsys` + `addrlib` + ACO screen & context creation
+  over Darwin `vdrm` with exact A56 `SM-A566E` values for GFX 11.0 + 0 SDMA + zero cache + FW/MEMORY fallback, GFX 11.4 +
+  2 SEs, plus DRM 3.40 and unknown family 999 failures proving `stderr` capture into `why` and `os_log`).
+
+**Expected proof lines on the next A56 boot:**
+- `xnuhost.log`: `gpu: amdgpu on /dev/dri/renderD128: amdgpu 3.49.0, device 0x73a0 rev 0x00 ext_rev 0x.. family 147, gfx 11.N, ...`
+- `ioslog` (`phone pull-log`): `oneios-radeonsi: screen "Samsung Xclipse 540 (73a0) (radeonsi, phoenix, ACO, DRM 3.49, ...)" (AMD, AMD), ... MiB of memory, compute 1`
+- `xnuhost.log` (`oneios-gpu-text`): `RG I CTX GLES 3 context ... on Samsung Xclipse 540 ...`, `RM I DEV OneiOSRadeonMetal ...` (or, if any new Mesa error occurs, the exact `amdgpu:`/`radeonsi:` line in both `ioslog` and `oneios-gpu-text`, and zero `chronod` `SIGABRT`s).
+
+**Separate issue noted in Issue #98 logs (outside GPU files):** `xnuhost.log` also logged `wifi: no room in the boot
+arguments for owner-hide-vmm=wifip2pd` and `camera: no room in the boot arguments for owner-hide-vmm=cameracaptured`
+because the A56's combined boot arguments hit XNU's `BOOT_LINE_LENGTH` limit (550 bytes); that lives in `runtime/xnuhost`
+boot-arg assembly and is tracked separately from the GPU fixes above.

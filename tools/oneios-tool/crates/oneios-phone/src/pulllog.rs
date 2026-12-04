@@ -59,7 +59,7 @@ pub fn pull_log(adb: &Adb, out_dir: &str, boot: &str, keep: bool) -> Result<()> 
     // Only the gzip stream crosses adb; it is unpacked as it comes.
     let text = Path::new(out_dir).join(TEXT_FILE);
     let pulled = Instant::now();
-    let mut child = adb.exec_out(&format!("su -c 'cat {tmp}.gz'"))?;
+    let mut child = adb.exec_out(&adb.root_cmd(&format!("cat {tmp}.gz")))?;
     let from = child.stdout.take().expect("piped");
     let mut file = std::fs::File::create(&text).with_context(|| text.display().to_string())?;
     let copied = std::io::copy(&mut flate2::read::MultiGzDecoder::new(from), &mut file);

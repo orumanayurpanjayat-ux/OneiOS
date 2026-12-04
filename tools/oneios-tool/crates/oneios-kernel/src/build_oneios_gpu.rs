@@ -93,6 +93,20 @@ pub fn bindings(classes: &Path) -> Result<(String, String, BTreeSet<String>)> {
     Ok((stubs, targets, bound))
 }
 
+/// Clang may emit weak linker-local authenticated-call slots (`l_*.ptrauth`) beside real undefined
+/// parent methods; ignore them when verifying that every `IOAcceleratorES` import is bound.
+fn is_ptrauth_alias(name: &str) -> bool {
+    name.starts_with("l_") && name.ends_with(".ptrauth")
+}
+
+fn undefined_parent_imports(nm_output: &str) -> BTreeSet<String> {
+    nm_output.lines()
+        .filter_map(|line| line.split_whitespace().last())
+        .filter(|name| !is_ptrauth_alias(name) && name.contains(CLASS))
+        .map(str::to_string)
+        .collect()
+}
+
 /// NativeAdreno's staged AGXAccelerator against the collection's IOAcceleratorES, and OneiOSAdreno.cpp.
 fn accelerator(ctx: &Ctx, places: &Places, out: &Path, record: &Record) -> Result<Vec<PathBuf>> {
     let stage = out.join("accelerator");
@@ -114,8 +128,8 @@ fn accelerator(ctx: &Ctx, places: &Places, out: &Path, record: &Record) -> Resul
         objects.push(compile.object(record, &path, &object, &arguments)?);
     }
     let (stubs, targets, bound) = bindings(&places.classes)?;
-    let undefined: BTreeSet<String> = gen::output(&[gen::which("llvm-nm", "nm"), "-u".into(), gen::s(&objects[0])])?.lines()
-        .filter(|line| line.contains("IOAcceleratorES")).filter_map(|line| line.split_whitespace().last().map(str::to_string)).collect();
+    let nm_output = gen::output(&[gen::which("llvm-nm", "nm"), "-u".into(), gen::s(&objects[0])])?;
+    let undefined = undefined_parent_imports(&nm_output);
     if undefined.difference(&bound).next().is_some() || undefined.intersection(&bound).next().is_none() {
         let unbound: Vec<String> = undefined.difference(&bound).map(|name| format!("'{name}'")).collect();
         fail!("build-oneios-gpu: NativeAdrenoAccelerator.cpp imports {} of the original base, which are not bound", pylist(unbound));
@@ -327,4 +341,41 @@ pub fn main() -> Result<()> {
     };
     println!("build-oneios-gpu: {} ({} objects); NativeAdreno pieces: {pieces}", archive.display(), objects.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::undefined_parent_imports;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn ptrauth_linker_aliases_are_ignored_in_nm_imports() {
+        let nm = "\
+                 U __ZN15IOAcceleratorESC2EPK11OSMetaClass
+                 U __ZN15IOAcceleratorESD2Ev
+                 U __ZN15IOAcceleratorES10gMetaClassE
+                 U l__ZN15IOAcceleratorESC2EPK11OSMetaClass.ptrauth
+                 U _IOLog
+";
+        let got = undefined_parent_imports(nm);
+        let want: BTreeSet<String> = [
+            "__ZN15IOAcceleratorESC2EPK11OSMetaClass",
+            "__ZN15IOAcceleratorESD2Ev",
+            "__ZN15IOAcceleratorES10gMetaClassE",
+        ].into_iter().map(str::to_string).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn non_alias_parent_imports_are_still_reported() {
+        let nm = "\
+__ZN15IOAcceleratorES9extraCallEv
+__ZN15IOAcceleratorES9extraCallEv.ptrauth
+l__ZN15IOAcceleratorES9extraCallEv.ptrauth
+";
+        let got = undefined_parent_imports(nm);
+        assert!(got.contains("__ZN15IOAcceleratorES9extraCallEv"));
+        assert!(got.contains("__ZN15IOAcceleratorES9extraCallEv.ptrauth"));
+        assert!(!got.contains("l__ZN15IOAcceleratorES9extraCallEv.ptrauth"));
+    }
 }

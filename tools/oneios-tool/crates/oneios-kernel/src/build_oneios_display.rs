@@ -40,7 +40,7 @@
 
 use crate::gen::{self, fail, Compile, Ctx, Stubs};
 use crate::macho_object::Object;
-use crate::staged::{display::{DISPLAY, LEGACY, SCANOUT}, display_header};
+use crate::staged::{display::{DISPLAY, LEGACY, SCANOUT, VSYNC}, display_header};
 use anyhow::{anyhow, Result};
 use oneios_common::json::Value;
 use siphasher::sip::SipHasher24;
@@ -175,6 +175,22 @@ pub fn header(abi: &Abi) -> Result<String> {
     Ok(text)
 }
 
+/// Clang emits weak linker-local authenticated-call slots beside the real undefined parent methods. They name
+/// pointer aliases (for example `l__ZN25IOMobileFramebufferLegacy4initEP12OSDictionary.ptrauth`), not additional
+/// methods that need original-kernel bindings; their corresponding global imports are bound below.
+fn is_ptrauth_alias(name: &str) -> bool {
+    name.starts_with("l_") && name.ends_with(".ptrauth")
+}
+
+fn unbound_parent_imports<'a>(undefined: impl Iterator<Item = &'a str>, bindings: &BTreeMap<String, u64>) -> Vec<&'a str> {
+    undefined
+        .filter(|name| !is_ptrauth_alias(name))
+        .filter(|name| name.contains(CLASS) && !bindings.contains_key(*name))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// What `bind` finds: the original functions' linked addresses by name, the slots the backend owns, the slots that
 /// are the kernel's own, and the name each slot of the compiled table holds.
 pub struct Bound {
@@ -222,8 +238,7 @@ pub fn bind(data: &[u8], abi: &Abi) -> Result<Bound> {
         }
     }
     require(pure.iter().all(|slot| owned.contains(slot)), || "an original abstract slot is not implemented by the owned backend".to_string())?;
-    let unbound: Vec<&str> = object.undefined().filter(|name| name.contains(CLASS) && !bindings.contains_key(*name)).collect::<BTreeSet<_>>()
-        .into_iter().collect();
+    let unbound = unbound_parent_imports(object.undefined(), &bindings);
     require(unbound.is_empty(), || format!("original-class imports without a binding: {}", unbound.join(", ")))?;
     Ok(Bound { bindings, owned, native, compiled: compiled.iter().map(|entry| entry.symbol.clone()).collect() })
 }
@@ -284,9 +299,17 @@ pub fn staged_text(text: String) -> Result<String> {
 }
 
 /// NativeLegacyDisplay.cpp with staged/display.rs's LEGACY refresh policy: the slowest reported rate and optional fixed
-/// rate for animation pacing (sheng-vsync-min, sheng-vsync-fixed).
+/// rate for animation pacing (sheng-vsync-min, sheng-vsync-fixed), then the vsync tick's absolute-grid opt-in
+/// (sheng-vsync-grid, staged/display.rs VSYNC).
 pub fn staged_legacy(text: String) -> Result<String> {
     gen::replace_once(text, LEGACY, |anchor| format!("build-oneios-display: NativeLegacyDisplay.cpp no longer has exactly one {}", anchor.trim()))
+}
+
+/// NativeLegacyDisplay.cpp's vsyncTick with staged/display.rs's VSYNC (sheng-vsync-grid).
+pub fn staged_vsync(text: String) -> Result<String> {
+    gen::replace_once(text, VSYNC, |anchor| {
+        format!("build-oneios-display: NativeLegacyDisplay.cpp no longer has exactly one {}", anchor.trim())
+    })
 }
 
 /// DroidVMVirtioGpuDisplay.cpp with the lines of staged/display.rs's SCANOUT: half-float surfaces scanned out as such.
@@ -340,9 +363,10 @@ pub fn main() -> Result<()> {
     let flags = |items: &[&str]| -> Vec<String> { items.iter().map(|item| item.to_string()).collect() };
     let (out_s, display_s, package_s) = (gen::s(&out), gen::s(&display), gen::s(&package));
 
-    // Staged with the slowest refresh rate reported (staged/display.rs LEGACY); its headers stay in the reference.
+    // Staged with the slowest refresh rate reported (staged/display.rs LEGACY), then the vsync tick's grid (VSYNC);
+    // its headers stay in the reference.
     let legacy = out.join("NativeLegacyDisplay.cpp");
-    gen::write_text(&legacy, &staged_legacy(gen::read_text(&display.join("NativeLegacyDisplay.cpp"))?)?)?;
+    gen::write_text(&legacy, &staged_vsync(staged_legacy(gen::read_text(&display.join("NativeLegacyDisplay.cpp"))?)?)?)?;
     let native = compile_cpp(&legacy,
                              &flags(&["-I", &out_s, "-I", &display_s, "-DPE_parse_boot_argn=oneios_display_boot_arg"]))?;
     let bound = bind(&gen::read_bytes(&native)?, &abi)?;
@@ -421,6 +445,31 @@ mod class_check {
         super::check_class(&record("0x1de0"), &classes).unwrap();
         let error = super::check_class(&record("0x1dd8"), &classes).unwrap_err().to_string();
         assert!(error.contains("instance_size"), "{error}");
+    }
+
+    #[test]
+    fn ptrauth_linker_aliases_are_ignored_in_unbound_imports() {
+        let mut bindings = std::collections::BTreeMap::new();
+        bindings.insert("__ZN25IOMobileFramebufferLegacy4initEP12OSDictionary".to_string(), 0xfffffe000a000000);
+        let undefined = [
+            "__ZN25IOMobileFramebufferLegacy4initEP12OSDictionary",
+            "l__ZN25IOMobileFramebufferLegacy4initEP12OSDictionary.ptrauth",
+            "_unrelated_symbol",
+        ];
+        assert!(super::unbound_parent_imports(undefined.into_iter(), &bindings).is_empty());
+
+        let with_missing = [
+            "l__ZN25IOMobileFramebufferLegacy4initEP12OSDictionary.ptrauth",
+            "__ZN25IOMobileFramebufferLegacy5startEP9IOService",
+            "__ZN25IOMobileFramebufferLegacy5startEP9IOService.ptrauth",
+        ];
+        assert_eq!(
+            super::unbound_parent_imports(with_missing.into_iter(), &bindings),
+            vec![
+                "__ZN25IOMobileFramebufferLegacy5startEP9IOService",
+                "__ZN25IOMobileFramebufferLegacy5startEP9IOService.ptrauth",
+            ]
+        );
     }
 }
 

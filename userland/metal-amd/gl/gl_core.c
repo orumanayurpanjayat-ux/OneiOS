@@ -204,8 +204,8 @@ ngl_init(void)
 				    soft ? ", softpipe: the CPU draws" : "");
 			}
 		} else {
-			snprintf(no_screen, sizeof(no_screen), "no radeonsi screen (%s); softpipe not allowed in this process "
-			    "(backboardd keeps CoreAnimation's CPU renderer; oneios-gl-softpipe=1, ONEIOS_GL_SOFTPIPE=1)", why[0] ? why : "?");
+			snprintf(no_screen, sizeof(no_screen), "no radeonsi: %s (softpipe off in this process; "
+			    "oneios-gl-softpipe=1 or ONEIOS_GL_SOFTPIPE=1)", why[0] ? why : "?");
 			ngl_logc('E', "SCR", "%s", no_screen);
 		}
 	}

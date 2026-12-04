@@ -127,13 +127,20 @@ pub fn log_list(stage: &str) -> Result<usize> {
         one(name, rel, what);
     }
     let mut earlier: Vec<String> = match std::fs::read_dir(format!("{stage}/logs")) {
-        Ok(dir) => dir.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| rel_path_of(&format!("logs/{n}")).is_ok()).collect(),
+        Ok(dir) => dir
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| {
+                let rel = format!("logs/{n}");
+                rel != "logs/treble-init.log" && rel_path_of(&rel).is_ok()
+            })
+            .collect(),
         Err(_) => Vec::new(),
     };
     earlier.sort();
     for name in earlier.iter().rev() {
         let rel = format!("logs/{name}");
-        one(&rel, &rel, "an earlier session's log");
+        one(&rel, &rel, "a saved / Treble session log");
     }
     Ok(there)
 }
@@ -161,7 +168,20 @@ pub struct LogRead {
 /// written to `out`.
 pub fn log(stage: &str, o: &LogOptions, mut filter: Filter) -> Result<LogRead> {
     let rel = rel_path_of(o.file)?;
-    let path = format!("{stage}/{rel}");
+    let mut path = format!("{stage}/{rel}");
+    if !Path::new(&path).is_file() {
+        let alt = match o.file {
+            "xnuhost" => Some("logs/xnuhost.log"),
+            "display" => Some("logs/display.log"),
+            _ => None,
+        };
+        if let Some(alt_rel) = alt {
+            let alt_path = format!("{stage}/{alt_rel}");
+            if Path::new(&alt_path).is_file() {
+                path = alt_path;
+            }
+        }
+    }
     let file = std::fs::File::open(&path).with_context(|| format!("{path} (log-list shows which logs are there)"))?;
     let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut out: Box<dyn Write> = match o.out {

@@ -5,6 +5,8 @@
 pub mod addon;
 /// Context switches and trap entry.
 pub mod arch;
+/// ARMv8.0 software SIGILL emulation (PAC, LSE atomics, RCpc LDAPR) for non-PAC hosts.
+pub mod arm64_emu;
 /// Disks.
 pub mod blk;
 /// The settings.
@@ -25,6 +27,8 @@ pub mod gpu3d;
 pub mod gpu3d_amdgpu;
 /// The drm2kgsl renderer (Droid-VM's, linked in) behind the 3D front.
 pub mod gpu3d_kgsl;
+/// The pure-Rust KGSL SVM (`USE_CPU_MAP`) renderer for 4.14/4.19 kernels without udmabuf or VBO.
+pub mod gpu3d_kgsl_svm;
 /// The host-call vector.
 pub mod hostcalls;
 /// The host's memory in full: the breakdown lines (docs/booter.md 2.2).

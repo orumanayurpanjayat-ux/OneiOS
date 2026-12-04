@@ -47,7 +47,7 @@ form; `brightness::Options.backend` forces one (the tests). The open logs `hw: b
 
 | | samsung (the default, unchanged) | treble |
 |---|---|---|
-| Panel | `panel`, then `panel0-backlight`, then the class folder listed | the first of `panel0-backlight`, `panel1-backlight`, `backlight`, `lcd-backlight`, `panel` with a `max_brightness` (`BR_BRIGHT_TREBLE_NAMES`): named files only, no folder listed |
+| Panel | `panel`, then `panel0-backlight`, then the class folder listed | the first of `panel0-backlight`, `panel1-backlight`, `backlight`, `lcd-backlight`, `panel`, then extra standard Treble/SoC names (`mt6370_pmu_bled`, `sprd_backlight`, `qcom-wled`, `soc:qcom,dsi-display-primary`, `amdgpu_bl0`), then AOSP's `/sys/class/leds/lcd-backlight` (`docs/treble.md`): named files only, no folder listed |
 | Range | Samsung's doubled ranges (510, 51000) end at the manual maximum | `max_brightness` whole (`ONEIOS_BRIGHT_MAX` caps it) |
 | Touch IC power | `sec_touchscreen`'s `tsp*/enabled`, asleep with iOS's display | left alone: no vendor-neutral node (`brightness: touch: treble: no vendor-neutral power node ...`) |
 | Light sensor | evdev `als_rear` | not yet: the vendor-neutral one is the sensors HAL (an FMQ). One line; with `hw-backend-fallback=1` the samsung lookup |
@@ -142,6 +142,11 @@ this guest is what the next boot's `ONEIOS BACKLIGHT: display off: backboardd[N]
   return scripts do not write the node themselves.
 - `ONEIOS_TSP_OFF=0` (or `touch-sleep=0` in the image's `xnuhost.conf`, which sets it): the IC is never put to sleep
   (only the wakes are written), not even for iOS's display off.
+- `ONEIOS_BRIGHTNESS_HOLD_OFF=1` (opt-in, 2026-11-29; off by default and on the S24 Ultra): a level iOS sets while its
+  display is off is held for the display on instead of written (a 0 after it dropped). From Clysmic590/OneIOS-s25plus
+  `ddb13693`. Tests: `tests.rs` `hold_off`, `hold_off_env`; the default's behaviour stays in `touch`.
+- A failed panel write is logged, always: `brightness: panel write NODE <- VALUE: WHY`, at the first failure and every
+  64th after it (a fade writes every 16 ms); a write that works ends the run (`session.rs` `panel_write_tests`).
 - `brightctl` does not touch the IC.
 
 ## The light sensor

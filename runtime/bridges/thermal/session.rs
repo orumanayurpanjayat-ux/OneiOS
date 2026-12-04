@@ -2,7 +2,10 @@
 //! The thermal bridge's session (thermal.c's second half): the worker that reads the sensors from the start (the cap
 //! is the host's own protection and does not wait for the guest), its two listeners, the load line.
 
-use super::{deci_text, decide, from_hal, level_name, parse_limits, Clocks, HostLoad, Limits, Raw, Sensors, State};
+use super::{
+    deci_text, decide, dwell_cap, from_hal, level_name, parse_limits, Clocks, HostLoad, Limits, Raw, Sensors, State,
+    TrebleZones,
+};
 use super::{BY_BATTERY, BY_SKIN, BY_SOC, LOAD_MS, POLL_MS, SOC_SAMPLES_MAX, UNKNOWN};
 use crate::hal::{self, Temperature};
 use crate::hw::{self, Backend, Bridge};
@@ -35,6 +38,12 @@ pub struct Options {
     pub binder: Option<String>,
     /// The environment's limits and ONEIOS_THERMAL_CAP are read (C: options NULL)
     pub environment: bool,
+    /// The critical cell step is off whatever the environment says (xnuhost's `thermal-cap=0`, the default): the
+    /// level still goes to iOS, the CPU keeps every core. See [`cap_for`].
+    pub cap_off: bool,
+    /// 0: none (today). `thermal-cap-dwell-ms`: once the step stands, a lower one applies only after this long (a
+    /// raise applies at once); see [`super::dwell_cap`] and the S24 Ultra's threshold ride it stops.
+    pub cap_dwell_ms: u32,
 }
 
 impl Options {
@@ -42,6 +51,7 @@ impl Options {
     pub fn from_env() -> Options {
         Options {
             soc_trips: std::env::var("ONEIOS_THERMAL_SOC_TRIPS").is_ok_and(|v| v == "1"),
+            cap_dwell_ms: cap_dwell_from_env(),
             environment: true,
             ..Options::default()
         }
@@ -73,9 +83,27 @@ fn limits_from_env(l: &mut Limits) {
     }
 }
 
+/// `ONEIOS_THERMAL_CAP_DWELL_MS`: the cap dwell in milliseconds, 0 (or unset): none, 1 to 600000. A bad value keeps
+/// the default and says so.
+fn cap_dwell_from_env() -> u32 {
+    const MAX: u32 = 600_000;
+    match std::env::var("ONEIOS_THERMAL_CAP_DWELL_MS") {
+        Err(_) => 0,
+        Ok(n) if n.is_empty() => 0,
+        Ok(n) => match n.parse::<u32>() {
+            Ok(v) if !n.starts_with('+') && v <= MAX => v,
+            _ => {
+                br_error!("thermal: ONEIOS_THERMAL_CAP_DWELL_MS=\"{n}\" is not 0 to {MAX} ms: no dwell");
+                0
+            }
+        },
+    }
+}
+
 /// Where the readings come from.
 enum Source {
     Files,
+    TrebleFiles(TrebleZones),
     Hal(hal::Hal),
 }
 
@@ -95,19 +123,27 @@ struct Run {
     sent: State,
     sent_ms: u64,
     cap_told: u32,
+    /// The cap as applied, and since when (`cap_dwell_ms`): a lower cap waits, a raise is at once.
+    cap_eff: u32,
+    cap_eff_ms: u64,
     /// The last load sample.
     load: HostLoad,
     /// The last clocks sample (the "thermal: N s clocks:" line, with the load line).
     clocks: Clocks,
     hal_failed: bool,
+    /// Where the case came from in the treble backend: "SKIN" from the HAL, or "lrp"/"ap thermistor"/"unknown" when
+    /// the HAL left SKIN out and the files answered (the open line says which).
+    case_from: &'static str,
 }
 
 struct Shared {
     sensors: Sensors,
+    treble_supplement: Option<TrebleZones>,
     source: Source,
     limits: Limits,
     poll: Duration,
     cap_off: bool,
+    cap_dwell_ms: u32,
     load_ms: u32,
     run: Mutex<Run>,
     wake: Condvar,
@@ -139,10 +175,52 @@ impl Shared {
     /// The reading of either backend. A HAL that stops answering: one line, the readings unknown until it answers
     /// again.
     fn sensors_read(&self, run: &mut Run) -> Raw {
-        let Source::Hal(h) = &self.source else { return self.sensors.read() };
+        let h = match &self.source {
+            Source::Files => return self.sensors.read(),
+            Source::TrebleFiles(tz) => {
+                let (raw, case_from) = tz.read();
+                run.case_from = case_from;
+                return raw;
+            }
+            Source::Hal(h) => h,
+        };
         match hal_read(h) {
-            Ok((raw, _)) => {
+            Ok((mut raw, _)) => {
                 run.hal_failed = false;
+                // The HAL does not always report every type: Samsung's may leave SKIN out, and non-Samsung Treble
+                // HALs may omit SKIN or BATTERY. Supplement missing values from Samsung files first (unchanged
+                // priority for S24/S25), then generic Treble thermal zones / power_supply if present.
+                let files = self.sensors.read();
+                let treble_extra = if raw.skin == UNKNOWN || raw.battery == UNKNOWN {
+                    self.treble_supplement.as_ref().map(TrebleZones::read)
+                } else {
+                    None
+                };
+                if raw.skin != UNKNOWN {
+                    run.case_from = "SKIN";
+                } else if files.lrp != UNKNOWN {
+                    raw.skin = files.lrp;
+                    run.case_from = "lrp";
+                } else if files.ap != UNKNOWN {
+                    raw.skin = files.ap;
+                    run.case_from = "ap thermistor";
+                } else if let Some((extra, src)) = &treble_extra {
+                    if extra.skin != UNKNOWN {
+                        raw.skin = extra.skin;
+                        run.case_from = src;
+                    } else {
+                        run.case_from = "unknown";
+                    }
+                } else {
+                    run.case_from = "unknown";
+                }
+                if raw.battery == UNKNOWN {
+                    raw.battery = if files.battery != UNKNOWN {
+                        files.battery
+                    } else {
+                        treble_extra.as_ref().map_or(UNKNOWN, |(extra, _)| extra.battery)
+                    };
+                }
                 raw
             }
             Err(rc) => {
@@ -154,6 +232,7 @@ impl Shared {
                     );
                 }
                 run.hal_failed = true;
+                run.case_from = "unknown";
                 from_hal(&[])
             }
         }
@@ -197,12 +276,23 @@ impl Shared {
             }
             self.step(&mut run);
             self.load_tick(&mut run);
+            let now = monotonic_ms();
+            // The dwell (`cap_dwell_ms`): the cap the session runs under. A raise, and every cap when the dwell is
+            // off: `run.now.cap` as the rules decided it; a drop: the previous cap until it has stood long enough
+            // (`dwell_cap`), so the pin does not flap with the case riding its threshold.
+            let eff = dwell_cap(self.cap_dwell_ms, run.cap_eff, now.saturating_sub(run.cap_eff_ms), run.now.cap);
+            if eff != run.now.cap {
+                run.now.cap = eff;
+            }
+            if eff != run.cap_eff {
+                run.cap_eff = eff;
+                run.cap_eff_ms = now;
+            }
             let state = run.now.clone();
             let cap_fn = if run.cap_told != state.cap { run.cap_fn.clone() } else { None };
             if cap_fn.is_some() {
                 run.cap_told = state.cap;
             }
-            let now = monotonic_ms();
             let since = u32::try_from(now.saturating_sub(run.sent_ms)).unwrap_or(u32::MAX);
             let mut report_fn = None;
             if run.report_fn.is_some() && run.sent.changed(&state, since) {
@@ -236,7 +326,8 @@ impl Thermal {
     pub fn open(o: &Options) -> Option<Thermal> {
         let root = o.root.clone().unwrap_or_default();
         let mut found = None;
-        if hw::select(Bridge::Thermal, o.backend) == Backend::Treble {
+        let want_treble = hw::select(Bridge::Thermal, o.backend) == Backend::Treble;
+        if want_treble {
             let why = match hal::Hal::open(o.binder.as_deref(), hal::THERMAL_INSTANCE, hal::THERMAL) {
                 Err(why) => why,
                 Ok(h) => match hal_read(&h) {
@@ -252,29 +343,54 @@ impl Thermal {
                 return None;
             }
         }
-        let (sensors, source, hal_temps) = match found {
+        let (sensors, treble_supplement, source, hal_temps) = match found {
             Some((h, n)) => {
-                let sensors =
-                    Sensors { root, zones: Vec::new(), trip_first: UNKNOWN, trip_hot: UNKNOWN, trip_zones: 0 };
-                (sensors, Source::Hal(h), n)
+                let tz = TrebleZones::find(&root);
+                let (trip_first, trip_hot, trip_zones) =
+                    tz.as_ref().map_or((UNKNOWN, UNKNOWN, 0), |t| (t.trip_first, t.trip_hot, t.trip_zones));
+                let sensors = Sensors { root, zones: Vec::new(), trip_first, trip_hot, trip_zones };
+                (sensors, tz, Source::Hal(h), n)
             }
             None => {
-                let Some(sensors) = Sensors::find(&root) else {
+                let samsung = Sensors::find(&root);
+                let samsung_specific = samsung.as_ref().is_some_and(|s| {
+                    if !s.zones.is_empty() {
+                        return true;
+                    }
+                    let r = s.read();
+                    r.lrp != UNKNOWN || r.ap != UNKNOWN
+                });
+                if !want_treble || samsung_specific {
+                    let Some(sensors) = samsung else {
+                        br_info!("thermal: off: no thermal zone, board thermistor or battery temperature can be read");
+                        return None;
+                    };
+                    (sensors, None, Source::Files, 0)
+                } else if let Some(tz) = TrebleZones::find(&root) {
+                    let sensors = Sensors {
+                        root,
+                        zones: Vec::new(),
+                        trip_first: tz.trip_first,
+                        trip_hot: tz.trip_hot,
+                        trip_zones: tz.trip_zones,
+                    };
+                    (sensors, None, Source::TrebleFiles(tz), 0)
+                } else if let Some(sensors) = samsung {
+                    (sensors, None, Source::Files, 0)
+                } else {
                     br_info!("thermal: off: no thermal zone, board thermistor or battery temperature can be read");
                     return None;
-                };
-                (sensors, Source::Files, 0)
+                }
             }
         };
         // The limits: the caller's; else the defaults, with ONEIOS_THERMAL_SOC_TRIPS=1 (or options.soc_trips) the SoC's
-        // raised to the phone's own trips (the files backend: the HAL has no trips here), then the environment's,
-        // which win.
+        // raised to the phone's own trips (files and treble-files backends), then the environment's, which win.
         let mut from_trips = false;
         let limits = match o.limits {
             Some(l) => l,
             None => {
                 let mut l = Limits::default();
-                if matches!(source, Source::Files) && o.soc_trips {
+                if matches!(source, Source::Files | Source::TrebleFiles(_)) && o.soc_trips {
                     from_trips = l.from_trips(sensors.trip_first, sensors.trip_hot);
                 }
                 if o.environment {
@@ -283,17 +399,26 @@ impl Thermal {
                 l
             }
         };
-        let cap_off = o.environment && std::env::var("ONEIOS_THERMAL_CAP").is_ok_and(|v| v == "0");
+        let cap_off = o.cap_off || (o.environment && std::env::var("ONEIOS_THERMAL_CAP").is_ok_and(|v| v == "0"));
+        let cap_dwell_ms = if o.cap_dwell_ms != 0 {
+            o.cap_dwell_ms
+        } else if o.environment {
+            cap_dwell_from_env()
+        } else {
+            0
+        };
         let poll_ms = if o.poll_ms != 0 { o.poll_ms } else { POLL_MS };
         let load_ms = if o.load_ms != 0 { o.load_ms } else { LOAD_MS };
         let load = HostLoad::read(&sensors.root);
         let clocks = Clocks::read(&sensors.root);
         let shared = Shared {
             sensors,
+            treble_supplement,
             source,
             limits,
             poll: Duration::from_millis(poll_ms.into()),
             cap_off,
+            cap_dwell_ms,
             load_ms,
             run: Mutex::new(Run { load, clocks, ..empty_run() }),
             wake: Condvar::new(),
@@ -307,6 +432,8 @@ impl Thermal {
             }
             run.sent = run.now.clone();
             run.sent_ms = monotonic_ms();
+            run.cap_eff = run.now.cap;
+            run.cap_eff_ms = run.sent_ms;
             raw
         };
         let shared = Arc::new(shared);
@@ -317,16 +444,30 @@ impl Thermal {
         };
         let t = Thermal { shared, thread: Some(thread) };
         let s = &t.shared;
-        let level = level_name(lock(&s.run).now.level);
+        let (level, case_from) = {
+            let run = lock(&s.run);
+            (level_name(run.now.level), run.case_from)
+        };
         let zone = if raw.soc_zone.is_empty() { "-" } else { &raw.soc_zone };
-        let cap_note = if cap_off { "; ONEIOS_THERMAL_CAP=0: xnuhost does not hold itself back" } else { "" };
+        let cap_note = if cap_off {
+            "; thermal-cap=0 (ONEIOS_THERMAL_CAP=0): xnuhost does not hold itself back".to_owned()
+        } else if cap_dwell_ms != 0 {
+            format!("; the cap's dwell {cap_dwell_ms} ms (thermal-cap-dwell-ms)")
+        } else {
+            String::new()
+        };
         let (skin, soc, battery) = (deci_text(raw.skin), deci_text(raw.soc), deci_text(raw.battery));
         match &s.source {
             Source::Hal(h) => br_info!(
-                "thermal: on: the thermal HAL {} (version {}), {hal_temps} temperatures; case {skin} (SKIN), SoC {soc} \
-                 ({zone}), battery {battery}; {level}; read every {poll_ms} ms{cap_note}",
+                "thermal: on: the thermal HAL {} (version {}), {hal_temps} temperatures; case {skin} ({case_from}), SoC \
+                 {soc} ({zone}), battery {battery}; {level}; read every {poll_ms} ms{cap_note}",
                 hal::THERMAL_INSTANCE,
                 h.version()
+            ),
+            Source::TrebleFiles(tz) => br_info!(
+                "thermal: on: {} treble zones; case {skin} ({case_from}), SoC {soc} ({zone}), battery {battery}; \
+                 {level}; read every {poll_ms} ms{cap_note}",
+                tz.zones.len()
             ),
             Source::Files => br_info!(
                 "thermal: on: {} zones; case {skin} ({}), SoC {soc} ({zone}), battery {battery}; {level}; read every \
@@ -353,10 +494,10 @@ impl Thermal {
         Some(t)
     }
 
-    /// Treble when the thermal HAL is read, Samsung for the files.
+    /// Treble when the thermal HAL or Treble multi-SoC zones are read, Samsung for the Samsung files.
     pub fn backend(&self) -> Backend {
         match self.shared.source {
-            Source::Hal(_) => Backend::Treble,
+            Source::Hal(_) | Source::TrebleFiles(_) => Backend::Treble,
             Source::Files => Backend::Samsung,
         }
     }
@@ -397,9 +538,12 @@ fn empty_run() -> Run {
         sent: State::default(),
         sent_ms: 0,
         cap_told: 0,
+        cap_eff: 0,
+        cap_eff_ms: 0,
         load: HostLoad::default(),
         clocks: Clocks::default(),
         hal_failed: false,
+        case_from: "unknown",
     }
 }
 

@@ -10,6 +10,14 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+/// Whether iOS's display is currently on (updated by [`Bright::display`]).
+pub static DISPLAY_ON: AtomicBool = AtomicBool::new(true);
+
+/// Returns whether iOS's display is currently on.
+pub fn display_on() -> bool {
+    DISPLAY_ON.load(Ordering::Relaxed)
+}
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -44,6 +52,11 @@ pub struct Options {
     pub start_percent: u32,
     /// The IC is not put to sleep at iOS's display off (ONEIOS_TSP_OFF=0)
     pub no_touch_off: bool,
+    /// A non-zero level iOS sets while its display is off is held for the display on, not written to the panel
+    /// (ONEIOS_BRIGHTNESS_HOLD_OFF=1; off by default: the S24 Ultra writes it as before until an A/B phone boot).
+    /// Clysmic590/OneIOS-s25plus (ddb13693): on its S25+ iOS sent the lock screen's level after its display off, which
+    /// lit the panel of a locked phone, and a trailing 0 then took the level the wake came back to.
+    pub hold_off: bool,
     /// Also the S Pen's IC, <touch_dir>/sec_epen/enabled, as the touch IC (ONEIOS_PEN_IC=1: xnuhost sets it when it
     /// gives the guest the host's pen, pen=auto; docs/hardware.md 7f)
     pub pen_ic: bool,
@@ -73,7 +86,8 @@ fn env_u32(name: &str, fallback: u32) -> u32 {
 }
 
 impl Options {
-    /// The phone's paths, with ONEIOS_BRIGHT_MAX, _MIN, _NITS, _START, ONEIOS_ALS_SCALE, ONEIOS_TSP_OFF, ONEIOS_PEN_IC.
+    /// The phone's paths, with ONEIOS_BRIGHT_MAX, _MIN, _NITS, _START, ONEIOS_ALS_SCALE, ONEIOS_TSP_OFF, ONEIOS_PEN_IC,
+    /// ONEIOS_BRIGHTNESS_HOLD_OFF.
     pub fn from_env() -> Options {
         Options {
             ceiling: env_u32("ONEIOS_BRIGHT_MAX", 0),
@@ -83,6 +97,7 @@ impl Options {
             start_percent: env_u32("ONEIOS_BRIGHT_START", 0),
             no_touch_off: env_u32("ONEIOS_TSP_OFF", 1) == 0,
             pen_ic: env_u32("ONEIOS_PEN_IC", 0) == 1,
+            hold_off: env_u32("ONEIOS_BRIGHTNESS_HOLD_OFF", 0) == 1,
             ..Options::default()
         }
     }
@@ -167,6 +182,12 @@ struct Panel {
     ceiling: u32,
     /// The node's value written last.
     written: AtomicU32,
+    /// The brightness file's path, for the log.
+    node: String,
+    /// Writes to it that failed since the last one that did not (logged at the first and every 64th).
+    failures: AtomicU32,
+    /// Options.hold_off (ONEIOS_BRIGHTNESS_HOLD_OFF=1).
+    hold_off: bool,
     state: Mutex<State>,
     wake: Condvar,
     touch: Mutex<Touch>,
@@ -189,8 +210,23 @@ impl Panel {
         self.trace("panel", &value.to_string());
         let text = format!("{value}\n");
         if let Some(file) = &self.file {
-            if file.write_at(text.as_bytes(), 0).is_ok_and(|n| n == text.len()) {
-                self.written.store(value, Ordering::Relaxed);
+            match file.write_at(text.as_bytes(), 0) {
+                Ok(n) if n == text.len() => {
+                    self.written.store(value, Ordering::Relaxed);
+                    self.failures.store(0, Ordering::Relaxed);
+                }
+                // Always on, and cheap: the first failure and every 64th after it (a fade writes every 16 ms). A
+                // failed panel write was silent, so a dark or stuck panel had no line saying why (the S25+ fork,
+                // Clysmic590/OneIOS-s25plus ddb13693). `written` stays, so the next write of the value tries again.
+                result => {
+                    if self.failures.fetch_add(1, Ordering::Relaxed) % 64 == 0 {
+                        let why = match result {
+                            Err(e) => xh_core::sys::error_text(&e),
+                            Ok(n) => format!("{n} of {} bytes written", text.len()),
+                        };
+                        br_error!("brightness: panel write {} <- {value}: {why}", self.node);
+                    }
+                }
             }
         }
     }
@@ -367,10 +403,14 @@ impl Bright {
         }
         let mut file = None;
         let mut panel_error = io::Error::from_raw_os_error(libc::ENOENT);
+        let mut bl_power_node: Option<PathBuf> = None;
         match found {
             Ok((node, max)) => {
                 info.node = node.display().to_string();
                 info.max_brightness = max;
+                if treble {
+                    bl_power_node = Some(node.with_file_name("bl_power"));
+                }
                 match read_u32(&node).and_then(|saved| Ok((saved, OpenOptions::new().write(true).open(&node)?))) {
                     Ok((saved, f)) => {
                         info.saved = saved;
@@ -394,6 +434,9 @@ impl Bright {
             floor: info.floor,
             ceiling: info.ceiling,
             written: AtomicU32::new(info.saved),
+            node: info.node.clone(),
+            failures: AtomicU32::new(0),
+            hold_off: o.hold_off,
             state: Mutex::new(State {
                 stop: false,
                 pending: false,
@@ -423,7 +466,19 @@ impl Bright {
             shut: AtomicBool::new(false),
         };
         let b = &mut bright;
+        let mut bl_unblanked: Option<(PathBuf, u32, Result<(), String>)> = None;
+        let mut bl_reapplied = false;
         if b.panel.file.is_some() {
+            if treble {
+                if let Some(power_path) = bl_power_node.take() {
+                    if let Ok(p) = read_u32(&power_path) {
+                        if p != 0 {
+                            let res = write_text(&power_path, "0\n").map_err(|e| xh_core::sys::error_text(&e));
+                            bl_unblanked = Some((power_path, p, res));
+                        }
+                    }
+                }
+            }
             if b.info.saved == 0 {
                 // One UI left the panel off (the switch blanks it). iOS takes the level it finds as its own, so 0
                 // would be a session at the dimmest setting: start from the middle of the slider, and light the panel
@@ -431,6 +486,19 @@ impl Bright {
                 let percent = if o.start_percent != 0 && o.start_percent <= 100 { o.start_percent } else { 50 };
                 b.info.start = map(FULL * percent / 100, false, b.info.floor, b.info.ceiling);
                 b.panel.write(b.info.start);
+            } else if treble {
+                // On Treble DRM/KMS takeover (e.g. Qualcomm msm-4.14 SDE + DCS OLED panel), stopping HWC and running
+                // SETCRTC resets the panel hardware's DBV register (DCS 0x51 = 0) while sysfs `brightness` still reads
+                // Android's previous non-zero value. Force a real sysfs transition (nudge by 1 then back to `target`)
+                // so drivers that cache `bl_last_level` still push DBV to the freshly enabled panel.
+                b.panel.written.store(u32::MAX, Ordering::Relaxed);
+                let target = b.info.start.clamp(b.info.floor, b.info.ceiling);
+                if b.info.ceiling > b.info.floor {
+                    let nudge = if target > b.info.floor { target - 1 } else { target + 1 };
+                    b.panel.write(nudge);
+                }
+                b.panel.write(target);
+                bl_reapplied = true;
             }
             let level = level_of(b.info.start, b.info.floor, b.info.ceiling);
             {
@@ -507,14 +575,27 @@ impl Bright {
         }
         if b.info.panel {
             br_info!(
-                "brightness: panel on: {}, {}..{} of {} (One UI left {}{}), the slider squared",
+                "brightness: panel on: {}, {}..{} of {} (One UI left {}{}), the slider squared{}",
                 b.info.node,
                 b.info.floor,
                 b.info.ceiling,
                 b.info.max_brightness,
                 b.info.saved,
-                if b.info.saved != 0 { "" } else { ": iOS starts from the start level" }
+                if b.info.saved != 0 { "" } else { ": iOS starts from the start level" },
+                if bl_reapplied { ", re-applied after modeset" } else { "" }
             );
+            if let Some((path, prev, res)) = bl_unblanked {
+                match res {
+                    Ok(()) => br_info!("brightness: panel unblanked: {} ({prev} -> 0)", path.display()),
+                    Err(why) => br_error!("brightness: panel unblank {} ({prev} -> 0): {why}", path.display()),
+                }
+            }
+            if o.hold_off {
+                br_info!(
+                    "brightness: ONEIOS_BRIGHTNESS_HOLD_OFF=1: a level iOS sets while its display is off is held for \
+                     the display on, not written"
+                );
+            }
         } else {
             br_error!(
                 "brightness: panel off: no writable backlight device under {}: {}",
@@ -595,12 +676,21 @@ impl Bright {
         self.info.clone()
     }
 
-    /// Never blocks: a worker writes the node, in steps of 16 ms when fade_ms is not 0.
+    /// Never blocks: a worker writes the node, in steps of 16 ms when fade_ms is not 0. With ONEIOS_BRIGHTNESS_HOLD_OFF=1
+    /// and iOS's display off, nothing is written: a non-zero level becomes the one the display comes back on at, a 0 is
+    /// dropped (the panel is already at its floor and the wake keeps the held level).
     pub fn set(&self, level: u32, linear: bool, fade_ms: u32) {
         if !self.info.panel {
             return;
         }
         let mut s = lock(&self.panel.state);
+        if self.panel.hold_off && !s.display_on {
+            if level != 0 {
+                s.lit_level = level.min(FULL);
+                s.lit_linear = linear;
+            }
+            return;
+        }
         s.from = s.level;
         s.target = level.min(FULL);
         s.linear = linear;
@@ -615,6 +705,7 @@ impl Bright {
     /// off when nothing has set another, then the IC woken. A level of 0 alone does neither: it is a dim panel, not an
     /// off one.
     pub fn display(&self, on: bool, why: Option<&str>) {
+        DISPLAY_ON.store(on, Ordering::Relaxed);
         {
             let mut s = lock(&self.panel.state);
             let was = s.display_on;
@@ -817,9 +908,23 @@ fn panel_find(dir: &Path) -> io::Result<(PathBuf, u32)> {
         .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))
 }
 
-/// The treble backend's lookup: the standard class device names only, each a named file; no folder is listed.
+/// The treble backend's lookup: the standard class device names first, then extra standard Treble/SoC names, then
+/// (when `dir` is a `.../backlight` class folder) the standard AOSP Lights HAL LED path `../leds/lcd-backlight`.
+/// Named files only; no folder is ever listed.
 fn panel_find_named(dir: &Path) -> io::Result<(PathBuf, u32)> {
-    TREBLE_NAMES.iter().find_map(|name| panel_at(dir, name)).ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))
+    if let Some(found) =
+        TREBLE_NAMES.iter().chain(crate::hw::treble::TREBLE_BACKLIGHT_EXTRA.iter()).find_map(|name| panel_at(dir, name))
+    {
+        return Ok(found);
+    }
+    if dir.file_name() == Some(std::ffi::OsStr::new("backlight")) {
+        if let Some(class_dir) = dir.parent() {
+            if let Some(found) = panel_at(class_dir, crate::hw::treble::TREBLE_LED_BACKLIGHT_REL) {
+                return Ok(found);
+            }
+        }
+    }
+    Err(io::Error::from_raw_os_error(libc::ENOENT))
 }
 
 /// The touch ICs: every <dir>/tsp*/enabled whose input/name is sec_touchscreen. Not the pen (sec_e-pen), not the
@@ -893,5 +998,69 @@ fn poll_in(file: &File, timeout_ms: i32) -> Ready {
         Ready::Gone
     } else {
         Ready::Timeout
+    }
+}
+
+#[cfg(test)]
+mod panel_write_tests {
+    use super::*;
+
+    fn panel(file: File, node: &str) -> Panel {
+        Panel {
+            file: Some(file),
+            floor: 1,
+            ceiling: 255,
+            written: AtomicU32::new(0),
+            node: node.into(),
+            failures: AtomicU32::new(0),
+            hold_off: false,
+            state: Mutex::new(State {
+                stop: false,
+                pending: false,
+                linear: false,
+                from: 0,
+                target: 0,
+                fade_ms: 0,
+                level: 0,
+                started: Instant::now(),
+                touch_request: TouchRequest::None,
+                display_on: true,
+                lit_level: 0,
+                lit_linear: false,
+            }),
+            wake: Condvar::new(),
+            touch: Mutex::default(),
+            touch_sleep: true,
+            trace: None,
+        }
+    }
+
+    /// A panel write that fails is logged at its first failure and at every 64th after it (always on, whatever the
+    /// phone), never per write; a write that works ends the run and the next failure is logged again.
+    #[test]
+    fn failed_panel_writes_are_logged_rate_limited() {
+        let dir = std::env::temp_dir().join(format!("oneios-bright-write-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let node = dir.join("brightness");
+        fs::write(&node, "100\n").unwrap();
+        // Read only: every write_at fails (EBADF), as a panel driver that refuses the value.
+        let p = panel(File::open(&node).unwrap(), &node.display().to_string());
+        let log = crate::log::Capture::start();
+        for _ in 0..130 {
+            p.write(42);
+        }
+        let lines: Vec<String> = log.texts().into_iter().filter(|l| l.contains("brightness: panel write")).collect();
+        assert_eq!(lines.len(), 3, "{lines:?}"); // failures 1, 65 and 129
+        assert!(lines[0].contains(&format!("{} <- 42: ", node.display())), "{}", lines[0]);
+        assert_eq!(p.written.load(Ordering::Relaxed), 0); // not taken as written: the next write tries again
+        assert_eq!(p.failures.load(Ordering::Relaxed), 130);
+        // A writable file: the write is taken and the run of failures ends.
+        let p = Panel { file: Some(OpenOptions::new().write(true).open(&node).unwrap()), ..p };
+        p.failures.store(7, Ordering::Relaxed);
+        p.write(43);
+        assert!(p.written.load(Ordering::Relaxed) == 43 && p.failures.load(Ordering::Relaxed) == 0);
+        assert!(fs::read_to_string(&node).unwrap().starts_with("43\n")); // at offset 0, as sysfs takes it
+        drop(log);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

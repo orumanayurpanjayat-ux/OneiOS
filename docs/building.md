@@ -65,7 +65,36 @@ scripts/bg.sh image scripts/image/build.sh "$P" --kernel out/kernel/24A446/kerne
 scripts/image/verify.sh out/image/OneiOS_iOS27.0.1_24A446_iPhone18-2.tar.zst
 ```
 
-`--no-kernel` builds a set without one (for work on the images only). The userland hook runs by default: since
+`--no-kernel` builds a set without one (for work on the images only). `--vm-backend xnuhost|auto|kvm|gunyah` (default
+`xnuhost`, byte-for-byte unchanged when omitted; `--help` prints all options) selects the target VM backend for unlocked
+Android devices running the opt-in native-EL1 virtio XNU + Project Treble path ([gunyah.md](gunyah.md); **host-tested
+only — not yet booted on a phone**):
+
+```sh
+# Primary unlocked generic path (/dev/kvm + Project Treble hw-backend=auto; no Gunyah needed)
+scripts/bg.sh image scripts/image/build.sh "$P" --vm-backend kvm --kernel out/kernel-native-vm/24A446/kernel.kc
+# Or auto-detect (KVM, then Gunyah, else xnuhost) / Snapdragon unlocked Gunyah workaround:
+scripts/bg.sh image scripts/image/build.sh "$P" --vm-backend auto --kernel out/kernel-native-vm/24A446/kernel.kc
+scripts/bg.sh image scripts/image/build.sh "$P" --vm-backend gunyah --kernel out/kernel-native-vm/24A446/kernel.kc
+```
+
+**The optional FairPlay kit (`--patch-fairplay`, 2026-12-03).** Off by default: the default build is
+byte-for-byte unchanged. With the flag, build.sh verifies the local materials are present
+(`inputs/corefp` or `out/corefp`, git-ignored; `COREFP_SRC=APK|DIR` names another source — nothing is
+downloaded at patch time) and hands them to the guest as `overlay/userland/corefp` plus the Data
+seed's `/private/var/oneios/corefp` (`scripts/image/corefp-stage.sh` → `oneios-tool image
+fairplay-patch`). The actual FairPlay piece is the kernel-side **FairPlayIOKit bridge** (kernel
+series 0118, `oneios-tool kernel gen fairplay`, default off — `oneios-fairplay=1`; build the kernel
+with the archive and pass it as `--kernel`). What it is and its honest limits:
+[userland.md](userland.md) 4a. On an **already-built** set the same patch runs in place:
+`oneios-tool image fairplay-patch out/image/24A446 --kernel /path/kernel.kc` (section 10 "corefp").
+
+For `auto`, `kvm`, or `gunyah`, `build.sh` inspects the sibling kernel build record (`xnu.macho.build.json` /
+`${kernel%.kc}.build.json`) and refuses a hosted `oneios_hosted_defconfig` (`CONFIG_XNU_HOSTED=y`) kernel unless
+`--allow-hosted-kernel` is passed, and writes `vm-backend=<val>` and `hw-backend=auto` into
+`overlay/userland/xnuhost.conf` (excluded from manifest hashing and still overridable by
+`/data/local/tmp/oneios/config/xnuhost.conf`). Fast host test (no Apple files, no IPSW):
+`bash scripts/image/test-vm-backend.sh`. The userland hook runs by default: since
 2026-11-21 the Rust one, `oneios-tool image tweaks hook` (the same seed and overlay byte for byte as the Python
 `userland/image-hook`, deleted the same day with build.sh's `--python-hook`; `--no-hook` builds without the root
 tweaks; `tools/oneios-tool/README.md` "image tweaks"). build.sh runs no Python since 2026-11-21: the hook's record
@@ -175,8 +204,17 @@ scripts/bg.sh kernel-hosted env HOSTED_OUT=me kernel/build-hosted.sh
   and VideoToolbox paravirtualization driver, from the same checkout) and the display (`display`: needs `external/NativeMobileDisplay` and
   `external/UniXNU-droidvm` from `scripts/setup/get-references.sh`; its input for another kernelcache is remade with
   `oneios-tool kernel port-legacy-display`).
-- The VM kernel (UniXNU's own board, not used by xnuhost): `scripts/bg.sh kernel kernel/build-linux.sh`; on a Mac,
-  `kernel/build-macos.sh`. See [kernel/README.md](../kernel/README.md).
+- The VM kernel (non-hosted, native-EL1 virtio XNU, `oneios_defconfig` without `CONFIG_XNU_HOSTED=y`, not used by
+  `xnuhost`): `scripts/bg.sh kernel kernel/build-linux.sh` (or `kernel/build-macos.sh` on a Mac), or the isolated
+  native VM wrapper for unlocked `/dev/kvm` (primary) and `/dev/gunyah` (Snapdragon workaround) hosts:
+
+  ```sh
+  kernel/build-native-vm.sh --check                         # dry-run preflight (host tools, defconfig, Gunyah compat)
+  scripts/bg.sh kernel-native-vm kernel/build-native-vm.sh  # -> out/kernel-native-vm/current/xnu.macho (isolated from out/kernel and out/kernel-hosted*)
+  ```
+
+  `kernel/build-native-vm.sh` never touches `kernel/build-hosted.sh` or `oneios_hosted_defconfig` (**host-tested only —
+  not yet booted on a phone**; see [gunyah.md](gunyah.md) and [kernel/README.md](../kernel/README.md)).
 
 - The build record (since 2026-11-21): the last step, `oneios-tool kernel build-record finish --kernel
   out/kernel/current-hosted-me/xnu.macho --post-link ...`, writes `xnu.macho.build.json` and `series.txt` next to the
@@ -262,11 +300,19 @@ runtime/build.sh STAGE            # -> STAGE/bin/xnuhost (static, the task stub 
                                   #    display helper, and the phone checks (gpuctl, bridgectl, wifictl, brightctl,
                                   #    batteryctl, thermalctl, sensorctl: `sensorctl qrtr` is read only, 2026-11-25, displayctl, camctl, encctl: its `encctl decode FILE` tests the decoder, 2026-11-24); then the NEEDED and symbol
                                   #    check of the stage (runtime/package/elf-check.sh, below)
+runtime/build.sh --with-gunyah STAGE  # same as above, requiring static bin/oneios-gunyah (also built automatically when
+                                  #    runtime/gunyah/Cargo.toml is present, or WITH_GUNYAH=1; docs/gunyah.md)
+runtime/build.sh gunyah [OUT]     # build only static bin/oneios-gunyah into OUT/bin/oneios-gunyah (default out/gunyah)
 runtime/package.sh 0.1.0-dev      # -> out/release/oneios-runtime-0.1.0-dev-arm64.tar.zst + .sha256 + runtime.json,
                                   #    with bin/oneios-tool (below), and oneios-tool-0.1.0-dev-android-arm64 + .sha256;
+                                  #    --with-gunyah (or WITH_GUNYAH=1, optional GUNYAH_BIN=PATH) requires bin/oneios-gunyah
+                                  #    and emits "gunyah_runner": "bin/oneios-gunyah" in runtime.json (omitted when absent);
                                   #    OUT_DIR=DIR KERNEL_DIR=DIR for another output and kernel (relative: from the current folder)
                                   #    METAL_DIR=DIR (userland/metal/build.sh's output) CAMERA_DIR=DIR (userland/camera/build.sh's):
                                   #    the iOS plug-ins as lib/guest/, which the phone's Make iOS image seeds (releases.md)
+                                  #    METAL_BOOT_ADDON=1 (release.sh sets it): each Metal folder's NativeAdrenoMetal.gpuaddon
+                                  #    also as kernel/gpuaddon, kernel/<build>/gpuaddon: xnuhost's boot addon for an older
+                                  #    image of that build (gpu.md, issue #86)
 runtime/package/elf-check.sh DIR  # can Android load every library and dynamic helper under DIR? (a stage, or one file)
 runtime/host-tests.sh             # every host test of the runtime, one summary line per part (below)
 runtime/build.sh --test           # the same as runtime/host-tests.sh
@@ -331,7 +377,7 @@ checks still run there.
 |---|---|
 | `workspace` | `cd runtime && cargo test --workspace --locked`: every crate's tests. drm2kgsl's and the stand-in KGSL scenarios when `external/virglrenderer` is there (the memory ones need `/dev/udmabuf`); the binder tests on a binderfs in a user namespace (`runtime/bridges/hal/binderfs.rs`; they print "skipped" where the kernel has none); the encoder's stand-in streams decoded by `ffmpeg` when it is there |
 | `lint` | `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` |
-| `boot` | only with `QEMU=1` (skipped by default since 2026-11-24: the phone is the test, CLAUDE.md): `runtime/xnuhost/check-arm64.sh smoke check` (when the NDK is there): the vCPU machinery alone, then the static Android xnuhost booting the Rust test kernel three times, under qemu-aarch64 on an x86_64 PC, as it is on an arm64 host |
+| `boot` | only with `QEMU=1` (skipped by default since 2026-11-24: the phone is the test, CLAUDE.md): `env -u QEMU runtime/xnuhost/check-arm64.sh smoke check` (when the NDK is there; `QEMU` there is a qemu binary and is used only when executable, so `QEMU=1` never reaches it as one): the vCPU machinery alone, then the static Android xnuhost booting the Rust test kernel three times, under qemu-aarch64 on an x86_64 PC, as it is on an arm64 host |
 | `port` | `sh scripts/port/test-verify-host.sh` (the read-only phone preflight against stand-in phones) |
 | `metal-amd` | only with `METAL_AMD=1`, on Linux (a Mesa build of several minutes): `userland/metal-amd/host-test.sh`, the A56's guest Mesa (section 9, "The A56's guest Mesa"); then `metal-amd-air` (`userland/metal-amd/air/host-test.sh`) and `metal-amd-gl` (`userland/metal-amd/gl/host-test.sh`, the A56's OpenGL ES: section 9). It is not a `tests/host.sh`, so CI does not run it |
 | `links` | `runtime/package/elf-check-test.sh`, the link rule and the check of the next section (needs the NDK) |
@@ -715,9 +761,16 @@ sched_preemption_disable_debug_mode=0 wdt=-1 sheng-smp=1 oneios-data-wait=3000" 
 
 ## 6. On the phone
 
-**Switches.** Each change since v0.1.19 can be turned back by one key of the image's `overlay/userland/xnuhost.conf`
-(or a boot-arg through `boot-args-add=`): [switches.md](switches.md) has the table, the sample fragment and the
-`switches:` line xnuhost logs at the start. Stage the changed conf with `oneios-tool phone manifest DIR --stage`.
+**A release to a booted session, step by step:** [phone-staging-flow.md](phone-staging-flow.md) has the commands
+that ran end to end for v0.1.49 (download and check, `phone stage runtime`, the on-phone 24B156 prelink and `finish
+kernel`, the `kernel.kc.hashes` manifest sync, the checks, the switch, the logs, the return and `restore kernel`).
+
+**Switches.** Each change since v0.1.19 can be turned back by one key of `xnuhost.conf` (or a boot-arg through
+`boot-args-add=`): [switches.md](switches.md) has the table, the sample fragment and the `switches:` line xnuhost logs
+at the start. Edit session settings on the phone in the separate mutable config `/data/local/tmp/oneios/config/xnuhost.conf`
+with `oneios-tool phone conf set KEY=VALUE` / `phone conf push FILE` (outside `image/` and `manifest.json`: never needs
+`phone manifest --stage` and never invalidates the image set). Legacy `image/overlay/userland/xnuhost.conf` is still read
+as a lower-precedence fallback and ignored by manifest verification.
 
 ### Test cycle on the phone
 
@@ -733,12 +786,16 @@ build.
 
 ```sh
 T=tools/oneios-tool/target/release/oneios-tool        # cargo build --release --manifest-path tools/oneios-tool/Cargo.toml
-$T phone status                    # root, the host phone (host: NAME ... defaults: ...), the installed app, the session, the boot screen (boot screen: step N of 12, P%, next: ...), oneios_root.sh status (@@RESULT ready 1: a switch would start)
+$T phone status                    # root, the host phone (host: NAME ... defaults: ...), the installed app, Treble standalone mode/slot/xnuhost pid when active, the session, the boot screen, and oneios_root.sh status (or Treble log summary when oneios_root.sh is not staged)
 $T phone stage runtime DIR         # an unpacked runtime package        (scripts/phone/stage.sh runtime DIR)
-$T phone stage image DIR           # kernel.kc, kernel.kc.hashes, manifest.json, overlay/... at their paths
+$T phone stage image DIR           # kernel.kc, kernel.kc.hashes, manifest.json, overlay/... at their paths; with no image staged, a whole set (its manifest.json) is imported: oneios_root.sh begin/receive/finish image
 $T phone sums                      # the staged files' sha256
-$T phone image-check               # the staged manifest.json lists the staged files (switch checks it first)
+$T phone image-check               # the staged manifest.json lists the staged files (switch checks it first; xnuhost.conf skipped)
 $T phone manifest DIR --stage      # DIR's files (a new kernel.kc, kernel.kc.hashes) with the phone's manifest, their entries new
+$T phone conf show                 # read STAGE/config/xnuhost.conf (separate from image/ and manifest.json)
+$T phone conf set pen=auto encoder=auto   # edit STAGE/config/xnuhost.conf directly (no manifest update needed)
+$T phone conf push my.conf         # validate and push a local xnuhost.conf to STAGE/config/xnuhost.conf (--force to skip errors)
+$T phone conf unset pen            # remove a setting from STAGE/config/xnuhost.conf (`phone conf clear` removes the file)
 $T phone addon out/userland/camera/H9ISP.gpuaddon   # a rebuilt plug-in without a new seed (hosted 0090): the sidecar, its CDHashes in owner-trust.json
 $T phone addon --remove            # the sidecar away again (the kernel's unions go back to the Data seed's folders)
 $T phone switch                    # oneios_root.sh switch <the installed app's versionCode> 1
@@ -746,7 +803,7 @@ $T phone log --follow --markers    # kernel, launchd, backboardd, SpringBoard, t
                                    #   (right after a switch it waits for this session's log: the switch replaces it ~40 s in)
 $T phone log --gpu --tail 200      # named filters: --panic --markers --display --gpu --wifi --hid --mem --pen; --grep REGEX; --since SECONDS
 $T phone log --follow --save-auto  # also into out/session-logs/DATE/live-HHMMSS.log; --analyze: timeline and stacks at the end
-$T phone log --list                # the logs by name: xnuhost, switch, return, outcome, display, watchdog, usb, logs/xnuhost-<epoch>.log
+$T phone log --list                # the logs by name: xnuhost (session/ or Treble logs/), treble-init, switch, return, outcome, display, watchdog, usb, logs/xnuhost-<epoch>.log
 $T phone log --file usb            # the session's USB watcher: the gadget and adbd, its repairs (oneos/interface.md 6a)
 $T phone log --grep 'xnuhost I usb: ' # xnuhost's own "usb: state ..., config ..., UDC ..." lines (docs/booter.md 2.9a)
 $T phone status --watch            # the status again every 5 s
@@ -766,6 +823,7 @@ $T phone backlight status          # the panel's level, max_brightness, and One 
 $T phone backlight set 5350        # 1..12750; the return writes One UI's own value back
 $T phone cpu                       # each CPU's core, domain, clocks and governor; the cpusets; xnuhost's and iOS's threads (read only)
 $T phone cpu --trace 30 --out cpu.pftrace   # also a 30 s Perfetto trace (sched, freq, idle), copied here
+$T phone hw --out logs/phone-hw   # read only, no session: the device tree, iomem, interrupts, CPUs, panel, partitions, kernel.config
 $T phone wifi p2p                  # the staged wifictl p2p as root (read only): every radio, Google's Wonder radio, the
                                    #   AirDrop verdicts, Wonder's files; then a summary of those lines (--save FILE keeps the report)
 $T phone wifi wonder --seconds 30 --freq 5745   # wifictl wonder: a monitor interface on Wonder's radio beside wlan0,
@@ -939,15 +997,15 @@ whole table; xnuhost's log has the line at its start. On another phone the defau
 
 **Galaxy S25 probe:** `tools/probe/s25-probe.sh` is a read-only script for the phone (root, One UI running): CPU,
 kernel config, KGSL, panel, touch, haptics, battery, Bluetooth HAL kind, SELinux. `adb push
-tools/probe/s25-probe.sh /data/local/tmp/` then `adb shell su -c 'sh /data/local/tmp/s25-probe.sh'`; it prints the
-path of `oneios-s25-probe-<time>.tar.gz`. What each file decides: [s25.md](s25.md).
+tools/probe/s25-probe.sh /data/local/tmp/` then `adb shell su -c 'sh /data/local/tmp/s25-probe.sh'` (`... s25-probe.sh s25-plus` on an S25+: the output names only); it prints the
+path of `oneios-<s25|s25-plus>-probe-<time>.tar.gz` (a folder per run; with the runtime staged, `gpu_crash.txt` holds gpuctl's crash-buffer lines and tombstones). What each file decides: [s25.md](s25.md).
 
-**Galaxy S25 Ultra, S25, S26 Ultra, A56:** `scripts/port/verify-host.sh` is the read-only gate before any of the above on a
+**Galaxy S25 Ultra, S25, S25+, S26 Ultra, S26, A56, S23, Xiaomi Mi A3:** `scripts/port/verify-host.sh` is the read-only gate before any of the above on a
 phone other than the S24 Ultra (root, One UI running): it accepts `SM-S928`/`e3q`/`SM8650` (S24 Ultra),
-`SM-S938`/`pa3q`/`SM8750` (S25 Ultra), `SM-S931`/`pa1q`/`SM8750` (S25), `SM-S948`/`m3q`/`SM8850` (S26 Ultra, since 2026-11-23: [s26.md](s26.md)) and `SM-A566`/`a56x`/`s5e8855` (A56), the
+`SM-S938`/`pa3q`/`SM8750` (S25 Ultra), `SM-S931`/`pa1q`/`SM8750` (S25), `SM-S936`/`pa2q`/`SM8750` (S25+), `SM-S948`/`m3q`/`SM8850` (S26 Ultra, since 2026-11-23: [s26.md](s26.md)), `SM-S942`/`m1q`/`SM8850` and `SC-51G` (S26) and `SM-S942`/`m1s`/`s5e9965` (S26 Exynos), `SM-A566`/`a56x`/`s5e8855` (A56), `SM-S911`/`dm1q`/`SM8550` (S23, issue #111: [s23.md](s23.md)) and `Mi A3`/`laurel_sprout`/`SM6125` (Xiaomi Mi A3), the
 model, codename and SoC as one row (an S24 model on an SM8750 is refused), prints the KGSL chip id (the A56: its amdgpu
 render node, 2D only in this tree) and udmabuf limits, and exits 2 otherwise. Host test against stand-in phones:
-`sh scripts/port/test-verify-host.sh` (17 cases; part `port` of `runtime/host-tests.sh`).
+`sh scripts/port/test-verify-host.sh` (34 cases; part `port` of `runtime/host-tests.sh`).
 `adb push scripts/port/verify-host.sh /data/local/tmp/` then `adb shell su -c 'sh /data/local/tmp/verify-host.sh'`.
 The Ultra's host record is `profiles/host-galaxy-s25-ultra-sm8750.toml`; its bring-up deltas (Adreno 830 fence
 default, `virgl_fence_table_init`) are in [s25.md](s25.md), "Galaxy S25 Ultra". While a session runs, the guest's
@@ -1238,6 +1296,9 @@ libraries. `--test` passes; `ios macho-check` with the new stubs gives the same 
 
 ```sh
 userland/camera/build.sh                # -> out/userland/camera/H9ISP.mediacapture, cdhashes.txt (2 s on the Mac)
+# its target is scripts/ios/env.sh's IOS_TARGET (arm64e-apple-ios27.0 by default; ONEIOS_IOS_TARGET overrides it); for a
+# 16.5 guest: IOS_TBD=out/ios16-tbd IOS_MIN=16.5 IOS_TARGET=arm64-apple-ios16.5 userland/camera/build.sh (arm64; not
+# run on a 16.5 phone: NoNameBuilder/OneiOS 6f875ea6)
 userland/camera/tests/host.sh           # the reader; on a Mac also the device under macOS's own CMCapture (35 checks)
 ```
 
@@ -1377,6 +1438,16 @@ Built on the build laptop on 2026-11-25 (iPhoneOS 26.5 SDK headers, the 20F66 st
 - the gpuaddon with both bundles: 8 files, 8,819,328 bytes.
 Nothing of it has run in iOS.
 
+### The storefront-signing service (`tools/sapd`)
+
+`sapd` is a Rust service (built by `scripts/sapd/build.sh` into `out/sapd`) that makes the App Store /
+Weather chain's `X-Apple-ActionSignature` on the phone, by running Apple's x86-64 CoreFP under Unicorn
+(opt-in `--patch-sapd`; docs/sapd.md). Its own Rust crate is `tools/sapd` (a separate workspace, so it
+does not disturb `oneios-tool`). Host build ↔ the prebuilt `libunicorn.so.2`; iOS build ↔ a cmake-built
+Unicorn for `aarch64-apple-ios`. `scripts/sapd/host-test.sh` runs the host tests (unit + the real sign
+against Apple). On this build host the iOS cross-link and the inject dylib still need the SDK/ld64/ldid
+(docs/sapd.md "The build").
+
 ## 10. Rust tools (`oneios-tool`)
 
 `tools/oneios-tool` is one binary with the project's host tools in Rust: `sym` (the backtrace symbolizer; it replaced
@@ -1394,10 +1465,19 @@ section 7: version, doctor, build, install, stage-scripts) and `cycle` (one test
 `image tweaks` (the root tweaks and the image build's userland hook: the port of `userland/roottweak` and
 `userland/image-hook`, `apply`, `hook`, `daemons`, `cdhash`, `boot-check`; compared with the Python by
 `tests/tweakspy/compare-python.sh`, 33 of 33 the same, before the Python and that script were deleted on 2026-11-21).
+Since 2026-12-03 also `corefp` (Apple Music Android's libCoreFP.so set: `unpack`, `deps`, `run`, `boot`) and its
+`image fairplay-patch` for an already-built set — the App Store/FairPlay story of section 1's `--patch-fairplay`,
+[userland.md](userland.md) 4a — and `image sapd-patch` (the storefront-signing kit of `--patch-sapd`:
+docs/sapd.md), which stages the `tools/sapd` Rust service and hakios's Mescal inject library into an
+already-built set.
 **None of the three has run on the real phone yet**: sections 6 and 7 show the CLI first and, as the fallback, the
 scripts and adb lines that were run. Commands, crates, and each tool's comparison with the Python tool it replaces:
 [tools/oneios-tool/README.md](../tools/oneios-tool/README.md); what is left:
 [tools/oneios-tool/todo_rust.md](../tools/oneios-tool/todo_rust.md).
+
+Downloads (`fetch`, `download`, `zip-get`; README "Parallel ranges") ask for pieces of 8 to 256 MiB, one range
+request each; `ONEIOS_FETCH_RANGE_MIB=N` (8 to 256, default 256; another value is ignored) caps a piece at N MiB for a
+network that delivers short ranges but throttles long responses (from Clysmic590/OneIOS-s25plus, 2026-11-29).
 
 ```sh
 cargo build --release --manifest-path tools/oneios-tool/Cargo.toml     # -> tools/oneios-tool/target/release/oneios-tool
@@ -1587,3 +1667,30 @@ with one thread and 0.59 s with four (the same tree); the stage's SHA-256 check 
 1.53 s (the sums are `sha256sum`'s); `prelink build` 11.65 s where `build.sh` takes 13.71 s (the same `kernel.kc`,
 `ffbe95f7...`, and the same 24 files). The disk and one large file's SHA-256 bound the rest (README "Measured on
 the Linux PC").
+
+## 11. Desktop GUI (`tools/oneios-gui`)
+
+`tools/oneios-gui` (**OneiOS Studio**) is a standalone desktop companion for `oneios-tool` and OneiOS's host scripts,
+built on Rune (`rune`, `rune-kit`, `rune-theme-opencode` from `github.com/anomalyco/rune` at rev
+`45e2375524e64ba4b45ea3f1800056c8a6774f91`, the rev `anomalyco/opencode-rune` pins) with OpenCode Desktop's tokens,
+components and shell adapted from `anomalyco/opencode-rune` (MIT; credits in its README). It is its own Cargo
+workspace, kept out of `tools/oneios-tool/Cargo.toml`, and carries Rune's required `[patch.crates-io]` entries.
+
+It has five pages (`mod+1`..`mod+5`, `mod` = Ctrl on Linux and Windows, Cmd on macOS): **Home** (the connected phone's
+mode, classified as Treble Boot (iOS), Samsung / OneOS, Treble / Android One or Fastboot, one sentence on what to do
+next and that action as the prominent button), **Samsung / OneOS** (switch, return, status, staging, the OneOS app,
+the `xnuhost.conf` switch table), **Treble / Android One** (live card, hardware probe, non-PAC
+`a64-patch-table.bin`, `treble-standalone.sh`, and the slot `_b` GSI behind an arm switch), **Build** (the targets,
+a non-default `HOSTED_OUT` required for kernel builds, and the fast host tests without QEMU) and **Logs** (live
+on-phone logs from `logs/` and `session/`, pulls, saved sessions, analyzers, a virtualized viewer, copy and Markdown
+bug reports). `mod+k` opens the command palette, `mod+b` the sidebar, `mod+j` the console drawer, `mod+r` rescans,
+`mod+shift+t` switches dark and light. Device scans, file reads, pulls and snapshots run on worker threads; live log
+lines are classified off the UI thread and the filtered view is updated incrementally
+([tools/oneios-gui/README.md](../tools/oneios-gui/README.md)).
+
+```sh
+cargo test   --manifest-path tools/oneios-gui/Cargo.toml
+cargo clippy --manifest-path tools/oneios-gui/Cargo.toml --all-targets -- -D warnings
+cargo build  --manifest-path tools/oneios-gui/Cargo.toml
+cargo run    --manifest-path tools/oneios-gui/Cargo.toml
+```

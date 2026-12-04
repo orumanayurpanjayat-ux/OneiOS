@@ -225,8 +225,13 @@ fallback) because the choice is known only after the hello, at the first post: s
 `finally` removes the layer, which takes the child with it).
 
 The fallback: whatever is missing (the option, an 8-bit frame, `AHardwareBuffer_isSupported`, the child, one of the
-three allocations; later a lock or a post refused), the helper says why once and posts through the window as before
-(`test_present_fallbacks`, `test_present_gives_up`). The way back to One UI: at the run's end the child is hidden and
+three allocations; later a lock, a post, or an in-flight completion timeout past `IN_FLIGHT_WAIT`), the helper says why
+once and posts through the window as before (`test_present_fallbacks`, `test_present_gives_up`,
+`test_present_timeout_falls_back_to_window`). Per-slot ownership tracks the currently scanned-out (`on_screen`) buffer
+and active transaction IDs: if SurfaceFlinger coalesces/supersedes a queued transaction (`onComplete` with no release
+fence while a newer transaction is still in flight), both candidate slots are held deferred until the newer transaction
+completes and delivers the real release fence (`test_present_coalesced_preserves_on_screen_and_fence`), preventing
+mid-scanout overwrites (horizontal tearing) and misassigned release fences (issue #109, 2026-11-30). The way back to One UI: at the run's end the child is hidden and
 taken off the layer in one transaction and the buffers are let go (`Present`'s drop, after up to 1 s for what is in
 flight); every buffer goes with the process anyway, and the return restarts surfaceflinger.
 
@@ -300,6 +305,8 @@ adb shell su -c '/data/local/tmp/oneios-display-test/displayctl test -- --datasp
 adb shell su -c '/data/local/tmp/oneios-display-test/displayctl test --seconds 20 --format rgba16f'
 # what surfaceflinger has while it runs (second shell)
 adb shell su -c 'dumpsys SurfaceFlinger --list' | grep OneiOS
+# read-only DRM/KMS probe (stage 3a of docs/plan-ios-first-session.md; no master, nothing set)
+adb shell su -c '/data/local/tmp/oneios-display-test/displayctl drm'
 # clean up
 adb shell su -c 'rm -rf /data/local/tmp/oneios-display-test'
 ```

@@ -31,7 +31,7 @@ back stay exactly OneOS-shaped.
 |---|---|---|---|
 | Image set | `profiles/`, `scripts/fetch/`, `scripts/image/` | Fetches only the needed members of Apple's iPhone18,2 27.0.1 IPSW from Apple's CDN, decrypts the AEA images (`oneios-tool image aea-decrypt`, the key from Apple's key service; on the phone `serve`'s `aea`), and builds `out/image/24A446/`: `os.img`, `systemos.img`, `app.img` (Apple's APFS images, unchanged), trust caches, the Data seed, the overlay, `kernel.kc`, `manifest.json`, packed as a `.tar.zst`. Never published. | [image-format.md](image-format.md) |
 | Userland tweaks | `userland/` | The image hook: iOS 27 root and Data tweaks for this host (identity, daemon policy, preferences), applied to the Data seed and overlay; Apple's images stay unchanged. | [userland.md](userland.md) |
-| Kernel | `kernel/` | XNU 12377 from Droid-VM's UniXNU fork, built on Linux (`build-linux.sh`, the VM kernel; `build-hosted.sh`, the kernel for xnuhost with `kernel/patches/oneios-hosted/`). Every hosted change is under `XNU_HOSTED`: the kernel runs at `0x2000000000` (the S24's user VA ends at 2^39), with no MMU of its own, interrupts as host upcalls. Hardware the phone cannot give the guest is stood in for in software inside the kernel: the AES accelerator (`aes/`) and the key store (`keystore/`: the AppleKeyStore service with no passcode, class keys from a constant, key wrap in software; there is no Secure Enclave, and this is **not a security boundary**). | [kernel/README.md](../kernel/README.md), [hosted patches](../kernel/patches/oneios-hosted/README.md) |
+| Kernel | `kernel/` | XNU 12377 from Droid-VM's UniXNU fork, built on Linux (`build-linux.sh` / `build-native-vm.sh`, the non-hosted native-EL1 virtio VM kernel in `out/kernel-native-vm/` for unlocked KVM/Gunyah hosts; `build-hosted.sh`, the kernel for xnuhost with `kernel/patches/oneios-hosted/`). Every hosted change is under `XNU_HOSTED`: the kernel runs at `0x2000000000` (the S24's user VA ends at 2^39), with no MMU of its own, interrupts as host upcalls. Hardware the phone cannot give the guest is stood in for in software inside the kernel: the AES accelerator (`aes/`) and the key store (`keystore/`: the AppleKeyStore service with no passcode, class keys from a constant, key wrap in software; there is no Secure Enclave, and this is **not a security boundary**). | [kernel/README.md](../kernel/README.md), [hosted patches](../kernel/patches/oneios-hosted/README.md) |
 | Kernel collection | `kernel/prelink/` | `kernel.kc`: the hosted kernel prelinked with Apple's iPhone18,2 kexts (about 154; those for absent hardware are left out with a reason). Apple's kexts call Apple's kernel; the prelink pairs each called function with ours (matchers, a RELEASE reference build, vtables, reviewed records). Unpaired calls go to a panic stub. Built locally; never committed or released (Apple's kexts). | [kernel/prelink/README.md](../kernel/prelink/README.md) |
 | xnuhost | `runtime/xnuhost/`, `runtime/loader/` (Rust: [runtime/RUST.md](../runtime/RUST.md)) | The host: loads `kernel.kc` (DarwinBoot's loader, ported), builds the device tree and `boot_args`, runs vCPUs as host threads, emulates the interrupt controller, timer and privileged registers, serves the virtio devices, runs iOS tasks and hands their traps to XNU (`hostcall.h`, ABI 1). Checks every 1 MiB of the iOS images against the manifest as it is read. | [booter.md](booter.md) |
 | GPU | `runtime/xnuhost` (virtio-gpu 3D), `kernel/patches/oneios-hosted/gpu/` | DRM native context served by Droid-VM's drm2kgsl on the Adreno 750 through KGSL, guest pages shared by udmabuf; the 2D scanout where there is no renderer. On the Galaxy A56 (Xclipse, no KGSL) the amdgpu native context instead, in Rust on `/dev/dri/renderD128` (`gpu3d_amdgpu`, [a56-gpu.md](a56-gpu.md) 2), when the gpuaddon carries the A56's Metal plug-in and its self-test passes. In the kernel: the virtio-gpu 3D driver and NativeAdreno's `AGXAccelerator` (under the collection's `IOAcceleratorES`) with the user client the Metal plug-in opens. | [gpu.md](gpu.md) |
@@ -42,7 +42,8 @@ back stay exactly OneOS-shaped.
 | Touch and buttons | `runtime/xnuhost/src/input.rs`, `kernel/patches/oneios-hosted/hid/` | The touchscreen and the three side keys, read from evdev without a grab, through xnuhost's virtio-input device to two HID devices in the kernel (UniXNU's NativeHidInput under the collection's `IOHIDDevice`): a Digitizer / Touch Screen service and the buttons, which Apple's HID stack hands to backboardd as an iPhone's. | [hardware.md](hardware.md) 7b, [the archive's README](../kernel/patches/oneios-hosted/hid/README.md) |
 | Pen (S Pen as an Apple Pencil; off by default) | `runtime/xnuhost/src/pen.rs`, `kernel/patches/oneios-hosted/hid/` (`staged/hid_pen.rs` of `oneios-tool kernel gen hid`) | With `pen=auto`: the phone's pen digitizer (`sec_e-pen`), found by its bits through one replaceable lookup (`pen::lookup`), read from evdev without a grab, as a second virtio-input device (`/arm-io/input-1`, fixed ranges) to a third NativeHidInput device, Digitizer / Stylus, which backboardd takes as its pencil digitizer and UIKit types as `UITouchTypePencil`; guest boot argument `oneios-pen=1` (xnuhost adds it). | [hardware.md](hardware.md) 7f, [the archive's README](../kernel/patches/oneios-hosted/hid/README.md) "Pen" |
 | Hardware bridges | `runtime/bridges/`, `drivers/` | Host halves (in xnuhost or small helpers) and iOS-side drivers for: CPU topology and clocks, network (`en0` over a tap with its own routing), Bluetooth (the HIDL HAL over hwbinder), haptics (the CS40L26 force-feedback device), audio (AAudio), brightness (backlight sysfs) and the light sensor, the motion sensors and the front light sensor (the sensor hub over QRTR, `runtime/bridges/sensors`; off by default, `sensors=auto`), the battery (`power_supply` sysfs), camera (the camera provider HAL in a session, the NDK on One UI; in iOS, `AppleH9CamIn` and the capture plug-in `H9ISP.mediacapture` that CMCapture loads for it), and the video encoder and decoder (iOS's paravirtualized VideoToolbox over Android's MediaCodec, so CMPhoto writes HEIC and, since 2026-11-24, Safari's video is decoded by the phone's hardware: `runtime/bridges/encoder`, `kernel/patches/oneios-hosted/codec`). | [hardware.md](hardware.md) |
-| Runtime package | `runtime/package.sh`, `.github/workflows/` | `oneios-runtime-<ver>-arm64.tar.zst` with `runtime.json`: xnuhost, the helpers and the phone check tools. Published on GitHub releases. No kernel, nothing of Apple's. | [releases.md](releases.md) |
+| Runtime package | `runtime/package.sh`, `.github/workflows/` | `oneios-runtime-<ver>-arm64.tar.zst` with `runtime.json`: xnuhost, the helpers and the phone check tools (plus optional `bin/oneios-gunyah` when built with `--with-gunyah`). Published on GitHub releases. No kernel, nothing of Apple's, no `.ko` kernel modules. | [releases.md](releases.md) |
+| Opt-in Native VM + Project Treble path (`/dev/kvm` primary, `/dev/gunyah` workaround) | `kernel/build-native-vm.sh`, `scripts/image/build.sh`, `runtime/switches/`, `runtime/gunyah/`, `runtime/build.sh`, `runtime/package.sh` | Experimental opt-in native-EL1 virtio XNU + Project Treble (`hw-backend=auto\|treble`) VM acceleration (`vm-backend=auto\|kvm\|gunyah`, `bin/oneios-gunyah`): `/dev/kvm` primary for most unlocked Android phones (no Gunyah needed), `/dev/gunyah` workaround for unlocked/permissive Snapdragon devices. Off by default (`vm-backend=xnuhost` untouched for locked Galaxy S24 Ultra); **host-tested only — not yet booted on a phone**. | [gunyah.md](gunyah.md) |
 | OneOS fork | `akshaynexus/OneOS`, branch `oneios` | The "iOS 27 (OneiOS)" card (S24 Ultra only): downloads the runtime, imports and verifies the image set, Hardware checks, and the session scripts: arm the way back, stop zygote, start xnuhost and the display helper, return in place or by reboot. | [oneos/interface.md](../oneos/interface.md), the fork's `docs/oneios.md` |
 
 ## The runtime's code
@@ -59,23 +60,27 @@ the headers the hosted kernel and the guest drivers include (`runtime/xnuhost/in
 `kernel/`, `drivers/`, `userland/`. The crate map, the conventions and the commands:
 [runtime/RUST.md](../runtime/RUST.md).
 
-## The backend layer: samsung and treble
+## The backend layer: samsung, treble and auto
 
 Each hardware bridge has two forms of its Linux or Android side, chosen at start by the setting `hw-backend`
-(`samsung`, the default, or `treble`) and, per bridge, `hw-backend-<bridge>` (`docs/booter.md` 1):
+(`samsung`, the default, `treble`, or `auto`) and, per bridge, `hw-backend-<bridge>` (`docs/booter.md` 1,
+[treble.md](treble.md)):
 
 - **samsung**: today's paths on the Galaxy S24 Ultra (Samsung's nodes and device names), unchanged;
-- **treble**: the vendor-neutral interfaces of any Treble/GSI phone: the stable AIDL HALs through servicemanager
-  (health, thermal, vibrator; the client is the Wi-Fi bridge's binder code, no Android library), evdev found by its
-  capabilities, the standard sysfs classes by named paths.
+- **treble**: the vendor-neutral interfaces of any Treble/GSI phone: VINTF manifest discovery (`hw/treble.rs`), the
+  stable AIDL HALs through servicemanager (health, thermal, vibrator, camera provider instances), evdev found by its
+  capabilities, named-path backlight/LED/DRM/GPU/Wi-Fi probing, and multi-SoC thermal/power_supply classifiers;
+- **auto**: resolves to `samsung` on known/Samsung hosts and `treble` on non-Samsung Project Treble / GSI devices
+  (`hw::treble::resolve_auto_backend`); when unset, the default remains `samsung`.
 
-The choice lives in one place, `onebridges::hw` (`runtime/bridges/hw/hw_backend.rs`, pure, and `hw/hw_log.rs`),
-which xnuhost's `config.rs` fills and its session (`session/bridges.rs`) hands to the bridges (`hw::hw_configure`)
-before any opens. Each bridge asks it once at open (`hw::select`: one log line with the backend and why) and builds
-its samsung or treble source behind the same API, so the bridge device, the drivers and iOS do not know which one
-runs. A treble interface that is missing is one line (`hw::missing`); the bridge then stays off, or with
-`hw-backend-fallback=1` uses its samsung form. Touch and the side keys have one lookup for both (evdev by
-capabilities, never grabbed). The audit table of every path, and each bridge's status: [hardware.md](hardware.md) 7e.
+The choice lives in one place, `onebridges::hw` (`runtime/bridges/hw/hw_backend.rs`, pure, `hw/treble.rs`, and
+`hw/hw_log.rs`), which xnuhost's `config.rs` fills and its session (`session/bridges.rs`) hands to the bridges
+(`hw::hw_configure`) before any opens. Each bridge asks it once at open (`hw::select`: one log line with the backend
+and why) and builds its samsung or treble source behind the same API, so the bridge device, the drivers and iOS do not
+know which one runs. A treble interface that is missing is one line (`hw::missing`); the bridge then stays off, or with
+`hw-backend-fallback=1` uses its fallback form. Touch and the side keys have one lookup for both (evdev by capabilities,
+never grabbed). The audit table of every path, and each bridge's status: [hardware.md](hardware.md) 7e; full Project
+Treble / GSI design and capability probe (`bridgectl treble`): [treble.md](treble.md).
 
 ## The host device table: one tree, many phones
 
@@ -135,7 +140,7 @@ back. xnuhost's part: [booter.md](booter.md) 2.9d.
 
 ## What it is not
 
-- Not a VM: no hypervisor, no Gunyah (an unsigned guest is refused on this firmware), no bootloader unlock.
+- Not a VM by default: on the locked Galaxy S24 Ultra there is no hypervisor and no bootloader unlock (OEM QTVM refuses unsigned images with `VM_AUTH_IMAGE` error 6; `vm-backend=xnuhost` stays the default). Experimental opt-in native-EL1 virtio XNU + Project Treble VM tooling for unlocked Android hosts (`/dev/kvm` primary, `/dev/gunyah` Qualcomm/Samsung workaround) is documented separately in [gunyah.md](gunyah.md) (**host-tested only — not yet booted on a phone**).
 - Not an emulator: no instruction translation (that is the vphone app's QEMU path).
 - Not a secure store: no Secure Enclave, no passcode, no lock. The guest's key store is software with keys anyone can
   derive (`kernel/patches/oneios-hosted/keystore/README.md`); the Data store is as private as One UI keeps the file.

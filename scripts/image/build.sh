@@ -6,6 +6,13 @@
 #
 # Options: --kernel FILE   the kernel collection to put in the set (default out/kernel/<build>/kernel.kc)
 #          --no-kernel     build a set without one (the runtime cannot start it; for work on the images)
+#          --vm-backend xnuhost|auto|kvm|gunyah
+#                          execution backend recorded for the image set (default: xnuhost, unchanged).
+#                          For auto|kvm|gunyah, verifies the kernel's sibling build record is not a hosted
+#                          (oneios_hosted_defconfig / CONFIG_XNU_HOSTED=y) kernel unless --allow-hosted-kernel
+#                          is passed, and writes vm-backend=<val> + hw-backend=auto into overlay/userland/xnuhost.conf
+#          --allow-hosted-kernel
+#                          explicit escape hatch allowing a hosted kernel record with --vm-backend auto|kvm|gunyah
 #          --hook FILE     another userland hook: an executable file run with hook API 1's ONEIOS_* (docs/image-format.md 6)
 #          --no-hook       do not run a hook: the seed is the OS volume's own /private/var
 #          (default: the Rust hook `oneios-tool image tweaks hook --repo ROOT`, the port of the Python
@@ -13,9 +20,15 @@
 #          byte, tools/oneios-tool/README.md "image tweaks")
 #          --seed tar|apfs the Data seed's format. tar (default) is made anywhere; apfs needs macOS
 #          --no-pack       stop after the set folder; no .tar.zst
+#          --patch-fairplay
+#                          the opt-in CoreFP/FairPlay patch of an already-built image (experimental,
+#                          local materials only: inputs/corefp or out/corefp, or COREFP_SRC=...; see
+#                          docs/userland.md "App Store and FairPlay"). Off by default: the default
+#                          build is unchanged
 #          --os-root DIR, --systemos-root DIR, --app-root DIR
 #                          the volumes' files are already readable here (mounted by other means, or a
 #                          fixture): do not mount the images. With --os-root, apfs-fuse/hdiutil is not needed
+#          --help          print usage and exit 0
 # Env: INPUTS (default inputs/<build>), OUT (default out/image).
 #      ONEIOS_METAL_PLUGIN=DIR overrides the built-in NativeAdrenoMetal bundle path.
 #      ONEIOS_ALLOW_NO_METAL=1 deliberately omits Metal from an S24 Ultra image; otherwise the hook requires an exact bundle.
@@ -27,10 +40,36 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 die() { echo "build: $*" >&2; exit 1; }
-# tool SUBCOMMAND ARGS...: the image tool.
-. "$ROOT/scripts/lib/oneios-tool.sh"
-oneios_tool "$ROOT" || die "the image tool is oneios-tool (Rust): cargo build --release --manifest-path tools/oneios-tool/Cargo.toml"
-tool() { "$ONEIOS_TOOL" image "$@"; }
+usage() {
+  cat <<'EOF'
+usage: scripts/image/build.sh [OPTIONS] PROFILE
+
+Build the OneiOS Format 1 image set for PROFILE from inputs/<build>/ into out/image/<build>/
+and pack the .tar.zst archive (see docs/image-format.md).
+
+Options:
+  --kernel FILE                    Kernel collection to include (default: out/kernel/<build>/kernel.kc)
+  --no-kernel                      Build an image set without a kernel collection
+  --vm-backend xnuhost|auto|kvm|gunyah
+                                   Target VM backend (default: xnuhost, S24 Ultra hosted default).
+                                   auto|kvm|gunyah targets native-EL1 VM + Project Treble (hw-backend=auto)
+                                   and requires a native VM XNU kernel (kernel/build-native-vm.sh)
+  --allow-hosted-kernel            Explicit escape hatch allowing a hosted kernel build record in native VM mode
+  --patch-fairplay                 Opt-in CoreFP/FairPlay patch of the image (local materials only;
+                                   inputs/corefp or out/corefp, or COREFP_SRC=DIR|APK; docs/userland.md
+                                   "App Store and FairPlay"). Off by default
+  --patch-sapd                     Opt-in storefront-signing patch (sapd + the Mescal inject library, from
+                                   out/sapd; docs/sapd.md). Off by default
+  --hook FILE                      Custom userland hook executable (Hook API 1)
+  --no-hook                        Skip the userland hook (seed is unmodified /private/var)
+  --seed tar|apfs                  Data seed format (default: tar; apfs is macOS only)
+  --no-pack                        Stop after creating the image set directory (no .tar.zst)
+  --os-root DIR                    Use an already-readable OS volume root (skip mounting)
+  --systemos-root DIR              Use an already-readable SystemOS volume root
+  --app-root DIR                   Use an already-readable AppOS volume root
+  -h, --help                       Show this help message and exit 0
+EOF
+}
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 # relpath TARGET BASE: TARGET relative to BASE (both absolute and clean), as Python's os.path.relpath gives it
 relpath() {
@@ -46,23 +85,34 @@ relpath() {
 }
 
 kernel= no_kernel=0 hook= no_hook=0 seed=tar pack=1 profile= os_root= sys_root= app_root=
+vm_backend=xnuhost allow_hosted_kernel=0 patch_fairplay=0 patch_sapd=0
 while [ $# -gt 0 ]; do
   case "$1" in
-  --kernel) kernel=${2:?--kernel FILE}; shift ;;
+  -h|--help) usage; exit 0 ;;
+  --kernel) [ $# -ge 2 ] || die "--kernel FILE"; kernel=$2; shift ;;
   --no-kernel) no_kernel=1 ;;
-  --hook) hook=${2:?--hook FILE}; shift ;;
+  --vm-backend) [ $# -ge 2 ] || die "--vm-backend xnuhost|auto|kvm|gunyah"; vm_backend=$2; shift ;;
+  --vm-backend=*) vm_backend=${1#--vm-backend=} ;;
+  --allow-hosted-kernel) allow_hosted_kernel=1 ;;
+  --hook) [ $# -ge 2 ] || die "--hook FILE"; hook=$2; shift ;;
   --no-hook) no_hook=1 ;;
-  --seed) seed=${2:?--seed tar|apfs}; shift ;;
+  --seed) [ $# -ge 2 ] || die "--seed tar|apfs"; seed=$2; shift ;;
   --no-pack) pack=0 ;;
-  --os-root) os_root=${2:?--os-root DIR}; shift ;;
-  --systemos-root) sys_root=${2:?--systemos-root DIR}; shift ;;
-  --app-root) app_root=${2:?--app-root DIR}; shift ;;
+  --patch-fairplay) patch_fairplay=1 ;;
+  --patch-sapd) patch_sapd=1 ;;
+  --os-root) [ $# -ge 2 ] || die "--os-root DIR"; os_root=$2; shift ;;
+  --systemos-root) [ $# -ge 2 ] || die "--systemos-root DIR"; sys_root=$2; shift ;;
+  --app-root) [ $# -ge 2 ] || die "--app-root DIR"; app_root=$2; shift ;;
   -*) die "unknown option $1" ;;
   *) [ -z "$profile" ] || die "one profile at a time"; profile=$1 ;;
   esac
   shift
 done
-[ -n "$profile" ] || die "usage: scripts/image/build.sh [--kernel FILE|--no-kernel] [--hook FILE|--no-hook] [--seed tar|apfs] [--no-pack] PROFILE"
+case "$vm_backend" in
+  xnuhost|auto|kvm|gunyah) ;;
+  *) die "invalid --vm-backend '$vm_backend' (expected xnuhost, auto, kvm, or gunyah)" ;;
+esac
+[ -n "$profile" ] || die "usage: scripts/image/build.sh [--kernel FILE|--no-kernel] [--vm-backend xnuhost|auto|kvm|gunyah] [--allow-hosted-kernel] [--hook FILE|--no-hook] [--seed tar|apfs] [--no-pack] PROFILE"
 [ -f "$profile" ] || die "no profile $profile"
 case "$seed" in tar|apfs) ;; *) die "--seed is tar or apfs" ;; esac
 OS=$(uname -s)
@@ -85,6 +135,11 @@ Darwin)
 esac
 [ ${#missing[@]} = 0 ] || die "missing tools: $(IFS=';'; echo "${missing[*]}" | sed 's/;/; /g')"
 
+# tool SUBCOMMAND ARGS...: the image tool.
+. "$ROOT/scripts/lib/oneios-tool.sh"
+oneios_tool "$ROOT" || die "the image tool is oneios-tool (Rust): cargo build --release --manifest-path tools/oneios-tool/Cargo.toml"
+tool() { "$ONEIOS_TOOL" image "$@"; }
+
 eval "$(tool profile "$profile" --shell)"
 IN=${INPUTS:-$ROOT/inputs/$P_BUILD}
 OUT=${OUT:-$ROOT/out/image}
@@ -104,6 +159,38 @@ done < <(tool profile "$profile" --members)
 if [ "$no_kernel" = 0 ]; then
   kernel=${kernel:-$ROOT/out/kernel/$P_BUILD/kernel.kc}
   [ -f "$kernel" ] || die "missing kernel collection $kernel (build it under kernel/, or pass --kernel FILE or --no-kernel)"
+  if [ "$vm_backend" != xnuhost ] && [ "$allow_hosted_kernel" = 0 ]; then
+    check_kernel_record_file() {
+      local rec=$1 val
+      [ -f "$rec" ] || return 0
+      val=$("$ONEIOS_TOOL" json get --default "" "$rec" config 2>/dev/null || true)
+      if [ "$val" = "oneios_hosted_defconfig" ]; then
+        die "kernel $kernel has hosted build record ($rec: config=oneios_hosted_defconfig); native VM mode (--vm-backend $vm_backend) requires a native VM XNU kernel built with kernel/build-native-vm.sh (oneios_defconfig, without CONFIG_XNU_HOSTED=y) and passed via --kernel FILE (or pass --allow-hosted-kernel for testing)"
+      fi
+      val=$("$ONEIOS_TOOL" json get --default "" "$rec" defconfig 2>/dev/null || true)
+      if [ "$val" = "oneios_hosted_defconfig" ]; then
+        die "kernel $kernel has hosted build record ($rec: defconfig=oneios_hosted_defconfig); native VM mode (--vm-backend $vm_backend) requires a native VM XNU kernel built with kernel/build-native-vm.sh (oneios_defconfig, without CONFIG_XNU_HOSTED=y) and passed via --kernel FILE (or pass --allow-hosted-kernel for testing)"
+      fi
+      val=$("$ONEIOS_TOOL" json get --default "" "$rec" config.XNU_HOSTED 2>/dev/null || true)
+      if [ "$val" = "y" ]; then
+        die "kernel $kernel has hosted build record ($rec: CONFIG_XNU_HOSTED=y); native VM mode (--vm-backend $vm_backend) requires a native VM XNU kernel built with kernel/build-native-vm.sh (oneios_defconfig, without CONFIG_XNU_HOSTED=y) and passed via --kernel FILE (or pass --allow-hosted-kernel for testing)"
+      fi
+      val=$("$ONEIOS_TOOL" json get --default "" "$rec" hosted 2>/dev/null || true)
+      if [ "$val" = "true" ]; then
+        die "kernel $kernel has hosted build record ($rec: hosted=true); native VM mode (--vm-backend $vm_backend) requires a native VM XNU kernel built with kernel/build-native-vm.sh (oneios_defconfig, without CONFIG_XNU_HOSTED=y) and passed via --kernel FILE (or pass --allow-hosted-kernel for testing)"
+      fi
+    }
+    kdir=$(dirname "$kernel")
+    check_kernel_record_file "$kdir/xnu.macho.build.json"
+    check_kernel_record_file "${kernel%.kc}.build.json"
+    if [ "${kernel}.build.json" != "${kernel%.kc}.build.json" ] && [ "${kernel}.build.json" != "$kdir/xnu.macho.build.json" ]; then
+      check_kernel_record_file "${kernel}.build.json"
+      if [ -f "${kernel}.build.json" ]; then
+        src_kernel=$("$ONEIOS_TOOL" json get --default "" "${kernel}.build.json" inputs.kernel.path 2>/dev/null || true)
+        [ -z "$src_kernel" ] || check_kernel_record_file "${src_kernel}.build.json"
+      fi
+    fi
+  fi
 fi
 if [ "$no_hook" = 0 ]; then
   if [ -n "$hook" ]; then
@@ -229,12 +316,52 @@ else
 fi
 cleanup; mounts=()
 
+# the optional FairPlay kit (`--patch-fairplay`, scripts/image/corefp-stage.sh, docs/image-format.md 6 and
+# docs/userland.md "App Store and FairPlay"): from local materials only, hands the extracted Apple Music
+# lib set to the guest as overlay/userland/corefp and bakes it into the seed tree; the FairPlay piece itself
+# is the kernel-side FairPlayIOKit bridge (series 0118, oneios-tool kernel gen fairplay, default off —
+# oneios-fairplay=1), whose kernel.kc the --kernel option of the make-image run carries into the set. Off by
+# default; COREFP_SRC may name the APK/XAPK or extracted dir (default inputs/corefp, then out/corefp, both
+# git-ignored; nothing is downloaded here). Experimental, no release default changes.
+if [ "$patch_fairplay" = 1 ] || [ -n "$COREFP_SRC" ]; then
+  if [ -n "$COREFP_SRC" ] || [ -d "$ROOT/inputs/corefp" ] || [ -d "$ROOT/out/corefp" ]; then
+    echo "corefp stage: the CoreFP canary of an already-built image (local materials; docs/userland.md)"
+    corp_args=(--set "$NEW" --overlay "$WORK/overlay" --seed-tree "$WORK/data")
+    [ -n "$COREFP_SRC" ] && corp_args+=(--libs "$COREFP_SRC")
+    "$ROOT/scripts/image/corefp-stage.sh" "${corp_args[@]}" || die "the corefp stage failed (exit $?)"
+  else
+    die "--patch-fairplay: no local CoreFP inputs (inputs/corefp or out/corefp); extract them first with `oneios-tool corefp unpack APK DIR`"
+  fi
+fi
+
+# the optional storefront-signing kit (`--patch-sapd`, scripts/image/sapd-stage.sh, docs/sapd.md): the Rust
+# apd service (tools/sapd, built by scripts/sapd/build.sh into out/sapd) + hakios's Mescal inject library,
+# staged into the seed tree under /private/var/oneios and the overlay, so oneios-init starts sapd at boot and
+# the App Store / Weather chain can sign its requests. Local materials only (out/sapd, git-ignored); the
+# default build is unchanged. The launchd-cache env injection needs the mounted OS volume root (--os-root).
+if [ "$patch_sapd" = 1 ]; then
+  [ -d "$ROOT/out/sapd" ] || die "--patch-sapd: no $ROOT/out/sapd — build it first with scripts/sapd/build.sh (docs/sapd.md)"
+  sapd_args=(--set "$NEW" --overlay "$WORK/overlay" --seed-tree "$WORK/data")
+  [ -n "$os_root" ] && sapd_args+=(--os-root "$os_root")
+  "$ROOT/scripts/image/sapd-stage.sh" "${sapd_args[@]}" || die "the sapd stage failed (exit $?)"
+fi
+
 tool seed-pack "$WORK/data" "$WORK/data.meta.json" "$WORK/data.seed.tar" --epoch "$P_EPOCH" --owners "$WORK/owners.tsv" > "$WORK/seed.json"
 if [ "$seed" = apfs ]; then
   "$ROOT/scripts/image/seed-apfs-macos.sh" "$WORK/data.seed.tar" "$NEW/$P_SEED" "$P_DATA_UUID" "$profile"
   "$ONEIOS_TOOL" json set --string "$WORK/seed.json" format apfs-raw
 else
   mv "$WORK/data.seed.tar" "$NEW/$P_SEED"
+fi
+if [ "$vm_backend" != xnuhost ]; then
+  mkdir -p "$WORK/overlay/userland"
+  conf_file=$WORK/overlay/userland/xnuhost.conf
+  if [ -f "$conf_file" ]; then
+    awk '!/^[[:space:]]*(vm-backend|hw-backend)[[:space:]]*=/' "$conf_file" > "$WORK/xnuhost.conf.tmp"
+    mv "$WORK/xnuhost.conf.tmp" "$conf_file"
+  fi
+  printf 'vm-backend=%s\nhw-backend=auto\n' "$vm_backend" >> "$conf_file"
+  echo "vm-backend: $vm_backend (native VM kernel + Project Treble hw-backend=auto; no xnuhost required on unlocked devices)"
 fi
 if [ -n "$(find "$WORK/overlay" -mindepth 1 -print -quit)" ]; then
   [ -z "$(find "$WORK/overlay" -mindepth 1 ! -type f ! -type d -print -quit)" ] || die "the hook put something other than files and folders in the overlay"

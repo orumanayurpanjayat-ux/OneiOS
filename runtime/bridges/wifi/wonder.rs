@@ -56,8 +56,27 @@ pub struct AwdlFrame {
     pub signal_dbm: Option<i8>,
 }
 
+/// One parsed radiotap + 802.11 frame from Wonder's monitor interface, with the raw 802.11 MPDU (FCS stripped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RadiotapRx<'a> {
+    pub tsf_us: Option<u64>,
+    pub freq_mhz: Option<u16>,
+    pub rssi_dbm: Option<i8>,
+    pub bad_fcs: bool,
+    pub frame: AwdlFrame,
+    pub mpdu: &'a [u8],
+}
+
+/// Prepend a minimal 8-byte radiotap header to an 802.11 MPDU for monitor-mode TX injection on Wonder.
+pub fn radiotap_tx(mpdu: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + mpdu.len());
+    out.extend_from_slice(&[0, 0, 8, 0, 0, 0, 0, 0]);
+    out.extend_from_slice(mpdu);
+    out
+}
+
 /// None: not a radiotap frame with a whole 802.11 header (counted as unparsed).
-pub fn radiotap_frame(f: &[u8]) -> Option<AwdlFrame> {
+pub fn radiotap_rx(f: &[u8]) -> Option<RadiotapRx<'_>> {
     let n = f.len();
     if n < 8 || f[0] != 0 {
         return None; // radiotap version 0
@@ -82,6 +101,8 @@ pub fn radiotap_frame(f: &[u8]) -> Option<AwdlFrame> {
     const ALIGN: [usize; 6] = [8, 1, 1, 2, 1, 1];
     const SIZE: [usize; 6] = [8, 1, 1, 4, 2, 1];
     let mut out = AwdlFrame::default();
+    let mut tsf_us = None;
+    let mut freq_mhz = None;
     let mut flags = 0u8;
     for b in 0..6 {
         if present >> b & 1 == 0 {
@@ -92,8 +113,17 @@ pub fn radiotap_frame(f: &[u8]) -> Option<AwdlFrame> {
             return None;
         }
         match b {
-            0 => out.tsft = true,
+            0 => {
+                out.tsft = true;
+                tsf_us = Some(le::u64(f, at));
+            }
             1 => flags = f[at],
+            3 => {
+                let mhz = le::u16(f, at);
+                if mhz != 0 {
+                    freq_mhz = Some(mhz);
+                }
+            }
             5 => out.signal_dbm = Some(f[at] as i8),
             _ => {}
         }
@@ -110,7 +140,14 @@ pub fn radiotap_frame(f: &[u8]) -> Option<AwdlFrame> {
     }
     out.frame_type = h[0] >> 2 & 3;
     if out.frame_type == 1 {
-        return Some(out); // control: no source we count
+        return Some(RadiotapRx {
+            tsf_us,
+            freq_mhz,
+            rssi_dbm: out.signal_dbm,
+            bad_fcs: out.bad_fcs,
+            frame: out,
+            mpdu: &h[..len],
+        }); // control: no source we count
     }
     if len < 24 {
         return None;
@@ -130,7 +167,12 @@ pub fn radiotap_frame(f: &[u8]) -> Option<AwdlFrame> {
     } else if out.frame_type == 2 && h[1] & 3 == 0 && h[16..22] == AWDL_BSSID {
         out.kind = AwdlKind::Data;
     }
-    Some(out)
+    Some(RadiotapRx { tsf_us, freq_mhz, rssi_dbm: out.signal_dbm, bad_fcs: out.bad_fcs, frame: out, mpdu: &h[..len] })
+}
+
+/// None: not a radiotap frame with a whole 802.11 header (counted as unparsed).
+pub fn radiotap_frame(f: &[u8]) -> Option<AwdlFrame> {
+    radiotap_rx(f).map(|r| r.frame)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -311,6 +353,75 @@ pub fn set_bssid_filter(size: usize, bssid: &[u8; 6]) -> Option<Vec<u8>> {
     w.finish().map(<[u8]>::to_vec)
 }
 
+/// Wonder 1.6 `SET_FEATURES` (vendor subcmd 11) feature IDs (`wonder_vendor_cmd_set_features` in Samsung's `wonder.ko` 1.6.4).
+pub const WONDER_FEATURE_CH_HOPPING: u32 = 0;
+pub const WONDER_FEATURE_AMSDU: u32 = 1;
+pub const WONDER_FEATURE_AMPDU: u32 = 2;
+pub const WONDER_FEATURE_RATE_ADAPTATION: u32 = 3;
+
+/// SET_FEATURES (subcmd 11): ATTR_FEATURE_ID (1, u32), ATTR_FEATURE_ENABLE (2, u8).
+///
+/// On Samsung One UI 8 (`qca_cld3_kiwi_v2.ko` + `wonder.ko` 1.6.4), `__wlan_hdd_start_wondertap_intf` refuses same-band
+/// STA MCC (e.g. `wlan0` on 5220 MHz + Wonder on 5745 MHz) with `-EINVAL` (`-22`) unless channel hopping (feature 0)
+/// is enabled before `wonder0` comes up.
+pub fn set_feature(size: usize, feature_id: u32, enable: bool) -> Option<Vec<u8>> {
+    let mut w = nl::Writer::new(size);
+    w.u32(1, feature_id).attr(2, &[u8::from(enable)]);
+    w.finish().map(<[u8]>::to_vec)
+}
+
+/// Parsed reply from Wonder `GET_CAP` (vendor subcmd 8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WonderCaps {
+    pub max_frame: u32,
+    pub amsdu: bool,
+    pub ampdu: bool,
+    pub ch_hopping: bool,
+    pub tx_status: bool,
+    pub nss: u8,
+    pub rate_adaptation: bool,
+}
+
+/// Parse `GET_CAP` (subcmd 8) reply attributes (`wonder_vendor_cmd_get_cap`).
+pub fn caps_reply(data: &[u8]) -> Option<WonderCaps> {
+    let mut caps = WonderCaps::default();
+    let mut seen = false;
+    for (t, d) in nl::attrs(data) {
+        match t {
+            1 if d.len() == 4 => {
+                caps.max_frame = le::u32(d, 0);
+                seen = true;
+            }
+            2 if !d.is_empty() => {
+                caps.amsdu = d[0] != 0;
+                seen = true;
+            }
+            3 if !d.is_empty() => {
+                caps.ampdu = d[0] != 0;
+                seen = true;
+            }
+            4 if !d.is_empty() => {
+                caps.ch_hopping = d[0] != 0;
+                seen = true;
+            }
+            5 if !d.is_empty() => {
+                caps.tx_status = d[0] != 0;
+                seen = true;
+            }
+            6 if !d.is_empty() => {
+                caps.nss = d[0];
+                seen = true;
+            }
+            7 if !d.is_empty() => {
+                caps.rate_adaptation = d[0] != 0;
+                seen = true;
+            }
+            _ => {}
+        }
+    }
+    seen.then_some(caps)
+}
+
 /// GET_IF_MAC_ADDR's reply (the attributes of the reply's VENDOR_DATA): IF_ADDR_MAC_ADDR.
 pub fn mac_reply(data: &[u8]) -> Option<[u8; 6]> {
     nl::attrs(data).find(|(t, d)| *t == 1 && d.len() == 6).map(|(_, d)| d.try_into().expect("6 bytes"))
@@ -341,6 +452,8 @@ pub trait WonderOps {
     fn open_frames(&mut self, ifindex: u32) -> Result<i32, i32>;
     /// A frame into `buffer`: its length, 0 when none came in `wait_ms`.
     fn receive(&mut self, handle: i32, buffer: &mut [u8], wait_ms: u32) -> Result<usize, i32>;
+    /// Transmit a radiotap-prefixed raw 802.11 frame on the monitor socket.
+    fn send_frame(&mut self, handle: i32, frame: &[u8]) -> Result<(), i32>;
     fn close_frames(&mut self, handle: i32);
     /// up: associated, and its AP.
     fn link(&mut self, ifname: &str) -> Result<Link, i32>;
@@ -476,7 +589,8 @@ pub fn run(ops: &mut dyn WonderOps, p: &WonderParams<'_>, r: &mut WonderResult) 
         return Err(-libc::ENODEV);
     };
     let wiphy = w.wiphy;
-    let (has_filter, has_rate) = (w.has_vendor(OUI_GOOGLE, 2), w.has_vendor(OUI_GOOGLE, 3));
+    let (has_filter, has_rate, has_features) =
+        (w.has_vendor(OUI_GOOGLE, 2), w.has_vendor(OUI_GOOGLE, 3), w.has_vendor(OUI_GOOGLE, 11));
     br_info!(
         "wonder: radio: wiphy {wiphy} ({}){}{}",
         if w.name.is_empty() { "?" } else { &w.name },
@@ -487,11 +601,13 @@ pub fn run(ops: &mut dyn WonderOps, p: &WonderParams<'_>, r: &mut WonderResult) 
         br_error!("wonder: refused: wiphy {wiphy} lacks SET_FREQUENCY, SET_REGULATORY or GET_IF_MAC_ADDR: not a Wonder this tool knows");
         return Err(-libc::EOPNOTSUPP);
     }
-    if let Some(old) = radios.ifaces.iter().find(|f| f.name == name).filter(|f| f.wiphy == wiphy).cloned() {
+    if let Some(old) =
+        radios.ifaces.iter().find(|f| (f.name == name || f.name == "wondermon0") && f.wiphy == wiphy).cloned()
+    {
         // a session of ours that did not end (a kill): ours to remove
-        br_info!("wonder: {name} (index {}) is left from a session that did not end: removed first", old.ifindex);
+        br_info!("wonder: {} (index {}) is left from a session that did not end: removed first", old.name, old.ifindex);
         let mut left = Ok(());
-        remove_iface(ops, name, old.ifindex, true, &mut left);
+        remove_iface(ops, &old.name, old.ifindex, true, &mut left);
         left?;
         radios = ops
             .radios()
@@ -584,6 +700,16 @@ pub fn run(ops: &mut dyn WonderOps, p: &WonderParams<'_>, r: &mut WonderResult) 
                     &set_bssid_filter(64, &AWDL_BSSID).unwrap_or_default(),
                     "BSSID filter 00:25:00:ff:94:73 (AWDL's)",
                 )?;
+            }
+            if has_features {
+                // Wonder 1.6+ on qca_cld3_kiwi_v2 requires CH hopping enabled before IFF_UP to allow same-band STA MCC.
+                let _ = vendor(
+                    ops,
+                    ifindex,
+                    11,
+                    &set_feature(64, WONDER_FEATURE_CH_HOPPING, true).unwrap_or_default(),
+                    "CH hopping feature (allows STA MCC)",
+                );
             }
             let u = ops.set_up(name, true);
             br_log!(

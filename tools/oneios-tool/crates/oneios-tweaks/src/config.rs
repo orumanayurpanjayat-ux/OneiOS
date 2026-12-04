@@ -108,6 +108,15 @@ pub struct Group {
     pub default: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JetsamFloor {
+    pub label: String,
+    pub kinds: Vec<String>,
+    pub active_soft_mb: i64,
+    pub inactive_hard_mb: i64,
+    pub source: String,
+}
+
 pub struct Daemons {
     pub keep: HashSet<String>,
     pub keep_list: Vec<String>,
@@ -117,6 +126,8 @@ pub struct Daemons {
     pub replace_default: bool,
     /// in the file's order
     pub groups: Vec<(String, Group)>,
+    /// minimum jetsam memory limits (MiB) for Metal-using system daemons and XPC services
+    pub jetsam: Vec<JetsamFloor>,
 }
 
 fn strs(v: Option<&toml::Value>) -> Vec<String> {
@@ -146,6 +157,28 @@ impl Daemons {
                 ));
             }
         }
+        let mut jetsam = Vec::new();
+        if let Some(entries) = raw.get("jetsam").and_then(|j| j.as_array()) {
+            for e in entries {
+                let label = e.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let source = e.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let mut kinds = strs(e.get("kinds"));
+                if kinds.is_empty() {
+                    kinds.push("Daemon".into());
+                }
+                let active_soft_mb = e.get("active_soft_mb").and_then(|v| v.as_integer()).unwrap_or(0);
+                let inactive_hard_mb = e.get("inactive_hard_mb").and_then(|v| v.as_integer()).unwrap_or(0);
+                if label.is_empty() || source.is_empty() || active_soft_mb <= 0 || inactive_hard_mb <= 0 {
+                    bail!(Refused(format!("daemons.toml: [[jetsam]] {label}: needs label, source, and positive active_soft_mb/inactive_hard_mb")));
+                }
+                for kind in &kinds {
+                    if !matches!(kind.as_str(), "Daemon" | "XPCService") {
+                        bail!(Refused(format!("daemons.toml: [[jetsam]] {label}: unknown kind {kind}")));
+                    }
+                }
+                jetsam.push(JetsamFloor { label, kinds, active_soft_mb, inactive_hard_mb, source });
+            }
+        }
         let keep_list = strs(keep.get("labels"));
         let d = Daemons {
             keep: keep_list.iter().cloned().collect(),
@@ -155,6 +188,7 @@ impl Daemons {
             replace: pairs(replace.get("labels")),
             replace_default: replace.get("default").and_then(|d| d.as_bool()).unwrap_or(true),
             groups,
+            jetsam,
         };
         d.check()?;
         Ok(d)
@@ -188,6 +222,12 @@ impl Daemons {
             }
             if idle.contains(label) {
                 problems.push(format!("{label} is idled and in {place}"));
+            }
+        }
+        let mut jetsam_seen = HashSet::new();
+        for j in &self.jetsam {
+            if !jetsam_seen.insert(&j.label) {
+                problems.push(format!("{} appears twice in [[jetsam]]", j.label));
             }
         }
         if !problems.is_empty() {

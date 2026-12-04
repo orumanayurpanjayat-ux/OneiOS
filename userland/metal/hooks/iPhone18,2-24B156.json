@@ -19,6 +19,19 @@
     {"name": "CA_FORCE_FP16_FRAMEBUFFER", "upstream": 128, "value": 129, "what": "read by framebuffer_pixel_format at 0x18434d080"},
     {"name": "CA_ALLOW_EDR_MIRRORING", "upstream": 156, "value": 159, "what": "read by framebuffer_pixel_format at 0x18434d08c"}
   ]},
+  "scaler": {
+    "what": "CA::ScalerUtil::get_io_service() dispatch_once token, io_service_t, and the three QuartzCore adrp+ldr/str pairs checked by ScreenRecord.inc before opening the scaler gate (oneios-screenrec=1); resolved from out/ios272-cache-24B156",
+    "token": "0x1edf39ea0",
+    "value": "0x1edf39ea8",
+    "checks": [
+      {"address": "0x184434d14", "word": "0xb034d834"},
+      {"address": "0x184434d18", "word": "0xb90eaa80"},
+      {"address": "0x1844b5acc", "word": "0x9034d428"},
+      {"address": "0x1844b5ad0", "word": "0xb94ea908"},
+      {"address": "0x1846a8dac", "word": "0xb034c488"},
+      {"address": "0x1846a8db0", "word": "0xb94ea908"}
+    ]
+  },
   "same": [],
   "no_address": "RenderBox, WebGPU and ANGLE are told a GPU family by the caller's image path (dladdr), no address. The CADeviceIsVirtualized block (0x18442e290 here, 0x184541f10 in 24A446) is named in comments only, as sub_184541f10. The frontend's quartzCoreCallers diagnostic holds offsets of the iOS 17 (21H461) QuartzCore; it only reads, inside QuartzCore's image, and is left as upstream has it. /System/Library/PrivateFrameworks/RenderBox.framework/RenderBox, .../WebGPU.framework/WebGPU and .../WebCore.framework/Frameworks/libANGLE-shared.dylib are in this cache's image list under those paths, as in 24A446's."
 }

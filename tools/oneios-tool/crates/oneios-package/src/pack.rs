@@ -46,6 +46,10 @@ const APPLE_NAMES: [&str; 19] = [
     "kernelcache*", "*cryptex*", "*.ipsw", "*.dmg", "*.aea", "*.img", "*.simg", "*.erofs", "*.im4p", "*.img4", "*.im4m", "*.kc", "*.trustcache",
     "buildmanifest.plist", "restore.plist", "*.shsh*", "dyld_shared_cache*", "*.kext", "*.dext",
 ];
+/// Linux kernel modules (e.g. GPL out-of-tree Gunyah host modules) never belong in the MIT runtime package.
+const KERNEL_MODULE_NAMES: [&str; 4] = ["*.ko", "*.ko.gz", "*.ko.xz", "*.ko.zst"];
+/// Optional opt-in Gunyah/crosvm runner binary (emitted as "gunyah_runner" in runtime.json only when staged).
+pub const GUNYAH_RUNNER: &str = "bin/oneios-gunyah";
 /// Thin (both widths, both byte orders) and fat (both widths, both byte orders).
 const MACHO_MAGICS: [[u8; 4]; 8] = [
     [0xcf, 0xfa, 0xed, 0xfe], [0xce, 0xfa, 0xed, 0xfe], [0xfe, 0xed, 0xfa, 0xcf], [0xfe, 0xed, 0xfa, 0xce],
@@ -544,6 +548,9 @@ fn checked(stage: &Path) -> Result<Checked> {
         if let Some(pattern) = APPLE_NAMES.iter().find(|pattern| name_matches(&name, pattern)) {
             return refused(format!("{relative}: the name matches {pattern} (Apple firmware)"));
         }
+        if let Some(pattern) = KERNEL_MODULE_NAMES.iter().find(|pattern| name_matches(&name, pattern)) {
+            return refused(format!("{relative}: the name matches {pattern} (Linux kernel module; not permitted in runtime package)"));
+        }
     }
     let (metal, camera, metals, cameras) = guest_entries(stage, &guest)?;
     let metal_a56 = a56_entry(stage, &guest)?;
@@ -563,6 +570,7 @@ pub fn manifest(stage: &Path, version: &str, commit: &str, dirty: &str, min_fork
     let Checked { kernel, kernels, metal, camera, metals, cameras, metal_a56 } = checked(stage)?;
     let mut entries = Value::list();
     let mut has_xnuhost = false;
+    let mut has_gunyah_runner = false;
     for relative in files_of(stage)?.into_iter().filter(|r| r != MANIFEST) {
         let path = stage.join(&relative);
         let meta = io(std::fs::metadata(&path), &path)?;
@@ -570,6 +578,12 @@ pub fn manifest(stage: &Path, version: &str, commit: &str, dirty: &str, min_fork
         let mode = if executable { 0o755 } else { 0o644 };
         io(std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)), &path)?;
         has_xnuhost |= relative == "bin/xnuhost" && executable;
+        if relative == GUNYAH_RUNNER {
+            if !executable {
+                return refused(format!("{GUNYAH_RUNNER} is present but not executable"));
+            }
+            has_gunyah_runner = true;
+        }
         let mut entry = Value::dict();
         entry.set("path", relative.as_str());
         entry.set("size", meta.len());
@@ -591,6 +605,9 @@ pub fn manifest(stage: &Path, version: &str, commit: &str, dirty: &str, min_fork
     document.set("session_abi", 1);
     document.set("image_formats", vec![1]);
     document.set("xnuhost", "bin/xnuhost");
+    if has_gunyah_runner {
+        document.set("gunyah_runner", GUNYAH_RUNNER);
+    }
     document.set("git", git);
     document.set("min_oneos_fork", min_fork);
     document.set("placeholder", placeholder == "1");

@@ -85,10 +85,76 @@ pub fn wanted(options: u32, env: Option<&str>) -> bool {
 /// What the completions change, shared with them.
 #[derive(Default)]
 struct Flight {
-    inflight: usize,
+    /// Transactions currently in flight as `(tx_id, slot)` in submission order.
+    pending: Vec<(u64, usize)>,
+    next_id: u64,
+    /// The slot currently latched on screen by SurfaceFlinger.
+    on_screen: Option<usize>,
+    /// Slots whose release is deferred to the next in-flight transaction because a prior completion returned no
+    /// release fence while a newer transaction was already queued (SurfaceFlinger coalesced/superseded transaction
+    /// or synchronous release; holding both candidates until the newer transaction finishes prevents overwriting a
+    /// scanned-out buffer and ensures the real release fence is waited on).
+    deferred: [bool; SLOTS],
     release: [Option<OwnedFd>; SLOTS],
     /// Completions that came (the end's log).
     completed: u64,
+}
+
+impl Flight {
+    fn inflight(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn slot_busy(&self, slot: usize) -> bool {
+        self.on_screen == Some(slot) || self.deferred[slot] || self.pending.iter().any(|&(_, s)| s == slot)
+    }
+
+    /// Picks a free slot (neither on screen, deferred, nor in flight), starting at `start` to preserve round-robin
+    /// order in normal operation.
+    fn pick_free(&self, start: usize) -> Option<usize> {
+        (0..SLOTS).map(|k| (start + k) % SLOTS).find(|&s| !self.slot_busy(s))
+    }
+
+    fn complete(&mut self, tx_id: u64, slot: usize, fence: Option<OwnedFd>) {
+        if let Some(pos) = self.pending.iter().position(|&(id, _)| id == tx_id) {
+            self.pending.remove(pos);
+        }
+        // If a transaction completes without a release fence while a newer transaction is already queued behind it
+        // and another buffer was already on screen, SurfaceFlinger may have superseded this transaction without
+        // unlatching `on_screen` yet (or latched `slot` without a fence). Hold both `on_screen` and `slot` in
+        // `deferred` until the newer transaction completes and delivers the real release fence.
+        if fence.is_none() && self.on_screen.is_some() && !self.pending.is_empty() {
+            if let Some(prev) = self.on_screen {
+                self.deferred[prev] = true;
+            }
+            self.deferred[slot] = true;
+            self.completed += 1;
+            return;
+        }
+        let mut attach = [false; SLOTS];
+        if let Some(prev) = self.on_screen {
+            if prev != slot {
+                attach[prev] = true;
+            }
+        }
+        for (s, flag) in self.deferred.iter_mut().enumerate() {
+            if *flag {
+                *flag = false;
+                if s != slot {
+                    attach[s] = true;
+                }
+            }
+        }
+        let mut fence = fence;
+        let mut targets = attach.iter().enumerate().filter_map(|(s, &need)| need.then_some(s)).peekable();
+        while let Some(s) = targets.next() {
+            let assigned =
+                if targets.peek().is_some() { fence.as_ref().and_then(|fd| fd.try_clone().ok()) } else { fence.take() };
+            self.release[s] = assigned;
+        }
+        self.on_screen = Some(slot);
+        self.completed += 1;
+    }
 }
 
 #[derive(Default)]
@@ -129,6 +195,7 @@ struct Inner<B: Backend> {
     flight_waits: u64,
     late: u64,
     fence_waits: u64,
+    in_flight_wait: Duration,
 }
 
 /// The run loop's layer: the write-only buffers when asked for and to be had, else the window `W`.
@@ -160,10 +227,16 @@ impl<W: Layer, B: Backend> Present<W, B> {
                 flight_waits: 0,
                 late: 0,
                 fence_waits: 0,
+                in_flight_wait: IN_FLIGHT_WAIT,
             }),
             flights: Arc::new(Flights::default()),
             env,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_in_flight_wait(&self, wait: Duration) {
+        self.inner().in_flight_wait = wait;
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner<B>> {
@@ -236,16 +309,16 @@ impl<W: Layer, B: Backend> Present<W, B> {
 
     /// Waits (a little) for what is in flight, then hides the child and lets everything go.
     fn end_ahb(&self, i: &mut Inner<B>) {
-        let deadline = Instant::now() + IN_FLIGHT_WAIT;
+        let deadline = Instant::now() + i.in_flight_wait;
         let mut f = self.flights.lock();
-        while f.inflight > 0 {
+        while f.inflight() > 0 {
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
             f = self.flights.changed.wait_timeout(f, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
         }
-        let (left, completed) = (f.inflight, f.completed);
+        let (left, completed) = (f.inflight(), f.completed);
         for fence in f.release.iter_mut() {
             *fence = None;
         }
@@ -258,27 +331,33 @@ impl<W: Layer, B: Backend> Present<W, B> {
             if left > 0 { format!(", {left} still in flight at the end") } else { String::new() },
             i.flight_waits,
             i.late,
-            IN_FLIGHT_WAIT.as_millis(),
+            i.in_flight_wait.as_millis(),
             i.fence_waits
         );
     }
 
     fn lock_ahb(&self, i: &mut Inner<B>) -> Result<Locked, i32> {
-        // At most IN_FLIGHT transactions: the compositor keeps up, or the next frame waits for it (up to a second).
-        let deadline = Instant::now() + IN_FLIGHT_WAIT;
+        // At most IN_FLIGHT transactions and only a slot that is neither on screen, deferred, nor in flight.
+        let start = i.shown.map_or(0, |s| (s + 1) % SLOTS);
+        let deadline = Instant::now() + i.in_flight_wait;
         let mut f = self.flights.lock();
-        if f.inflight >= IN_FLIGHT {
+        if f.inflight() >= IN_FLIGHT || f.pick_free(start).is_none() {
             i.flight_waits += 1;
         }
-        while f.inflight >= IN_FLIGHT {
+        let slot = loop {
+            if f.inflight() < IN_FLIGHT {
+                if let Some(slot) = f.pick_free(start) {
+                    break slot;
+                }
+            }
             let now = Instant::now();
             if now >= deadline {
                 i.late += 1;
-                break;
+                // Do not overwrite a buffer SurfaceFlinger still owns: fall back cleanly to the window path.
+                return Err(-libc::ETIMEDOUT);
             }
             f = self.flights.changed.wait_timeout(f, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
-        }
-        let slot = i.shown.map_or(0, |s| (s + 1) % SLOTS);
+        };
         let fence = f.release[slot].take();
         drop(f);
         // The compositor is done with this buffer once its release fence signals.
@@ -311,22 +390,25 @@ impl<W: Layer, B: Backend> Present<W, B> {
         if !damage.clip(i.width, i.height) {
             damage = Rect::whole(i.width, i.height);
         }
-        let replaced = i.shown;
+        let tx_id = {
+            let mut f = self.flights.lock();
+            f.next_id += 1;
+            let id = f.next_id;
+            f.pending.push((id, slot));
+            id
+        };
         let flights = self.flights.clone();
         let done: Done = Box::new(move |fence| {
             let mut f = flights.lock();
-            if let Some(r) = replaced {
-                f.release[r] = fence;
-            }
-            f.inflight = f.inflight.saturating_sub(1);
-            f.completed += 1;
+            f.complete(tx_id, slot, fence);
             drop(f);
             flights.changed.notify_all();
         });
-        self.flights.lock().inflight += 1;
         if let Err(e) = i.backend.post(slot, acquire, damage, first.then_some(i.dataspace), done) {
             let mut f = self.flights.lock();
-            f.inflight = f.inflight.saturating_sub(1);
+            if let Some(pos) = f.pending.iter().position(|&(id, _)| id == tx_id) {
+                f.pending.remove(pos);
+            }
             return Err(e);
         }
         i.shown = Some(slot);

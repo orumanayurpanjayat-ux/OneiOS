@@ -465,13 +465,14 @@ new file mode 100644
 index 0000000..6718e2b
 --- /dev/null
 +++ b/src/gallium/targets/oneios-radeonsi/oneios_radeonsi.c
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,278 @@
 +/*
 + * OneiOS: oneios_radeonsi_screen_create (oneios_radeonsi.h).
 + *
 + * Copyright 2026 OneiOS contributors
 + * SPDX-License-Identifier: MIT
 + */
++#include <ctype.h>
 +#include <errno.h>
 +#include <fcntl.h>
 +#include <stdarg.h>
@@ -510,6 +511,132 @@ index 0000000..6718e2b
 +#ifdef HAVE_VDRM_DARWIN
 +   os_log_with_type(OS_LOG_DEFAULT, error ? OS_LOG_TYPE_ERROR : OS_LOG_TYPE_DEFAULT, "oneios-radeonsi: %{public}s", text);
 +#endif
++}
++
++/* Capture stderr during radeonsi_screen_create() so Mesa's "amdgpu:" / "radeonsi:" failure
++ * messages reach os_log and the caller's why buffer (and therefore oneios-gpu-text in xnuhost.log)
++ * instead of vanishing on iOS where stderr is /dev/null. Non-blocking pipe avoids deadlocks. */
++struct stderr_capture {
++   int saved_fd;
++   int read_fd;
++};
++
++static void
++stderr_capture_begin(struct stderr_capture *cap)
++{
++   int fds[2];
++   cap->saved_fd = -1;
++   cap->read_fd = -1;
++   fflush(stderr);
++   if (pipe(fds) != 0)
++      return;
++   int flags = fcntl(fds[0], F_GETFL, 0);
++   if (flags >= 0)
++      (void)fcntl(fds[0], F_SETFL, flags | O_NONBLOCK);
++   flags = fcntl(fds[1], F_GETFL, 0);
++   if (flags >= 0)
++      (void)fcntl(fds[1], F_SETFL, flags | O_NONBLOCK);
++   int saved = dup(STDERR_FILENO);
++   if (saved < 0) {
++      close(fds[0]);
++      close(fds[1]);
++      return;
++   }
++   if (dup2(fds[1], STDERR_FILENO) < 0) {
++      close(saved);
++      close(fds[0]);
++      close(fds[1]);
++      return;
++   }
++   close(fds[1]);
++   cap->saved_fd = saved;
++   cap->read_fd = fds[0];
++}
++
++static size_t
++stderr_capture_end(struct stderr_capture *cap, char *buf, size_t buf_size)
++{
++   size_t total = 0;
++   if (buf && buf_size)
++      buf[0] = '\0';
++   if (cap->saved_fd < 0)
++      return 0;
++   fflush(stderr);
++   (void)dup2(cap->saved_fd, STDERR_FILENO);
++   close(cap->saved_fd);
++   cap->saved_fd = -1;
++   if (cap->read_fd >= 0) {
++      while (buf && buf_size > 1 && total + 1 < buf_size) {
++         ssize_t n = read(cap->read_fd, buf + total, buf_size - 1 - total);
++         if (n <= 0)
++            break;
++         total += (size_t)n;
++      }
++      if (buf && buf_size)
++         buf[total] = '\0';
++      char discard[256];
++      while (read(cap->read_fd, discard, sizeof(discard)) > 0)
++         ;
++      close(cap->read_fd);
++      cap->read_fd = -1;
++   }
++   if (total > 0) {
++      ssize_t ignored = write(STDERR_FILENO, buf, total);
++      (void)ignored;
++   }
++   return total;
++}
++
++static bool
++is_generic_mesa_error(const char *line)
++{
++   return strcmp(line, "amdgpu: ac_query_gpu_info failed.") == 0 ||
++          strcmp(line, "mesa: error: amdgpu: ac_query_gpu_info failed.") == 0;
++}
++
++/* Forward every captured Mesa stderr line to report() and pick the most specific line for why. */
++static void
++forward_stderr_lines(const char *captured, bool is_error, char *picked, size_t picked_size)
++{
++   if (picked && picked_size)
++      picked[0] = '\0';
++   if (!captured || !*captured)
++      return;
++   bool picked_specific = false;
++   const char *p = captured;
++   while (*p) {
++      const char *nl = strchr(p, '\n');
++      size_t len = nl ? (size_t)(nl - p) : strlen(p);
++      while (len > 0 && isspace((unsigned char)*p)) {
++         p++;
++         len--;
++      }
++      while (len > 0 && isspace((unsigned char)p[len - 1]))
++         len--;
++      if (len > 0) {
++         char line[256];
++         size_t copy = len < sizeof(line) - 1 ? len : sizeof(line) - 1;
++         memcpy(line, p, copy);
++         line[copy] = '\0';
++         if (!strstr(line, "vdrm-darwin:"))
++            report(is_error, line);
++         if (picked && picked_size && !picked_specific && !strstr(line, "vdrm-darwin:")) {
++            const char *tag = strstr(line, "amdgpu:");
++            if (!tag)
++               tag = strstr(line, "radeonsi:");
++            const char *src = tag ? tag : line;
++            bool specific = tag != NULL && !is_generic_mesa_error(src);
++            if (specific || !picked[0]) {
++               snprintf(picked, picked_size, "%s", src);
++               if (specific)
++                  picked_specific = true;
++            }
++         }
++      }
++      if (!nl)
++         break;
++      p = nl + 1;
++   }
 +}
 +
 +/* Gallium's options and radeonsi's, as the pipe loader merges them (pipe_loader.c). */
@@ -572,6 +699,8 @@ index 0000000..6718e2b
 +      return NULL;
 +   }
 +
++   char captured[1024] = "";
++   struct stderr_capture cap;
 +   simple_mtx_lock(&lock);
 +   if (!option_info.info)
 +      driParseOptionInfo(&option_info, oneios_radeonsi_driconf, ARRAY_SIZE(oneios_radeonsi_driconf));
@@ -582,19 +711,27 @@ index 0000000..6718e2b
 +   /* radeonsi_screen_create parses the config files into option_cache itself (driParseConfigFiles). */
 +   if (option_cache.info)
 +      driDestroyOptionCache(&option_cache);
++   stderr_capture_begin(&cap);
 +   struct pipe_screen *screen = radeonsi_screen_create(fd, &config);
++   stderr_capture_end(&cap, captured, sizeof(captured));
 +   simple_mtx_unlock(&lock);
 +
 +   /* The amdgpu winsys keeps its own duplicate of the descriptor. */
 +   close(fd);
++   char picked[256] = "";
++   if (captured[0])
++      forward_stderr_lines(captured, !screen, picked, sizeof(picked));
 +   if (!screen) {
 +#ifdef HAVE_VDRM_DARWIN
 +      const char *vdrm = vdrm_darwin_last_error();
 +      if (vdrm && *vdrm)
-+         say(why, why_size, "radeonsi: no screen: %s", vdrm);
++         say(why, why_size, "radeonsi: %s", vdrm);
 +      else
 +#endif
-+         say(why, why_size, "radeonsi: no screen (the amdgpu winsys's reason is in the log: \"amdgpu:\" lines)");
++      if (picked[0])
++         say(why, why_size, "%s", picked);
++      else
++         say(why, why_size, "radeonsi: no screen (no stderr detail from amdgpu winsys)");
 +   }
 +   if (screen) {
 +      char line[256];

@@ -75,18 +75,19 @@ const NONE: &[&str] = &[];
 // ---- the table ------------------------------------------------------------------------------------------------------
 // The one place that says what differs per host phone. Rules (docs/hardware.md, "The host device"):
 //   - an entry holds only settings that already exist as options: an xnuhost setting that the config merges as a device
-//     default (gpu, panel-fallback, hz, width/height/scale (one frame), return-graceful-ms, astc, hw-backend*), or an
+//     default (gpu, panel-fallback, hz, width/height/scale (one frame), return-graceful-ms, astc, pen, encoder,
+//     ram-gpu-reserve, ram-tasks, ram-tasks-awake, ram-task-cost, ram-session-reserve, hw-backend*), or an
 //     environment variable a bridge reads;
-//   - the home device (the S24 Ultra) has none: its behaviour is today's, byte for byte;
+//   - the home device (the S24 Ultra) has only pen=auto and encoder=auto (its S Pen and its hardware codecs, 2026-11-28);
 //   - takeover: true allows session-mode=takeover there (the opt-in Android takeover, docs/booter.md 2.9d): only on a
 //     phone where that mode ran (the S26 Ultra, YMGPwcca's experiment) or that is the owner's (the S24 Ultra);
 //   - a value the docs mark unverified on that phone is not set (today's default is the conservative one) and is said
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
-// a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: no change).
-static TABLE: [HostDevice; 5] = [
+// a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
+static TABLE: [HostDevice; 10] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
-    // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). No defaults: everything is today's.
+    // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
     // profiles/host-galaxy-s24-ultra-sm8650.toml): SM-S928B (the owner's phone [F]), SM-S928U and SM-S928U1 (US),
     // SM-S928W (Canada, CSC XAC), SM-S928N (Korea), SM-S9280 (China).
@@ -97,6 +98,10 @@ static TABLE: [HostDevice; 5] = [
     // get this entry by their SoC (SM8650, the SoC's entry), which has no defaults either.
     // takeover: session-mode=takeover is allowed (the owner's phone, 2026-11-23: the opt-in Android takeover, ported from
     // YMGPwcca/OneOS's S26 experiment; docs/booter.md 2.9d). Not run on the phone yet.
+    // config (2026-11-28): pen=auto and encoder=auto, the phone's S Pen (sec_e-pen, read only, never grabbed) and its
+    // MediaCodec encoder and decoder (the virtio-media device: VideoToolbox's hardware H.264/HEVC/VP9/AV1). Both had
+    // been only in the image set's xnuhost.conf, which a rebuilt image (27.2.1 24B156) lost: no pen and software video.
+    // The command line and the image set still win (pen=off, encoder=off).
     HostDevice {
         name: "galaxy-s24-ultra",
         label: "Galaxy S24 Ultra (SM-S928, SM8650)",
@@ -104,12 +109,18 @@ static TABLE: [HostDevice; 5] = [
         devices: &["e3q"],
         socs: &["SM8650"],
         platforms: &["pineapple"],
-        config: NONE,
+        config: &["pen=auto", "encoder=auto"],
         env: NONE,
         takeover: true,
     },
     // docs/s25.md "Galaxy S25 Ultra", profiles/host-galaxy-s25-ultra-sm8750.toml. [F] SM-S938, pa3q, SM8750, platform sun
     // (YumikoHayamato/OneiOS s25-ultra-sm8750: the fork's SM-S938B, One UI 9.0, sessions 1-7 on 2026-11-19).
+    // panel-fallback=1440x3120@120 [F]: QHD+ nt37801 panel (the display helper's SurfaceFlinger report still wins).
+    // pen=auto [F]: sec_e-pen digitizer (event12, read-only, never grabbed; same S Pen bridge as galaxy-s24-ultra).
+    // encoder=auto [I] (2026-11-30, issue #109): enables virtio-media hardware H.264/HEVC/VP9/AV1 via Android MediaCodec
+    // (as on galaxy-s24-ultra and galaxy-s25-plus; without it video falls back to CPU software decode).
+    // boot-args-add [I]: side keys and power key as built-in Consumer Control buttons with haptics (same SM8750 S25
+    // family as galaxy-s25 and galaxy-s25-plus).
     // ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3 [F] (the same sessions): the kernel's first passive trip on
     // the SoC zones is 105 C and the hot one 125 C, so the S24's SoC rule (HEAVY 95 C, TRAPPING 105 C, one reading) put
     // iOS in TRAPPING (its "too hot" screen) at every throttle: 20 level changes in 8 minutes, 5 into TRAPPING, on single
@@ -117,7 +128,7 @@ static TABLE: [HostDevice; 5] = [
     // the SoC rule stayed under them in sessions 3-7; the levels came from the case, as on the S24. The SoC rule takes no
     // step (only the case and the cell do): this changes what iOS is told, not what xnuhost runs.
     // Not set: the backlight (panel0-backlight max 12750 [F], One UI's manual top not measured on this phone: the S26's
-    // 2300 is not assumed), the panel (1440x3120 command mode [F]: the display helper's report gives it).
+    // 2300 is not assumed).
     HostDevice {
         name: "galaxy-s25-ultra",
         label: "Galaxy S25 Ultra (SM-S938, SM8750)",
@@ -125,7 +136,12 @@ static TABLE: [HostDevice; 5] = [
         devices: &["pa3q"],
         socs: &["SM8750"],
         platforms: &["sun"],
-        config: NONE,
+        config: &[
+            "panel-fallback=1440x3120@120",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1",
+            "pen=auto",
+            "encoder=auto",
+        ],
         env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
         takeover: false,
     },
@@ -142,7 +158,47 @@ static TABLE: [HostDevice; 5] = [
         devices: &["pa1q"],
         socs: &["SM8750"],
         platforms: &["sun"],
-        config: &["panel-fallback=1080x2340@120"],
+        config: &[
+            "panel-fallback=1080x2340@120",
+            // The panel's rounded corners: 34 dp in the stock ROM's own framework overlay (102 px at @3x; NoNameBuilder/OneiOS 120df342).
+            "corner-radius=34",
+            // Side keys and power key as built-in Consumer Control buttons (NoNameBuilder/OneiOS 23b9b85f).
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1",
+            // Case temperature from the stock android.hardware.thermal HAL (SKIN), with files as fallback (NoNameBuilder/OneiOS 9bed1282).
+            "hw-backend-thermal=treble",
+            "hw-backend-fallback=1",
+        ],
+        env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
+        takeover: false,
+    },
+    // docs/s25.md "Galaxy S25+", profiles/host-galaxy-s25-plus-sm8750.toml. [F] SM-S936B, pa2q, SM8750; platform sun [I]
+    // (Clysmic590/OneIOS-s25plus: the fork's S25+ and the OneOS app's S_PLUS_8750 profile, SM-S936* + pa2q + SM8750;
+    // runtime 0.1.34 to 0.1.45, 2026-11). Before this row an S25+ matched the S25 Ultra's by its SoC.
+    // panel-fallback=1440x3120@120 [F]: the S25+'s panel is QHD+ 1440x3120 at up to 120 Hz (the fork's docs/s25-plus.md;
+    // the display helper's SurfaceFlinger report still wins). Not the base S25's 1080x2340, which the fork's row
+    // assumed: such a session would draw at 0.56 times the panel's pixels and be scaled up at every flush. It is the
+    // built-in fallback's mode too, said here so that this phone keeps it.
+    // boot-args-add [I]: the side keys and power key as built-in Consumer Control buttons with their haptic, as on the
+    // base S25 (NoNameBuilder/OneiOS 23b9b85f; the fork's 0.1.34 config adds oneios-hid-buttons-builtin=1 for this
+    // phone). encoder=auto [I] (2026-11-29, issue #100): enables virtio-media hardware H.264/HEVC/VP9/AV1 via Android
+    // MediaCodec (without it, v0.1.53 logged `ONEIOS CODEC: 0 virtio-media device(s), 0 up` and decoded video in
+    // software on CPU). The SoC rule as the S25 Ultra's [I] (same SM8750, the fork's sessions keep it): the thresholds
+    // come from this phone's own trips, never under 95/105 C.
+    // Not taken from the fork: its RAM share (ram-percent 56 and a headroom step), its memory reaper and vm_compressor
+    // settings (iOS's RAM is never swapped, docs/booter.md), its skin/battery thermal thresholds (one phone's tuning,
+    // unmeasured here), and its 1080x2340 fallback. Backlight top, corner radius, Bluetooth HAL and node names [U].
+    HostDevice {
+        name: "galaxy-s25-plus",
+        label: "Galaxy S25+ (SM-S936, SM8750)",
+        models: &["SM-S936"],
+        devices: &["pa2q"],
+        socs: &["SM8750"],
+        platforms: &["sun"],
+        config: &[
+            "panel-fallback=1440x3120@120",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1",
+            "encoder=auto",
+        ],
         env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
         takeover: false,
     },
@@ -152,6 +208,9 @@ static TABLE: [HostDevice; 5] = [
     // wrote 2300 to panel0-backlight, whose max_brightness is 12750 (brightness's test_sm8850_manual_brightness_cap).
     // Without it the iOS slider's top writes 12750, 5.5 times One UI's manual top (HBM territory: heat and current).
     // 2300 is the conservative value, not a claim about the panel's maximum.
+    // ONEIOS_AUDIO_PROBE_PREFILL=1 [F]: on the fork's SM-S948B an AU_PROBE speaker stream started underfilled took 480 of
+    // 576 frames and never moved FramesRead or gave a timestamp; filled with silence before requestStart it ran
+    // (YMGPwcca/OneiOS 7cf70ce7, 4dd7242c; the audio helper's probe_prefill). Only the probe's stream.
     // takeover: session-mode=takeover is allowed [F: the phone YMGPwcca's root-only Framework-takeover experiment ran on,
     // 2026-11-20..22, with the native touchscreen grabbed]. Not through this tree's switch yet. touch-exclusive itself is
     // not a default here: session-mode=takeover turns it on (xnuhost's config), session-mode=hosted keeps it off on every
@@ -165,8 +224,37 @@ static TABLE: [HostDevice; 5] = [
         socs: &["SM8850"],
         platforms: &["canoe"],
         config: NONE,
-        env: &["ONEIOS_BRIGHT_MAX=2300"],
+        env: &["ONEIOS_BRIGHT_MAX=2300", "ONEIOS_AUDIO_PROBE_PREFILL=1"],
         takeover: true,
+    },
+    // Galaxy S26 (base model, Snapdragon 8 Elite Gen 2 / SM8850; burugou05-wq/OneiOS e85405f1).
+    // [F] SC-51G (docomo SM-S942D), m1q, SM8850, platform canoe, One UI 9.0 / Android 17 (6.12.69, 4 KiB pages),
+    // 1080x2340@120 Hz panel (mMaxLuminance 1275.0), Oryon 8 cores, Adreno 840 KGSL + /dev/udmabuf, thermal passive
+    // 105-114 C / hot 125 C. Placed after galaxy-s26-ultra so bare SM8850/canoe without a model or device keeps
+    // matching galaxy-s26-ultra.
+    HostDevice {
+        name: "galaxy-s26",
+        label: "Galaxy S26 (SM-S942 / SM-S941 / SC-51G, SM8850)",
+        models: &["SM-S942", "SM-S941", "SC-51G", "SCG36"],
+        devices: &["m1q"],
+        socs: &["SM8850"],
+        platforms: &["canoe"],
+        config: &["panel-fallback=1080x2340@120"],
+        env: &["ONEIOS_BRIGHT_MAX=2300", "ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
+        takeover: false,
+    },
+    // Galaxy S26 (base model, Exynos 2600 / s5e9965, m1s; burugou05-wq/OneiOS e85405f1). No KGSL on Exynos
+    // (Xclipse 960 on amdgpu), so gpu=2d and FHD+ 1080x2340@120 panel fallback until an m1s unit is captured and verified.
+    HostDevice {
+        name: "galaxy-s26-exynos",
+        label: "Galaxy S26 (SM-S942 / SM-S941, s5e9965)",
+        models: &["SM-S942", "SM-S941"],
+        devices: &["m1s"],
+        socs: &["s5e9965"],
+        platforms: &["s5e9965", "erd9965"],
+        config: &["gpu=2d", "panel-fallback=1080x2340@120"],
+        env: NONE,
+        takeover: false,
     },
     // docs/a56.md, profiles/ios-*-a56.toml, docs/a56-oneos-fork.md. [F] SM-A566E, a56x, s5e8855 (the fork's gate:
     // ro.soc.model); platform s5e8855 [I]. gpu=auto (2026-11-24, docs/a56-gpu.md 2; gpu=2d before): no KGSL (Xclipse 540
@@ -201,6 +289,79 @@ static TABLE: [HostDevice; 5] = [
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
         ],
+        env: NONE,
+        takeover: false,
+    },
+    // Xiaomi Mi A3 (laurel_sprout, SM6125 / Snapdragon 665 / Trinket; docs/laurel-sprout.md,
+    // profiles/host-xiaomi-mi-a3-sm6125.toml). [F] Mi A3, laurel_sprout, SM6125/Trinket, platform trinket
+    // (akshaynexus/iOSPlus10 laurel-sprout b2ffcac): 4x Kryo 260 Gold (0x51AF8002) + 4x Kryo 260 Silver (0x51AF8014),
+    // ARMv8.0 only (no PAC/LSE/RCpc), 6 GB RAM (MemTotal 5738336 kB), Adreno 610 v1 KGSL (0x06010000; downstream 4.14
+    // LineageOS 24 kernel typically lacks /dev/udmabuf so gpu=auto falls back cleanly to 2D), 720x1560@60 AMOLED
+    // (s6e8fco/r692a9, 320 dpi @2x, DCS backlight max 2047 -> ONEIOS_BRIGHT_MAX=2047), Goodix/FocalTech evdev touch,
+    // legacy 4.14 HIDL vendor HALs. First non-Samsung Project Treble test device: hw-backend=treble with fallback=1.
+    // RAM fit terms [F] (2026-11-30, live Mi A3 MemTotal 5590 MiB, 219 live tasks, page tables 116 MiB / 507 KiB/task,
+    // kernel stacks 38 MiB, 2D-only without /dev/udmabuf): ram-gpu-reserve=0, ram-tasks=200, ram-tasks-awake=100,
+    // ram-task-cost=2M, ram-session-reserve=512M so ram=auto locks fixed RAM with mlock and 0 swap (~2.75-3.0 GiB
+    // standalone, ~1.5 GiB beside Android) while keeping RAM_UNLOCK_MIN + RAM_VALVE_MARGIN headroom.
+    // ram-gpu-reserve=1024M [F] (2026-12-01): since the KGSL SVM 3D renderer (gpu3d_kgsl_svm.rs) the GPU's buffers are
+    // host memory outside the guest (one 256 MiB SVM slice per client, USE_CPU_MAP), not udmabufs over the guest's RAM
+    // as RAM_GPU_RESERVE assumes; with 0 the standalone session locked 3840 MiB and the host hit `kernel_panic,oom`
+    // 243 s in, as the home screen's GPU buffers grew (the earlier `tz-xpu-uio` reset followed GPU page faults in
+    // the same phase). 1 GiB leaves the guest about 2.75 GiB.
+    // sensors-hz=25 [F] (2026-12-01, session of 2026-11-30 19:33): the BMI160's 50 Hz frames became 150 HID reports a
+    // second (accelerometer, gyroscope, compass) that no client asked for (`SPU channel opens 0`); backboardd woke once
+    // per report and held 60% of an A73 with the display on. 25 Hz halves that; rotation uses the guest's orientation,
+    // computed per frame. (The kernel's CPU class mask for this phone, hosted 0115, is added in xnuhost's config.)
+    HostDevice {
+        name: "xiaomi-mi-a3",
+        label: "Xiaomi Mi A3 (laurel_sprout, SM6125)",
+        models: &["Mi A3"],
+        devices: &["laurel_sprout"],
+        socs: &["SM6125", "Trinket"],
+        platforms: &["trinket"],
+        config: &[
+            "gpu=auto",
+            "panel-fallback=720x1560@60",
+            "width=720",
+            "height=1560",
+            "scale=2",
+            "hz=60",
+            "return-graceful-ms=4000",
+            "astc=0",
+            "hw-backend=treble",
+            "hw-backend-fallback=1",
+            "ram-gpu-reserve=1024M",
+            "ram-tasks=200",
+            "ram-tasks-awake=100",
+            "ram-task-cost=2M",
+            "ram-session-reserve=512M",
+            "sensors-hz=25",
+        ],
+        env: &["ONEIOS_BRIGHT_MAX=2047"],
+        takeover: false,
+    },
+    // Galaxy S23 (base), docs/s23.md, profiles/host-galaxy-s23-sm8550.toml. [F] SM-S911*, dm1q, SM8550, platform
+    // kalama (OneiOS issue #111: SM-S911B, board kalama/SM8550, Android 17 One UI 9 S911BXXUAGZIF, kernel
+    // 5.15.197-android13, root DirtyFrag). The S23 family's base (dm1q = S23, dm2q = S23+, dm3q = S23 Ultra; the
+    // OneOS app's s-8550 profile is SM-S911/dm1q/SM8550, matching this row).
+    // panel-fallback=1080x2340@120 [F]: the S23's panel is FHD+ 1080x2340 at up to 120 Hz (the issue reads modes
+    // 120/96/60/48/40/32/30/24/20/10); only the mode assumed where the panel cannot be read (the display helper's
+    // SurfaceFlinger report still wins). GPU: Adreno 740 v2 (/dev/kgsl-3d0, /dev/dri/card0+renderD128), the same
+    // drm2kgsl/KGSL-SVM path as the S24 — no new host GPU model (gpu3d.rs reads the chip generically).
+    // CPU: Cortex-X3 x1 / A715 x2 / A710 x2 / A510 x3, all Arm implementer 0x41, so the bridges' topology rule
+    // makes the A510 cluster E and the rest P (no Oryon exception); ARMv9 with hardware PAC, so `non-pac-emu` stays
+    // off. No per-device cpufreq class mask needed (a normal big.LITTLE).
+    // Not set (all [U] until an S23 runs): the SoC thermal rule's trips (the SM8750s' 105/125 C are not assumed),
+    // pen (the S23 has no S Pen), a backlight cap, the corner radius, encoder=auto's codec path, the Bluetooth
+    // HAL and the touch/thermal node names. takeover: false.
+    HostDevice {
+        name: "galaxy-s23",
+        label: "Galaxy S23 (SM-S911, SM8550)",
+        models: &["SM-S911"],
+        devices: &["dm1q"],
+        socs: &["SM8550"],
+        platforms: &["kalama"],
+        config: &["panel-fallback=1080x2340@120"],
         env: NONE,
         takeover: false,
     },
@@ -341,7 +502,18 @@ fn compatible_has(list: &str, name: &str) -> bool {
 pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
     let any_case = |list: &[&str], value: &str| !value.is_empty() && list.iter().any(|s| s.eq_ignore_ascii_case(value));
     if !f.model.is_empty() {
-        if let Some(e) = TABLE.iter().find(|e| e.models.iter().any(|m| f.model.starts_with(m))) {
+        let model_matches = |e: &&HostDevice| e.models.iter().any(|m| f.model.starts_with(m));
+        let hw_agrees = |e: &&HostDevice| {
+            any_case(e.devices, &f.device)
+                || (!f.soc_model.is_empty() && e.socs.iter().any(|s| s.eq_ignore_ascii_case(&f.soc_model)))
+                || (!f.machine.is_empty() && e.socs.iter().any(|s| s.eq_ignore_ascii_case(&f.machine)))
+                || any_case(e.platforms, &f.platform)
+                || (!f.compatible.is_empty()
+                    && (e.socs.iter().any(|n| compatible_has(&f.compatible, n))
+                        || e.platforms.iter().any(|n| compatible_has(&f.compatible, n))))
+        };
+        if let Some(e) = TABLE.iter().filter(model_matches).find(hw_agrees).or_else(|| TABLE.iter().find(model_matches))
+        {
             return Some((e, format!("ro.product.model={}", f.model)));
         }
     }
@@ -466,6 +638,10 @@ pub fn host_tool(hw: &mut HwSettings) -> Result<(Option<&'static HostDevice>, St
     let setting = var("ONEIOS_HOST_DEVICE");
     let (entry, f, why) = host_choose(&setting, &var("ONEIOS_HOST_PROPS"), &var("ONEIOS_HOST_ROOT"))
         .map_err(|why| format!("host: {why} (ONEIOS_HOST_DEVICE: auto, none or one of {})", host_names()))?;
+    if hw.has_auto() {
+        let resolved = super::treble::resolve_auto_backend(&f, entry);
+        hw.resolve_auto(resolved);
+    }
     let Some(e) = entry else {
         let line = if setting.eq_ignore_ascii_case("none") {
             "host: detection off (ONEIOS_HOST_DEVICE=none): today's defaults".to_owned()

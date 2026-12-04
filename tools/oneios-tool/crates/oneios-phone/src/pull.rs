@@ -366,7 +366,7 @@ impl Job<'_> {
 
     /// The phone's SHA-256 of chunk `i`'s range: one more read of the same named file.
     fn phone_sum(&self, i: usize) -> Result<String> {
-        let cmd = format!("su -c '{} | {BUSYBOX} sha256sum'", range_reader(&self.head, i));
+        let cmd = self.adb.root_cmd(&format!("{} | {BUSYBOX} sha256sum", range_reader(&self.head, i)));
         let (said, _) = self.stream(&cmd, |wire| {
             let mut said = String::new();
             wire.take(4096).read_to_string(&mut said).context("reading the phone's sha256sum")?;
@@ -401,7 +401,7 @@ impl Job<'_> {
     fn copy(&mut self, i: usize) -> Result<Copied> {
         let (at, len) = self.head.range(i);
         self.clear(i)?;
-        let cmd = format!("su -c '{} | {BUSYBOX} gzip -1 -c'", range_reader(&self.head, i));
+        let cmd = self.adb.root_cmd(&format!("{} | {BUSYBOX} gzip -1 -c", range_reader(&self.head, i)));
         let (name, begun, total) = (self.name(i), Instant::now(), self.head.size);
         let (file, mut last, terminal) = (&self.file, self.last_line, io::stderr().is_terminal());
         let ((written, longer), wire) = self.stream(&cmd, |wire| {

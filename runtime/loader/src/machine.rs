@@ -198,6 +198,15 @@ pub struct Machine {
     pub display_height: u32,
     pub display_scale: u32,
     pub display_hz: u32,
+    /// The panel's rounded corners in points (0 = say nothing): /product display-corner-radius, two little-endian
+    /// u32s, the radius and 1 (24A446's V54 tree has 62 and 1 on the 62-point Pro Max). iOS insets the status bar and
+    /// masks the screen by it; without it the guest lays out for square corners and the phone's own corner cut clips
+    /// the picture (the Galaxy S25's is 34: its stock ROM's framework overlay says rounded_corner_radius_top and
+    /// _bottom = 34 dp, 102 px at the UI scale of 3).
+    pub corner_radius: u32,
+    /// /product artwork-device-subtype (0 = from the panel): 2340 on a 1080x2340 panel (at @3x that is the iPhone
+    /// 12/13 mini's 360x780-point grid), else 2868 (the iPhone18,2's Pro Max set).
+    pub artwork_subtype: u32,
     /// The cameras iOS is told about (CAMERA_*; 0 = none), used only with an "oneios,camera" device: /arm-io/isp
     /// camera-rear and camera-front (MobileGestalt's rear-facing-camera, front-facing-camera and still-camera, which
     /// SpringBoard shows Camera.app by), an empty /product/camera (video-camera), and /product unique-model
@@ -230,6 +239,10 @@ pub struct Machine {
     /// first address iOS tasks may not use
     pub user_va_limit: u64,
     pub host_page_size: u32,
+    /// /product device-perf-memory-class (CoreUI's memory performance class, [`MemoryClass`]): off unless
+    /// ONEIOS_MEMORY_CLASS is set in the environment ([`MemoryClass::from_env`], read by [`Machine::default`]), so an
+    /// S24 Ultra boot keeps the /product (and the identity hash) it had until a phone boot compares the two.
+    pub memory_class: MemoryClass,
 }
 
 impl Default for Machine {
@@ -282,6 +295,8 @@ impl Default for Machine {
             display_height: 0,
             display_scale: 0,
             display_hz: 0,
+            corner_radius: 0,
+            artwork_subtype: 0,
             cameras: 0,
             unique_model: None,
             product_id: None,
@@ -292,8 +307,98 @@ impl Default for Machine {
             host_io_size: 0,
             user_va_limit: 0,
             host_page_size: 0,
+            memory_class: MemoryClass::from_env(),
         }
     }
+}
+
+// ---- CoreUI's memory class (/product device-perf-memory-class) ------------------------------------------------------
+// Ported from YumikoHayamato/OneiOS take23 (d851adef; take19's whole-GiB rule was 01a98305): CoreUI's own table,
+// _gThemeMemoryPerformanceClasses, read in 24A446's shared cache (value, size): 0 512MB, 1 1GB, 15 1.5GB, 2 2GB, 4 3GB,
+// 3 4GB, 6 6GB, 8 8GB, 9 9GB, 12 12GB, 16 16GB. The value is NOT the GiB: 3 is the 4 GB class and 4 the 3 GB one, and
+// there is no 5, 7, 10 or 11 (take19 wrote the whole GiB: 4 for 4608 MiB, which CoreUI reads as its 3 GB class).
+
+/// CoreUI's memory performance classes, the largest first: (the value, its size in MiB).
+pub const MEMORY_CLASSES: [(u32, u32); 11] = [
+    (16, 16384),
+    (12, 12288),
+    (9, 9216),
+    (8, 8192),
+    (6, 6144),
+    (3, 4096),
+    (4, 3072),
+    (2, 2048),
+    (15, 1536),
+    (1, 1024),
+    (0, 512),
+];
+
+/// The iPhone18,2's own class (its device tree's /product device-perf-memory-class, docs/userland.md): the bound when
+/// the machine has no identity tree that says otherwise.
+pub const IPHONE_MEMORY_CLASS: u32 = 12;
+
+/// The environment variable that turns the memory class on (xnuhost's environment): `auto` or a class of
+/// [`MEMORY_CLASSES`]; unset, empty or `off`: no property (the tree as before).
+pub const MEMORY_CLASS_ENV: &str = "ONEIOS_MEMORY_CLASS";
+
+/// The size in MiB of the class `value`; None for a value CoreUI's table does not hold (5, 7, 10, ...).
+pub fn memory_class_mib(value: u32) -> Option<u32> {
+    MEMORY_CLASSES.iter().find(|(v, _)| *v == value).map(|(_, mib)| *mib)
+}
+
+/// The class of a machine with `ram_mib` of RAM: the largest of CoreUI's classes whose size the RAM holds and that is no
+/// larger than Apple's own class `most` (a bound by size, not by number; a `most` the table does not hold bounds
+/// nothing). Under 1 GiB: 0, the 512 MB class.
+pub fn memory_class_of(ram_mib: u64, most: u32) -> u32 {
+    let most_mib = memory_class_mib(most).unwrap_or(u32::MAX);
+    MEMORY_CLASSES
+        .iter()
+        .find(|(v, mib)| (*v == 0 || u64::from(*mib) <= ram_mib) && *mib <= most_mib)
+        .map_or(0, |(v, _)| *v)
+}
+
+/// /product device-perf-memory-class: off (the default: no property, an identity tree's own value kept), auto (the
+/// class of the RAM the device is said to have, [`memory_class_of`]), or one of CoreUI's classes (at most Apple's own
+/// by size: a larger one is written as Apple's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MemoryClass {
+    #[default]
+    Off,
+    Auto,
+    Fixed(u32),
+}
+
+impl MemoryClass {
+    /// `off` (or ""), `auto`, or a value of [`MEMORY_CLASSES`]; Err for any other text.
+    pub fn parse(text: &str) -> Result<MemoryClass, Error> {
+        match text.trim() {
+            "" | "off" => Ok(MemoryClass::Off),
+            "auto" => Ok(MemoryClass::Auto),
+            n => match n.parse::<u32>() {
+                Ok(v) if memory_class_mib(v).is_some() => Ok(MemoryClass::Fixed(v)),
+                _ => Err(Error("ONEIOS_MEMORY_CLASS: off, auto or one of CoreUI's classes 0 1 15 2 4 3 6 8 9 12 16")),
+            },
+        }
+    }
+
+    /// [`MEMORY_CLASS_ENV`] of this process; off when unset or not one of [`MemoryClass::parse`]'s words (a typing
+    /// mistake changes nothing: the tree stays as it was).
+    pub fn from_env() -> MemoryClass {
+        std::env::var(MEMORY_CLASS_ENV).ok().and_then(|v| MemoryClass::parse(&v).ok()).unwrap_or_default()
+    }
+}
+
+/// The identity tree's own /product device-perf-memory-class: (its value, its width in bytes) when it is a
+/// little-endian integer of 1 to 8 bytes and 1 to 65535.
+fn identity_memory_class(id_product: Option<&Node>) -> Option<(u32, usize)> {
+    let p = id_product?.get("device-perf-memory-class")?;
+    if p.value.is_empty() || p.value.len() > 8 {
+        return None;
+    }
+    let mut b = [0u8; 8];
+    b[..p.value.len()].copy_from_slice(&p.value);
+    let v = u64::from_le_bytes(b);
+    (1..=65535).contains(&v).then_some((v as u32, p.value.len()))
 }
 
 fn adler32(p: &[u8]) -> u32 {
@@ -724,6 +829,23 @@ impl Machine {
         }
     }
 
+    /// What [`Machine::memory_class`] writes as /product device-perf-memory-class: (the class, its width in bytes), None
+    /// when off. Auto: the class of the RAM the device is said to have (view_size, xnuhost's ram-view=, else the
+    /// kernel's window dram_size: the RAM less the frame, the GPU and the media pools), at most Apple's own class (the
+    /// identity tree's, else [`IPHONE_MEMORY_CLASS`]) by size; a fixed class likewise at most Apple's.
+    pub fn memory_class_value(&self, id_product: Option<&Node>) -> Option<(u32, usize)> {
+        let own = identity_memory_class(id_product);
+        let most = own.map_or(IPHONE_MEMORY_CLASS, |(v, _)| v);
+        let width = own.map_or(4, |(_, w)| w);
+        let ram_mib = if self.view_size != 0 { self.view_size } else { self.dram_size } >> 20;
+        let value = match self.memory_class {
+            MemoryClass::Off => return None,
+            MemoryClass::Auto => memory_class_of(ram_mib, most),
+            MemoryClass::Fixed(v) => memory_class_of(memory_class_mib(v).map_or(0, u64::from), most),
+        };
+        Some((value, width))
+    }
+
     fn product(&self, product: &mut Node, id_product: Option<&Node>, cameras: u32) {
         if let Some(idp) = id_product {
             for p in idp.props.iter().filter(|p| !product_dropped(&p.name)) {
@@ -758,7 +880,17 @@ impl Machine {
             // the display's (sRGB unless display_gamut says so: the helper tags the frames sRGB), and the GPU
             // fallbacks lose APPLE2 and MTL2,2 as with an identity unless astc (set_featuresets).
             product.put_str("artwork-device-idiom", "phone");
-            product.put_u32("artwork-device-subtype", 2868);
+            // The subtype names the artwork and the layout metrics: the panel's own (2340 for a 1080x2340 panel, the
+            // iPhone 12/13 mini's grid) unless the host says otherwise; 2868 (the iPhone18,2's Pro Max) for every
+            // other panel, as before.
+            let subtype = if self.artwork_subtype != 0 {
+                self.artwork_subtype
+            } else if (self.display_width, self.display_height) == (1080, 2340) {
+                2340
+            } else {
+                2868
+            };
+            product.put_u32("artwork-device-subtype", subtype);
             product.put_str("artwork-display-gamut", self.display_gamut.as_deref().unwrap_or("sRGB"));
             product.put_str("artwork-dynamic-displaymode", "0");
             product.put_str("graphics-featureset-class", "APPLE10");
@@ -769,10 +901,26 @@ impl Machine {
                 self.astc,
             );
         }
-        // The artwork scale follows the UI scale (the identity tree's is the iPhone panel's 3). The artwork subtype
-        // stays the identity's (2868 for iPhone18,2): it names a set of assets, and no set exists for another height.
+        // The artwork scale follows the UI scale (the identity tree's is the iPhone panel's 3). The artwork subtype is
+        // the identity's own, or (no identity) the panel's: 2340 on a 1080x2340 panel (the iPhone 12/13 mini's grid),
+        // else 2868 (the iPhone18,2's). docs/userland.md, "The artwork answers".
         if self.display_scale != 0 {
             product.put_u32("artwork-scale-factor", self.display_scale);
+        }
+        // The panel's corners, in points: two little-endian u32s (the radius, then 1, as the V54 tree has 62 and 1 on
+        // the Pro Max). iOS insets the status bar and masks the screen by it; an identity tree's own value stays
+        // unless corner-radius= was given (xnuhost's config.corner_radius, the host phone's row).
+        if self.corner_radius != 0 {
+            let mut v = [0u8; 8];
+            v[..4].copy_from_slice(&self.corner_radius.to_le_bytes());
+            v[4..].copy_from_slice(&1u32.to_le_bytes());
+            product.put("display-corner-radius", v);
+        }
+        // CoreUI's memory class (ONEIOS_MEMORY_CLASS, off by default: an identity tree's own value stays, a tree without
+        // one has none). CoreUI sizes its caches by it; Apple's 12 is the 12 GB iPhone's, not a VM's. Written in the
+        // width the identity's property has (4 bytes without one).
+        if let Some((value, width)) = self.memory_class_value(id_product) {
+            product.put("device-perf-memory-class", &u64::from(value).to_le_bytes()[..width]);
         }
         product.put_str("model", "oneios,xnuhost");
         // The cameras (with the camera device only, so a host without one keeps the tree it had). 24A446's
@@ -792,7 +940,10 @@ impl Machine {
         // the sealed V54 folder. self.unique_model (xnuhost's camera-model=) wins; without it an identity tree's
         // /product keeps its own.
         if cameras != 0 {
-            product.add("camera");
+            let cam = product.add("camera");
+            if cameras & CAMERA_REAR != 0 {
+                cam.put_u32("flash", 1);
+            }
             if self.unique_model.is_some() || product.get("unique-model").is_none() {
                 product.put_str("unique-model", self.unique_model.as_deref().unwrap_or(CAMERA_MODEL));
             }
@@ -959,4 +1110,146 @@ pub fn identity(tree: &mut Node) -> u64 {
     let h = identity_hash(tree);
     tree.add("chosen").put_u64("oneios-identity", h);
     h
+}
+
+#[cfg(test)]
+mod memory_class_tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    fn machine(class: MemoryClass, dram_mib: u64) -> Machine {
+        let mut m = Machine { memory_class: class, ..Machine::default() };
+        m.board(2, &[DeviceKind::Block, DeviceKind::Input]);
+        m.timebase_hz = 19_200_000;
+        m.dram_base = 0x8_0000_4000;
+        m.dram_size = dram_mib * MIB;
+        m.model = Some("iPhone18,2".into());
+        m.host_vector = 0x20_0010_0000;
+        m.user_va_limit = 0x7e_0000_0000;
+        m.host_page_size = 4096;
+        m
+    }
+
+    fn class_in(t: &Node) -> Option<Vec<u8>> {
+        t.child("product").and_then(|p| p.get("device-perf-memory-class")).map(|p| p.value.clone())
+    }
+
+    /// An identity tree (the iPhone's own decoded DeviceTree) whose /product has `class` in `width` bytes.
+    fn identity(class: u64, width: usize) -> Node {
+        let mut id = Node::new("device-tree");
+        id.put_str("model", "iPhone18,2");
+        id.put_str("target-type", "V54");
+        id.add("product").put("device-perf-memory-class", &class.to_le_bytes()[..width]);
+        id
+    }
+
+    /// Every tier of CoreUI's table (_gThemeMemoryPerformanceClasses), and the RAM between them: the largest class the
+    /// RAM holds, at most Apple's 12 (YumikoHayamato/OneiOS take23's sizes).
+    #[test]
+    fn every_tier() {
+        let want = [
+            (0, 0),
+            (512, 0),
+            (1023, 0),
+            (1024, 1),
+            (1535, 1),
+            (1536, 15),
+            (2047, 15),
+            (2048, 2),
+            (3071, 2),
+            (3072, 4),
+            (4095, 4),
+            (4096, 3),
+            (4352, 3),
+            (4608, 3),
+            (5120, 3),
+            (5632, 3),
+            (6143, 3),
+            (6144, 6),
+            (6656, 6),
+            (7168, 6),
+            (8191, 6),
+            (8192, 8),
+            (9215, 8),
+            (9216, 9),
+            (12287, 9),
+            (12288, 12),
+            (16384, 12),
+            (65536, 12),
+        ];
+        for (ram, class) in want {
+            assert_eq!(memory_class_of(ram, IPHONE_MEMORY_CLASS), class, "{ram} MiB");
+        }
+        // Unbounded (Apple's 16, or a bound the table does not hold): the 16 GB class is reachable.
+        assert_eq!(memory_class_of(16384, 16), 16);
+        assert_eq!(memory_class_of(16384, 7), 16);
+        // A smaller Apple class bounds by size: 6 (6 GB) keeps 8 GiB at 6, and 4 (3 GB) keeps 4 GiB at 4, not 3.
+        assert_eq!(memory_class_of(8192, 6), 6);
+        assert_eq!(memory_class_of(4096, 4), 4);
+        assert_eq!(memory_class_of(4096, 3), 3);
+        // The sizes: the value is not the GiB.
+        let sizes = [(0, 512), (1, 1024), (15, 1536), (2, 2048), (4, 3072), (3, 4096), (6, 6144), (8, 8192), (9, 9216)];
+        for (v, mib) in sizes.into_iter().chain([(12, 12288), (16, 16384)]) {
+            assert_eq!(memory_class_mib(v), Some(mib), "class {v}");
+        }
+        for v in [5, 7, 10, 11, 13, 14, 17] {
+            assert_eq!(memory_class_mib(v), None, "class {v}");
+        }
+    }
+
+    #[test]
+    fn parse_and_env() {
+        assert_eq!(MemoryClass::parse(""), Ok(MemoryClass::Off));
+        assert_eq!(MemoryClass::parse("off"), Ok(MemoryClass::Off));
+        assert_eq!(MemoryClass::parse("auto"), Ok(MemoryClass::Auto));
+        assert_eq!(MemoryClass::parse(" 6 "), Ok(MemoryClass::Fixed(6)));
+        for (v, _) in MEMORY_CLASSES {
+            assert_eq!(MemoryClass::parse(&v.to_string()), Ok(MemoryClass::Fixed(v)));
+        }
+        for bad in ["5", "7", "10", "-1", "Auto", "6GB", "4096"] {
+            assert!(MemoryClass::parse(bad).is_err(), "{bad}");
+        }
+        // The default is off (no test of this crate sets the variable).
+        assert!(std::env::var_os(MEMORY_CLASS_ENV).is_none());
+        assert_eq!(Machine::default().memory_class, MemoryClass::Off);
+    }
+
+    /// Off (the default): no property and the same tree, so the S24 Ultra's /product and identity hash stay as they
+    /// were. Auto and a fixed class: the property, 4 bytes without an identity tree.
+    #[test]
+    fn tree_without_identity() {
+        let off = machine(MemoryClass::Off, 6144).tree().unwrap();
+        assert_eq!(class_in(&off), None);
+        assert_eq!(identity_hash(&off), identity_hash(&machine(MemoryClass::default(), 6144).tree().unwrap()));
+        let auto = machine(MemoryClass::Auto, 6144).tree().unwrap();
+        assert_eq!(class_in(&auto), Some(6u32.to_le_bytes().to_vec()));
+        assert_ne!(identity_hash(&auto), identity_hash(&off));
+        // The kernel's window a little under 8 GiB is the 6 GB class; ram-view= (the RAM the device is said to have) wins.
+        let mut m = machine(MemoryClass::Auto, 8000);
+        assert_eq!(m.memory_class_value(None), Some((6, 4)));
+        m.view_size = 8192 * MIB;
+        assert_eq!(m.memory_class_value(None), Some((8, 4)));
+        // At most the iPhone's 12, by size.
+        assert_eq!(machine(MemoryClass::Auto, 20480).memory_class_value(None), Some((12, 4)));
+        assert_eq!(machine(MemoryClass::Fixed(16), 6144).memory_class_value(None), Some((12, 4)));
+        let fixed = machine(MemoryClass::Fixed(4), 6144).tree().unwrap();
+        assert_eq!(class_in(&fixed), Some(4u32.to_le_bytes().to_vec()));
+        assert_eq!(machine(MemoryClass::Fixed(0), 6144).memory_class_value(None), Some((0, 4)));
+    }
+
+    /// With an identity tree: off keeps its own value; auto writes the VM's class in the identity's width, at most its own.
+    #[test]
+    fn tree_with_identity() {
+        let mut m = machine(MemoryClass::Off, 4608);
+        m.identity = Some(identity(12, 4));
+        assert_eq!(class_in(&m.tree().unwrap()), Some(vec![12, 0, 0, 0]));
+        m.memory_class = MemoryClass::Auto;
+        assert_eq!(class_in(&m.tree().unwrap()), Some(vec![3, 0, 0, 0])); // 4608 MiB: the 4 GB class
+        m.identity = Some(identity(6, 1));
+        m.dram_size = 9216 * MIB;
+        assert_eq!(class_in(&m.tree().unwrap()), Some(vec![6])); // at most the identity's own 6 GB class, its 1 byte
+        m.identity = Some(identity(0, 4)); // not a class it can be bounded by: the iPhone's 12, 4 bytes
+        assert_eq!(m.memory_class_value(m.identity.as_ref().and_then(|i| i.child("product"))), Some((9, 4)));
+    }
 }

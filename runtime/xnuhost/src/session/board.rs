@@ -239,9 +239,46 @@ impl Session {
             kernel.segments.len(),
             kernel.entries.len()
         );
-        if kernel.cpusubtype & 0xff_ffff == 2 && hostcalls::info().features & XH_FEATURE_PAC == 0 {
-            loge!("an arm64e kernel needs pointer authentication with keys shared across fork; this host has none");
-            return Err(BootFailed);
+        let has_hw_pac = hostcalls::info().features & XH_FEATURE_PAC != 0;
+        let is_arm64e = kernel.cpusubtype & 0xff_ffff == 2;
+        let emu_active = crate::arm64_emu::resolve_active(config.non_pac_emu, has_hw_pac);
+        crate::arm64_emu::set_active(emu_active);
+        xh_core::insn::TEXT_FIXUP_NON_PAC.store(emu_active, std::sync::atomic::Ordering::Relaxed);
+        if is_arm64e && !has_hw_pac {
+            if config.non_pac_emu == config::NonPacEmu::On {
+                logi!("non-pac-emu: allowing arm64e kernel on non-PAC host via software SIGILL emulation + 1:1 ARMv8.0 patching");
+            } else {
+                loge!(
+                    "an arm64e kernel needs pointer authentication with keys shared across fork; this host has none \
+                     (lower the kernel/userland with 'oneios-tool a64 lower' or pass non-pac-emu=1)"
+                );
+                return Err(BootFailed);
+            }
+        }
+        if emu_active {
+            logi!(
+                "non-pac-emu: on ({}; emulating PAC/LSE/RCpc SIGILL traps with 1:1 ARMv8.0 text/kernel patching)",
+                if has_hw_pac { "forced via non-pac-emu=1" } else { "host lacks hardware PAC" }
+            );
+            if let Some((table_path, explicit)) = discover_a64_table(&config.a64_table, &config.image, &config.data) {
+                match crate::arm64_emu::load_patch_table(&table_path) {
+                    Ok(summary) => logi!(
+                        "non-pac-emu: loaded A64T patch table {} ({} hash pages, {} edits, {} zero-slack pages, {} zero words)",
+                        table_path,
+                        summary.hash_pages,
+                        summary.total_edits,
+                        summary.zero_pages,
+                        summary.total_zero_words
+                    ),
+                    Err(e) if explicit => {
+                        loge!("a64-table {}: {}", table_path, e);
+                        return Err(BootFailed);
+                    }
+                    Err(e) => {
+                        loge!("non-pac-emu: ignoring auto-discovered A64T patch table {}: {}", table_path, e);
+                    }
+                }
+            }
         }
 
         // RAM: the kernel's window, then the GPU's pool (the memory of the renderer's that the guest maps: each 3D
@@ -262,9 +299,11 @@ impl Session {
             kgsl,
             !kgsl && config.gpu == Gpu::Auto && gpu3d_amdgpu::node_check(&gpu3d_amdgpu::System, node).is_ok(),
             || {
+                // The image set is opened further down; the runtime's addon is taken only for the set's build.
+                let early_build = ImageSet::load(&config.image).ok().flatten().map(|s| s.build);
                 let addon = sidecar(&config.kernel, "gpuaddon", 64 << 20)
                     .map(|blob| crate::addon::Addon { blob, cdhashes: Vec::new() })
-                    .or_else(|| crate::addon::runtime_addon(&config.runtime));
+                    .or_else(|| crate::addon::runtime_addon(&config.runtime, early_build.as_deref()));
                 let found = gpu3d_amdgpu::plugin_in_addon(addon.as_ref().map(|a| a.blob.as_slice()), None);
                 addon_read = Some(addon);
                 found
@@ -285,6 +324,13 @@ impl Session {
             return Err(BootFailed);
         }
         let m = mem::state();
+        if emu_active {
+            if let Some((lo, hi)) = crate::arm64_emu::init_kernel_stub_pool(m.fd_phys) {
+                logi!("non-pac-emu: kernel LSE stub pool {} MiB at {:#x}..{:#x}", (hi - lo) >> 20, lo, hi);
+            } else {
+                logi!("non-pac-emu: kernel LSE stub pool unavailable (LSE traps will stay emulated)");
+            }
+        }
         if huge.mode == Huge::Shmem && !m.huge {
             huge.why = "no (madvise(MADV_HUGEPAGE) refused)".into(); // the line above it says why (qemu-user refuses)
         }
@@ -583,6 +629,7 @@ impl Session {
         if pool_bytes != 0 {
             // The GPU's level and priorities (gpu3d_kgsl, drm2kgsl patch 0008; docs/gpu.md 2.2b) read these.
             std::env::set_var("ONEIOS_GPU_LEVEL", config.gpu_level.as_str());
+            std::env::set_var("ONEIOS_GPU_KGSL_UI_RB", if config.gpu_kgsl_ui_rb { "1" } else { "0" });
             if !config.gpu_priority {
                 std::env::set_var("ONEIOS_GPU_PRIORITY", "off");
             }
@@ -600,7 +647,7 @@ impl Session {
                     let addon = addon_read.take().unwrap_or_else(|| {
                         sidecar(&kernel, "gpuaddon", 64 << 20)
                             .map(|blob| crate::addon::Addon { blob, cdhashes: Vec::new() })
-                            .or_else(|| crate::addon::runtime_addon(&config.runtime))
+                            .or_else(|| crate::addon::runtime_addon(&config.runtime, build.as_deref()))
                     });
                     let found =
                         gpu3d_amdgpu::plugin_in_addon(addon.as_ref().map(|a| a.blob.as_slice()), build.as_deref());
@@ -692,9 +739,24 @@ impl Session {
             }
         }
         let have_3d = gpu.is_some();
+        if !have_3d {
+            // No renderer: no Metal accelerator either (config::two_d_metal_off), so backboardd composites on the CPU
+            // instead of holding a Metal device that refuses every open.
+            match config::two_d_metal_off(&mut config.boot_args, config::BOOT_ARGS_SIZE) {
+                Ok(Some(word)) => logi!("gpu: 2D: {word}: no Metal accelerator; CoreAnimation composites on the CPU"),
+                Ok(None) => logi!("gpu: 2D: the boot arguments' oneios-gpu-metal= is kept"),
+                Err(_) => logi!("gpu: 2D: no room in the boot arguments for oneios-gpu-metal=0"),
+            }
+        }
+        if !have_3d && (!kgsl || config.hw.all == onebridges::hw::Backend::Treble) {
+            let vintf = onebridges::hw::treble::read_vintf("");
+            let probe = onebridges::hw::treble::probe_gpu("", &vintf);
+            logi!("gpu: treble probe: {}", probe.summary_line());
+        }
         let (base, spi) = slots.next();
         let Some(input_dev) = input_dev else { return Err(BootFailed) };
-        virtio_gpu::create_3d(base, spi, fb_width, fb_height, gpu).ok_or(BootFailed)?;
+        let gpu_dev = virtio_gpu::create_3d(base, spi, fb_width, fb_height, gpu).ok_or(BootFailed)?;
+        self.gpu = Some(gpu_dev);
         slots.add(DeviceKind::Gpu);
         // The hardware backend of each bridge (hw-backend, onebridges::hw): set before any of them opens.
         onebridges::hw::hw_configure(&config.hw);
@@ -738,6 +800,11 @@ impl Session {
         input_script::start(&input_dev, script_pen_dev).map_err(|_| BootFailed)?;
 
         let mut machine = Machine::default();
+        if config.memory_class != xm::MemoryClass::Off
+            && std::env::var(xm::MEMORY_CLASS_ENV).ok().filter(|v| !v.is_empty()).is_none()
+        {
+            machine.memory_class = config.memory_class;
+        }
         if have_3d {
             machine.gpu_pool_base = phys + window;
             machine.gpu_pool_size = pool_bytes;
@@ -788,6 +855,8 @@ impl Session {
         machine.display_height = fb_height;
         machine.display_scale = config.scale;
         machine.display_hz = self.fb.2;
+        machine.corner_radius = config.corner_radius;
+        machine.artwork_subtype = config.artwork_subtype;
         // astc= (docs/switches.md): /product graphics-featureset-fallbacks keeps APPLE2 and MTL2,2, so MobileGestalt answers
         // DeviceSupportsASTC and CoreUI and Core Animation hand ASTC images to the GPU.
         machine.astc = config.astc;
@@ -854,7 +923,9 @@ impl Session {
             Some(addon) => addon,
             None => sidecar(&config.kernel, "gpuaddon", 64 << 20)
                 .map(|blob| crate::addon::Addon { blob, cdhashes: Vec::new() })
-                .or_else(|| crate::addon::runtime_addon(&config.runtime)),
+                .or_else(|| {
+                    crate::addon::runtime_addon(&config.runtime, self.image_set.as_ref().map(|s| s.build.as_str()))
+                }),
         };
         let policies = sidecar(&config.kernel, "vroot", 128 << 20);
         // Apple's trust caches of the set (IM4P) and the owner module, as the sidecar the kernel takes, unless one is
@@ -909,6 +980,10 @@ impl Session {
                     return Err(BootFailed);
                 }
             }
+        }
+        if let Some((class, _)) = machine.memory_class_value(machine.identity.as_ref().and_then(|i| i.child("product")))
+        {
+            logi!("memory: /product device-perf-memory-class={}", class);
         }
         let mut tree = machine.tree().map_err(|e| {
             loge!("device tree: {}", e);
@@ -967,6 +1042,48 @@ impl Session {
             BootFailed
         })?;
         clear_cache(m.host, layout.used as usize);
+        if emu_active {
+            // Keep com.apple.kec.corecrypto's executable segments untouched so its FIPS Kernel POST self-HMAC
+            // over its sealed bytes passes (corecrypto_kext.c:362); all other kexts + XNU patch in-place.
+            let mut excludes = Vec::new();
+            if let Some(cc) = kernel.entries.iter().find(|e| e.name == "com.apple.kec.corecrypto") {
+                let off = cc.fileoff as usize;
+                if off + 32 <= image.len() {
+                    let ncmds = u32::from_le_bytes(image[off + 16..off + 20].try_into().unwrap()) as usize;
+                    let mut cur = off + 32;
+                    for _ in 0..ncmds {
+                        if cur + 8 > image.len() {
+                            break;
+                        }
+                        let cmd = u32::from_le_bytes(image[cur..cur + 4].try_into().unwrap());
+                        let cmdsize = u32::from_le_bytes(image[cur + 4..cur + 8].try_into().unwrap()) as usize;
+                        if cmdsize < 8 || cur + cmdsize > image.len() {
+                            break;
+                        }
+                        if cmd == 0x19 && cmdsize >= 72 {
+                            // LC_SEGMENT_64: vmaddr @ +24, vmsize @ +32, initprot @ +60 (bit 2 = VM_PROT_EXECUTE)
+                            let vmaddr = u64::from_le_bytes(image[cur + 24..cur + 32].try_into().unwrap());
+                            let vmsize = u64::from_le_bytes(image[cur + 32..cur + 40].try_into().unwrap());
+                            let initprot = u32::from_le_bytes(image[cur + 60..cur + 64].try_into().unwrap());
+                            if initprot & 4 != 0 && vmsize != 0 && excludes.len() < 4 {
+                                let lo = vmaddr.wrapping_add(layout.slide);
+                                excludes.push((lo, lo.saturating_add(vmsize)));
+                            }
+                        }
+                        cur += cmdsize;
+                    }
+                }
+            }
+            crate::arm64_emu::set_kernel_patch_excludes(&excludes);
+            if !excludes.is_empty() {
+                logi!(
+                    "non-pac-emu: keeping {} com.apple.kec.corecrypto executable segment(s) unpatched for FIPS POST ({:#x}..{:#x})",
+                    excludes.len(),
+                    excludes[0].0,
+                    excludes[0].1
+                );
+            }
+        }
         logi!(
             "placed: entry {:#x}, boot_args {:#x}, device tree {} bytes, {} MiB of the window used; boot-args \"{}\"",
             layout.entry_va,
@@ -1009,6 +1126,31 @@ impl Session {
         }
         Ok(Placed { entry_va: layout.entry_va, args_va: layout.args_va })
     }
+}
+
+/// Resolves the runtime `A64T` patch table path when `non-pac-emu` is active:
+/// 1. Explicit `a64-table=PATH` (`explicit = true`; load failure aborts boot).
+/// 2. `<stage>/config/a64-patch-table.bin` beside `image/` (via `config::separate_config_path`).
+/// 3. `<image>/a64-patch-table.bin`.
+fn discover_a64_table(explicit: &str, image: &str, data: &str) -> Option<(String, bool)> {
+    if !explicit.is_empty() {
+        return Some((explicit.to_owned(), true));
+    }
+    if let Some(conf_path) = config::separate_config_path(image, data) {
+        if let Some(parent) = std::path::Path::new(&conf_path).parent() {
+            let cand = parent.join("a64-patch-table.bin");
+            if std::fs::metadata(&cand).ok().is_some_and(|m| m.is_file()) {
+                return Some((cand.to_string_lossy().into_owned(), false));
+            }
+        }
+    }
+    if !image.is_empty() {
+        let cand = std::path::Path::new(image).join("a64-patch-table.bin");
+        if std::fs::metadata(&cand).ok().is_some_and(|m| m.is_file()) {
+            return Some((cand.to_string_lossy().into_owned(), false));
+        }
+    }
+    None
 }
 
 /// The GPU path's lines into the log (0 error, 1 info, 2 debug).
@@ -1099,5 +1241,32 @@ mod tests {
         assert_eq!(s.next(), (xm::BOARD_VIRTIO + xm::BOARD_VIRTIO_SIZE, xm::BOARD_VIRTIO_SPI + 1));
         let mut args = "a=1 b".to_owned();
         assert!(add_boot_arg(&mut args, "oneios-pen=1").is_ok() && args == "a=1 b oneios-pen=1");
+    }
+
+    #[test]
+    fn discover_a64_table_precedence() {
+        let base = std::env::temp_dir().join(format!("oneios-board-a64t-{}", std::process::id()));
+        let stage = base.join("stage");
+        let img = stage.join("image");
+        let cfg = stage.join("config");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&img).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+
+        let img_s = img.to_string_lossy();
+        // Nothing present -> None
+        assert_eq!(discover_a64_table("", &img_s, ""), None);
+        // Explicit path always wins with explicit = true (even if non-existent so boot fails fast).
+        assert_eq!(discover_a64_table("/explicit/t.bin", &img_s, ""), Some(("/explicit/t.bin".to_owned(), true)));
+        // Image fallback when only <image>/a64-patch-table.bin exists.
+        let img_tbl = img.join("a64-patch-table.bin");
+        std::fs::write(&img_tbl, b"x").unwrap();
+        assert_eq!(discover_a64_table("", &img_s, ""), Some((img_tbl.to_string_lossy().into_owned(), false)));
+        // Stage config overrides image fallback when <stage>/config/a64-patch-table.bin exists.
+        let cfg_tbl = cfg.join("a64-patch-table.bin");
+        std::fs::write(&cfg_tbl, b"y").unwrap();
+        assert_eq!(discover_a64_table("", &img_s, ""), Some((cfg_tbl.to_string_lossy().into_owned(), false)));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -32,7 +32,7 @@ pub const TABLE: &[HostDevice] = &[
         devices: &["e3q"],
         socs: &["SM8650"],
         platforms: &["pineapple"],
-        config: &[],
+        config: &["pen=auto", "encoder=auto"],
         env: &[],
         takeover: true,
     },
@@ -43,7 +43,12 @@ pub const TABLE: &[HostDevice] = &[
         devices: &["pa3q"],
         socs: &["SM8750"],
         platforms: &["sun"],
-        config: &[],
+        config: &[
+            "panel-fallback=1440x3120@120",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1",
+            "pen=auto",
+            "encoder=auto",
+        ],
         env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
         takeover: false,
     },
@@ -54,7 +59,28 @@ pub const TABLE: &[HostDevice] = &[
         devices: &["pa1q"],
         socs: &["SM8750"],
         platforms: &["sun"],
-        config: &["panel-fallback=1080x2340@120"],
+        config: &[
+            "panel-fallback=1080x2340@120",
+            "corner-radius=34",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1",
+            "hw-backend-thermal=treble",
+            "hw-backend-fallback=1",
+        ],
+        env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
+        takeover: false,
+    },
+    HostDevice {
+        name: "galaxy-s25-plus",
+        label: "Galaxy S25+ (SM-S936, SM8750)",
+        models: &["SM-S936"],
+        devices: &["pa2q"],
+        socs: &["SM8750"],
+        platforms: &["sun"],
+        config: &[
+            "panel-fallback=1440x3120@120",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1",
+            "encoder=auto",
+        ],
         env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
         takeover: false,
     },
@@ -66,8 +92,30 @@ pub const TABLE: &[HostDevice] = &[
         socs: &["SM8850"],
         platforms: &["canoe"],
         config: &[],
-        env: &["ONEIOS_BRIGHT_MAX=2300"],
+        env: &["ONEIOS_BRIGHT_MAX=2300", "ONEIOS_AUDIO_PROBE_PREFILL=1"],
         takeover: true,
+    },
+    HostDevice {
+        name: "galaxy-s26",
+        label: "Galaxy S26 (SM-S942 / SM-S941 / SC-51G, SM8850)",
+        models: &["SM-S942", "SM-S941", "SC-51G", "SCG36"],
+        devices: &["m1q"],
+        socs: &["SM8850"],
+        platforms: &["canoe"],
+        config: &["panel-fallback=1080x2340@120"],
+        env: &["ONEIOS_BRIGHT_MAX=2300", "ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
+        takeover: false,
+    },
+    HostDevice {
+        name: "galaxy-s26-exynos",
+        label: "Galaxy S26 (SM-S942 / SM-S941, s5e9965)",
+        models: &["SM-S942", "SM-S941"],
+        devices: &["m1s"],
+        socs: &["s5e9965"],
+        platforms: &["s5e9965", "erd9965"],
+        config: &["gpu=2d", "panel-fallback=1080x2340@120"],
+        env: &[],
+        takeover: false,
     },
     HostDevice {
         name: "galaxy-a56",
@@ -88,6 +136,45 @@ pub const TABLE: &[HostDevice] = &[
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
         ],
+        env: &[],
+        takeover: false,
+    },
+    HostDevice {
+        name: "xiaomi-mi-a3",
+        label: "Xiaomi Mi A3 (laurel_sprout, SM6125)",
+        models: &["Mi A3"],
+        devices: &["laurel_sprout"],
+        socs: &["SM6125", "Trinket"],
+        platforms: &["trinket"],
+        config: &[
+            "gpu=auto",
+            "panel-fallback=720x1560@60",
+            "width=720",
+            "height=1560",
+            "scale=2",
+            "hz=60",
+            "return-graceful-ms=4000",
+            "astc=0",
+            "hw-backend=treble",
+            "hw-backend-fallback=1",
+            "ram-gpu-reserve=1024M",
+            "ram-tasks=200",
+            "ram-tasks-awake=100",
+            "ram-task-cost=2M",
+            "ram-session-reserve=512M",
+            "sensors-hz=25",
+        ],
+        env: &["ONEIOS_BRIGHT_MAX=2047"],
+        takeover: false,
+    },
+    HostDevice {
+        name: "galaxy-s23",
+        label: "Galaxy S23 (SM-S911, SM8550)",
+        models: &["SM-S911"],
+        devices: &["dm1q"],
+        socs: &["SM8550"],
+        platforms: &["kalama"],
+        config: &["panel-fallback=1080x2340@120"],
         env: &[],
         takeover: false,
     },
@@ -147,8 +234,18 @@ fn compatible_has(list: &str, name: &str) -> bool {
 
 /// The entry the facts match, in host_device.rs's order, and the fact that matched it.
 pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
+    let any_case = |list: &[&str], value: &str| !value.is_empty() && list.iter().any(|s| s.eq_ignore_ascii_case(value));
     if !f.model.is_empty() {
-        if let Some(e) = TABLE.iter().find(|e| e.models.iter().any(|m| f.model.starts_with(m))) {
+        let model_matches = |e: &&HostDevice| e.models.iter().any(|m| f.model.starts_with(m));
+        let hw_agrees = |e: &&HostDevice| {
+            any_case(e.devices, &f.device)
+                || (!f.soc_model.is_empty() && e.socs.iter().any(|s| s.eq_ignore_ascii_case(&f.soc_model)))
+                || (!f.machine.is_empty() && e.socs.iter().any(|s| s.eq_ignore_ascii_case(&f.machine)))
+                || any_case(e.platforms, &f.platform)
+                || (!f.compatible.is_empty()
+                    && e.socs.iter().chain(e.platforms).any(|n| compatible_has(&f.compatible, n)))
+        };
+        if let Some(e) = TABLE.iter().filter(model_matches).find(hw_agrees).or_else(|| TABLE.iter().find(model_matches)) {
             return Some((e, format!("ro.product.model={}", f.model)));
         }
     }
@@ -224,11 +321,30 @@ mod tests {
         }
         assert_eq!(name(&facts("SM-S938B", "pa3q", "sun", "SM8750")), "galaxy-s25-ultra");
         assert_eq!(name(&facts("SM-S931B", "pa1q", "sun", "SM8750")), "galaxy-s25");
+        // The S25+ (Clysmic590/OneIOS-s25plus): by its model, its codename alone, and never the S25 Ultra's SoC entry.
+        assert_eq!(name(&facts("SM-S936B", "pa2q", "sun", "SM8750")), "galaxy-s25-plus");
+        assert_eq!(name(&facts("SM-S936U1", "pa2q", "sun", "SM8750")), "galaxy-s25-plus");
+        assert_eq!(name(&facts("", "pa2q", "", "")), "galaxy-s25-plus");
+        assert_eq!(name(&facts("SM-S936B", "", "", "SM8750")), "galaxy-s25-plus");
         assert_eq!(name(&facts("SM-S948B", "", "", "SM8850")), "galaxy-s26-ultra");
         // The S26 Ultra by its codename and platform alone (port-sm8850-s26: m3q, canoe [F]), as a ROM that renames it.
         assert_eq!(name(&facts("Galaxy S26 Ultra", "m3q", "", "")), "galaxy-s26-ultra");
         assert_eq!(name(&facts("", "", "canoe", "")), "galaxy-s26-ultra");
+        assert_eq!(name(&facts("SC-51G", "m1q", "canoe", "SM8850")), "galaxy-s26");
+        assert_eq!(name(&facts("SM-S942U", "m1q", "canoe", "SM8850")), "galaxy-s26");
+        assert_eq!(name(&facts("SM-S942B", "m1s", "s5e9965", "s5e9965")), "galaxy-s26-exynos");
+        assert_eq!(name(&facts("", "m1s", "", "")), "galaxy-s26-exynos");
         assert_eq!(name(&facts("SM-A566E", "a56x", "s5e8855", "s5e8855")), "galaxy-a56");
+        // The Galaxy S23 (issue #111): SM-S911, dm1q, SM8550, kalama — by model, codename, SoC and platform.
+        assert_eq!(name(&facts("SM-S911B", "dm1q", "kalama", "SM8550")), "galaxy-s23");
+        assert_eq!(name(&facts("", "dm1q", "", "")), "galaxy-s23");
+        assert_eq!(name(&facts("SM-S911U", "", "", "SM8550")), "galaxy-s23");
+        assert_eq!(name(&facts("", "", "kalama", "")), "galaxy-s23");
+        // Xiaomi Mi A3 (laurel_sprout, SM6125 / trinket): model, codename with empty ro.soc.model, SoC, and platform.
+        assert_eq!(name(&facts("Mi A3", "laurel_sprout", "trinket", "SM6125")), "xiaomi-mi-a3");
+        assert_eq!(name(&facts("", "laurel_sprout", "trinket", "")), "xiaomi-mi-a3");
+        assert_eq!(name(&facts("", "", "trinket", "")), "xiaomi-mi-a3");
+        assert_eq!(name(&facts("", "", "", "Trinket")), "xiaomi-mi-a3");
         assert_eq!(name(&facts("", "pa1q", "", "")), "galaxy-s25");
         assert_eq!(name(&facts("SM-S921B", "e1q", "pineapple", "SM8650")), "galaxy-s24-ultra");
         assert_eq!(name(&facts("", "", "SUN", "")), "galaxy-s25-ultra");
@@ -244,11 +360,17 @@ mod tests {
     #[test]
     fn lines() {
         let f = parse("ro.product.model=SM-S928B\nro.product.device=e3q\nro.board.platform=pineapple\nro.soc.model=SM8650\nro.soc.manufacturer=QTI\nsoc0.machine=\nsoc0.soc_id=\ndt=\n");
-        assert_eq!(line(&f), "host: galaxy-s24-ultra (Galaxy S24 Ultra (SM-S928, SM8650)), matched by ro.product.model=SM-S928B; defaults: none (today's)");
+        assert_eq!(line(&f), "host: galaxy-s24-ultra (Galaxy S24 Ultra (SM-S928, SM8650)), matched by ro.product.model=SM-S928B; defaults: pen=auto, encoder=auto");
         let f = parse("ro.product.model=SM-A566E\nro.soc.model=s5e8855\n");
         assert_eq!(line(&f), "host: galaxy-a56 (Galaxy A56 (SM-A566, Exynos 1580)), matched by ro.product.model=SM-A566E; defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend-haptics=treble, hw-backend-fallback=1");
+        let f = parse("ro.product.model=Mi A3\nro.product.device=laurel_sprout\nro.board.platform=trinket\nro.soc.model=\n");
+        assert_eq!(line(&f), "host: xiaomi-mi-a3 (Xiaomi Mi A3 (laurel_sprout, SM6125)), matched by ro.product.model=Mi A3; defaults: gpu=auto, panel-fallback=720x1560@60, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend=treble, hw-backend-fallback=1, ram-gpu-reserve=1024M, ram-tasks=200, ram-tasks-awake=100, ram-task-cost=2M, ram-session-reserve=512M, sensors-hz=25, ONEIOS_BRIGHT_MAX=2047");
+        let f = parse("ro.product.model=SM-S936B\nro.product.device=pa2q\nro.soc.model=SM8750\n");
+        assert_eq!(line(&f), "host: galaxy-s25-plus (Galaxy S25+ (SM-S936, SM8750)), matched by ro.product.model=SM-S936B; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1, encoder=auto, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3");
         let f = parse("ro.product.model=SM-S948B\nro.soc.model=SM8850\n");
-        assert!(line(&f).ends_with("defaults: ONEIOS_BRIGHT_MAX=2300"));
+        assert!(line(&f).ends_with("defaults: ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1"));
+        let f = parse("ro.product.model=SM-S911B\nro.product.device=dm1q\nro.board.platform=kalama\nro.soc.model=SM8550\n");
+        assert_eq!(line(&f), "host: galaxy-s23 (Galaxy S23 (SM-S911, SM8550)), matched by ro.product.model=SM-S911B; defaults: panel-fallback=1080x2340@120");
         let f = parse("ro.product.model=Pixel 11 Pro\nro.soc.model=Tensor G5\nsoc0.soc_id=519\ndt=google,zuma,\n");
         assert_eq!(
             line(&f),

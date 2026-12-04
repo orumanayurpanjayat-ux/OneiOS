@@ -3,7 +3,9 @@
 // scalers (oneios_camera_scale.c). The named formats are the numbers of V54's AVCaptureSession.plist stream formats
 // (iPhone18,2, 24A446), written out by hand: no Apple file is read.
 #include "oneios_camera_formats.h"
+#include "oneios_camera_pool.h"
 #include "OneiOSCamera.h"
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -291,6 +293,152 @@ static void scalers(void)
   CHECK(y8[0][0] == 16 && y8[0][1] == 235 && c8[0][0] == 16 + 128 * 224 / 255);
   CHECK(oneios_camera_scale_bgra(&h, picture, &bgra[0][0], 4 * W, W, H) == 0);
   CHECK(bgra[0][0] == 0 && bgra[0][4] == 255 && bgra[0][3] == 255);
+
+  // xf20 / xf22: 10-bit full range (0..1023 in top 10 bits)
+  memset(y16, 0, sizeof y16);
+  memset(c16, 0, sizeof c16);
+  CHECK(oneios_camera_scale_10bit_range(&h, picture, &y16[0][0], 2 * W, &c16[0][0], 2 * W, W, H, false, false) == 0);
+  CHECK((y16[0][0] | y16[0][1] << 8) == 0);
+  CHECK((y16[0][2] | y16[0][3] << 8) == 1023 << 6);
+  CHECK((c16[0][0] | c16[0][1] << 8) == (128u * 1023u / 255u) << 6);
+  CHECK(oneios_camera_scale_10bit_range(&h, picture, &y16[0][0], 2 * W, &c16[0][0], 2 * W, W, H, true, false) == 0);
+  CHECK((c16[H - 1][0] | c16[H - 1][1] << 8) == (128u * 1023u / 255u) << 6);
+
+  // 1:1 full-range fast path and DDA non-power-of-two scaling match exact integer formula
+  enum { SW = 10, SH = 6, SS = 12, DW = 6, DH = 4 };
+  static uint8_t src[SS * SH * 3 / 2], dst_y[DH][DW], dst_c[DH / 2][DW], dst_y1[SH][SW], dst_c1[SH / 2][SW];
+  struct oneios_camera_frame hs = { .width = SW, .height = SH, .stride = SS };
+  for (unsigned row = 0; row < SH; row++) {
+    for (unsigned col = 0; col < SW; col++) src[row * SS + col] = (uint8_t)(row * 31 + col * 7);
+  }
+  for (unsigned row = 0; row < SH / 2; row++) {
+    for (unsigned col = 0; col < SW; col++) src[(SH + row) * SS + col] = (uint8_t)(100 + row * 13 + col * 3);
+  }
+  CHECK(oneios_camera_scale_nv12(&hs, src, &dst_y1[0][0], SW, &dst_c1[0][0], SW, SW, SH, false) == 0);
+  bool exact = true;
+  for (unsigned row = 0; row < SH; row++) {
+    if (memcmp(dst_y1[row], src + row * SS, SW) != 0) exact = false;
+  }
+  for (unsigned row = 0; row < SH / 2; row++) {
+    if (memcmp(dst_c1[row], src + (SH + row) * SS, SW) != 0) exact = false;
+  }
+  CHECK(exact);
+  CHECK(oneios_camera_scale_nv12(&hs, src, &dst_y[0][0], DW, &dst_c[0][0], DW, DW, DH, false) == 0);
+  exact = true;
+  for (unsigned row = 0; row < DH; row++) {
+    for (unsigned col = 0; col < DW; col++) {
+      if (dst_y[row][col] != src[(row * SH / DH) * SS + (col * SW / DW)]) exact = false;
+    }
+  }
+  for (unsigned row = 0; row < DH / 2; row++) {
+    for (unsigned col = 0; col < DW / 2; col++) {
+      unsigned sy = row * (SH / 2) / (DH / 2), sx = col * (SW / 2) / (DW / 2);
+      if (dst_c[row][2 * col] != src[(SH + sy) * SS + 2 * sx] || dst_c[row][2 * col + 1] != src[(SH + sy) * SS + 2 * sx + 1]) exact = false;
+    }
+  }
+  CHECK(exact);
+
+  // Null pointers and invalid source geometry are refused with -EINVAL
+  struct oneios_camera_frame bad = { .width = 8, .height = 4, .stride = 4 };
+  CHECK(oneios_camera_scale_nv12(NULL, picture, &y8[0][0], W, &c8[0][0], W, W, H, false) == -EINVAL);
+  CHECK(oneios_camera_scale_nv12(&bad, picture, &y8[0][0], W, &c8[0][0], W, W, H, false) == -EINVAL);
+  CHECK(oneios_camera_scale_nv12(&h, picture, NULL, W, &c8[0][0], W, W, H, false) == -EINVAL);
+  CHECK(oneios_camera_scale_10bit_range(&bad, picture, &y16[0][0], 2 * W, &c16[0][0], 2 * W, W, H, false, false) == -EINVAL);
+  CHECK(oneios_camera_scale_bgra(&bad, picture, &bgra[0][0], 4 * W, W, H) == -EINVAL);
+}
+
+struct fake_buf {
+  int id;
+  bool checked_out;
+  bool in_use;
+};
+
+struct fake_pool {
+  struct fake_buf bufs[6];
+  unsigned count;
+  unsigned cursor;
+  unsigned releases;
+};
+
+static void *fake_create(void *ctx)
+{
+  struct fake_pool *p = ctx;
+  for (unsigned i = 0; i < p->count; i++) {
+    unsigned idx = (p->cursor + i) % p->count;
+    if (!p->bufs[idx].checked_out) {
+      p->bufs[idx].checked_out = true;
+      p->cursor = (idx + 1) % p->count;
+      return &p->bufs[idx];
+    }
+  }
+  return NULL;
+}
+
+static bool fake_in_use(void *ctx, void *buf)
+{
+  (void)ctx;
+  return ((struct fake_buf *)buf)->in_use;
+}
+
+static void fake_release(void *ctx, void *buf)
+{
+  struct fake_pool *p = ctx;
+  struct fake_buf *b = buf;
+  b->checked_out = false;
+  p->releases++;
+}
+
+static void pool_lifecycle(void)
+{
+  static const struct ocp_ops ops = { fake_create, fake_in_use, fake_release };
+  struct fake_pool p = { .count = 4 };
+  for (unsigned i = 0; i < p.count; i++) p.bufs[i].id = (int)i;
+  struct ocp_held held = { 0 };
+  unsigned skipped = 0;
+
+  // Buffers still marked IOSurfaceIsInUse are skipped and set aside so the pool yields an idle buffer.
+  p.bufs[0].in_use = true;
+  p.bufs[1].in_use = true;
+  struct fake_buf *got = ocp_acquire(&held, &ops, &p, OCP_MAX_TRIES, &skipped);
+  CHECK(got == &p.bufs[2] && skipped == 2);
+  // The two in-use buffers that were set aside must have been released back to the pool.
+  CHECK(!p.bufs[0].checked_out && !p.bufs[1].checked_out && p.bufs[2].checked_out);
+
+  // Hold buf 2 (idle), buf 3 (in_use), and exhaust remaining buffers to verify eviction skips in-use slots.
+  ocp_hold(&held, &ops, &p, got);
+  p.bufs[0].in_use = true;
+  p.bufs[1].in_use = true;
+  p.bufs[2].in_use = true;
+  p.bufs[3].in_use = true;
+  skipped = 0;
+  CHECK(ocp_acquire(&held, &ops, &p, OCP_MAX_TRIES, &skipped) == NULL);
+  CHECK(held.slots[0] == &p.bufs[2] && p.bufs[2].checked_out);  // in-use held slot was NOT evicted
+
+  // Once held buf 2 becomes idle while pool's others remain in_use, acquire evicts only the idle held slot.
+  p.bufs[2].in_use = false;
+  p.bufs[0].checked_out = true;
+  p.bufs[1].checked_out = true;
+  p.bufs[3].checked_out = true;
+  got = ocp_acquire(&held, &ops, &p, OCP_MAX_TRIES, &skipped);
+  CHECK(got == &p.bufs[2] && held.slots[0] == NULL);
+  fake_release(&p, got);
+
+  // ocp_release_all clears every held slot.
+  p.bufs[0].checked_out = false;
+  p.bufs[1].checked_out = false;
+  p.bufs[0].in_use = false;
+  p.bufs[1].in_use = false;
+  ocp_hold(&held, &ops, &p, fake_create(&p));
+  ocp_hold(&held, &ops, &p, fake_create(&p));
+  ocp_release_all(&held, &ops, &p);
+  CHECK(held.slots[0] == NULL && held.slots[1] == NULL && held.slots[2] == NULL);
+
+  // Monotonic PTS: falls back to now_time on 0 and strictly increases on duplicate or backwards timestamps.
+  uint64_t last = 0;
+  CHECK(ocp_next_pts(0, 500, &last) == 500 && last == 500);
+  CHECK(ocp_next_pts(500, 600, &last) == 501 && last == 501);
+  CHECK(ocp_next_pts(400, 700, &last) == 502 && last == 502);
+  CHECK(ocp_next_pts(900, 800, &last) == 900 && last == 900);
 }
 
 int main(void)
@@ -300,6 +448,7 @@ int main(void)
   front_devices();
   white_balance();
   scalers();
-  printf("%s: %d formats and scalers checks, %d failed\n", failures ? "FAILED" : "ok", checks, failures);
+  pool_lifecycle();
+  printf("%s: %d formats, scalers and pool checks, %d failed\n", failures ? "FAILED" : "ok", checks, failures);
   return failures != 0;
 }

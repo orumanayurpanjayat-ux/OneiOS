@@ -2,7 +2,7 @@
 //! The battery bridge's session (battery.c's second half): the worker that reads while iOS listens, and the treble
 //! backend's health HAL.
 
-use super::{read_raw, Raw, Sample, Units, MAX_SUPPLIES, POLL_MS};
+use super::{read_raw, read_raw_for, read_raw_treble, Raw, Sample, Units, MAX_SUPPLIES, POLL_MS};
 use crate::hal::{self, HealthInfo};
 use crate::hw::{self, Backend, Bridge};
 use crate::{br_error, br_info};
@@ -49,8 +49,8 @@ impl Options {
 
 /// Where the samples come from.
 enum Source {
-    /// samsung: the power_supply nodes.
-    Nodes { dir: String, supplies: Vec<String> },
+    /// samsung or generic sysfs fallback: the power_supply nodes.
+    Nodes { dir: String, battery: String, supplies: Vec<String> },
     /// treble: the health HAL.
     Hal(hal::Hal),
 }
@@ -60,7 +60,7 @@ impl Source {
     /// HAL's errno, or 0 for nodes that cannot be read.
     fn read(&self) -> Result<Raw, i32> {
         match self {
-            Source::Nodes { dir, supplies } => read_raw(dir, supplies).ok_or(0),
+            Source::Nodes { dir, battery, supplies } => read_raw_for(dir, battery, supplies).ok_or(0),
             Source::Hal(h) => {
                 h.call(hal::HEALTH_GET_INFO, &hal::parcel(hal::HEALTH), HealthInfo::decode).map(|i| from_health(&i))
             }
@@ -188,7 +188,8 @@ impl Battery {
         let mut units = Units { current_fixed: fixed, current_ua: o.current_unit == Some('u') };
 
         let mut found = None;
-        if hw::select(Bridge::Battery, o.backend) == Backend::Treble {
+        let want_treble = hw::select(Bridge::Battery, o.backend) == Backend::Treble;
+        if want_treble {
             let why = match hal::Hal::open(o.binder.as_deref(), hal::HEALTH_INSTANCE, hal::HEALTH) {
                 Ok(h) => {
                     let source = Source::Hal(h);
@@ -214,11 +215,19 @@ impl Battery {
         let (source, raw) = match found {
             Some(f) => f,
             None => {
-                let Some(raw) = read_raw(&dir, &supplies) else {
+                if let Some(raw) = read_raw(&dir, &supplies) {
+                    (Source::Nodes { dir: dir.clone(), battery: "battery".into(), supplies }, raw)
+                } else if want_treble {
+                    if let Some((battery, discovered, raw)) = read_raw_treble(&dir) {
+                        (Source::Nodes { dir: dir.clone(), battery, supplies: discovered }, raw)
+                    } else {
+                        br_info!("battery: off: no readable {dir}/battery/capacity");
+                        return None;
+                    }
+                } else {
                     br_info!("battery: off: no readable {dir}/battery/capacity");
                     return None;
-                };
-                (Source::Nodes { dir: dir.clone(), supplies }, raw)
+                }
             }
         };
         let default_mah = o.default_mah;

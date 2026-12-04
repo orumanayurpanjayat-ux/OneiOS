@@ -253,10 +253,8 @@ uses it.
 Built by `kernel/build-hosted.sh` (needs `external/NativeHidInput` at 24f1f3f or later: `scripts/setup/get-references.sh
 NativeHidInput`, after removing an older checkout). Boot arguments: `oneios-pen=1` publishes the pen digitizer when xnuhost has a pen device (default 0, see "Pen"); `oneios-hid=0` starts nothing; `oneios-hid-log=0`
 silences the state lines (the light sensor's wrapper is still installed); `oneios-motion=MASK` publishes the motion devices (default 0, see
-"Motion sensors"); `oneios-als-spu=1` the SPU light sensor (default 0, see "The SPU light sensor"); `oneios-hid-driverkit=1` adds no personalities; `oneios-hid-buttons-builtin=1` (off by default,
-fix-power-key 2026-11-14, not proven) publishes `Built-In` and the Consumer Control pair (0x0C, 1) on the buttons' event
-service and interface, because backboardd lists the buttons as `eventSource: externalKeyboard` (`docs/hardware.md` 5,
-"The power key: a stand-in ..."; log `oneios-hid: buttons: Consumer Control, Built-In published ...`); `droidvm-input=0` leaves xnuhost's input
+"Motion sensors"); `oneios-als-spu=1` the SPU light sensor (default 0, see "The SPU light sensor"); `oneios-hid-driverkit=1` adds no personalities; `oneios-hid-buttons-builtin=1` (default 1 since 2026-12-03; `0` restores `externalKeyboard` for A/B) publishes `Built-In` on the buttons device, interface and event service, and replaces `PrimaryUsagePage`/`PrimaryUsage` and `DeviceUsagePairs` on the interface and event service with Consumer Control `(0x0C, 1)` once `IOHIDEventDriver` attaches, so backboardd classifies the side keys as `eventSource: builtin` instead of `externalKeyboard` / a phantom `BKSHIDKeyboardDevice` (`docs/hardware.md` 5,
+"The power key: a stand-in ..."; log `oneios-hid: buttons: Consumer Control, Built-In, DeviceUsagePairs published on the event service (oneios-hid-buttons-builtin=1)`); `droidvm-input=0` leaves xnuhost's input
 device alone.
 
 Console lines (`guest` lines of xnuhost's log), in the order of a good start:
@@ -458,3 +456,13 @@ Read from the session log of the S24 Ultra (xnuhost `b528fd2`): xnuhost took `/d
 11 contacts began, 7 of them at an edge. Whether the lock screen moved in that time was not recorded.
 The personalities and the two positions in the log are built (kernel `xnu.macho` links) and **not run**: no boot
 on the PC since the owner moved all boots to the phone.
+
+## Power key latency (`LockKeyDelay`, 2026-11-27)
+
+Ported from `YumikoHayamato/OneiOS` (`b4619f8b`): iOS's `IOHIDKeyboardFilter::processLockKeyDelay` in backboardd holds
+a Consumer/Power key-down for 150 ms on any HID service conforming to a keyboard `(1, 6)` unless its
+`HIDEventServiceProperties` dictionary has `LockKeyDelay = 0`. `OneiOSHidInput.cpp` now publishes `LockKeyDelay = 0` on
+the buttons' event service when its event driver attaches (and re-publishes up to 4 times if removed). Boot argument
+`oneios-hid-lock-key-delay=N` sets another delay in ms (`150` restores iOS's own hold). Not booted on a phone here:
+proof is `oneios-hid: buttons: LockKeyDelay 0 ms published in ...` and no ~150 ms `Event latency` on power key-down in
+iOS's log.

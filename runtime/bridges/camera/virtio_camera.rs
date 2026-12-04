@@ -36,9 +36,12 @@ pub type CameraVirtio = Virtio<CameraDevice>;
 impl CameraDevice {
     /// Completes one posted frame buffer: with the newest frame, or (status != 0) with only a header.
     fn deliver(&self, dev: &CameraVirtio, status: i32) {
-        let mut peek = OcFrame::default();
-        if status == 0 && self.camera.frame(&mut peek, &mut []) == Err(ReadError::Again) {
-            return; // nothing new: keep the guest's buffer
+        let (role, fps) = {
+            let s = self.state.borrow();
+            (s.role, s.fps)
+        };
+        if status == 0 && !self.camera.has_new_for_role(role) {
+            return; // nothing new for the active camera: keep the guest's buffer
         }
         let mut iov = [Viov::EMPTY; 4];
         let Some((head, n)) = dev.pop(OC_QUEUE_FRAME, &mut iov) else {
@@ -46,10 +49,6 @@ impl CameraDevice {
                 self.state.borrow_mut().dropped += 1;
             }
             return;
-        };
-        let (role, fps) = {
-            let s = self.state.borrow();
-            (s.role, s.fps)
         };
         let empty = OcFrame { magic: OC_FRAME_MAGIC, role, fps, ..Default::default() };
         let mut frame = OcFrame { status: status as u32, ..empty };
@@ -59,7 +58,7 @@ impl CameraDevice {
             if status == 0 {
                 // SAFETY: a writable part of a chain this device holds: the guest keeps off it until it is pushed.
                 let picture = unsafe { &mut part.as_mut_slice()[OC_FRAME_DATA as usize..] };
-                match self.camera.frame(&mut frame, picture) {
+                match self.camera.frame_for_role(role, &mut frame, picture) {
                     // Written again during the copy, four times over. The transport has no way to put a chain back:
                     // the guest gets it empty and posts it again.
                     Err(ReadError::Again) => frame = empty,
@@ -121,6 +120,10 @@ impl CameraDevice {
                 self.state.borrow_mut().started = false;
                 reply.status = self.camera.stop().err().unwrap_or(0) as u32;
             }
+            OC_CMD_TORCH => {
+                let level = request.width.min(1000);
+                reply.status = self.camera.set_torch(request.role, level).err().unwrap_or(0) as u32;
+            }
             _ => reply.status = libc::ENOTSUP as u32,
         }
         (reply, written)
@@ -167,6 +170,7 @@ impl Device for CameraDevice {
 
     fn reset(&self, _dev: &CameraVirtio) {
         let mut s = self.state.borrow_mut();
+        let _ = self.camera.set_torch(0, 0); // never leave the flashlight on across a guest reset
         if s.started {
             let _ = self.camera.stop(); // a guest that restarts leaves no camera open
         }

@@ -1,7 +1,7 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
-@@ -44,6 +44,90 @@
+@@ -44,6 +44,154 @@
  extern void
  unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * proc);
  
@@ -17,14 +17,78 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
 + *   oneios-sysfail-max=N            at most N lines (default 800)
 + * One line per failed call that takes a path:
 + *   oneios-sysfail: installd[99] mkdir(/private/var/installd/Library) -> errno 13
++ * oneios-errno-summary=1 (off by default; ported from YMGPwcca/OneiOS 3b2406bf/43676bb5): every BSD call of every
++ * process that returns an errno, ENOSYS and the calls without a path too, counted by pid, call number and errno in a
++ * fixed table (1024 keys, 8 probes, no allocation, no user memory read, the call's result untouched). A line at a
++ * key's 64th, 128th, 256th, ... failure (and an ENOSYS key's first), at most 512 a boot; the keys that find no slot
++ * are counted ("overflow", at its powers of two). With oneios-cpu-diag and oneios-perf, 0114's report adds the totals:
++ *   oneios-errno: cfprefsd[57] bsd 338 errno 2 count 4096
 + */
 +static char hosted_sysfail_names[128];
 +static int hosted_sysfail_state = -1;
 +static uint32_t hosted_sysfail_enoent, hosted_sysfail_lines, hosted_sysfail_max = 800;
 +
++#include <kern/startup.h>
++static TUNABLE(uint32_t, hosted_errno_summary, "oneios-errno-summary", 0);
++#define HOSTED_ERRNO_SLOTS  1024u
++#define HOSTED_ERRNO_PROBES 8u
++#define HOSTED_ERRNO_LINES  512u
++static struct {
++	uint64_t key, count;
++} hosted_errno_table[HOSTED_ERRNO_SLOTS];
++static uint32_t hosted_errno_lines;
++static uint64_t hosted_errno_total, hosted_errno_overflow;
++
++static inline uint64_t
++hosted_errno_hash(uint64_t x)
++{
++	x ^= x >> 33;
++	x *= 0xff51afd7ed558ccdULL;
++	x ^= x >> 33;
++	x *= 0xc4ceb9fe1a85ec53ULL;
++	return x ^ (x >> 33);
++}
++
++/* Called only with hosted_errno_summary set and error > 0 (the gate is the caller's, before anything is read). */
++static void
++hosted_errno_note(struct proc *p, unsigned short code, int error)
++{
++	if (p == NULL || error > 0xffff) {
++		return;
++	}
++	const uint64_t key = ((uint64_t)(uint32_t)proc_pid(p) << 32) | ((uint64_t)code << 16) | (uint32_t)error;
++	const uint64_t hash = hosted_errno_hash(key);
++	__atomic_add_fetch(&hosted_errno_total, 1, __ATOMIC_RELAXED);
++	for (unsigned i = 0; i < HOSTED_ERRNO_PROBES; i++) {
++		const unsigned slot = (unsigned)(hash + i) & (HOSTED_ERRNO_SLOTS - 1);
++		uint64_t old = __atomic_load_n(&hosted_errno_table[slot].key, __ATOMIC_RELAXED);
++		if (old == 0 && __atomic_compare_exchange_n(&hosted_errno_table[slot].key, &old, key, false,
++		    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			old = key;
++		}
++		if (old != key) {
++			continue;
++		}
++		const uint64_t n = __atomic_add_fetch(&hosted_errno_table[slot].count, 1, __ATOMIC_RELAXED);
++		if (((error == ENOSYS && n == 1) || (n >= 64 && (n & (n - 1)) == 0)) &&
++		    __atomic_fetch_add(&hosted_errno_lines, 1, __ATOMIC_RELAXED) < HOSTED_ERRNO_LINES) {
++			printf("oneios-errno: %s[%d] bsd %u errno %d count %llu\n", proc_best_name(p), proc_pid(p),
++			    (unsigned)code, error, (unsigned long long)n);
++		}
++		return;
++	}
++	const uint64_t n = __atomic_add_fetch(&hosted_errno_overflow, 1, __ATOMIC_RELAXED);
++	if ((n & (n - 1)) == 0 && __atomic_fetch_add(&hosted_errno_lines, 1, __ATOMIC_RELAXED) < HOSTED_ERRNO_LINES) {
++		printf("oneios-errno: overflow count %llu (keys with no slot)\n", (unsigned long long)n);
++	}
++}
++
 +static void
 +hosted_sysfail(struct proc *p, unsigned short code, int error, const uint64_t *args)
 +{
++	if (__improbable(hosted_errno_summary != 0) && error > 0) {
++		hosted_errno_note(p, code, error);      /* gate first: off, nothing else is read */
++	}
 +	if (hosted_sysfail_state < 0) {
 +		(void)PE_parse_boot_argn("oneios-sysfail-enoent", &hosted_sysfail_enoent, sizeof(hosted_sysfail_enoent));
 +		(void)PE_parse_boot_argn("oneios-sysfail-max", &hosted_sysfail_max, sizeof(hosted_sysfail_max));
@@ -92,7 +156,7 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
  static int      arm_get_syscall_args(uthread_t, struct arm_saved_state *, const struct sysent *);
  static int      arm_get_u32_syscall_args(uthread_t, arm_saved_state32_t *, const struct sysent *);
  static void     arm_prepare_u32_syscall_return(const struct sysent *, arm_saved_state_t *, uthread_t, int);
-@@ -180,6 +264,9 @@
+@@ -180,6 +328,9 @@
  	AUDIT_SYSCALL_ENTER(code, proc, uthread);
  	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
  	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
@@ -102,7 +166,7 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
  
  #if CONFIG_MACF
  skip_syscall:
-@@ -260,6 +347,9 @@
+@@ -260,6 +411,9 @@
  #endif /* DEBUG || DEVELOPMENT */
  
  	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);

@@ -239,8 +239,62 @@ impl RingReader {
         self.map.latest().load(Ordering::SeqCst) >> 8
     }
 
+    /// True when the ring holds a frame newer than `last`.
+    pub fn has_new(&self, last: u64) -> bool {
+        let latest = self.map.latest().load(Ordering::SeqCst);
+        latest != 0 && (latest >> 8) != last
+    }
+
+    /// True when the ring holds a frame newer than `*last` whose role matches `expected_role` (or that is corrupt so
+    /// `read_for_role` can report it). A whole newer frame from another camera role is discarded by advancing `*last`.
+    pub fn has_new_for_role(&self, last: &mut u64, expected_role: u32) -> bool {
+        for _ in 0..4 {
+            let latest = self.map.latest().load(Ordering::SeqCst);
+            let sequence = latest >> 8;
+            let slot = (latest & 0xff) as u32;
+            if latest == 0 || sequence == *last {
+                return false;
+            }
+            if slot >= self.map.slots {
+                return true;
+            }
+            let lock = self.map.lock(slot);
+            let before = lock.load(Ordering::Acquire);
+            if before & 1 != 0 {
+                continue;
+            }
+            // SAFETY: the place's header inside the mapping; a racing write is caught by the lock check after.
+            let header = unsafe { std::ptr::read_volatile(self.map.frame_ptr(slot)) };
+            fence(Ordering::Acquire);
+            if lock.load(Ordering::Relaxed) != before {
+                continue;
+            }
+            if header.magic != OC_FRAME_MAGIC || header.bytes > self.map.slot_bytes {
+                return true;
+            }
+            if header.role != expected_role {
+                *last = header.sequence;
+                return false;
+            }
+            return true;
+        }
+        false
+    }
+
     /// Copies the newest frame after `*last` (then updated) into `dst`, its header into `frame` (`cam_ring_read`).
     pub fn read(&self, last: &mut u64, frame: &mut OcFrame, dst: &mut [u8]) -> Result<(), ReadError> {
+        self.read_for_role(last, None, frame, dst)
+    }
+
+    /// Like [`RingReader::read`], but when `expected_role` is `Some(role)`, discards whole frames from another camera
+    /// role by advancing `*last` and returning [`ReadError::Again`].
+    pub fn read_for_role(
+        &self,
+        last: &mut u64,
+        expected_role: Option<u32>,
+        frame: &mut OcFrame,
+        dst: &mut [u8],
+    ) -> Result<(), ReadError> {
         for _ in 0..4 {
             let latest = self.map.latest().load(Ordering::SeqCst);
             let sequence = latest >> 8;
@@ -268,8 +322,20 @@ impl RingReader {
                 }
                 return Err(ReadError::Corrupt);
             }
+            if let Some(role) = expected_role {
+                if header.role != role {
+                    if !whole(lock) {
+                        continue;
+                    }
+                    *last = header.sequence;
+                    return Err(ReadError::Again);
+                }
+            }
             let bytes = header.bytes as usize;
             if bytes > dst.len() {
+                if !whole(lock) {
+                    continue;
+                }
                 return Err(ReadError::TooBig);
             }
             // SAFETY: `bytes` <= slot_bytes, so the source is inside the place's picture area; dst is long enough.
@@ -418,5 +484,41 @@ mod tests {
         bad[16..20].copy_from_slice(&(1u32 << 20).to_ne_bytes());
         std::os::unix::fs::FileExt::write_all_at(&file, &bad, 0).unwrap();
         assert_eq!(attach(&file), Some(libc::EINVAL));
+    }
+
+    #[test]
+    fn role_filter_discards_stale_camera_frames() {
+        let mut w = RingWriter::create(CAM_RING_SLOTS, 4096).unwrap();
+        let r = reader_of(&w);
+        let mut buf = vec![0u8; 4096];
+        let mut f = OcFrame::default();
+        let mut last = 0;
+
+        assert!(!r.has_new(last));
+        assert!(!r.has_new_for_role(&mut last, 1));
+
+        // Frame from role 0 arrives while caller expects role 1: discarded and last advances.
+        let slot = w.begin();
+        w.picture(slot)[..64].fill(0xaa);
+        w.commit(slot, &OcFrame { magic: OC_FRAME_MAGIC, sequence: 1, role: 0, bytes: 64, ..Default::default() });
+        assert!(r.has_new(last));
+        assert!(!r.has_new_for_role(&mut last, 1));
+        assert_eq!(last, 1);
+        assert!(!r.has_new(last));
+
+        // Another stale frame caught by read_for_role directly.
+        let slot = w.begin();
+        w.picture(slot)[..64].fill(0xbb);
+        w.commit(slot, &OcFrame { magic: OC_FRAME_MAGIC, sequence: 2, role: 0, bytes: 64, ..Default::default() });
+        assert_eq!(r.read_for_role(&mut last, Some(1), &mut f, &mut buf), Err(ReadError::Again));
+        assert_eq!(last, 2);
+
+        // Matching frame from role 1 is accepted.
+        let slot = w.begin();
+        w.picture(slot)[..64].fill(0xcc);
+        w.commit(slot, &OcFrame { magic: OC_FRAME_MAGIC, sequence: 3, role: 1, bytes: 64, ..Default::default() });
+        assert!(r.has_new_for_role(&mut last, 1));
+        assert_eq!(r.read_for_role(&mut last, Some(1), &mut f, &mut buf), Ok(()));
+        assert_eq!((last, f.sequence, f.role, buf[0]), (3, 3, 1, 0xcc));
     }
 }
