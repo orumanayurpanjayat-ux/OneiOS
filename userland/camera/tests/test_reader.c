@@ -70,10 +70,19 @@ int main(void)
   CHECK(sent[0].command == ONEIOS_CAMERA_SENSOR && sent[0].a == ONEIOS_CAMERA_FRONT && sent[1].command == ONEIOS_CAMERA_FORMAT && sent[1].a == 1280 && sent[1].b == 720);
   CHECK(sent[2].command == ONEIOS_CAMERA_TORCH && sent[2].a == ONEIOS_CAMERA_WIDE && sent[2].b == 1000);
   CHECK(sent[3].command == ONEIOS_CAMERA_TORCH && sent[3].a == ONEIOS_CAMERA_WIDE && sent[3].b == 0);
-  // And the kernel's command code takes them.
+  // And the kernel's command code takes them (including torch validation & role selection).
   struct oca_state state;
+  struct oc_request req;
   oca_defaults(&state);
   CHECK(oca_command(&state, &sent[0]) == 0 && oca_command(&state, &sent[1]) == 0 && state.sensor == ONEIOS_CAMERA_FRONT && state.fps == 30);
+  CHECK(oca_command(&state, &sent[2]) == 0 && oca_command(&state, &sent[3]) == 0);
+  oca_torch_request(&state, &sent[2], &req);
+  CHECK(req.code == OC_CMD_TORCH && req.role == OC_ROLE_WIDE && req.width == 1000);
+  struct oneios_camera_command default_torch = { .command = ONEIOS_CAMERA_TORCH, .a = 0, .b = 400 };
+  oca_torch_request(&state, &default_torch, &req);
+  CHECK(req.code == OC_CMD_TORCH && req.role == OC_ROLE_NONE && req.width == 400);  // front sensor active -> host default rear
+  oca_torch_request(NULL, &default_torch, &req);
+  CHECK(req.code == OC_CMD_TORCH && req.role == OC_ROLE_NONE && req.width == 400);
 
   // What is not a frame is refused: a short read, another magic, a raw-sensor frame, sizes that do not fit.
   struct oneios_camera_frame bad = made;

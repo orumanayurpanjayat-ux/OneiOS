@@ -6,12 +6,12 @@
 #   scripts/bg.sh release scripts/release/release.sh 0.1.14     (it takes 10-20 minutes: run it in tmux)
 # VERSION is N.N.N or N.N.N-suffix; the release is the tag vVERSION, made at HEAD (which must be on origin/main).
 # Three lanes run at the same time, each with its log in out/release-local/VERSION/logs/:
-#   runtime  the Metal plug-in and the capture plug-in built from HEAD (userland/metal/build.sh with METAL_OUT
-#            OUT/guest, its work in out/metal, about 7 minutes after the first; userland/camera/build.sh OUT/guest/camera),
+#   runtime  the Metal plug-in, the capture plug-in, and the 3 compatibility shims built from HEAD (`oneios-tool build guest
+#            metal|camera|compat` with output in OUT/guest, its work in out/metal, about 7 minutes after the first),
 #            and again for each other iOS build of METAL_TARGETS (iPhone18,2 24B156: OUT/guest-24B156, the same capture
-#            plug-in; each plug-in build is taken from out/release-cache when its inputs are those of an earlier one:
+#            plug-in and compat shims; each plug-in build is taken from out/release-cache when its inputs are those of an earlier one:
 #            plugin_key, cached_build), then runtime/package.sh VERSION with them as lib/guest/ and lib/guest/<build>/ (METAL_DIR,
-#            CAMERA_DIR, REQUIRE_METAL=1, METAL_MORE_DIRS; METAL_BOOT_ADDON=1: each plug-in also as the boot addon kernel/gpuaddon,
+#            CAMERA_DIR, REQUIRE_METAL=1, METAL_MORE_DIRS; METAL_BOOT_ADDON=1: each plug-in plus camera and compat shims also as the boot addon kernel/gpuaddon,
 #            kernel/<build>/gpuaddon, which xnuhost gives an image made by an older runtime, issue #86) and the kernels
 #            pinned in kernel/release-kernel.txt (one line
 #            each, the first the default; each after it another build's, kernel/<build>/: KERNEL_MORE_DIRS; downloaded and
@@ -261,17 +261,21 @@ lane_runtime() {
     ext:Droid-VM-UniXNU ext:NativeAdreno ext:AdrenoPM4 ext:NativeMobileDisplay)
   case $METAL in
     build)
-      cached_build "metal-${METAL_RT:-default}-24A446" "$(plugin_key "${METAL_TARGETS[0]}" "$METAL_RT" "${metal_in[@]}")" "$g" \
-        env METAL_RUNTIME="$METAL_RT" METAL_OUT="$g" userland/metal/build.sh
-      cached_build camera "$(plugin_key camera userland/camera "${tools[@]}")" "$g/camera" userland/camera/build.sh "$g/camera"
       . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
-      "$ONEIOS_TOOL" ios addon "$g/NativeAdrenoMetal.gpuaddon" --metal "$g/NativeAdrenoMetal.bundle" --camera "$g/camera/H9ISP.mediacapture"
+      local rt_args=()
+      [ "$METAL_RT" = rt ] || rt_args=(--no-metal-rt)
+      cached_build "metal-${METAL_RT:-default}-24A446" "$(plugin_key "${METAL_TARGETS[0]}" "$METAL_RT" "${metal_in[@]}")" "$g" \
+        "$ONEIOS_TOOL" build guest metal --build 24A446 --out "$g" "${rt_args[@]}"
+      cached_build camera "$(plugin_key camera userland/camera "${tools[@]}")" "$g/camera" "$ONEIOS_TOOL" build guest camera --build 24A446 --out "$g"
+      cached_build compat "$(plugin_key compat tools/sapd/compat tools/oneios-tool/crates/oneios-tool/src/build_sapd.rs "${tools[@]}")" "$g/compat" \
+        "$ONEIOS_TOOL" build guest compat --out "$g/compat"
+      "$ONEIOS_TOOL" ios addon "$g/NativeAdrenoMetal.gpuaddon" --metal "$g/NativeAdrenoMetal.bundle" --camera "$g/camera/H9ISP.mediacapture" --compat "$g/compat"
       for target in "${METAL_TARGETS[@]:1}"; do
         t=$g-${target#* }
         cached_build "metal-${METAL_RT:-default}-${target#* }" "$(plugin_key "$target" "$METAL_RT" "${metal_in[@]}")" "$t" \
-          env METAL_RUNTIME="$METAL_RT" ONEIOS_METAL_TARGET="$target" METAL_OUT="$t" userland/metal/build.sh
+          "$ONEIOS_TOOL" build guest metal --build "${target#* }" --out "$t" "${rt_args[@]}"
         rm -rf "$t/camera"; cp -R "$g/camera" "$t/camera"
-        "$ONEIOS_TOOL" ios addon "$t/NativeAdrenoMetal.gpuaddon" --metal "$t/NativeAdrenoMetal.bundle" --camera "$t/camera/H9ISP.mediacapture"
+        "$ONEIOS_TOOL" ios addon "$t/NativeAdrenoMetal.gpuaddon" --metal "$t/NativeAdrenoMetal.bundle" --camera "$t/camera/H9ISP.mediacapture" --compat "$g/compat"
         more_metal="$more_metal $t"
       done
       guest=(METAL_DIR="$g" CAMERA_DIR="$g/camera" REQUIRE_METAL=1 METAL_BOOT_ADDON=1) ;;
@@ -291,7 +295,8 @@ lane_runtime() {
     dir) guest+=(METAL_AMD_DIR="$METAL_AMD_FROM" REQUIRE_METAL_AMD=1) ;;
     none) echo "--no-metal-amd: no A56 GPU plug-ins in this runtime" ;;
   esac
-  env ${guest[@]+"${guest[@]}"} METAL_MORE_DIRS="$more_metal" KERNEL_MORE_DIRS="$more_kernels" OUT_DIR="$OUT/files" KERNEL_DIR="$KERNEL_DIR" runtime/package.sh "$VERSION"
+  . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
+  env ${guest[@]+"${guest[@]}"} METAL_MORE_DIRS="$more_metal" KERNEL_MORE_DIRS="$more_kernels" OUT_DIR="$OUT/files" KERNEL_DIR="$KERNEL_DIR" "$ONEIOS_TOOL" build package "$VERSION"
   local a=$OUT/files/oneios-runtime-$VERSION-arm64.tar.zst d=$OUT/runtime-unpacked b
   rm -rf "$d"; mkdir -p "$d"; zstd -dc "$a" | tar -x -C "$d"
   for b in bin/xnuhost bin/gpuctl; do

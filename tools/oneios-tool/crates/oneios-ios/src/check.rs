@@ -44,7 +44,11 @@ pub fn stub_for(root: &str, install_name: &str) -> Option<String> {
 fn local_exports(path: &str) -> Result<BTreeSet<String>> {
     let data = std::fs::read(path).with_context(|| path.to_string())?;
     let m = MachO::parse(&data).with_context(|| path.to_string())?;
-    Ok(m.symbols()?.into_iter().filter(|s| !s.is_stab() && s.is_external() && !s.is_undefined()).map(|s| s.name).collect())
+    Ok(m.symbols()?
+        .into_iter()
+        .filter(|s| !s.is_stab() && s.is_external() && !s.is_undefined())
+        .map(|s| s.name)
+        .collect())
 }
 
 struct Libraries<'a> {
@@ -108,7 +112,14 @@ fn ver(v: u32) -> String {
 }
 
 /// Check one file; the report goes to `out`.
-pub fn check(out: &mut dyn Write, path: &str, root: &str, target: &str, arch: &str, local: &HashMap<String, String>) -> Result<bool> {
+pub fn check(
+    out: &mut dyn Write,
+    path: &str,
+    root: &str,
+    target: &str,
+    arch: &str,
+    local: &HashMap<String, String>,
+) -> Result<bool> {
     let mut ok = true;
     writeln!(out, "file: {path}")?;
     let data = std::fs::read(path).with_context(|| path.to_string())?;
@@ -129,7 +140,13 @@ pub fn check(out: &mut dyn Write, path: &str, root: &str, target: &str, arch: &s
         Some((p, mi, s)) => (Some(p), ver(mi), ver(s)),
         None => (None, "None".into(), "None".into()),
     };
-    writeln!(out, "  Mach-O {file_arch} {}, {} bytes, platform {} minos {minos} sdk {sdk}", filetype(m.filetype).unwrap_or("?"), data.len(), platform_text(platform))?;
+    writeln!(
+        out,
+        "  Mach-O {file_arch} {}, {} bytes, platform {} minos {minos} sdk {sdk}",
+        filetype(m.filetype).unwrap_or("?"),
+        data.len(),
+        platform_text(platform)
+    )?;
     if file_arch != arch {
         writeln!(out, "FAIL {file_arch}, not {arch}")?;
         ok = false;
@@ -138,7 +155,10 @@ pub fn check(out: &mut dyn Write, path: &str, root: &str, target: &str, arch: &s
         writeln!(out, "FAIL not built for iOS (LC_BUILD_VERSION platform 2)")?;
         ok = false;
     }
-    let cd = m.signature().and_then(|(o, l)| data.get(o as usize..(o as usize).checked_add(l as usize)?)).and_then(code_directory);
+    let cd = m
+        .signature()
+        .and_then(|(o, l)| data.get(o as usize..(o as usize).checked_add(l as usize)?))
+        .and_then(code_directory);
     match cd {
         None => {
             writeln!(out, "FAIL not signed (oneios-tool ios sign)")?;
@@ -195,7 +215,10 @@ pub fn check(out: &mut dyn Write, path: &str, root: &str, target: &str, arch: &s
                 } else if weak {
                     weakflat += 1;
                 } else {
-                    let short = Path::new(&l).file_name().map(|f| f.to_string_lossy().split('.').next().unwrap_or("").to_string()).unwrap_or_default();
+                    let short = Path::new(&l)
+                        .file_name()
+                        .map(|f| f.to_string_lossy().split('.').next().unwrap_or("").to_string())
+                        .unwrap_or_default();
                     bad.push(format!("{} (from {short}) is not exported by its stub", s.name));
                 }
             }
@@ -225,7 +248,13 @@ pub struct Options {
 /// The SDK's folder as scripts/ios/env.sh finds it.
 fn sdk_root(repo: &Path) -> Result<String> {
     let env = repo.join("scripts/ios/env.sh");
-    let out = std::process::Command::new("sh").arg("-c").arg(". \"$1\" && printf %s \"$IOS_SDK\"").arg("sh").arg(&env).output().with_context(|| env.display().to_string())?;
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(". \"$1\" && printf %s \"$IOS_SDK\"")
+        .arg("sh")
+        .arg(&env)
+        .output()
+        .with_context(|| env.display().to_string())?;
     if !out.status.success() {
         bail!("{}: {}", env.display(), String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -236,7 +265,10 @@ pub fn run(repo: &Path, o: &Options) -> Result<i32> {
     let root = if o.sdk {
         sdk_root(repo)?
     } else {
-        o.tbd.clone().or_else(|| std::env::var("IOS_TBD").ok().filter(|v| !v.is_empty())).unwrap_or_else(|| repo.join("out/ios27-tbd").display().to_string())
+        o.tbd
+            .clone()
+            .or_else(|| std::env::var("IOS_TBD").ok().filter(|v| !v.is_empty()))
+            .unwrap_or_else(|| repo.join("out/ios27-tbd").display().to_string())
     };
     if !Path::new(&root).join("usr/lib/libSystem.B.tbd").exists() {
         bail!("no stubs in {root} (oneios-tool ios tbds makes the iOS 27 ones; --sdk uses the SDK's)");
@@ -246,7 +278,10 @@ pub fn run(repo: &Path, o: &Options) -> Result<i32> {
     let mut local = HashMap::new();
     for f in &o.local {
         let data = std::fs::read(f).with_context(|| f.clone())?;
-        let own = MachO::parse(&data).ok().and_then(|m| m.install_name()).ok_or_else(|| anyhow!("--local {f}: not a dylib"))?;
+        let own = MachO::parse(&data)
+            .ok()
+            .and_then(|m| m.install_name())
+            .ok_or_else(|| anyhow!("--local {f}: not a dylib"))?;
         local.insert(own, f.clone());
     }
     let target = format!("{}-ios", o.arch);

@@ -90,9 +90,14 @@ static struct awdl_chan legal_stand_in(uint16_t legal, uint8_t channel)
 
 // A full advertised sequence takes 1.048576 s. Two cycles leave a full peer cycle after schedule installation.
 #define SWITCH_AWDL_SEARCH_US         (2 * AWDL_SEQ_US)
-#define SWITCH_AWDL_DATA_BURST        4u
+// The session of 2026-12-04 (`out/session-logs/2026-12-04-owner-new`) flipped "data active"/"data idle" every 2.2 s
+// during a transfer — one HOLD — and each dip to idle (2 of 16 slots on AWDL) deafens us for most of a second, so
+// peers hit the 10 s absence timeout ("lost (timeout)") and AirDrop responses crawl. Engage after two qualifying
+// bursts, and hold the engaged 4/16-slot sequence for 4 s: once a transfer flows, activity marks keep refreshing the
+// hold, so the extra hold only widens the engagement after it stops (12 of 16 slots stay on the AP's channel).
+#define SWITCH_AWDL_DATA_BURST        2u
 #define SWITCH_AWDL_DATA_WINDOW_US    1000000u
-#define SWITCH_AWDL_DATA_HOLD_US      2000000u
+#define SWITCH_AWDL_DATA_HOLD_US      4000000u
 #define SWITCH_AWDL_DISCOVERY_HOLD_US 3000000u
 
 static void reset_search(struct awdl_core *c, uint64_t now)
@@ -107,7 +112,8 @@ static int searching(const struct awdl_core *c)
     if (c->switch_home_trial_channel)
         return 0;
 #endif
-    return c->switch_channels_limited && c->switch_legal_channels && !c->seq_fixed && !c->switch_timed_peer;
+    return !c->cfg.offload_af && c->switch_channels_limited && c->switch_legal_channels && !c->seq_fixed &&
+           !c->switch_timed_peer;
 }
 
 static int search_moves(const struct awdl_core *c)
@@ -344,7 +350,7 @@ void switch_awdl_core_set_channels(struct awdl_core *c, uint16_t mask, uint64_t 
 void switch_awdl_core_set_traffic(struct awdl_core *c, int active, uint64_t now)
 {
     const uint8_t want = active != 0;
-    if (!c || c->switch_traffic_active == want)
+    if (!c || c->cfg.offload_af || c->switch_traffic_active == want)
         return;
     struct awdl_chan was[AWDL_SEQ_SLOTS];
     memcpy(was, c->cfg.seq, sizeof was);
@@ -381,7 +387,8 @@ void awdl_sched_start(struct awdl_core *c)
     memset(c->switch_data_until, 0, sizeof c->switch_data_until);
     c->switch_discovery_active = 0;
 #if ONEIOS_AWDL_IOS27
-    c->switch_discovery_until = c->switch_service_bytes ? c->last_observation + SWITCH_AWDL_DISCOVERY_HOLD_US : 0;
+    c->switch_discovery_until =
+        (!c->cfg.offload_af && c->switch_service_bytes) ? c->last_observation + SWITCH_AWDL_DISCOVERY_HOLD_US : 0;
 #else
     c->switch_discovery_until = 0;
 #endif
@@ -391,7 +398,7 @@ void awdl_sched_start(struct awdl_core *c)
 
 void switch_awdl_sched_discovery(struct awdl_core *c, uint64_t now)
 {
-    if (!c || !c->running)
+    if (!c || !c->running || c->cfg.offload_af)
         return;
     if (!now)
         now = c->last_observation;
@@ -410,7 +417,7 @@ void switch_awdl_sched_discovery(struct awdl_core *c, uint64_t now)
 
 void switch_awdl_sched_data_activity(struct awdl_core *c, const struct awdl_peer *p, uint64_t now, int immediate)
 {
-    if (!c || !c->running || !p || p < c->peers || p >= c->peers + AWDL_MAX_PEERS)
+    if (!c || !c->running || c->cfg.offload_af || !p || p < c->peers || p >= c->peers + AWDL_MAX_PEERS)
         return;
     if (!now)
         now = c->last_observation;
@@ -448,7 +455,7 @@ void switch_awdl_sched_data_activity(struct awdl_core *c, const struct awdl_peer
 
 void switch_awdl_sched_peer_timing(struct awdl_core *c, const struct awdl_peer *p, uint64_t now)
 {
-    if (!c->running)
+    if (!c->running || c->cfg.offload_af)
         return;
     const int timed =
         c->switch_channels_limited && (usable_timing(c, p, now) || (c->switch_timed_peer && any_timed_peer(c, now)));
@@ -480,6 +487,8 @@ void switch_awdl_sched_peer_timing(struct awdl_core *c, const struct awdl_peer *
 
 void awdl_sched_deadline(struct awdl_core *c, uint64_t now)
 {
+    if (c->cfg.offload_af)
+        return;
     struct awdl_chan previous[AWDL_SEQ_SLOTS];
     memcpy(previous, c->cfg.seq, sizeof previous);
     int changed = 0;
@@ -524,6 +533,8 @@ void awdl_sched_deadline(struct awdl_core *c, uint64_t now)
 
 uint64_t awdl_sched_next(const struct awdl_core *c)
 {
+    if (c->cfg.offload_af)
+        return UINT64_MAX;
     uint64_t next = search_moves(c) ? c->switch_next_search : UINT64_MAX;
     if (c->switch_data_active) {
         uint64_t data_end = 0;

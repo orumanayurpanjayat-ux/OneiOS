@@ -7,6 +7,7 @@
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::mpsc;
 use std::time::Instant;
 
 use oneios_display::sys as dsys;
@@ -59,7 +60,7 @@ fn config(dir: &Path, mode: Mode, (w, h, hz): (u32, u32, u32), fallback: Option<
 fn helper(path: PathBuf, report: (u32, u32, u32)) -> Option<(u32, u32, u32, u32, i64)> {
     let fd = xhd::connect(&path, 3000, &xhd::no_stop).ok()?;
     xhd::send_panel(fd.as_fd(), report.0, report.1, report.2, 0).ok()?;
-    dsys::poll(&[(fd.as_fd(), libc::POLLIN)], 15000, true).ok()?;
+    dsys::poll_one(fd.as_fd(), libc::POLLIN, 15000, true).ok()?;
     let mut packet = [0u8; Message::BYTES];
     let got = dsys::recv_packet(fd.as_fd(), &mut packet, 0).ok()?;
     let m = Message::parse(&packet[..got.length]).filter(|m| m.is(Kind::Hello))?;
@@ -142,10 +143,18 @@ static ANSWERED_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The helper: direct, copies the frame from guest RAM, compares it with the guest's pages 3, 1, 2 (4 KiB each, in that
 /// order), answers (answer 1: done, 2: done with DONE_FAILED, 0: never). (copied and right, its seq)
-fn direct_helper(path: PathBuf, answer: u32, ram: &'static [u8]) -> Option<(bool, u64)> {
+fn direct_helper(
+    path: PathBuf,
+    answer: u32,
+    ram: &'static [u8],
+    allow_drain: Option<mpsc::Receiver<()>>,
+) -> Option<(bool, u64)> {
     let fd = xhd::connect(&path, 3000, &xhd::no_stop).ok()?;
     xhd::send_panel(fd.as_fd(), DW, DH, 120, xhd::PANEL_DIRECT).ok()?;
     let frame = xhd::recv_hello(fd.as_fd(), 3000).ok()?;
+    if let Some(gate) = allow_drain {
+        gate.recv_timeout(std::time::Duration::from_secs(3)).expect("test producer must release helper");
+    }
     let mut d = Direct::new();
     let mut damage = Rect::EMPTY;
     for _ in 0..300 {
@@ -198,11 +207,11 @@ fn direct_case(case: &str, answer: u32) {
         let map: &'static Map = Box::leak(Box::new(map));
         init(&c).expect("display init");
         let path = dir.join("display.sock");
-        let helper = std::thread::spawn(move || direct_helper(path, answer, map.bytes()));
+        let helper = std::thread::spawn(move || direct_helper(path, answer, map.bytes(), None));
         set_ram(ram_fd.as_raw_fd(), RAM_PA, RAM_BYTES as u64);
         assert!(wait_for(direct), "the helper is direct");
-        let segs = [Entry::new(RAM_PA + 0x3000, 0x1000), Entry::new(RAM_PA + 0x1000, 0x2000)]; // pages 3, then 1 and 2
-        let outside = [Entry::new(RAM_PA + RAM_BYTES as u64, 0x1000)];
+        let segs = Arc::new(vec![Entry::new(RAM_PA + 0x3000, 0x1000), Entry::new(RAM_PA + 0x1000, 0x2000)]); // pages 3, then 1 and 2
+        let outside = Arc::new(vec![Entry::new(RAM_PA + RAM_BYTES as u64, 0x1000)]);
         let done: Done = std::sync::Arc::new(|seq| {
             ANSWERED_SEQ.store(seq, Ordering::SeqCst);
             ANSWERED.fetch_add(1, Ordering::SeqCst);
@@ -244,10 +253,10 @@ fn the_send_answer() {
         let map: &'static Map = Box::leak(Box::new(map));
         init(&c).expect("display init");
         let path = dir.join("display.sock");
-        let helper = std::thread::spawn(move || direct_helper(path, 1, map.bytes()));
+        let helper = std::thread::spawn(move || direct_helper(path, 1, map.bytes(), None));
         set_ram(ram_fd.as_raw_fd(), RAM_PA, RAM_BYTES as u64);
         assert!(wait_for(direct), "the helper is direct");
-        let segs = [Entry::new(RAM_PA + 0x3000, 0x1000), Entry::new(RAM_PA + 0x1000, 0x2000)]; // pages 3, then 1 and 2
+        let segs = Arc::new(vec![Entry::new(RAM_PA + 0x3000, 0x1000), Entry::new(RAM_PA + 0x1000, 0x2000)]); // pages 3, then 1 and 2
         let done: Done = std::sync::Arc::new(|seq| {
             ANSWERED_SEQ.store(seq, Ordering::SeqCst);
             ANSWERED.fetch_add(1, Ordering::SeqCst);
@@ -269,10 +278,11 @@ fn the_send_answer() {
         let map: &'static Map = Box::leak(Box::new(Map::new(ram_fd.as_fd(), RAM_BYTES, true).unwrap()));
         init(&c).expect("display init");
         let path = dir.join("display.sock");
-        let helper = std::thread::spawn(move || direct_helper(path, 0, map.bytes())); // never answers
+        let (release_drain, allow_drain) = mpsc::channel();
+        let helper = std::thread::spawn(move || direct_helper(path, 0, map.bytes(), Some(allow_drain))); // never answers
         set_ram(ram_fd.as_raw_fd(), RAM_PA, RAM_BYTES as u64);
         assert!(wait_for(direct));
-        let segs = [Entry::new(RAM_PA + 0x3000, 0x1000), Entry::new(RAM_PA + 0x1000, 0x2000)]; // pages 3, then 1 and 2
+        let segs = Arc::new(vec![Entry::new(RAM_PA + 0x3000, 0x1000), Entry::new(RAM_PA + 0x1000, 0x2000)]); // pages 3, then 1 and 2
         let done: Done = std::sync::Arc::new(|seq| {
             ANSWERED_SEQ.store(seq, Ordering::SeqCst);
             ANSWERED.fetch_add(1, Ordering::SeqCst);
@@ -286,9 +296,13 @@ fn the_send_answer() {
         // frame: it is answered the old way, by the reader's timeout
         assert!(post(&segs, 0, DSTRIDE, DW, DH, [0, 0, DW, DH], 5, &done));
         assert_eq!(ANSWERED.load(Ordering::SeqCst), DIRECT_SLOTS - 1, "not answered at the send");
+        // A helper drains all ready packets and picks the newest; don't let it finish an earlier batch
+        // while the producer is still posting the frames meant to demonstrate this backlog.
+        release_drain.send(()).unwrap();
         assert!(wait_for(|| ANSWERED.load(Ordering::SeqCst) == DIRECT_SLOTS), "answered by the timeout");
         let (ok, seq) = helper.join().unwrap().expect("the helper copied a frame");
-        assert!(ok && seq == 5);
+        assert_eq!(seq, 5, "the helper must pick the newest queued frame");
+        assert!(ok, "the helper must copy the expected pixels");
     });
 }
 
@@ -301,14 +315,23 @@ fn a_posted_frame_ends_the_touch_wait() {
         let map: &'static Map = Box::leak(Box::new(Map::new(ram_fd.as_fd(), RAM_BYTES, true).unwrap()));
         init(&c).expect("display init");
         let path = dir.join("display.sock");
-        let helper = std::thread::spawn(move || direct_helper(path, 1, map.bytes()));
+        let helper = std::thread::spawn(move || direct_helper(path, 1, map.bytes(), None));
         set_ram(ram_fd.as_raw_fd(), RAM_PA, RAM_BYTES as u64);
         assert!(wait_for(direct));
         let done: Done = std::sync::Arc::new(|_| {});
         let before = crate::input::last_shown_ns();
-        assert!(!post(&[Entry::new(RAM_PA + RAM_BYTES as u64, 0x1000)], 0, DSTRIDE, DW, DH, [0, 0, DW, DH], 1, &done));
+        assert!(!post(
+            &Arc::new(vec![Entry::new(RAM_PA + RAM_BYTES as u64, 0x1000)]),
+            0,
+            DSTRIDE,
+            DW,
+            DH,
+            [0, 0, DW, DH],
+            1,
+            &done
+        ));
         assert_eq!(crate::input::last_shown_ns(), before); // not posted: no frame shown
-        assert!(post(&[Entry::new(RAM_PA, 0x3000)], 0, DSTRIDE, DW, DH, [0, 0, DW, DH], 2, &done));
+        assert!(post(&Arc::new(vec![Entry::new(RAM_PA, 0x3000)]), 0, DSTRIDE, DW, DH, [0, 0, DW, DH], 2, &done));
         assert_ne!(crate::input::last_shown_ns(), before);
         let _ = helper.join();
     });
@@ -336,8 +359,8 @@ fn the_serial_post_option() {
                 xhd::send_panel(fd.as_fd(), 1440, 3120, 120, 0).ok()?;
                 let mut kinds = Vec::new();
                 while kinds.len() < 3 && !kinds.contains(&Kind::Flush) {
-                    let (n, _) = dsys::poll(&[(fd.as_fd(), libc::POLLIN)], 15000, true).ok()?;
-                    if n == 0 {
+                    let revents = dsys::poll_one(fd.as_fd(), libc::POLLIN, 15000, true).ok()?;
+                    if revents == 0 {
                         break;
                     }
                     let mut packet = [0u8; Message::BYTES];
@@ -536,7 +559,7 @@ fn kms_flip_event_seq_ignores_stale_completion() {
 fn drm_queue_supersedes_stale_bgra_job_on_sync_frame() {
     let dummy_done: Done = std::sync::Arc::new(|_| {});
     let make_job = |seq: u64, rect: super::Rect| DrmJob {
-        entries: Vec::new(),
+        entries: Arc::default(),
         offset: 0,
         stride: 1440 * 4,
         size: (1440, 3120),
@@ -735,7 +758,7 @@ fn kms_treble_connector_power_fix() {
 /// Pipelined 2-deep `Present::Atomic` (`MAX_INFLIGHT = 2`, Qualcomm `RETIRE_FENCE` + `posted_start`) with 4 buffers:
 /// - Commit 1 (buf 1) and Commit 2 (buf 2) are both submitted ahead of TE (`inflight_len == 2`);
 /// - Frame 3 copies into free buffer 3 with zero waits and parks as `ready`;
-/// - When Commit 1's `RETIRE_FENCE` signals (`retire_up_to_seq(s1)`), `front` advances to 1, `inflight_len` drops to
+/// - When Commit 1's `RETIRE_FENCE` signals (`retire_up_to_seq(s1, &[s1])`), `front` advances to 1, `inflight_len` drops to
 ///   1, and `begin_submit()` immediately pops Frame 3 (buf 3) so Commit 3 pipelines ahead of the next TE;
 /// - `EBUSY` backoff (`4 ms`) preserves any newer `ready` frame and retries when `inflight[0]` retires or overdue.
 #[test]
@@ -774,7 +797,7 @@ fn kms_chain_pipelined_atomic_retire_fence_four_buffers() {
     assert_eq!(c.replaced, 0);
 
     // Commit 1's RETIRE_FENCE signals -> front advances to 1, inflight_len drops to 1, Frame 3 submits immediately!
-    let done1 = c.retire_up_to_seq(s1).expect("commit 1 retired");
+    let done1 = c.retire_up_to_seq(s1, &[s1]).expect("commit 1 retired");
     assert_eq!(done1.buf, 1);
     assert_eq!(c.front, 1);
     assert_eq!(c.inflight_len, 1);
@@ -786,7 +809,7 @@ fn kms_chain_pipelined_atomic_retire_fence_four_buffers() {
     assert_eq!(c.inflight_len, 1);
     assert!(c.pending_busy);
     assert_eq!(c.ready, Some(3));
-    let done2 = c.retire_up_to_seq(s2).expect("commit 2 retired");
+    let done2 = c.retire_up_to_seq(s2, &[s2]).expect("commit 2 retired");
     assert_eq!(done2.buf, 2);
     assert!(!c.pending_busy);
     assert_eq!(c.begin_submit(), Some(3));
@@ -841,7 +864,7 @@ fn kms_chain_atomic_four_buffers_single_inflight_mailbox() {
 
     // Commit 1's `DRM_EVENT_FLIP_COMPLETE` arrives -> front advances to 1, freshest frame (3) is submitted immediately.
     assert!(c.accept_flip_event(s1));
-    let done1 = c.retire_up_to_seq(s1).expect("commit 1 retired");
+    let done1 = c.retire_up_to_seq(s1, &[s1]).expect("commit 1 retired");
     assert_eq!(done1.buf, 1);
     assert_eq!(c.front, 1);
     assert_eq!(c.inflight_len, 0);
@@ -950,7 +973,7 @@ fn kms_chain_async_submitting_reservation_and_newer_ready_wins() {
     assert!(!c.can_submit());
 
     // Commit 1 retires -> front advances to 1, Frame 2 begins submitting immediately.
-    let done1 = c.retire_up_to_seq(s1).unwrap();
+    let done1 = c.retire_up_to_seq(s1, &[s1]).unwrap();
     assert_eq!(done1.buf, 1);
     assert_eq!(c.front, 1);
     assert!(c.can_submit());
@@ -1011,7 +1034,11 @@ fn helper_disconnect_and_close_quiesce_headless() {
         crate::cpu::GPU_VCPU_BOOST.store(1024, Ordering::Relaxed);
         drop(fd1);
         assert!(wait_for(is_headless), "disconnect must mark display headless");
-        assert_eq!(crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed), 0, "disconnect must clear GPU_VCPU_BOOST");
+        // The reader publishes headless before it answers pending frames and clears the boost.
+        assert!(
+            wait_for(|| crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed) == 0),
+            "disconnect must clear GPU_VCPU_BOOST"
+        );
 
         // 2. Replacement helper reconnects -> headless clears; display::close() must immediately EOF peer & retire frames.
         let fd2 = dsys::seqpacket_connect(&path).expect("helper 2 connect");
@@ -1023,7 +1050,7 @@ fn helper_disconnect_and_close_quiesce_headless() {
             ANSWERED_SEQ.store(seq, Ordering::SeqCst);
             ANSWERED.fetch_add(1, Ordering::SeqCst);
         });
-        let segs = [Entry::new(RAM_PA, 0x3000)];
+        let segs = Arc::new(vec![Entry::new(RAM_PA, 0x3000)]);
         assert!(post(&segs, 0, DSTRIDE, DW, DH, [0, 0, DW, DH], 42, &done));
         close();
         assert!(is_headless(), "display::close() marks headless");
@@ -1032,8 +1059,8 @@ fn helper_disconnect_and_close_quiesce_headless() {
         // Drain any already-queued packets (options/memory/flush/frame) and verify peer gets EOF immediately.
         let mut saw_eof = false;
         for _ in 0..16 {
-            let (ready, _) = dsys::poll(&[(fd2.as_fd(), libc::POLLIN)], 500, false).unwrap();
-            assert!(ready > 0, "helper socket must wake immediately on display::close()");
+            let revents = dsys::poll_one(fd2.as_fd(), libc::POLLIN, 500, false).unwrap();
+            assert_ne!(revents, 0, "helper socket must wake immediately on display::close()");
             match dsys::recv_packet(fd2.as_fd(), &mut buf, libc::MSG_DONTWAIT) {
                 Ok(r) if r.length == 0 => {
                     saw_eof = true;
@@ -1402,4 +1429,107 @@ fn kms_pick_bounce_mode_and_vrr_bounce_trigger() {
     std::fs::write(dir.join("vrr"), "120 1\n").unwrap();
     assert_eq!(panel_vrr::read_vrr_hz_at(&dir), Some(120));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Queued frames are not presentation evidence (SM8850 qualification). A session that queues 600 buffers but gets no
+/// driver completion has 600 queued and 0 completed; only a signalled fence or the flip event retires a completion,
+/// and an overdue retirement is not one.
+#[test]
+fn queued_frames_do_not_become_completed_frames() {
+    let full = (0, 0, 64, 64);
+    let mut c = Chain::new(3, 64, 64);
+    for _ in 0..600 {
+        c.damage(full);
+        let (b, _) = c.begin().expect("a free buffer");
+        assert_eq!(c.written(b), Some(b));
+        c.queue_ready(b);
+    }
+    assert_eq!(c.queued, 600);
+    assert_eq!(c.committed, 0);
+    assert_eq!(c.completed, 0);
+
+    // One successful commit is counted as committed, not completed until the driver confirms it.
+    c.damage(full);
+    let (b, _) = c.begin().expect("a free buffer");
+    assert_eq!(c.written(b), Some(b));
+    c.queue_ready(b);
+    let b = c.begin_submit().expect("the mailbox is submittable");
+    let seq = c.next_flip_seq();
+    c.finish_submit_ok(b, seq, 0, None);
+    assert_eq!(c.committed, 1);
+    assert_eq!(c.completed, 0);
+    assert!(c.retire_oldest_confirmed().is_some());
+    assert_eq!(c.completed, 1);
+
+    // An overdue retirement frees the buffer but is not a completion.
+    c.damage(full);
+    let b = c.begin().expect("a free buffer").0;
+    let _ = c.written(b);
+    let seq = c.next_flip_seq();
+    c.flipped_commit(b, seq, 0, None);
+    assert!(c.retire_oldest().is_some());
+    assert_eq!(c.completed, 1);
+
+    // A completion event older than the oldest in-flight commit is stale and must not retire it.
+    c.flipped_commit(0, 10, 0, None);
+    assert!(!c.accept_flip_event(9));
+}
+
+#[test]
+fn an_error_or_hangup_releases_a_fence_without_confirming_presentation() {
+    let mut c = Chain::new(3, 64, 64);
+    c.flipped_commit(1, 1, 0, None);
+    assert!(c.retire_up_to_seq(1, &[]).is_some());
+    assert_eq!(c.completed, 0);
+    c.flipped_commit(2, 2, 0, None);
+    assert!(c.retire_up_to_seq(2, &[2]).is_some());
+    assert_eq!(c.completed, 1);
+}
+
+#[test]
+fn unknown_helper_geometry_defers_to_the_host_without_losing_direct_frames() {
+    let mut report = [0u8; config::PANEL_REPORT_SIZE];
+    report[..4].copy_from_slice(b"XHDP");
+    report[16..20].copy_from_slice(&PANEL_DIRECT.to_le_bytes());
+    assert_eq!(helper_panel_packet(&report), Some((None, PANEL_DIRECT)));
+    report[4..8].copy_from_slice(&1260u32.to_le_bytes());
+    report[8..12].copy_from_slice(&2800u32.to_le_bytes());
+    report[12..16].copy_from_slice(&90u32.to_le_bytes());
+    let (panel, flags) = helper_panel_packet(&report).unwrap();
+    let p = panel.unwrap();
+    assert_eq!((p.width, p.height, p.hz, flags), (1260, 2800, 90, PANEL_DIRECT));
+    report[0] = b'B';
+    assert!(helper_panel_packet(&report).is_none());
+}
+
+#[test]
+fn drm_copy_stage_timings_separate_queue_wait_from_pixel_work() {
+    let mut stages = super::DrmCopyStages::default();
+    stages.dequeued(10, 30); // superseded after dequeue: mailbox timing only
+    stages.dequeued(40, 50);
+    stages.prepared(40, 50, 95, 175, 185);
+    assert_eq!((stages.mailbox.n, stages.mailbox.max_ns), (2, 20_000));
+    assert_eq!((stages.before_copy.n, stages.before_copy.max_ns), (1, 45_000));
+    assert_eq!((stages.pixel_copy.n, stages.pixel_copy.max_ns), (1, 80_000));
+    assert_eq!((stages.post_to_prepare.n, stages.post_to_prepare.max_ns), (1, 145_000));
+}
+
+#[test]
+fn drm_copy_packed_bgrx_spans_only_the_clipped_rows() {
+    const STRIDE: usize = 16;
+    let mut src = [0u8; 4 * STRIDE];
+    for (i, b) in src.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let mut dst = [0xff; 4 * STRIDE];
+    // SAFETY: backing arrays live until after the copy and do not alias.
+    let (s, d) = unsafe {
+        (
+            Frame::new(NonNull::new(src.as_mut_ptr()).unwrap(), src.len(), 4, 4, 16, pixels::BGRX8),
+            Frame::new(NonNull::new(dst.as_mut_ptr()).unwrap(), dst.len(), 4, 4, 16, pixels::BGRX8),
+        )
+    };
+    assert!(copy_frame(&s, &d, (0, 2, 8, 5))); // both width and height clamp to the native view
+    assert_eq!(&dst[..2 * STRIDE], &[0xff; 2 * STRIDE]);
+    assert_eq!(&dst[2 * STRIDE..], &src[2 * STRIDE..]);
 }

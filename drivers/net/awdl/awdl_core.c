@@ -201,10 +201,6 @@ void awdl_run_election(struct awdl_core *c, uint64_t now)
         parent = current;
     best = parent ? through(parent) : me;
     const enum awdl_role was = c->role;
-    uint8_t old_parent[6];
-    uint8_t old_root[6];
-    memcpy(old_parent, c->adv.parent, 6);
-    memcpy(old_root, c->adv.root, 6);
     c->role = parent ? AWDL_ROLE_FOLLOWER : AWDL_ROLE_ROOT;
     memcpy(c->adv.root, best.root, 6);
     memcpy(c->adv.parent, best.via, 6);
@@ -213,7 +209,7 @@ void awdl_run_election(struct awdl_core *c, uint64_t now)
     c->adv.root_metric = best.metric;
     c->adv.self_metric = c->cfg.self_metric;
     c->adv.self_counter = c->self_counter;
-    if (was != c->role || !awdl_addr_eq(old_parent, c->adv.parent) || !awdl_addr_eq(old_root, c->adv.root)) {
+    if (was != c->role) {
         awdl_log(c, "AWDL: %s, root %02x:%02x:%02x:%02x:%02x:%02x metric %u counter %u, %u hops",
                  c->role == AWDL_ROLE_ROOT ? "root" : "follower", best.root[0], best.root[1], best.root[2],
                  best.root[3], best.root[4], best.root[5], best.metric, best.counter, c->adv.hops);
@@ -427,8 +423,15 @@ void awdl_handle_af(struct awdl_core *c, const struct awdl_af *a, const struct a
     const uint64_t now = c->last_observation > m->tsf ? c->last_observation : m->tsf;
     awdl_run_election(c, now);
     const int parent = c->role == AWDL_ROLE_FOLLOWER && awdl_addr_eq(p->addr, c->adv.parent);
-    if (timed && parent)
-        sync_to(c, p, now);
+    if (timed && parent) {
+        if (c->cfg.offload_af) {
+            c->base_tsf = p->next_aw_tsf;
+            c->base_seq = p->next_aw_seq;
+            memcpy(c->synced_to, p->addr, 6);
+        } else {
+            sync_to(c, p, now);
+        }
+    }
     if (timed && c->txq_count)
         c->next_data = now;
     if (!p->reachable && timed && p->has_seq &&
@@ -486,6 +489,68 @@ int awdl_core_init(struct awdl_core *c, const struct awdl_host *host, const stru
     return 0;
 }
 
+void switch_awdl_core_fw_peer(struct awdl_core *c, const uint8_t addr[6], int present, int8_t rssi,
+                              uint8_t awdl_version, uint8_t device_class, const char hostname[32], uint64_t now)
+{
+    if (!c || !c->running || !addr || awdl_is_group(addr) || awdl_addr_eq(addr, c->cfg.addr))
+        return;
+    if (now > c->last_observation)
+        c->last_observation = now;
+    if (present) {
+        struct awdl_peer *p = peer_get(c, addr, now);
+        if (!p)
+            return;
+        const int was = p->reachable;
+        p->reachable = 1;
+        if (now > p->last_seen)
+            p->last_seen = now;
+        p->rssi = rssi;
+        p->awdl_version = awdl_version;
+        p->device_class = device_class;
+        if (hostname && hostname[0]) {
+            size_t n = 0;
+            while (n < 31u && hostname[n])
+                ++n;
+            memcpy(p->hostname, hostname, n);
+            p->hostname[n] = 0;
+        }
+        if (!was) {
+            awdl_log(c, "AWDL: peer %02x:%02x:%02x:%02x:%02x:%02x \"%s\" reachable, %d dBm, version %#x class %u",
+                     p->addr[0], p->addr[1], p->addr[2], p->addr[3], p->addr[4], p->addr[5], p->hostname, p->rssi,
+                     p->awdl_version, p->device_class);
+            if (c->host.peer)
+                c->host.peer(c->host.ctx, p->addr, 1, p->rssi);
+        }
+        return;
+    }
+    for (unsigned i = 0; i < AWDL_MAX_PEERS; ++i) {
+        if (c->peers[i].used && awdl_addr_eq(c->peers[i].addr, addr)) {
+            peer_lost(c, &c->peers[i], "firmware");
+            return;
+        }
+    }
+}
+
+void switch_awdl_core_fw_role(struct awdl_core *c, enum awdl_role role, const uint8_t root[6], const uint8_t parent[6],
+                              uint32_t root_metric, uint32_t root_counter, uint32_t hops)
+{
+    if (!c || !c->running || !root || !parent)
+        return;
+    const int changed = c->role != role;
+    c->role = role;
+    memcpy(c->adv.root, root, 6);
+    memcpy(c->adv.parent, parent, 6);
+    c->adv.root_metric = root_metric;
+    c->adv.root_counter = root_counter;
+    c->adv.hops = hops;
+    c->adv.self_metric = c->cfg.self_metric;
+    if (changed) {
+        awdl_log(c, "AWDL: %s, root %02x:%02x:%02x:%02x:%02x:%02x metric %u counter %u, %u hops",
+                 c->role == AWDL_ROLE_ROOT ? "root" : "follower", root[0], root[1], root[2], root[3], root[4], root[5],
+                 root_metric, root_counter, hops);
+    }
+}
+
 void awdl_core_start(struct awdl_core *c, uint64_t now)
 {
     if (c->running)
@@ -501,7 +566,15 @@ void awdl_core_start(struct awdl_core *c, uint64_t now)
     c->schedule_pending = 0;
     c->waiting_credit = 0;
     c->role = AWDL_ROLE_ROOT;
-    awdl_run_election(c, now);
+    if (c->cfg.offload_af) {
+        memset(&c->adv, 0, sizeof c->adv);
+        memcpy(c->adv.root, c->cfg.addr, 6);
+        memcpy(c->adv.parent, c->cfg.addr, 6);
+        c->adv.root_metric = c->cfg.self_metric;
+        c->adv.self_metric = c->cfg.self_metric;
+    } else {
+        awdl_run_election(c, now);
+    }
     awdl_sched_start(c);
     c->next_psf = now;
     awdl_soft_install(c, now);
@@ -570,7 +643,7 @@ void switch_awdl_core_tx_ready(struct awdl_core *c, uint64_t now)
     if (switch_awdl_core_ready(c)) {
         if (c->schedule_pending)
             awdl_soft_install(c, now);
-        if (c->waiting_credit || now >= c->next_data)
+        if (!c->cfg.offload_data && (c->waiting_credit || now >= c->next_data))
             awdl_data_flush(c, now);
     }
 }
@@ -614,8 +687,18 @@ void awdl_core_set_addr(struct awdl_core *c, const uint8_t addr[6])
     }
     switch_awdl_sched_peer_timing(c, NULL, c->last_observation);
     memcpy(c->cfg.addr, addr, 6);
-    if (c->running)
-        awdl_run_election(c, c->last_observation);
+    if (c->running) {
+        if (c->cfg.offload_af) {
+            c->role = AWDL_ROLE_ROOT;
+            memset(&c->adv, 0, sizeof c->adv);
+            memcpy(c->adv.root, c->cfg.addr, 6);
+            memcpy(c->adv.parent, c->cfg.addr, 6);
+            c->adv.root_metric = c->cfg.self_metric;
+            c->adv.self_metric = c->cfg.self_metric;
+        } else {
+            awdl_run_election(c, c->last_observation);
+        }
+    }
 }
 
 void awdl_core_set_country(struct awdl_core *c, const char country[2])
@@ -636,6 +719,8 @@ int awdl_core_rx(struct awdl_core *c, const uint8_t *f, size_t len, const struct
     if (m->tsf > c->last_observation)
         c->last_observation = m->tsf;
     if ((f[0] & 0x0c) == 0x08) {
+        if (c->cfg.offload_data)
+            return 0;
         c->receiving = 1;
         awdl_data_rx(c, f, len, m);
         c->receiving = 0;
@@ -653,11 +738,13 @@ int awdl_core_rx(struct awdl_core *c, const uint8_t *f, size_t len, const struct
         return 0;
     }
     c->stats.af_rx++;
-    c->receiving = 1;
-    awdl_handle_af(c, &a, m);
-    c->receiving = 0;
-    if (c->schedule_pending && c->radio_ready)
-        awdl_soft_install(c, c->last_observation);
+    if (!c->cfg.offload_af) {
+        c->receiving = 1;
+        awdl_handle_af(c, &a, m);
+        c->receiving = 0;
+        if (c->schedule_pending && c->radio_ready)
+            awdl_soft_install(c, c->last_observation);
+    }
     const uint32_t services = awdl_tlv_bit(AWDL_TLV_SERVICE_REQUEST) | awdl_tlv_bit(AWDL_TLV_SERVICE_RESPONSE);
     return (a.present & services) && !awdl_is_group(a.src) && !awdl_addr_eq(a.src, c->cfg.addr) &&
            (awdl_is_group(a.dst) || awdl_addr_eq(a.dst, c->cfg.addr));
@@ -669,6 +756,15 @@ uint64_t awdl_core_timer(struct awdl_core *c, uint64_t now)
         return UINT64_MAX;
     if (now > c->last_observation)
         c->last_observation = now;
+    if (c->cfg.offload_af) {
+        if (c->schedule_pending && c->radio_ready)
+            awdl_soft_install(c, now);
+        if (!c->radio_ready || c->cfg.offload_data)
+            return UINT64_MAX;
+        if (now >= c->next_data)
+            awdl_data_flush(c, now);
+        return c->radio_ready ? c->next_data : UINT64_MAX;
+    }
     tick_counter(c, now);
     awdl_sched_deadline(c, now);
     if (c->schedule_pending && c->radio_ready)

@@ -183,10 +183,8 @@ fn program(cases: &[Case], lowered: bool) -> Vec<u8> {
             if stub_mode {
                 let stub_at = here;
                 let tramp_at = here + 4;
-                let stub = a64::lse_stub(
-                    tramp_at as i32 - (stub_at as i32 + 1),
-                    (at + 1) as i32 - (stub_at as i32 + 3),
-                );
+                let stub =
+                    a64::lse_stub(tramp_at as i32 - (stub_at as i32 + 1), (at + 1) as i32 - (stub_at as i32 + 3));
                 tramps.extend_from_slice(&stub);
                 tramps.extend_from_slice(&t);
                 code[at] = enc::b_words(stub_at as i32 - at as i32);
@@ -197,12 +195,7 @@ fn program(cases: &[Case], lowered: bool) -> Vec<u8> {
         }
         code.extend_from_slice(&tramps);
     }
-    assert!(
-        0x78 + code.len() * 4 <= data_off,
-        "code {} > data_off {}",
-        code.len() * 4,
-        data_off
-    );
+    assert!(0x78 + code.len() * 4 <= data_off, "code {} > data_off {}", code.len() * 4, data_off);
     elf(&code, data_off, &data, total - BASE)
 }
 
@@ -225,15 +218,7 @@ fn synth_words() -> Vec<u32> {
             for r in 0..2u32 {
                 for (rs, rt, rn) in regs {
                     // cas
-                    out.push(
-                        (size << 30)
-                            | 0x08a0_7c00
-                            | (a << 22)
-                            | (r << 15)
-                            | (rs << 16)
-                            | (rn << 5)
-                            | rt,
-                    );
+                    out.push((size << 30) | 0x08a0_7c00 | (a << 22) | (r << 15) | (rs << 16) | (rn << 5) | rt);
                     // ld<op>, swp
                     for op in [0u32, 1, 2, 3, 4, 5, 6, 7, 8] {
                         out.push(
@@ -254,29 +239,13 @@ fn synth_words() -> Vec<u32> {
     for sz in [0u32, 1] {
         for a in 0..2u32 {
             for r in 0..2u32 {
-                for (rs, rt, rn) in [
-                    (0u32, 2u32, 4u32),
-                    (2, 0, 6),
-                    (8, 10, 12),
-                    (16, 14, 9),
-                    (10, 16, 17),
-                ] {
-                    out.push(
-                        (sz << 30)
-                            | 0x0820_7c00
-                            | (a << 22)
-                            | (r << 15)
-                            | (rs << 16)
-                            | (rn << 5)
-                            | rt,
-                    );
+                for (rs, rt, rn) in [(0u32, 2u32, 4u32), (2, 0, 6), (8, 10, 12), (16, 14, 9), (10, 16, 17)] {
+                    out.push((sz << 30) | 0x0820_7c00 | (a << 22) | (r << 15) | (rs << 16) | (rn << 5) | rt);
                 }
             }
         }
     }
-    out.retain(|w| {
-        a64::lse_decode(*w).is_some_and(|l| a64::lse_refuses(&l).is_none() && valid_regs(&l))
-    });
+    out.retain(|w| a64::lse_decode(*w).is_some_and(|l| a64::lse_refuses(&l).is_none() && valid_regs(&l)));
     out.sort();
     out.dedup();
     out
@@ -307,10 +276,8 @@ const FP_OUT_SIZE: usize = 32 * 16 + 32 + 128;
 
 /// Half values that matter for a compare: zeros, ones, infinities, quiet and signaling NaNs, denormals, random.
 fn half(seed: &mut u64) -> u16 {
-    const EDGE: [u16; 12] = [
-        0x0000, 0x8000, 0x3c00, 0xbc00, 0x7c00, 0xfc00, 0x7e00, 0xfe00, 0x7d00, 0x0001, 0x8001,
-        0x03ff,
-    ];
+    const EDGE: [u16; 12] =
+        [0x0000, 0x8000, 0x3c00, 0xbc00, 0x7c00, 0xfc00, 0x7e00, 0xfe00, 0x7d00, 0x0001, 0x8001, 0x03ff];
     let r = rng(seed);
     if r & 3 == 0 {
         EDGE[(r >> 8) as usize % EDGE.len()]
@@ -439,10 +406,7 @@ fn program_fp16(cases: &[FpCase], lowered: bool) -> Vec<u8> {
             let t = a64::trampoline_for(cases[i].word).unwrap();
             let here = start + tramps.len();
             if i % 2 == 1 {
-                let stub = a64::lse_stub(
-                    (here + 4) as i32 - (here as i32 + 1),
-                    (at + 1) as i32 - (here as i32 + 3),
-                );
+                let stub = a64::lse_stub((here + 4) as i32 - (here as i32 + 1), (at + 1) as i32 - (here as i32 + 3));
                 tramps.extend_from_slice(&stub);
                 tramps.extend_from_slice(&t);
                 code[at] = enc::b_words(here as i32 - at as i32);
@@ -453,20 +417,11 @@ fn program_fp16(cases: &[FpCase], lowered: bool) -> Vec<u8> {
         }
         code.extend_from_slice(&tramps);
     }
-    assert!(
-        0x78 + code.len() * 4 <= data_off,
-        "code {} > data_off {}",
-        code.len() * 4,
-        data_off
-    );
+    assert!(0x78 + code.len() * 4 <= data_off, "code {} > data_off {}", code.len() * 4, data_off);
     elf(&code, data_off, &data, total - BASE)
 }
 
-fn run_fp16(
-    words: &[u32],
-    outdir: &Path,
-    run_one: &dyn Fn(&Path, &str) -> Result<Vec<u8>>,
-) -> Result<(usize, usize)> {
+fn run_fp16(words: &[u32], outdir: &Path, run_one: &dyn Fn(&Path, &str) -> Result<Vec<u8>>) -> Result<(usize, usize)> {
     let mut seed = 0x1234_5678_9abc_def1u64;
     let mut cases = Vec::new();
     for &w in words {
@@ -483,19 +438,10 @@ fn run_fp16(
             }
             let fpcr = if variant & 2 != 0 { 1 << 26 } else { 0 };
             let nzcv = ((rng(&mut seed) >> 60) & 0xf) << 28;
-            cases.push(FpCase {
-                word: w,
-                cmp,
-                v,
-                nzcv,
-                fpcr,
-            });
+            cases.push(FpCase { word: w, cmp, v, nzcv, fpcr });
         }
     }
-    let (np, lp) = (
-        outdir.join("selftest-fp16-native.elf"),
-        outdir.join("selftest-fp16-lowered.elf"),
-    );
+    let (np, lp) = (outdir.join("selftest-fp16-native.elf"), outdir.join("selftest-fp16-lowered.elf"));
     fs::write(&np, program_fp16(&cases, false))?;
     fs::write(&lp, program_fp16(&cases, true))?;
     for p in [&np, &lp] {
@@ -504,12 +450,7 @@ fn run_fp16(
     let a = run_one(&np, "max")?;
     let b = run_one(&lp, "cortex-a53")?;
     if a.len() != cases.len() * FP_OUT_SIZE || b.len() != a.len() {
-        bail!(
-            "fp16 dump size: native {}, lowered {}, expected {}",
-            a.len(),
-            b.len(),
-            cases.len() * FP_OUT_SIZE
-        );
+        bail!("fp16 dump size: native {}, lowered {}, expected {}", a.len(), b.len(), cases.len() * FP_OUT_SIZE);
     }
     let mut bad = 0usize;
     for (i, (x, y)) in a.chunks(FP_OUT_SIZE).zip(b.chunks(FP_OUT_SIZE)).enumerate() {
@@ -553,17 +494,13 @@ pub fn run(words: Option<&Path>, outdir: &Path) -> Result<()> {
     let mut fp16 = fp16_words();
     let fp16_synth = fp16.len();
     if let Some(p) = words {
-        for line in fs::read_to_string(p)
-            .with_context(|| format!("read {}", p.display()))?
-            .lines()
-        {
+        for line in fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?.lines() {
             let t = line.trim().trim_start_matches("0x");
             if t.is_empty() {
                 continue;
             }
             let w = u32::from_str_radix(t, 16).with_context(|| format!("word {line}"))?;
-            if a64::lse_decode(w).is_some_and(|l| a64::lse_refuses(&l).is_none() && valid_regs(&l))
-            {
+            if a64::lse_decode(w).is_some_and(|l| a64::lse_refuses(&l).is_none() && valid_regs(&l)) {
                 list.push(w);
             }
             if a64::fp16_lowerable(w) {
@@ -596,11 +533,7 @@ pub fn run(words: Option<&Path>, outdir: &Path) -> Result<()> {
                     LseOp::Casp => {
                         cell = [regs[l.rs as usize], regs[l.rs as usize + 1]];
                         if l.size == 2 {
-                            cell = [
-                                (regs[l.rs as usize] & 0xffff_ffff)
-                                    | (regs[l.rs as usize + 1] << 32),
-                                cell[1],
-                            ];
+                            cell = [(regs[l.rs as usize] & 0xffff_ffff) | (regs[l.rs as usize + 1] << 32), cell[1]];
                         }
                     }
                     _ => cell[0] = regs[l.rs as usize],
@@ -610,32 +543,19 @@ pub fn run(words: Option<&Path>, outdir: &Path) -> Result<()> {
                 cell[0] = 0;
             }
             let nzcv = ((rng(&mut seed) >> 60) & 0xf) << 28;
-            cases.push(Case {
-                word: w,
-                lse: l,
-                regs,
-                nzcv,
-                cell,
-            });
+            cases.push(Case { word: w, lse: l, regs, nzcv, cell });
         }
     }
     let native = program(&cases, false);
     let lowered = program(&cases, true);
-    let (np, lp) = (
-        outdir.join("selftest-native.elf"),
-        outdir.join("selftest-lowered.elf"),
-    );
+    let (np, lp) = (outdir.join("selftest-native.elf"), outdir.join("selftest-lowered.elf"));
     fs::write(&np, native)?;
     fs::write(&lp, lowered)?;
     for p in [&np, &lp] {
         fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
     }
     let run_one = |path: &Path, cpu: &str| -> Result<Vec<u8>> {
-        let o = Command::new("qemu-aarch64")
-            .args(["-cpu", cpu])
-            .arg(path)
-            .output()
-            .context("run qemu-aarch64")?;
+        let o = Command::new("qemu-aarch64").args(["-cpu", cpu]).arg(path).output().context("run qemu-aarch64")?;
         if !o.status.success() {
             bail!(
                 "{} under -cpu {cpu}: status {:?}\n{}",
@@ -656,12 +576,7 @@ pub fn run(words: Option<&Path>, outdir: &Path) -> Result<()> {
     let a = run_one(&np, "max")?;
     let b = run_one(&lp, "cortex-a53")?;
     if a.len() != cases.len() * OUT_SIZE || b.len() != a.len() {
-        bail!(
-            "dump size: native {}, lowered {}, expected {}",
-            a.len(),
-            b.len(),
-            cases.len() * OUT_SIZE
-        );
+        bail!("dump size: native {}, lowered {}, expected {}", a.len(), b.len(), cases.len() * OUT_SIZE);
     }
     let mut bad = 0usize;
     for (i, (x, y)) in a.chunks(OUT_SIZE).zip(b.chunks(OUT_SIZE)).enumerate() {
@@ -713,11 +628,7 @@ mod tests {
 
     #[test]
     fn full_a64_selftest_matches_native_vs_trampoline() {
-        if Command::new("qemu-aarch64")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
+        if Command::new("qemu-aarch64").arg("--version").output().is_err() {
             eprintln!("skip: no qemu-aarch64");
             return;
         }

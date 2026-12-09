@@ -63,41 +63,19 @@ impl Swaps {
             }
         }
         // The exact offset: a swap whose own line (`oneios-display: swap N accepted`) is in the log.
-        let exact = accepted
-            .iter()
-            .find_map(|(n, time)| guest_t.get(n).map(|t| t - time));
-        let offset = exact
-            .map(|o| (o, "exact"))
-            .or(floor.map(|o| (o, "a lower bound")));
-        Swaps {
-            guest_t,
-            offset,
-            totals,
-        }
+        let exact = accepted.iter().find_map(|(n, time)| guest_t.get(n).map(|t| t - time));
+        let offset = exact.map(|o| (o, "exact")).or(floor.map(|o| (o, "a lower bound")));
+        Swaps { guest_t, offset, totals }
     }
 
     /// The swaps between two times of the log's clock: (count, whether the records hold every swap of the span).
     fn between(&self, from: f64, to: f64) -> Option<(usize, bool)> {
         let (offset, _) = self.offset?;
         let host = |t: f64| t - offset;
-        let inside: Vec<u64> = self
-            .guest_t
-            .iter()
-            .filter(|(_, &t)| host(t) >= from && host(t) <= to)
-            .map(|(&n, _)| n)
-            .collect();
-        let before = self
-            .guest_t
-            .iter()
-            .filter(|(_, &t)| host(t) < from)
-            .map(|(&n, _)| n)
-            .max();
-        let after = self
-            .guest_t
-            .iter()
-            .filter(|(_, &t)| host(t) > to)
-            .map(|(&n, _)| n)
-            .min();
+        let inside: Vec<u64> =
+            self.guest_t.iter().filter(|(_, &t)| host(t) >= from && host(t) <= to).map(|(&n, _)| n).collect();
+        let before = self.guest_t.iter().filter(|(_, &t)| host(t) < from).map(|(&n, _)| n).max();
+        let after = self.guest_t.iter().filter(|(_, &t)| host(t) > to).map(|(&n, _)| n).min();
         let last_known = self.guest_t.keys().next_back().copied().unwrap_or(0);
         let low = before.unwrap_or(1);
         let high = match after {
@@ -120,13 +98,7 @@ pub fn report(log: &Log) -> String {
         let recs = &log.recs[boot.first..boot.end];
         let swaps = Swaps::collect(recs);
         let start = boot.start_time;
-        let _ = writeln!(
-            out,
-            "\nboot {} (lines {}-{})",
-            b + 1,
-            boot.first_line,
-            boot.last_line
-        );
+        let _ = writeln!(out, "\nboot {} (lines {}-{})", b + 1, boot.first_line, boot.last_line);
         match swaps.offset {
             Some((offset, how)) => {
                 let _ = writeln!(
@@ -161,10 +133,7 @@ pub fn report(log: &Log) -> String {
                         errors += 1;
                     }
                     if t.starts_with("xnuhost: session ABI") {
-                        row(
-                            r,
-                            format!("xnuhost starts: {}", t.trim_start_matches("xnuhost: ")),
-                        );
+                        row(r, format!("xnuhost starts: {}", t.trim_start_matches("xnuhost: ")));
                     } else if t.starts_with("cpu0: entering the kernel at") {
                         row(r, "cpu0 enters the kernel".to_string());
                     } else if t.starts_with("guest ready") {
@@ -174,26 +143,15 @@ pub fn report(log: &Log) -> String {
                             r,
                             format!(
                                 "the guest's first frame: {}",
-                                short(
-                                    t.trim_start_matches(
-                                        "display: the guest's first frame of its own: "
-                                    ),
-                                    100
-                                )
+                                short(t.trim_start_matches("display: the guest's first frame of its own: "), 100)
                             ),
                         );
                     } else if t.starts_with("memory: the guest's RAM is held:") {
                         row(r, short(t, 120));
                     } else if t.starts_with("return: ") {
-                        row(
-                            r,
-                            format!("RETURN: {}", short(t.trim_start_matches("return: "), 110)),
-                        );
+                        row(r, format!("RETURN: {}", short(t.trim_start_matches("return: "), 110)));
                     } else if t.starts_with("tasks: pid ") && t.contains(" died on its own") {
-                        row(
-                            r,
-                            format!("host: {}", short(t.trim_start_matches("tasks: "), 110)),
-                        );
+                        row(r, format!("host: {}", short(t.trim_start_matches("tasks: "), 110)));
                     } else if t.starts_with("virtio ")
                         && (t.contains(" none returned in ")
                             || t.contains(" not taken in ")
@@ -212,8 +170,7 @@ pub fn report(log: &Log) -> String {
                             );
                         }
                     } else if t.starts_with("input: ")
-                        && (t.contains(" the oldest are dropped")
-                            || t.contains("events dropped by the kernel"))
+                        && (t.contains(" the oldest are dropped") || t.contains("events dropped by the kernel"))
                     {
                         row(r, short(t, 140));
                     } else if let Some(touch) = t.strip_prefix("input: touch: ") {
@@ -225,13 +182,14 @@ pub fn report(log: &Log) -> String {
                         } else if let Some(ms) = Scan::new(touch).num("the guest's next frame ") {
                             format!("xnuhost: the guest's next frame {ms} ms after the touch-down")
                         } else {
-                            "xnuhost: not measured (the screen was not still at the touch-down)"
-                                .to_string()
+                            "xnuhost: not measured (the screen was not still at the touch-down)".to_string()
                         };
                         let counted = match (r.time, span_ms) {
                             (Some(end), Some(ms)) => match swaps.between(end - ms / 1000.0, end + AFTER_LIFT_S) {
                                 Some((n, true)) => format!("; W records: {n} swap(s)"),
-                                Some((n, false)) => format!("; W records: {n} swap(s) or more (they do not hold every swap of that time)"),
+                                Some((n, false)) => format!(
+                                    "; W records: {n} swap(s) or more (they do not hold every swap of that time)"
+                                ),
                                 None => String::new(),
                             },
                             _ => String::new(),
@@ -248,13 +206,7 @@ pub fn report(log: &Log) -> String {
                     {
                         row(r, format!("END: {t}"));
                     } else if t.starts_with("tasks: pid ") && t.contains(" signal ") {
-                        row(
-                            r,
-                            format!(
-                                "host: a task trapped: {}",
-                                short(t.trim_start_matches("tasks: "), 110)
-                            ),
-                        );
+                        row(r, format!("host: a task trapped: {}", short(t.trim_start_matches("tasks: "), 110)));
                     }
                 }
                 Src::Raw => {
@@ -265,9 +217,7 @@ pub fn report(log: &Log) -> String {
                 Src::Guest => {
                     if t.starts_with("Darwin Kernel Version") {
                         row(r, format!("kernel starts: {}", short(t, 110)));
-                    } else if t.starts_with("BSD root: ")
-                        || t.starts_with("load_init_program: attempting to load")
-                    {
+                    } else if t.starts_with("BSD root: ") || t.starts_with("load_init_program: attempting to load") {
                         row(r, t.to_string());
                     } else if t.starts_with("com.apple.xpc.launchd|") {
                         if first("launchd") {
@@ -290,10 +240,7 @@ pub fn report(log: &Log) -> String {
                         } else if let Some(by) = rest.strip_prefix("framebuffer opened by ") {
                             let name = by.split('[').next().unwrap_or(by);
                             if first(&format!("fb {name}")) {
-                                row(
-                                    r,
-                                    format!("display: framebuffer opened by {}", short(by, 60)),
-                                );
+                                row(r, format!("display: framebuffer opened by {}", short(by, 60)));
                             }
                         }
                     } else if let Some(rest) = t.strip_prefix("oneios-display-report: clients ") {
@@ -312,9 +259,7 @@ pub fn report(log: &Log) -> String {
                     if t.contains("backboardd[") && first("backboardd") {
                         row(r, format!("backboardd first seen: {}", short(t, 90)));
                     }
-                    if (t.contains("SpringBoard[") || t.contains("crashed: SpringBoard."))
-                        && first("SpringBoard")
-                    {
+                    if (t.contains("SpringBoard[") || t.contains("crashed: SpringBoard.")) && first("SpringBoard") {
                         row(r, format!("SpringBoard first seen: {}", short(t, 90)));
                     }
                 }

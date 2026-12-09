@@ -122,7 +122,8 @@ fn sha1(message: &[u8]) -> [u8; 20] {
 
 /// Python's `uuid.uuid5(uuid.NAMESPACE_DNS, name).bytes`.
 pub fn uuid5_dns(name: &str) -> [u8; 16] {
-    let mut input = vec![0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8];
+    let mut input =
+        vec![0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8];
     input.extend_from_slice(name.as_bytes());
     let digest = sha1(&input);
     let mut u: [u8; 16] = digest[..16].try_into().unwrap();
@@ -345,7 +346,15 @@ fn drec(parent: u64, name: &str, child: u64, added: u64, kind: u16) -> Record {
     (parent, 9, order, rest, val)
 }
 
-fn walk(image: &mut Image, records: &mut Vec<Record>, ids: &mut u64, path: &Path, parent: u64, oid: u64, entry_name: &str) -> Result<(), String> {
+fn walk(
+    image: &mut Image,
+    records: &mut Vec<Record>,
+    ids: &mut u64,
+    path: &Path,
+    parent: u64,
+    oid: u64,
+    entry_name: &str,
+) -> Result<(), String> {
     let st = std::fs::symlink_metadata(path).map_err(|e| format!("mkapfs: {}: {e}", path.display()))?;
     let mtime = (st.mtime() as i128 * 1_000_000_000 + st.mtime_nsec() as i128) as u64;
     let ft = st.file_type();
@@ -356,7 +365,13 @@ fn walk(image: &mut Image, records: &mut Vec<Record>, ids: &mut u64, path: &Path
             names.push(e.file_name().to_string_lossy().into_owned());
         }
         names.sort();
-        records.push((oid, 3, Vec::new(), Vec::new(), inode(parent, oid, 0o40755, entry_name, None, names.len() as i32, mtime)));
+        records.push((
+            oid,
+            3,
+            Vec::new(),
+            Vec::new(),
+            inode(parent, oid, 0o40755, entry_name, None, names.len() as i32, mtime),
+        ));
         for child in &names {
             if child.chars().any(|c| (c as u32) > 126 || (c as u32) < 32) {
                 return Err(format!("mkapfs: {}/{child}: only ASCII names", path.display()));
@@ -364,13 +379,23 @@ fn walk(image: &mut Image, records: &mut Vec<Record>, ids: &mut u64, path: &Path
             let cid = *ids;
             *ids += 1;
             let cpath = path.join(child);
-            let cft = std::fs::symlink_metadata(&cpath).map_err(|e| format!("mkapfs: {}: {e}", cpath.display()))?.file_type();
-            let kind = if cft.is_dir() { 4 } else if cft.is_symlink() { 10 } else { 8 };
+            let cft =
+                std::fs::symlink_metadata(&cpath).map_err(|e| format!("mkapfs: {}: {e}", cpath.display()))?.file_type();
+            let kind = if cft.is_dir() {
+                4
+            } else if cft.is_symlink() {
+                10
+            } else {
+                8
+            };
             records.push(drec(oid, child, cid, mtime, kind));
             walk(image, records, ids, &cpath, oid, cid, child)?;
         }
     } else if ft.is_symlink() {
-        let mut target = std::fs::read_link(path).map_err(|e| format!("mkapfs: {}: {e}", path.display()))?.into_os_string().into_encoded_bytes();
+        let mut target = std::fs::read_link(path)
+            .map_err(|e| format!("mkapfs: {}: {e}", path.display()))?
+            .into_os_string()
+            .into_encoded_bytes();
         target.push(0);
         records.push((oid, 3, Vec::new(), Vec::new(), inode(parent, oid, 0o120755, entry_name, None, 0, mtime)));
         let xname = b"com.apple.fs.symlink\0".to_vec();
@@ -382,10 +407,17 @@ fn walk(image: &mut Image, records: &mut Vec<Record>, ids: &mut u64, path: &Path
         records.push((oid, 4, xname, rest, val));
     } else if ft.is_file() {
         let data = std::fs::read(path).map_err(|e| format!("mkapfs: {}: {e}", path.display()))?;
-        records.push((oid, 3, Vec::new(), Vec::new(), inode(parent, oid, 0o100644, entry_name, Some(data.len() as u64), 0, mtime)));
+        records.push((
+            oid,
+            3,
+            Vec::new(),
+            Vec::new(),
+            inode(parent, oid, 0o100644, entry_name, Some(data.len() as u64), 0, mtime),
+        ));
         let blocks = data.len().div_ceil(BLOCK);
         // over 8 blocks: two extents with a block of something else between them
-        let parts = if blocks <= 8 { vec![(0, blocks)] } else { vec![(0, blocks / 2), (blocks / 2, blocks - blocks / 2)] };
+        let parts =
+            if blocks <= 8 { vec![(0, blocks)] } else { vec![(0, blocks / 2), (blocks / 2, blocks - blocks / 2)] };
         for (n, (first, count)) in parts.into_iter().enumerate() {
             if n > 0 {
                 image.alloc(1);
@@ -404,7 +436,15 @@ fn walk(image: &mut Image, records: &mut Vec<Record>, ids: &mut u64, path: &Path
 }
 
 /// One volume holding folder's tree (None: an empty volume). Returns its superblock's block.
-fn volume(image: &mut Image, xid: u64, oid: u64, index: u32, name: &str, folder: Option<&Path>, next_oid: &mut u64) -> Result<usize, String> {
+fn volume(
+    image: &mut Image,
+    xid: u64,
+    oid: u64,
+    index: u32,
+    name: &str,
+    folder: Option<&Path>,
+    next_oid: &mut u64,
+) -> Result<usize, String> {
     let mut records: Vec<Record> = Vec::new();
     let mut ids = 16u64;
     match folder {
@@ -528,7 +568,12 @@ pub fn make(out: &Path, volumes: &[(String, String)], stale: bool) -> Result<Str
     image.obj(0, 1, if stale { 4 } else { 5 }, T_NXSB | EPHEMERAL, 0);
     image.finish();
     std::fs::write(out, &image.data).map_err(|e| format!("mkapfs: {}: {e}", out.display()))?;
-    Ok(format!("{}: {count} blocks, {} volumes{}", out.display(), volumes.len(), if stale { ", block 0 one transaction behind" } else { "" }))
+    Ok(format!(
+        "{}: {count} blocks, {} volumes{}",
+        out.display(),
+        volumes.len(),
+        if stale { ", block 0 one transaction behind" } else { "" }
+    ))
 }
 
 /// The command line: OUT.img NAME=FOLDER... [--stale-block0]. Ok(line) or Err(message for stderr).

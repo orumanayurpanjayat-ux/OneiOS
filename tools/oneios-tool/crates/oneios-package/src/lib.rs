@@ -29,7 +29,9 @@ pub enum Command {
 pub fn main(command: Command) -> i32 {
     let done = match command {
         Command::Check { stage } => pack::check(&stage).map(|_| ()),
-        Command::Manifest { stage, version, git_commit, git_dirty, min_fork, placeholder } => pack::manifest(&stage, &version, &git_commit, &git_dirty, &min_fork, &placeholder),
+        Command::Manifest { stage, version, git_commit, git_dirty, min_fork, placeholder } => {
+            pack::manifest(&stage, &version, &git_commit, &git_dirty, &min_fork, &placeholder)
+        }
         Command::Archive { stage, members, mtime, out } => pack::archive(&stage, &members, &mtime, &out),
     };
     match done {

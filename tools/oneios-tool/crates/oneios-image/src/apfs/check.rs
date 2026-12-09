@@ -114,7 +114,9 @@ impl What {
             What::ContainerOmap | What::VolumeOmap => &[T_OMAP],
             What::VolumeSuper => &[T_FS],
             What::ExtentRefRoot | What::SnapMetaRoot => &[T_BTREE],
-            What::ContainerOmapNode | What::VolumeOmapNode | What::FsNode | What::ExtentNode => &[T_BTREE, T_BTREE_NODE],
+            What::ContainerOmapNode | What::VolumeOmapNode | What::FsNode | What::ExtentNode => {
+                &[T_BTREE, T_BTREE_NODE]
+            }
         }
     }
 }
@@ -149,7 +151,11 @@ pub(super) struct Want {
 impl ApfsTree {
     /// The message of a refusal: the object, its address, its header when it was read, who named it, and why.
     fn refuse(&self, what: What, paddr: u64, from: u64, header: Option<&Header>, why: &str) -> Fail {
-        let header = header.map(|h| format!(" [type {:#x}/{:#x}: {}, oid {}, xid {}]", h.kind, h.subtype, type_name(h.kind), h.oid, h.xid)).unwrap_or_default();
+        let header = header
+            .map(|h| {
+                format!(" [type {:#x}/{:#x}: {}, oid {}, xid {}]", h.kind, h.subtype, type_name(h.kind), h.oid, h.xid)
+            })
+            .unwrap_or_default();
         let from = if from == NOWHERE { String::new() } else { format!(", named by block {from}") };
         err!("{}: refused {} at block {paddr} ({paddr:#x}){header}{from}: {why}", self.path, what.name())
     }
@@ -160,10 +166,22 @@ impl ApfsTree {
             return self.read(paddr);
         }
         if paddr == 0 && what != What::Super {
-            return Err(self.refuse(what, paddr, from, None, "address 0 is block 0, the container superblock's copy: no other object is there"));
+            return Err(self.refuse(
+                what,
+                paddr,
+                from,
+                None,
+                "address 0 is block 0, the container superblock's copy: no other object is there",
+            ));
         }
         if paddr >= self.blocks {
-            return Err(self.refuse(what, paddr, from, None, &format!("the address is past the container's end ({} blocks)", self.blocks)));
+            return Err(self.refuse(
+                what,
+                paddr,
+                from,
+                None,
+                &format!("the address is past the container's end ({} blocks)", self.blocks),
+            ));
         }
         if paddr >= self.file_blocks {
             let why = format!("the block is past the file's end (the file holds {} of the container's {} blocks: a copy that was cut off?)", self.file_blocks, self.blocks);
@@ -184,9 +202,18 @@ impl ApfsTree {
             let sum = fletcher64(data);
             if sum != h.cksum {
                 if data.iter().all(|b| *b == 0) {
-                    return Err(self.refuse(what, paddr, from, None, "the block is all zeros (never written, or cut off)"));
+                    return Err(self.refuse(
+                        what,
+                        paddr,
+                        from,
+                        None,
+                        "the block is all zeros (never written, or cut off)",
+                    ));
                 }
-                let why = format!("its checksum is wrong (stored {:#018x}, computed {sum:#018x}): half written, or not an object", h.cksum);
+                let why = format!(
+                    "its checksum is wrong (stored {:#018x}, computed {sum:#018x}): half written, or not an object",
+                    h.cksum
+                );
                 return Err(self.refuse(what, paddr, from, Some(&h), &why));
             }
             self.good.set(paddr);
@@ -215,7 +242,10 @@ impl ApfsTree {
         // header, and the 32 bytes are zeros (24A446's AppOS and SystemOS images). Only there is a node taken
         // without a header: nothing but its shape can be checked then.
         let data = self.block_at(paddr, want.what, want.from)?;
-        let bare = self.noheader && want.what == What::FsNode && u16_at(data, 32).is_some_and(|f| f & BTNODE_NOHEADER != 0) && data[..32].iter().all(|b| *b == 0);
+        let bare = self.noheader
+            && want.what == What::FsNode
+            && u16_at(data, 32).is_some_and(|f| f & BTNODE_NOHEADER != 0)
+            && data[..32].iter().all(|b| *b == 0);
         if !bare {
             self.object(paddr, want.what, want.oid, want.from)?;
         }
@@ -229,7 +259,11 @@ impl ApfsTree {
         let toc_len = u16_at(data, 42).ok_or_else(short)? as usize;
         let root = flags & BTNODE_ROOT != 0;
         if root != want.root {
-            return Err(fail(if want.root { "it is not a root node (its flags lack the root bit)".into() } else { "it is a root node where a child node should be".into() }));
+            return Err(fail(if want.root {
+                "it is not a root node (its flags lack the root bit)".into()
+            } else {
+                "it is a root node where a child node should be".into()
+            }));
         }
         if h.is_some_and(|h| (h.kind & 0xFFFF == T_BTREE) != root) {
             return Err(fail(format!("its type and its flags ({flags:#x}) disagree about being a root")));
@@ -249,7 +283,11 @@ impl ApfsTree {
             return Err(fail(format!("its table does not fit ({nkeys} entries, a table of {toc_len} bytes at {toc})")));
         }
         if root && u32_at(data, self.block - 36) != Some(self.block as u32) {
-            return Err(fail(format!("its tree has nodes of {} bytes; this reader reads nodes of one block ({})", u32_at(data, self.block - 36).unwrap_or(0), self.block)));
+            return Err(fail(format!(
+                "its tree has nodes of {} bytes; this reader reads nodes of one block ({})",
+                u32_at(data, self.block - 36).unwrap_or(0),
+                self.block
+            )));
         }
         if !self.shaped.get(paddr) {
             // every key and value inside the node's key and value area
@@ -257,12 +295,21 @@ impl ApfsTree {
             for i in 0..nkeys {
                 let at = toc + entry * i;
                 let (k_off, k_len, v_off, v_len) = if fixed {
-                    (u16_at(data, at).unwrap_or(0) as usize, 16, u16_at(data, at + 2).unwrap_or(0) as usize, if level == 0 { 16 } else { 8 })
+                    (
+                        u16_at(data, at).unwrap_or(0) as usize,
+                        16,
+                        u16_at(data, at + 2).unwrap_or(0) as usize,
+                        if level == 0 { 16 } else { 8 },
+                    )
                 } else {
                     let field = |n: usize| u16_at(data, at + n).unwrap_or(0) as usize;
                     (field(0), field(2), field(4), field(6))
                 };
-                let good = k_off + k_len <= room && v_off <= room && v_len <= v_off && k_len >= 8 && (level == 0 || v_len >= 8);
+                let good = k_off + k_len <= room
+                    && v_off <= room
+                    && v_len <= v_off
+                    && k_len >= 8
+                    && (level == 0 || v_len >= 8);
                 if !good {
                     return Err(fail(format!("entry {i} of {nkeys} is outside the node (key {k_len} bytes at {k_off}, value {v_len} bytes at {v_off} from the end, {room} bytes of room): half written?")));
                 }
@@ -274,7 +321,13 @@ impl ApfsTree {
 
     /// Every node of the object map tree whose root is `root`, each checked; `each(oid, xid, flags, paddr)` for
     /// every mapping. A mapping of a live object to an address outside the container is refused.
-    fn walk_omap(&self, root: u64, what: What, from: u64, each: &mut dyn FnMut(u64, u64, u32, u64)) -> Result<u64, Fail> {
+    fn walk_omap(
+        &self,
+        root: u64,
+        what: What,
+        from: u64,
+        each: &mut dyn FnMut(u64, u64, u32, u64),
+    ) -> Result<u64, Fail> {
         // (node, the block that named it, its level when known)
         let mut todo = vec![(root, from, None::<u16>)];
         let mut nodes = 0u64;
@@ -282,7 +335,13 @@ impl ApfsTree {
             let n = self.node_at(paddr, Want { what, from, oid: Some(paddr), root: nodes == 0, level })?;
             nodes += 1;
             if nodes > self.file_blocks {
-                return Err(self.refuse(what, paddr, from, None, "the tree has more nodes than the file has blocks: a loop"));
+                return Err(self.refuse(
+                    what,
+                    paddr,
+                    from,
+                    None,
+                    "the tree has more nodes than the file has blocks: a loop",
+                ));
             }
             if n.flags & BTNODE_FIXED == 0 {
                 return Err(self.refuse(what, paddr, from, None, "an object map's node without fixed-size entries"));
@@ -315,10 +374,22 @@ impl ApfsTree {
             let n = self.node_at(paddr, Want { what: What::FsNode, from, oid: Some(oid), root, level })?;
             nodes += 1;
             if nodes > self.file_blocks {
-                return Err(self.refuse(What::FsNode, paddr, from, None, "the tree has more nodes than the file has blocks: a loop"));
+                return Err(self.refuse(
+                    What::FsNode,
+                    paddr,
+                    from,
+                    None,
+                    "the tree has more nodes than the file has blocks: a loop",
+                ));
             }
             if n.flags & BTNODE_FIXED != 0 {
-                return Err(self.refuse(What::FsNode, paddr, from, None, "a file-system tree node with fixed-size entries"));
+                return Err(self.refuse(
+                    What::FsNode,
+                    paddr,
+                    from,
+                    None,
+                    "a file-system tree node with fixed-size entries",
+                ));
             }
             if n.level == 0 {
                 continue;
@@ -340,7 +411,9 @@ impl ApfsTree {
         }
         let oid = self.child_base.wrapping_add(child);
         let at = self.omap_lookup(self.vol_omap, oid).map_err(|e| match e {
-            Fail::Error(m) if self.strict && !m.contains(": refused ") => err!("{m} (a child of the file-system tree's node at block {from})"),
+            Fail::Error(m) if self.strict && !m.contains(": refused ") => {
+                err!("{m} (a child of the file-system tree's node at block {from})")
+            }
             other => other,
         })?;
         Ok((at, oid))
@@ -351,17 +424,32 @@ impl ApfsTree {
         let mut todo = vec![(self.fext_root, NOWHERE, None::<u16>)];
         let mut nodes = 0u64;
         while let Some((paddr, from, level)) = todo.pop() {
-            let n = self.node_at(paddr, Want { what: What::ExtentNode, from, oid: Some(paddr), root: nodes == 0, level })?;
+            let n =
+                self.node_at(paddr, Want { what: What::ExtentNode, from, oid: Some(paddr), root: nodes == 0, level })?;
             nodes += 1;
             if nodes > self.file_blocks {
-                return Err(self.refuse(What::ExtentNode, paddr, from, None, "the tree has more nodes than the file has blocks: a loop"));
+                return Err(self.refuse(
+                    What::ExtentNode,
+                    paddr,
+                    from,
+                    None,
+                    "the tree has more nodes than the file has blocks: a loop",
+                ));
             }
             if n.level == 0 {
                 continue;
             }
             for i in 0..n.nkeys {
-                let v_off = if n.flags & BTNODE_FIXED != 0 { u16_at(n.data, n.toc + 4 * i + 2) } else { u16_at(n.data, n.toc + 8 * i + 4) };
-                todo.push((u64_at(n.data, n.vals - v_off.unwrap_or(0) as usize).unwrap_or(0), paddr, Some(n.level - 1)));
+                let v_off = if n.flags & BTNODE_FIXED != 0 {
+                    u16_at(n.data, n.toc + 4 * i + 2)
+                } else {
+                    u16_at(n.data, n.toc + 8 * i + 4)
+                };
+                todo.push((
+                    u64_at(n.data, n.vals - v_off.unwrap_or(0) as usize).unwrap_or(0),
+                    paddr,
+                    Some(n.level - 1),
+                ));
             }
         }
         Ok(nodes)
@@ -467,7 +555,11 @@ impl Opened {
             }
             _ if self.skipped.is_empty() => format!(
                 "{head}: {}; block 0 has xid {}; {} tree nodes checked",
-                if self.pick == Pick::Newest { format!("the newest of {}", self.candidates) } else { format!("the one asked for of {}", self.candidates) },
+                if self.pick == Pick::Newest {
+                    format!("the newest of {}", self.candidates)
+                } else {
+                    format!("the one asked for of {}", self.candidates)
+                },
                 self.block0_xid,
                 self.nodes
             ),
@@ -478,7 +570,10 @@ impl Opened {
                 let mut text = match (newer, self.skipped.len() - newer) {
                     (newer, 0) => format!("{head}; {newer} newer of {} skipped:", self.candidates),
                     (0, _) => format!("{head}; a newer state of the volume in this checkpoint was skipped:"),
-                    (newer, _) => format!("{head}; {newer} newer of {} and a newer state of the volume in this checkpoint were skipped:", self.candidates),
+                    (newer, _) => format!(
+                        "{head}; {newer} newer of {} and a newer state of the volume in this checkpoint were skipped:",
+                        self.candidates
+                    ),
                 };
                 for (xid, block, why) in &self.skipped {
                     text += &format!("\n  xid {xid} at block {block}: {why}");
@@ -557,7 +652,8 @@ impl Container {
                 }
             }
         }
-        let mut checkpoints: Vec<Checkpoint> = at.into_iter().map(|paddr| tree.checkpoint(paddr, &uuid, area)).collect();
+        let mut checkpoints: Vec<Checkpoint> =
+            at.into_iter().map(|paddr| tree.checkpoint(paddr, &uuid, area)).collect();
         if !checkpoints.iter().any(|c| c.xid == block0_xid && c.refused.is_none()) {
             checkpoints.push(tree.checkpoint(0, &uuid, area));
         }
@@ -588,13 +684,27 @@ impl Container {
 
     /// The reasons of every candidate, for the error when none will do.
     fn reasons(&self) -> String {
-        self.checkpoints.iter().map(|c| format!("\n  xid {} at block {}: {}", c.xid, c.block, c.refused.as_deref().unwrap_or("the container passed"))).collect()
+        self.checkpoints
+            .iter()
+            .map(|c| {
+                format!(
+                    "\n  xid {} at block {}: {}",
+                    c.xid,
+                    c.block,
+                    c.refused.as_deref().unwrap_or("the container passed")
+                )
+            })
+            .collect()
     }
 
     /// The newest checkpoint at which the container can be read.
     fn newest(&self) -> Result<&Checkpoint, Fail> {
         self.checkpoints.iter().find(|c| c.refused.is_none()).ok_or_else(|| {
-            let which = if self.pick == Pick::Block0 { "block 0's superblock cannot be read (without --block0 the checkpoint area is searched)".to_string() } else { format!("none of the {} container superblocks can be read", self.checkpoints.len()) };
+            let which = if self.pick == Pick::Block0 {
+                "block 0's superblock cannot be read (without --block0 the checkpoint area is searched)".to_string()
+            } else {
+                format!("none of the {} container superblocks can be read", self.checkpoints.len())
+            };
             err!("{}: {which}:{}", self.tree.path, self.reasons())
         })
     }
@@ -617,7 +727,10 @@ impl Container {
         let path = self.tree.path.clone();
         let Some(oid) = self.newest()?.fs_oids.get(index).copied().filter(|oid| *oid != 0) else {
             let have: Vec<String> = self.volumes()?.iter().map(usize::to_string).collect();
-            return Err(err!("{path}: no volume {index} (the container's volumes: {})", if have.is_empty() { "none".to_string() } else { have.join(", ") }));
+            return Err(err!(
+                "{path}: no volume {index} (the container's volumes: {})",
+                if have.is_empty() { "none".to_string() } else { have.join(", ") }
+            ));
         };
         let deep = self.pick != Pick::Block0;
         let mut skipped: Vec<(u64, u64, String)> = Vec::new();
@@ -633,7 +746,12 @@ impl Container {
             }
             // the volume superblocks this checkpoint's object map has for the volume, newest first: the object map
             // of a container keeps one (it has no snapshots), but the format allows more
-            let mut states: Vec<(u64, u64)> = self.checkpoints[i].mappings.iter().filter(|m| m.0 == oid && m.1 <= xid && m.2 & OMAP_VAL_DELETED == 0).map(|m| (m.1, m.3)).collect();
+            let mut states: Vec<(u64, u64)> = self.checkpoints[i]
+                .mappings
+                .iter()
+                .filter(|m| m.0 == oid && m.1 <= xid && m.2 & OMAP_VAL_DELETED == 0)
+                .map(|m| (m.1, m.3))
+                .collect();
             states.sort_by(|a, b| b.cmp(a));
             let mut why = Vec::new();
             if states.is_empty() {
@@ -658,7 +776,14 @@ impl Container {
                     Ok(state) => {
                         if !why.is_empty() {
                             // the same checkpoint, an older state of the volume
-                            skipped.push((xid, block, format!("{} (an older state of the volume in the same checkpoint is read)", why.join("; "))));
+                            skipped.push((
+                                xid,
+                                block,
+                                format!(
+                                    "{} (an older state of the volume in the same checkpoint is read)",
+                                    why.join("; ")
+                                ),
+                            ));
                         }
                         let mut tree = self.tree.fork();
                         tree.vol_omap = state.vol_omap;
@@ -670,15 +795,28 @@ impl Container {
                         tree.noheader = state.noheader;
                         tree.name = state.name;
                         tree.role = state.role;
-                        tree.opened = Some(Opened { pick: self.pick, xid, block, volume_xid: state.xid, block0_xid: self.block0_xid, candidates: self.found, skipped, nodes: state.nodes });
+                        tree.opened = Some(Opened {
+                            pick: self.pick,
+                            xid,
+                            block,
+                            volume_xid: state.xid,
+                            block0_xid: self.block0_xid,
+                            candidates: self.found,
+                            skipped,
+                            nodes: state.nodes,
+                        });
                         return Ok(tree);
                     }
-                    Err(m) => why.push(format!("volume {index}, superblock xid {state_xid} at block {paddr}: {}", m.strip_prefix(&format!("{path}: ")).unwrap_or(&m))),
+                    Err(m) => why.push(format!(
+                        "volume {index}, superblock xid {state_xid} at block {paddr}: {}",
+                        m.strip_prefix(&format!("{path}: ")).unwrap_or(&m)
+                    )),
                 }
             }
             skipped.push((xid, block, why.join("; ")));
         }
-        let lines: String = skipped.iter().map(|(xid, block, why)| format!("\n  xid {xid} at block {block}: {why}")).collect();
+        let lines: String =
+            skipped.iter().map(|(xid, block, why)| format!("\n  xid {xid} at block {block}: {why}")).collect();
         Err(err!("{path}: volume {index} cannot be read at any of the {} checkpoints:{lines}", self.checkpoints.len()))
     }
 
@@ -706,10 +844,22 @@ impl Container {
     pub fn report(&mut self) -> String {
         let path = self.tree.path.clone();
         let (blocks, held) = self.blocks();
-        let mut text = format!("{path}: {blocks} blocks of {} bytes{}; block 0 has xid {}; ", self.tree.block, if held < blocks { format!(" (the file holds {held})") } else { String::new() }, self.block0_xid);
+        let mut text = format!(
+            "{path}: {blocks} blocks of {} bytes{}; block 0 has xid {}; ",
+            self.tree.block,
+            if held < blocks { format!(" (the file holds {held})") } else { String::new() },
+            self.block0_xid
+        );
         text += &match self.area {
-            (_, 0) => "the checkpoint descriptor area is not a run of blocks: only block 0's superblock is a candidate\n".to_string(),
-            (first, count) => format!("the checkpoint descriptor area is blocks {first}..{}, {} container superblocks\n", first + count, self.checkpoints.iter().filter(|c| c.block != 0).count()),
+            (_, 0) => {
+                "the checkpoint descriptor area is not a run of blocks: only block 0's superblock is a candidate\n"
+                    .to_string()
+            }
+            (first, count) => format!(
+                "the checkpoint descriptor area is blocks {first}..{}, {} container superblocks\n",
+                first + count,
+                self.checkpoints.iter().filter(|c| c.block != 0).count()
+            ),
         };
         let deep = self.pick != Pick::Block0;
         for i in 0..self.checkpoints.len() {
@@ -719,12 +869,20 @@ impl Container {
                 text += &format!("{why}\n");
                 continue;
             }
-            text += &format!("the container passes ({} volumes)\n", self.checkpoints[i].fs_oids.iter().filter(|oid| **oid != 0).count());
+            text += &format!(
+                "the container passes ({} volumes)\n",
+                self.checkpoints[i].fs_oids.iter().filter(|oid| **oid != 0).count()
+            );
             for (index, oid) in self.checkpoints[i].fs_oids.clone().into_iter().enumerate() {
                 if oid == 0 {
                     continue;
                 }
-                let mut states: Vec<(u64, u64)> = self.checkpoints[i].mappings.iter().filter(|m| m.0 == oid && m.1 <= xid && m.2 & OMAP_VAL_DELETED == 0).map(|m| (m.1, m.3)).collect();
+                let mut states: Vec<(u64, u64)> = self.checkpoints[i]
+                    .mappings
+                    .iter()
+                    .filter(|m| m.0 == oid && m.1 <= xid && m.2 & OMAP_VAL_DELETED == 0)
+                    .map(|m| (m.1, m.3))
+                    .collect();
                 states.sort_by(|a, b| b.cmp(a));
                 if states.is_empty() {
                     text += &format!("  volume {index} (object {oid}): not in the container's object map\n");
@@ -732,11 +890,14 @@ impl Container {
                 for (state_xid, paddr) in states {
                     self.tree.xid = xid;
                     self.tree.blocks = blocks;
-                    let state = self.volumes.entry(paddr).or_insert_with(|| match self.tree.volume_state(oid, paddr, deep) {
-                        Ok(state) => Ok(state),
-                        Err(Bad::Refused(m)) | Err(Bad::Final(Fail::Error(m))) | Err(Bad::Final(Fail::Crash(m))) => Err(m),
-                        Err(Bad::Final(Fail::Usage)) => Err("wrong arguments".into()),
-                    });
+                    let state =
+                        self.volumes.entry(paddr).or_insert_with(|| match self.tree.volume_state(oid, paddr, deep) {
+                            Ok(state) => Ok(state),
+                            Err(Bad::Refused(m))
+                            | Err(Bad::Final(Fail::Error(m)))
+                            | Err(Bad::Final(Fail::Crash(m))) => Err(m),
+                            Err(Bad::Final(Fail::Usage)) => Err("wrong arguments".into()),
+                        });
                     text += &match state {
                         Ok(s) => format!("  volume {index} ({}): passes; superblock xid {state_xid} at block {paddr}, {} tree nodes checked\n", s.name, s.nodes),
                         Err(m) => format!("  volume {index} (object {oid}): superblock xid {state_xid} at block {paddr}: {}\n", m.strip_prefix(&format!("{path}: ")).unwrap_or(m)),
@@ -779,7 +940,14 @@ impl ApfsTree {
     /// object map (every node).
     fn checkpoint(&mut self, paddr: u64, uuid: &[u8; 16], area: (u64, u64)) -> Checkpoint {
         let path = format!("{}: ", self.path);
-        let mut cp = Checkpoint { xid: 0, block: paddr, refused: None, blocks: self.blocks, fs_oids: Vec::new(), mappings: Vec::new() };
+        let mut cp = Checkpoint {
+            xid: 0,
+            block: paddr,
+            refused: None,
+            blocks: self.blocks,
+            fs_oids: Vec::new(),
+            mappings: Vec::new(),
+        };
         if let Ok(data) = self.read(paddr) {
             cp.xid = u64_at(data, 16).unwrap_or(0);
         }
@@ -794,10 +962,18 @@ impl ApfsTree {
                 return Err(fail("no NXSB magic".into()));
             }
             if u32_at(data, 36) != Some(self.block as u32) {
-                return Err(fail(format!("its block size is {}, block 0's is {}", u32_at(data, 36).unwrap_or(0), self.block)));
+                return Err(fail(format!(
+                    "its block size is {}, block 0's is {}",
+                    u32_at(data, 36).unwrap_or(0),
+                    self.block
+                )));
             }
             if data.get(72..88) != Some(&uuid[..]) {
-                return Err(fail(format!("it is of another container ({}; block 0's is {}): left from before the store was made again", uuid_text(&data[72..88]), uuid_text(uuid))));
+                return Err(fail(format!(
+                    "it is of another container ({}; block 0's is {}): left from before the store was made again",
+                    uuid_text(&data[72..88]),
+                    uuid_text(uuid)
+                )));
             }
             let blocks = u64_at(data, 40).ok_or_else(bad)?;
             // the checkpoint's blocks in the descriptor area: its maps, then this superblock as the last
@@ -806,13 +982,16 @@ impl ApfsTree {
             let mut maps = Vec::new();
             if paddr != 0 && count != 0 {
                 if index >= count || len == 0 || len > count || paddr != first + (index + len - 1) % count {
-                    return Err(fail(format!("it is not the last block of its own checkpoint (blocks {index}..+{len} of the area's {count})")));
+                    return Err(fail(format!(
+                        "it is not the last block of its own checkpoint (blocks {index}..+{len} of the area's {count})"
+                    )));
                 }
                 maps = (0..len - 1).map(|i| first + (index + i) % count).collect();
             }
             let (xid, omap, max_fs) = (h.xid, u64_at(data, 160).ok_or_else(bad)?, u32_at(data, 180).ok_or_else(bad)?);
             // the volumes by their place in the list; the empty places after the last volume are left out
-            let mut fs_oids: Vec<u64> = (0..max_fs.min(100) as usize).map(|i| u64_at(data, 184 + 8 * i).unwrap_or(0)).collect();
+            let mut fs_oids: Vec<u64> =
+                (0..max_fs.min(100) as usize).map(|i| u64_at(data, 184 + 8 * i).unwrap_or(0)).collect();
             fs_oids.truncate(fs_oids.iter().rposition(|oid| *oid != 0).map_or(0, |last| last + 1));
             self.xid = xid;
             self.blocks = blocks;
@@ -825,7 +1004,12 @@ impl ApfsTree {
                 }
                 let (flags, entries) = (u32_at(data, 32).unwrap_or(0), u32_at(data, 36).unwrap_or(0) as usize);
                 if (flags & 1 != 0) != (i + 1 == maps.len()) {
-                    return Err(fail(format!("block {} of {} of the checkpoint's map {} the mark of the last one", i + 1, maps.len(), if flags & 1 != 0 { "has" } else { "lacks" })));
+                    return Err(fail(format!(
+                        "block {} of {} of the checkpoint's map {} the mark of the last one",
+                        i + 1,
+                        maps.len(),
+                        if flags & 1 != 0 { "has" } else { "lacks" }
+                    )));
                 }
                 if 40 + 40 * entries > self.block {
                     return Err(fail(format!("it says it has {entries} entries, more than fit a block")));
@@ -841,7 +1025,9 @@ impl ApfsTree {
             let data = self.object(omap, What::ContainerOmap, Some(omap), paddr)?;
             let root = u64_at(data, 48).ok_or_else(|| outside(&self.path))?;
             let mut mappings = Vec::new();
-            self.walk_omap(root, What::ContainerOmapNode, omap, &mut |oid, xid, flags, to| mappings.push((oid, xid, flags, to)))?;
+            self.walk_omap(root, What::ContainerOmapNode, omap, &mut |oid, xid, flags, to| {
+                mappings.push((oid, xid, flags, to))
+            })?;
             cp.xid = xid;
             cp.blocks = blocks;
             cp.fs_oids = fs_oids;
@@ -868,7 +1054,8 @@ impl ApfsTree {
             return Err(fail("no APSB magic"));
         }
         let name = sb.get(704..960).ok_or_else(field)?;
-        let name = String::from_utf8_lossy(&name[..name.iter().position(|b| *b == 0).unwrap_or(name.len())]).into_owned();
+        let name =
+            String::from_utf8_lossy(&name[..name.iter().position(|b| *b == 0).unwrap_or(name.len())]).into_owned();
         let role = role_name(u16_at(sb, 964).ok_or_else(field)?);
         if u64_at(sb, 0x108).ok_or_else(field)? & 0x1 == 0 {
             return Err(Bad::Final(err!("{}: volume {name} (object {oid}) is encrypted", self.path)));
@@ -878,19 +1065,26 @@ impl ApfsTree {
         let physical = u32_at(sb, 0x74).ok_or_else(field)? & OBJ_PHYSICAL != 0;
         let sealed = u64_at(sb, 56).ok_or_else(field)? & INCOMPAT_SEALED != 0;
         let fext_root = if sealed { u64_at(sb, 1032).ok_or_else(field)? } else { 0 };
-        let vol_omap = u64_at(self.object(omap, What::VolumeOmap, Some(omap), paddr).map_err(refused)?, 48).ok_or_else(field)?;
+        let vol_omap =
+            u64_at(self.object(omap, What::VolumeOmap, Some(omap), paddr).map_err(refused)?, 48).ok_or_else(field)?;
         let mut nodes = 0;
         if deep {
             nodes += self.walk_omap(vol_omap, What::VolumeOmapNode, omap, &mut |_, _, _, _| {}).map_err(refused)?;
         } else {
-            self.node_at(vol_omap, Want { what: What::VolumeOmapNode, from: omap, oid: Some(vol_omap), root: true, level: None }).map_err(refused)?;
+            self.node_at(
+                vol_omap,
+                Want { what: What::VolumeOmapNode, from: omap, oid: Some(vol_omap), root: true, level: None },
+            )
+            .map_err(refused)?;
         }
         self.vol_omap = vol_omap;
         self.physical = physical;
         self.child_base = 0;
         self.noheader = sealed;
         let root = if physical { root_oid } else { self.omap_lookup(vol_omap, root_oid).map_err(refused)? };
-        let top = self.node_at(root, Want { what: What::FsNode, from: paddr, oid: Some(root_oid), root: true, level: None }).map_err(refused)?;
+        let top = self
+            .node_at(root, Want { what: What::FsNode, from: paddr, oid: Some(root_oid), root: true, level: None })
+            .map_err(refused)?;
         let flags = u32_at(top.data, self.block - 40).unwrap_or(0);
         let state = VolState {
             xid: h.xid,
@@ -911,7 +1105,11 @@ impl ApfsTree {
         self.child_base = state.child_base;
         self.fext_root = state.fext_root;
         if fext_root != 0 {
-            self.node_at(fext_root, Want { what: What::ExtentNode, from: paddr, oid: Some(fext_root), root: true, level: None }).map_err(refused)?;
+            self.node_at(
+                fext_root,
+                Want { what: What::ExtentNode, from: paddr, oid: Some(fext_root), root: true, level: None },
+            )
+            .map_err(refused)?;
         }
         // not read by this reader: their roots only, as a sign of a checkpoint that was not written to its end
         for (what, at) in [(What::ExtentRefRoot, extentref), (What::SnapMetaRoot, snap_meta)] {

@@ -31,6 +31,7 @@ pub const CAM_TAG_SENSOR_ORIENTATION: u32 = 0xe000e;
 pub const CAM_TAG_PHYSICAL_SIZE: u32 = 0xf0005;
 pub const CAM_TAG_PIXEL_ARRAY_SIZE: u32 = 0xf0006;
 pub const CAM_TAG_BUFFER_MANAGEMENT: u32 = 0x150002;
+pub const CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS: u32 = 0x1a0000;
 
 pub const FLASH_MODE_OFF: u8 = 0;
 pub const FLASH_MODE_SINGLE: u8 = 1;
@@ -227,6 +228,25 @@ impl CamInfo {
     /// A camera of `id` (and `parent`, "" for none): only the names, the facing external.
     pub fn named(id: &str, parent: &str) -> CamInfo {
         CamInfo { id: short(id), parent: short(parent), facing: OC_FACING_EXTERNAL, ..Default::default() }
+    }
+
+    /// Physical camera IDs backing a logical multi-camera (`ANDROID_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS`:
+    /// NUL-separated UTF-8 camera IDs).
+    pub fn physical_ids(meta: &(impl Characteristics + ?Sized)) -> Vec<String> {
+        let Some(e) = meta.entry(CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS).and_then(|e| e.of(CAM_META_BYTE, 1)) else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        for part in e.data.split(|&b| b == 0) {
+            if part.is_empty() {
+                continue;
+            }
+            let id = short(&String::from_utf8_lossy(part));
+            if !id.is_empty() && !ids.iter().any(|existing| existing == &id) {
+                ids.push(id);
+            }
+        }
+        ids
     }
 
     /// The fields from a camera's characteristics (`cam_info_from_meta`, and backend_ndk.c's `fill_info`), then
@@ -561,6 +581,18 @@ pub(crate) mod tests {
         assert_eq!(torch_strength_level(1000, 5), 5);
         assert_eq!(torch_strength_level(2000, 5), 5);
         assert_eq!(torch_strength_level(500, 1), 1);
+    }
+
+    #[test]
+    fn logical_physical_ids() {
+        let m = Builder::new().bytes(CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, b"2\x005\x0052\x0058\x00").finish();
+        assert_eq!(CamInfo::physical_ids(&m[..]), vec!["2", "5", "52", "58"]);
+        let dup = Builder::new().bytes(CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, b"\x002\x00\x005\x002\x00").finish();
+        assert_eq!(CamInfo::physical_ids(&dup[..]), vec!["2", "5"]);
+        let absent = Builder::new().bytes(CAM_TAG_LENS_FACING, &[1]).finish();
+        assert!(CamInfo::physical_ids(&absent[..]).is_empty());
+        let wrong_ty = Builder::new().i32s(CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, &[1, 2]).finish();
+        assert!(CamInfo::physical_ids(&wrong_ty[..]).is_empty());
     }
 
     #[test]

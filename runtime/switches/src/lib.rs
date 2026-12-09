@@ -11,6 +11,8 @@
 //!
 //! A new switch is a row here (and its key in xnuhost's parser, and its row in docs/switches.md), in one commit.
 
+pub mod identity;
+
 /// Where a switch is written: its own `key=value` line of xnuhost.conf, or a word of its `boot-args-add=` line (a
 /// kernel or plug-in switch, read by the guest from the boot arguments).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +136,7 @@ const fn text(s: Switch, group: &'static str, title: &'static str, help: &'stati
 
 const BOOL: Kind = Kind::Bool;
 const TIB: u64 = 1 << 40;
+const MIB: u64 = 1 << 20;
 
 /// xnuhost's TAKEOVER_STOPPABLE (config.rs; a test checks they agree).
 pub const TAKEOVER_STOPPABLE: [&str; 8] =
@@ -270,6 +273,18 @@ pub const SWITCHES: &[Switch] = &[
          render server at the governor's choice (as before).",
     ),
     text(
+        conf("cpu-ui-hold-ms", Kind::Int { min: 0, max: 10000 }, "0", None),
+        "CPU",
+        "Interactive CPU hold",
+        "Milliseconds an idle vCPU keeps the clamp of its last interactive turn. 0 drops the clamp at idle entry.",
+    ),
+    text(
+        conf("frame-gap-probe", BOOL, "0", None),
+        "CPU",
+        "Frame gap accounting",
+        "Report vCPU activity and host runqueue wait between consecutive display flushes.",
+    ),
+    text(
         conf("gpu-blob-entries", Kind::Int { min: 16384, max: 65532 }, "65532", Some("16384")),
         "GPU",
         "GPU blob size limit",
@@ -321,6 +336,31 @@ pub const SWITCHES: &[Switch] = &[
         "The encoder helper starts at iOS's first video session and opens one encoder ahead. Off: it starts at the \
          first encode.",
     ),
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        warning: Some("native runs full panel resolution (1440x3120 on S25 Ultra) and runs hotter than balanced."),
+        ..text(
+            conf("display-resolution", Kind::Choice(&["auto", "balanced", "native"]), "auto", None),
+            "Display",
+            "Display resolution",
+            "auto: this phone's default (1179x2556 @3x on S25 Ultra; native 1440x3120 @3x on S24 Ultra). \
+             balanced: 1179x2556 @3x (iPhone Pro @3x status bar, 33% fewer pixels than QHD+). \
+             native: full panel resolution at @3x (sharper, hotter). Explicit width/height still win.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        warning: Some("120 Hz draws twice as many frames per second and runs hotter on the S25 Ultra."),
+        ..text(
+            conf("display-hz", Kind::Choice(&["auto", "60", "120"]), "auto", None),
+            "Display",
+            "Refresh rate",
+            "auto: this phone's default (60 Hz on S25 Ultra; 120 Hz on S24 Ultra). 60: cooler 60 Hz cap. \
+             120: 120 Hz ProMotion (experimental on S25 Ultra). Explicit hz= still wins.",
+        )
+    },
     Switch {
         part: "display",
         ..text(
@@ -397,6 +437,14 @@ pub const SWITCHES: &[Switch] = &[
         )
     },
     text(
+        conf("product-id", Kind::Choice(&["auto", "off"]), "auto", Some("off")),
+        "Sensors",
+        "iPhone product id",
+        "auto: an iOS 27 image set without an identity tree gets the iPhone18,2's /product product-id, so MobileGestalt \
+         knows the product and CoreMotion finds its accelerometer, gyroscope and orientation (rotation). off: none, as \
+         before (CoreMotion: no accelerometer).",
+    ),
+    text(
         conf(
             "memory-class",
             Kind::Choice(&["off", "auto", "0", "1", "2", "3", "4", "6", "8", "9", "12", "15", "16"]),
@@ -414,6 +462,14 @@ pub const SWITCHES: &[Switch] = &[
         "Hold brightness while display off",
         "1: hold non-zero brightness writes while iOS's display is off and apply them on wake instead of lighting a \
          locked panel. 0: write immediately, as before.",
+    ),
+    text(
+        conf("clocks-top", Kind::Choice(&["hardware", "oneui"]), "hardware", None),
+        "Thermal",
+        "CPU clock ceiling at the switch",
+        "hardware: the switch lifts One UI's CPU caps to the hardware's top for the session (every phone before \
+         2026-12-08). oneui: One UI's scaling_max_freq and cpufreq_max_limit stay as they were at the switch (the \
+         S25 Ultra's default: its prime cores 3.28 instead of 4.47 GHz).",
     ),
     text(
         conf("haptic-min-intensity", Kind::Int { min: 0, max: 1000 }, "0", None),
@@ -486,6 +542,21 @@ pub const SWITCHES: &[Switch] = &[
             "Force Gunyah VM start",
             "1: bypass host probe checks when testing Gunyah on an experimental unlocked kernel. 0: respect probe \
              verdict (default).",
+        )
+    },
+    Switch {
+        also: &["yes", "true", "on", "no", "false", "off"],
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            conf("identity-production-fuses", Kind::Choice(&["auto", "0", "1"]), "auto", Some("0")),
+            "iOS",
+            "Production-fused DT identity",
+            "auto: advertise production fuses in /chosen + root region-info (LL/A) and regulatory-model-number only \
+             when the loaded boot addon carries addons/liboneios-activation.dylib, the kernel supports \
+             oneios-appleid-compat, and neither sheng-gpu-addon=0 nor oneios-appleid-compat=0 is set; otherwise stay \
+             dev-fused (0) so mobileactivationd hactivates natively without trapping Setup.app (issue #109). 0: \
+             always dev-fused. 1: force production fuses even without the shim.",
         )
     },
     Switch {
@@ -737,6 +808,15 @@ pub const SWITCHES: &[Switch] = &[
         "Silence speaker volume steps 0..N to gain 0 (e.g. 12 silences slider 0 on routes that stop at -58 dB). 0: \
          only step 0 is silent.",
     ),
+    Switch {
+        line: false,
+        ..text(
+            arg("oneios-app-stage", Kind::Int { min: 0, max: 2 }, "0", None),
+            "Apps",
+            "System app maintenance",
+            "1: prepare stock apps for an upgrade. 2: rebuild stock app registrations. 0: regular boot.",
+        )
+    },
     text(
         arg("oneios-gpu-role", BOOL, "0", None),
         "GPU",
@@ -824,6 +904,18 @@ pub const SWITCHES: &[Switch] = &[
         "Kernel CPU & madvise diagnostics",
         "1: aggregate madvise and Mach timeout diagnostics in the kernel log (hosted 0114). 0: off.",
     ),
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-appleid-compat", BOOL, "1", Some("0")),
+            "iOS",
+            "Apple ID & activation shims",
+            "1: inject liboneios-appleid, liboneios-activation, and liboneios-location via hosted 0124 for \
+             akd/accountsd/store daemons, mobileactivationd, and locationd (default, gated on each dylib existing). \
+             0: off.",
+        )
+    },
 ];
 
 const fn key(name: &'static str, kind: Kind) -> Key {
@@ -840,6 +932,12 @@ const fn int(name: &'static str, min: i64, max: i64) -> Key {
 }
 const fn sized(name: &'static str) -> Key {
     key(name, Kind::Size { min: 0, max: TIB - 1 })
+}
+/// A RAM headroom (ram-host-floor, ram-session-reserve, ram-gpu-reserve, ram-unlock-below): 0, or at least 1 MiB. A
+/// bare number is bytes, so `ram-session-reserve=2048` meant 2048 MiB but was 2 KiB, which the lock's minimum turned
+/// into 512 MiB: the 2026-12-06 Boot 15 locked 6656 MiB, the host swapped at 35 MB/s and xnuhost was killed.
+const fn headroom(name: &'static str) -> Key {
+    Key { also: &["0"], ..key(name, Kind::Size { min: MIB, max: TIB - 1 }) }
 }
 /// atoi's keys: any text is a number to xnuhost (0 without digits)
 const fn atoi(name: &'static str) -> Key {
@@ -858,8 +956,8 @@ pub const KEYS: &[Key] = &[
     path("session"),
     path("kernel"),
     path("identity"),
-    key("boot-args", Kind::Text { max_len: 1024 }),
-    path("boot-args-add"),
+    key("boot-args", Kind::Text { max_len: 4096 }),
+    key("boot-args-add", Kind::Text { max_len: 4096 }),
     key("display", Kind::Text { max_len: 16 }),
     key("display-format", Kind::Choice(&["bgrx", "rgba16f"])),
     key("gpu", Kind::Choice(&["auto", "3d", "2d"])),
@@ -871,22 +969,22 @@ pub const KEYS: &[Key] = &[
     Key { also: &["auto"], ..key("ram", Kind::Size { min: 1, max: i64::MAX as u64 }) },
     Key { also: &["off", "auto"], ..sized("ram-view") },
     int("ram-percent", 10, 100),
-    sized("ram-host-floor"),
+    headroom("ram-host-floor"),
     key("ram-meminfo", Kind::Text { max_len: 256 }),
     int("host-mem-log", 0, 86400),
     int("usb-log", 0, 3600),
     flag("ram-giveback"),
     flag("ram-prefault"),
     flag("ram-lock"),
-    sized("ram-session-reserve"),
+    headroom("ram-session-reserve"),
     flag("ram-fit"),
     flag("ram-huge"),
-    sized("ram-gpu-reserve"),
+    headroom("ram-gpu-reserve"),
     int("ram-pagetable-percent", 0, 50),
     int("ram-hold-percent", 0, 50),
     int("ram-tasks", 0, 4096),
     sized("ram-task-cost"),
-    sized("ram-unlock-below"),
+    headroom("ram-unlock-below"),
     int("return-graceful-ms", 0, 120000),
     int("ready-content-wait", 0, 480),
     atoi("width"),
@@ -914,6 +1012,15 @@ pub const KEYS: &[Key] = &[
     key("camera-vm", Kind::Choice(&["hide", "show"])),
     key("camera-model", Kind::Text { max_len: 16 }),
     flag("bridges"),
+    key("keystore-tee-alias", Kind::Text { max_len: 48 }),
+    // The device-identity profile (identity.rs, docs/userland.md "The device identity"): unset = no property, as before.
+    // max_len is exclusive: one more than the longest value identity.rs accepts (serial/MLB 20, IMEI 15, ECID 0x+16).
+    key("identity-serial", Kind::Text { max_len: 21 }),
+    key("identity-mlb", Kind::Text { max_len: 21 }),
+    key("identity-imei", Kind::Text { max_len: 16 }),
+    key("identity-ecid", Kind::Text { max_len: 19 }),
+    key("identity-model", Kind::Text { max_len: 16 }),
+    key("identity-udid-version", Kind::Choice(&["off", "2"])),
     key("clusters", Kind::Text { max_len: 9 }),
     key("wifi", Kind::Choice(&["auto", "off", "tap", "cell", "sim"])),
     key("bluetooth", Kind::Choice(&["auto", "virtual", "hidl", "sim"])),
@@ -926,11 +1033,21 @@ pub const KEYS: &[Key] = &[
     int("spin-host", 0, 1000),
     int("spin-task", 0, 1000),
     Key { also: &["2"], ..flag("cpu-pin") },
+    flag("cpu-fast-first"),
+    flag("cpu-pin-core-ctl"),
+    flag("wifi-cell-if-no-wifi"),
+    flag("cell-iradio"),
     flag("map-defer"),
     int("task-trim-idle", 1, 86400),
     flag("thermal-cap"),
     int("thermal-cap-dwell-ms", 0, 600000),
+    int("thermal-cap-uclamp-max", 0, 1023),
     int("gpu-anim-hold-ms", 0, 10000),
+    flag("s26-gpu-refresh-budget"),
+    flag("s26-gpu-blob-prep"),
+    flag("s24-motion-coalesce"),
+    flag("gpu-frame-offload"),
+    flag("task-trim-pacing"),
     int("ram-tasks-awake", 0, 4096),
     sized("ram-task-idle-cost"),
     key("host-device", Kind::Text { max_len: 32 }),
@@ -1169,6 +1286,36 @@ pub fn size(value: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
+    /// The catalog takes the longest value identity.rs accepts (a 15-digit IMEI was refused as "text shorter than
+    /// 15 bytes" on 2026-12-05) and refuses one byte more.
+    #[test]
+    fn identity_keys_take_their_longest_values() {
+        for (name, longest) in [
+            ("identity-serial", "A".repeat(20)),
+            ("identity-mlb", "B".repeat(20)),
+            ("identity-imei", "352099001761481".to_owned()),
+            ("identity-ecid", format!("0x{}", "f".repeat(16))),
+        ] {
+            let rule = key_named(name).unwrap().rule();
+            assert_eq!(check(&rule, &longest), Ok(()), "{name}");
+            assert!(check(&rule, &format!("{longest}0")).is_err(), "{name}: one byte more");
+        }
+    }
+
+    #[test]
+    fn a_ram_headroom_is_zero_or_at_least_a_mib() {
+        // Boot 15 (2026-12-06): `ram-session-reserve=2048` (bytes) became a 512 MiB headroom and the host swapped.
+        for name in ["ram-host-floor", "ram-session-reserve", "ram-gpu-reserve", "ram-unlock-below"] {
+            let rule = key_named(name).unwrap().rule();
+            for bad in ["2048", "1023K", "lots"] {
+                assert!(check(&rule, bad).is_err(), "{name}={bad}");
+            }
+            for good in ["0", "1M", "2048M", "2G", "1048576"] {
+                assert_eq!(check(&rule, good), Ok(()), "{name}={good}");
+            }
+        }
+    }
+
     #[test]
     fn every_switch_is_whole() {
         for (i, s) in SWITCHES.iter().enumerate() {
@@ -1211,6 +1358,38 @@ mod tests {
         let w = switch("oneios-disable-allowed").unwrap().rule();
         assert!(check(&w, "iPhone18,2").is_ok() && check(&w, "0").is_ok());
         assert!(check(&w, "a b").is_err());
+        let pf = switch("identity-production-fuses").unwrap();
+        assert_eq!(pf.place, Place::Conf);
+        assert_eq!(pf.default, "auto");
+        assert_eq!(pf.off, Some("0"));
+        assert!(!pf.line);
+        for ok in ["auto", "0", "1", "yes", "no", "true", "false", "on", "off"] {
+            assert!(check(&pf.rule(), ok).is_ok(), "{ok}");
+        }
+        assert!(check(&pf.rule(), "2").is_err());
+        assert!(check(&pf.rule(), "maybe").is_err());
+        let dr = switch("display-resolution").unwrap();
+        assert_eq!(dr.place, Place::Conf);
+        assert_eq!(dr.default, "auto");
+        assert!(
+            check(&dr.rule(), "auto").is_ok()
+                && check(&dr.rule(), "balanced").is_ok()
+                && check(&dr.rule(), "native").is_ok()
+        );
+        assert!(check(&dr.rule(), "4k").is_err());
+        let dh = switch("display-hz").unwrap();
+        assert_eq!(dh.place, Place::Conf);
+        assert_eq!(dh.default, "auto");
+        assert!(
+            check(&dh.rule(), "auto").is_ok() && check(&dh.rule(), "60").is_ok() && check(&dh.rule(), "120").is_ok()
+        );
+        assert!(check(&dh.rule(), "90").is_err());
+        let compat = switch("oneios-appleid-compat").unwrap();
+        assert_eq!(compat.place, Place::BootArg);
+        assert_eq!(compat.default, "1");
+        assert!(!compat.line);
+        assert!(check(&compat.rule(), "0").is_ok() && check(&compat.rule(), "1").is_ok());
+        assert!(check(&compat.rule(), "yes").is_err() && check(&compat.rule(), "2").is_err());
     }
 
     #[test]

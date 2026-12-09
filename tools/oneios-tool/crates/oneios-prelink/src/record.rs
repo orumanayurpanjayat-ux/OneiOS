@@ -54,7 +54,13 @@ fn sha(path: &str) -> Result<String> {
 }
 
 fn git(path: &Path, command: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git").arg("-C").arg(path).args(command).stderr(std::process::Stdio::null()).output().ok()?;
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(command)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
@@ -68,13 +74,20 @@ fn key<'v>(value: &'v Value, name: &str) -> Result<&'v Value> {
 
 /// The distinct inner keys of a dict of dicts.
 fn inner_keys(value: &Value) -> usize {
-    value.as_dict().unwrap_or(&[]).iter().flat_map(|(_, targets)| targets.as_dict().unwrap_or(&[]).iter().map(|(k, _)| k.as_str())).collect::<BTreeSet<_>>().len()
+    value
+        .as_dict()
+        .unwrap_or(&[])
+        .iter()
+        .flat_map(|(_, targets)| targets.as_dict().unwrap_or(&[]).iter().map(|(k, _)| k.as_str()))
+        .collect::<BTreeSet<_>>()
+        .len()
 }
 
 pub fn run(args: Args) -> Result<()> {
     let work = Path::new(&args.work);
     let load = |name: &str| json::load(work.join(name));
-    let (select, hosted, prelink, pairing) = (load("select.json")?, load("hosted.json")?, load("kernel.kc.prelink.json")?, load("match.map.json")?);
+    let (select, hosted, prelink, pairing) =
+        (load("select.json")?, load("hosted.json")?, load("kernel.kc.prelink.json")?, load("match.map.json")?);
     let reviewed = json::load(&args.reviewed)?;
     let image = oneios_common::Map::open(work.join("kernel.kc"))?;
     let mut entries = Vec::new();
@@ -93,7 +106,10 @@ pub fn run(args: Args) -> Result<()> {
     let root = match &args.repo {
         Some(repo) => resolve(repo)?,
         None if args.no_git => anyhow::bail!("--no-git needs --repo"),
-        None => PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"]).ok_or_else(|| anyhow!("not inside a git checkout: give --repo"))?),
+        None => PathBuf::from(
+            git(Path::new("."), &["rev-parse", "--show-toplevel"])
+                .ok_or_else(|| anyhow!("not inside a git checkout: give --repo"))?,
+        ),
     };
     // A commit: the one given, else git's answer (never asked with --no-git).
     let commit = |given: &Option<String>, checkout: &Path| match given {
@@ -119,15 +135,25 @@ pub fn run(args: Args) -> Result<()> {
     record.set("releasable", false);
     // The emitter seals a kernel that links UniXNU's source corecrypto, and says "none: ..." for one that does not
     // (ONEIOS_CRYPTO=original, the releasable xnu.macho) in the report's statistics: Apple's kexts either way.
-    let source_crypto = prelink.get("statistics").and_then(|s| s.get("corecrypto_hmac_sha256")).and_then(Value::as_str).is_none_or(|text| !text.starts_with("none"));
-    record.set("why_not_releasable", if source_crypto {
-        "contains the kexts of Apple's kernelcache (and the kernel links UniXNU's source corecrypto)"
-    } else {
-        "contains the kexts of Apple's kernelcache (the kernel links no source corecrypto)"
-    });
+    let source_crypto = prelink
+        .get("statistics")
+        .and_then(|s| s.get("corecrypto_hmac_sha256"))
+        .and_then(Value::as_str)
+        .is_none_or(|text| !text.starts_with("none"));
+    record.set(
+        "why_not_releasable",
+        if source_crypto {
+            "contains the kexts of Apple's kernelcache (and the kernel links UniXNU's source corecrypto)"
+        } else {
+            "contains the kexts of Apple's kernelcache (the kernel links no source corecrypto)"
+        },
+    );
     let mut inputs = Value::dict();
     inputs.set("kernel", file(&args.kernel, None)?);
-    inputs.set("kernelcache", file(&args.kernelcache, Some("iPhone18,2 iOS 27.0.1 (24A446) kernelcache.release.v54, decoded"))?);
+    inputs.set(
+        "kernelcache",
+        file(&args.kernelcache, Some("iPhone18,2 iOS 27.0.1 (24A446) kernelcache.release.v54, decoded"))?,
+    );
     inputs.set("reference_kernel", args.reference.as_ref().map(|r| file(r, None)).transpose()?);
     let mut row = Value::dict();
     // PATH relative to the repository when it lies in it, else as given
@@ -143,8 +169,10 @@ pub fn run(args: Args) -> Result<()> {
     tools.set("matcher_signature", pairing.get("matcher_signature").cloned().unwrap_or(Value::Null));
     record.set("tools", tools);
     record.set("native_input", key(&load("native-input.json")?, "weak_binds_resolved")?.clone());
-    let left_out = key(&select, "left_out")?.as_dict().ok_or_else(|| anyhow!("select.json: left_out is not a dictionary"))?;
-    let closure: BTreeSet<&str> = key(&select, "closure")?.as_list().unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
+    let left_out =
+        key(&select, "left_out")?.as_dict().ok_or_else(|| anyhow!("select.json: left_out is not a dictionary"))?;
+    let closure: BTreeSet<&str> =
+        key(&select, "closure")?.as_list().unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
     let mut kexts = Value::dict();
     kexts.set("in_kernelcache", key(&select, "kernelcache_executables")?.clone());
     kexts.set("roots", key(&select, "roots")?.clone());
@@ -153,17 +181,43 @@ pub fn run(args: Args) -> Result<()> {
     let mut reasons = Value::dict();
     for (name, entry) in left_out {
         let reason = key(entry, "reason")?.as_str().unwrap_or("");
-        reasons.set(name, format!("{reason}{}", if entry.get("returns_as_dependency_of").is_none() { "" } else { "; its code returns as a dependency, without its personalities" }));
+        reasons.set(
+            name,
+            format!(
+                "{reason}{}",
+                if entry.get("returns_as_dependency_of").is_none() {
+                    ""
+                } else {
+                    "; its code returns as a dependency, without its personalities"
+                }
+            ),
+        );
     }
     kexts.set("left_out", reasons);
-    let absent: Vec<String> = left_out.iter().map(|(k, _)| k.as_str()).collect::<BTreeSet<_>>().difference(&closure).map(|k| k.to_string()).collect();
+    let absent: Vec<String> = left_out
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .collect::<BTreeSet<_>>()
+        .difference(&closure)
+        .map(|k| k.to_string())
+        .collect();
     let absent_count = absent.len();
     kexts.set("left_out_and_absent", absent);
     record.set("kexts", kexts);
     let count = entries.len();
     record.set("fileset_entries", Value::List(entries));
     let mut host = Value::dict();
-    for name in ["convention", "tpidr_el1_rewrites", "mpidr_el1_rewrites", "kernel_pointer_rewrites", "kext_code_bytes_scanned", "privileged_instructions_total", "privileged_instructions_by_kext", "x18_checked", "x18_instructions_by_kext"] {
+    for name in [
+        "convention",
+        "tpidr_el1_rewrites",
+        "mpidr_el1_rewrites",
+        "kernel_pointer_rewrites",
+        "kext_code_bytes_scanned",
+        "privileged_instructions_total",
+        "privileged_instructions_by_kext",
+        "x18_checked",
+        "x18_instructions_by_kext",
+    ] {
         host.set(name, key(&hosted, name)?.clone());
     }
     record.set("hosted", host);
@@ -177,7 +231,17 @@ pub fn run(args: Args) -> Result<()> {
     let ported = functions.iter().filter(|r| truthy(r.get("ported"))).count();
     let mut pairs = Value::dict();
     pairs.set("statistics", pairing.get("stats").cloned().unwrap_or(Value::Null));
-    pairs.set("reviewed_applied", Value::Dict(applied.as_dict().unwrap_or(&[]).iter().map(|(k, v)| (k.clone(), Value::Int(v.as_list().map_or(0, <[Value]>::len) as i128))).collect()));
+    pairs.set(
+        "reviewed_applied",
+        Value::Dict(
+            applied
+                .as_dict()
+                .unwrap_or(&[])
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::Int(v.as_list().map_or(0, <[Value]>::len) as i128)))
+                .collect(),
+        ),
+    );
     pairs.set("reviewed_hand", Value::Int((functions.len() - ported) as i128));
     pairs.set("reviewed_ported", Value::Int(ported as i128));
     pairs.set("original_functions_bound_to_the_panic_stub", Value::Int(stubbed as i128));

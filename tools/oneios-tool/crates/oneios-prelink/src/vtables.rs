@@ -56,7 +56,8 @@ pub struct Args {
 
 /// The vtables named so far: the pairing's, then kclasses', then the reviewed records' (later ones win).
 pub fn named_vtables(pairing: &Value, classes: Option<&str>, reviewed: &Value) -> Result<BTreeMap<u64, String>> {
-    let mut vtables: BTreeMap<u64, String> = records::named(pairing, "data")?.into_iter().filter(|(_, n)| n.starts_with("__ZTV")).collect();
+    let mut vtables: BTreeMap<u64, String> =
+        records::named(pairing, "data")?.into_iter().filter(|(_, n)| n.starts_with("__ZTV")).collect();
     if let Some(path) = classes {
         vtables.extend(records::pairs(&json::load(path)?, "data")?.into_iter().filter(|(_, n)| n.starts_with("__ZTV")));
     }
@@ -71,7 +72,8 @@ pub fn run(args: Args) -> Result<()> {
     let reviewed = json::load(&args.reviewed)?;
     let cache = Image::new(&raw, 0)?;
     let kernel = cache.entry("com.apple.kernel")?;
-    let code: Vec<(u64, u64)> = kernel.segments.iter().filter(|s| s.name.contains("EXEC")).map(|s| (s.va, s.va + s.size)).collect();
+    let code: Vec<(u64, u64)> =
+        kernel.segments.iter().filter(|s| s.name.contains("EXEC")).map(|s| (s.va, s.va + s.size)).collect();
     let fixups = cache.fixups()?;
     let native_raw = oneios_common::Map::open(&args.native)?;
     let native = Image::new(&native_raw, 0)?;
@@ -112,7 +114,11 @@ pub fn run(args: Args) -> Result<()> {
         let ours = by_name[name.as_str()];
         let mut slots: Vec<(u64, u64, Vec<&String>)> = Vec::new();
         for slot in 0..4096u64 {
-            let (Some(left), Some(right)) = (fixups.get(&(original + 16 + 8 * slot)), native_fixups.get(&(ours + 16 + 8 * slot))) else { break };
+            let (Some(left), Some(right)) =
+                (fixups.get(&(original + 16 + 8 * slot)), native_fixups.get(&(ours + 16 + 8 * slot)))
+            else {
+                break;
+            };
             if !code.iter().any(|(b, e)| *b <= left.target && left.target < *e) {
                 break;
             }
@@ -122,7 +128,8 @@ pub fn run(args: Args) -> Result<()> {
         }
         let says = |s: &(u64, u64, Vec<&String>)| name_of.get(&s.1).map(|n| s.2.contains(&n));
         let agree = slots.iter().filter(|s| says(s) == Some(true)).count();
-        let differ: Vec<&(u64, u64, Vec<&String>)> = slots.iter().filter(|s| !s.2.is_empty() && says(s) == Some(false)).collect();
+        let differ: Vec<&(u64, u64, Vec<&String>)> =
+            slots.iter().filter(|s| !s.2.is_empty() && says(s) == Some(false)).collect();
         // an order-inferred pair is no evidence against a slot
         let firm = differ.iter().filter(|s| !weak.contains_key(&s.1)).count();
         let usable_vtable = agree >= 5 && firm * 10 <= agree;
@@ -149,7 +156,10 @@ pub fn run(args: Args) -> Result<()> {
             }
             // No "name already used" test here: the original has a second copy of some vtables (IOService's)
             // whose entries are thunks to the same methods, so two original addresses rightly share one name.
-            let Some(usable) = names.iter().find(|n| count.get(n.as_str()) == Some(&1) && !n.contains("pure_virtual")) else { continue };
+            let Some(usable) = names.iter().find(|n| count.get(n.as_str()) == Some(&1) && !n.contains("pure_virtual"))
+            else {
+                continue;
+            };
             name_of.insert(*target, (*usable).clone());
             let mut row = Value::dict();
             row.set("original", hex(*target));

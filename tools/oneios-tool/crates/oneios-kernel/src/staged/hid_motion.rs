@@ -25,9 +25,24 @@ pub const MOTION_TRANSPORT: &[(&str, &str)] = &[
              "int32_t oneios_motion_mag[3];\n",
              "volatile uint64_t oneios_motion_frames;\n",
              "extern void oneios_motion_kick(void);\n",
-             "static void motion_publish(const struct droidvm_input *d) {\n")),
+             include_str!("../../../../../../kernel/patches/oneios-hosted/hid/OneiOSMotionOrientation.inc"),
+             "\nstatic void motion_publish(const struct droidvm_input *d) {\n",
+             "    static struct oneios_motion_candidate orientation_candidate;\n",
+             "    static int stable_orientation = -1;\n",
+             "    if (stable_orientation < 0) {\n",
+             "        stable_orientation = 0;\n",
+             "        PE_parse_boot_argn(\"oneios-motion-stable\", &stable_orientation, sizeof(stable_orientation));\n",
+             "        stable_orientation = (stable_orientation == 1);\n",
+             "    }\n")),
     ("    droidvm_motion.orientation = motion_orientation(droidvm_motion.orientation, d->motion);\n",
-     concat!("    droidvm_motion.orientation = motion_orientation(droidvm_motion.orientation, d->motion);\n",
+     concat!("    int32_t current = droidvm_motion.orientation;\n",
+             "    int32_t candidate = motion_orientation(current, d->motion);\n",
+             "    if (stable_orientation) {\n",
+             "        uint64_t now_ns;\n",
+             "        absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);\n",
+             "        candidate = oneios_motion_observe(&orientation_candidate, current, candidate, d->motion, now_ns);\n",
+             "    }\n",
+             "    droidvm_motion.orientation = candidate;\n",
              "    for (unsigned i = 0; i < 3; ++i) oneios_motion_mag[i] = oneios_motion_mag_raw[i];   // OneiOS\n")),
     ("    droidvm_motion.seq = droidvm_motion.seq + 1;\n}\n",
      concat!("    droidvm_motion.seq = droidvm_motion.seq + 1;\n",
@@ -41,8 +56,18 @@ pub const MOTION_TRANSPORT: &[(&str, &str)] = &[
              "        d->motion[e->code] = e->value;\n")),
 ];
 
-/// DroidVMMotionHid.inc's lines that change: the compass, the frame-driven ticks, the counts.
+/// DroidVMMotionHid.inc's lines that change: the compass, the frame-driven ticks, the counts, and dropping the
+/// trailing `{0xff0c, 3}` (Apple Wake Gesture) collection so iPhone CoreMotion (`CMWakeGestureManager` /
+/// `CLGestureService`, active once `iPhone18,2` `/product product-id` is set) never matches the orientation
+/// device and decodes its 8-byte `mach_absolute_time()` vendor-defined clear report as a wake gesture
+/// (Boot 15j, 2026-12-06: `Assertion failed: (false), function +[CMWakeGestureManager toPropertyC:], file CMWakeGesturePhone.mm, line 591` -> SpringBoard 3x SIGABRT -> launchd recovery reboot).
+/// `OneiOSHidInput.cpp` registers exact `IOHIDEventDriver` personalities for `{0xff00, 3}`, `{0xff00, 9}`,
+/// `{0x20, 0x8a}`, and `{0xff00, 0x0a}` directly instead.
 pub const MOTION_HID: &[(&str, &str)] = &[
+    ("     0x55, 0x0d, 0x75, 0x20, 0x95, 0x03, 0x81, 0x02, 0xc0, 0xc0,                                                          \\\n     0x06, 0x0c, 0xff, 0x09, 0x03, 0xa1, 0x01, 0xc0}\n",
+     "     0x55, 0x0d, 0x75, 0x20, 0x95, 0x03, 0x81, 0x02, 0xc0, 0xc0}\n"),
+    ("                                                    0x75, 0x08, 0x95, 0x08, 0x81, 0x02, 0xc0, 0xc0,\n                                                    0x06, 0x0c, 0xff, 0x09, 0x03, 0xa1, 0x01, 0xc0};\n",
+     "                                                    0x75, 0x08, 0x95, 0x08, 0x81, 0x02, 0xc0, 0xc0};\n"),
     ("extern struct droidvm_motion droidvm_motion;\n",
      concat!("extern struct droidvm_motion droidvm_motion;\n",
              "// OneiOS (staged/hid_motion.rs): the magnetometer, 16 per microtesla, written with droidvm_motion's frame (the staged\n",

@@ -49,7 +49,11 @@ pub fn wonder_command(w: &Wonder) -> Result<String> {
 
 /// The `wifictl p2p` command line, the station's name checked.
 pub fn p2p_command(station: &str) -> Result<String> {
-    if station.is_empty() || station.len() > 15 || !station.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)) || station.starts_with('-') {
+    if station.is_empty()
+        || station.len() > 15
+        || !station.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        || station.starts_with('-')
+    {
         bail!("--station \"{station}\" is no interface name (letters, digits, _ - . and at most 15)");
     }
     Ok(format!("{} p2p {station}", wifictl()))
@@ -65,9 +69,13 @@ pub fn outcome(out: &str) -> &str {
 pub fn p2p_summary(out: &str) -> Vec<&str> {
     out.lines()
         .filter(|l| {
-            l.starts_with("p2p: Wonder:") || l.starts_with("p2p: for AirDrop") || l.starts_with("radios:")
-                || (l.starts_with("wonder: ") && l.ends_with("present")) || l.contains(": present: ")
-                || (l.starts_with("interface: ") && !l.starts_with("interface: wlan0 ")) || l.starts_with("process: ")
+            l.starts_with("p2p: Wonder:")
+                || l.starts_with("p2p: for AirDrop")
+                || l.starts_with("radios:")
+                || (l.starts_with("wonder: ") && l.ends_with("present"))
+                || l.contains(": present: ")
+                || (l.starts_with("interface: ") && !l.starts_with("interface: wlan0 "))
+                || l.starts_with("process: ")
         })
         .collect()
 }
@@ -105,7 +113,11 @@ pub fn p2p(adb: &Adb, station: &str, save_to: &Option<String>) -> Result<()> {
         }
     }
     if outcome(&r.out) != "ok" {
-        bail!("wifictl p2p failed on the phone (status {}): {}", r.status, crate::adb::last_lines(&format!("{}{}", r.out, r.err), 3));
+        bail!(
+            "wifictl p2p failed on the phone (status {}): {}",
+            r.status,
+            crate::adb::last_lines(&format!("{}{}", r.out, r.err), 3)
+        );
     }
     Ok(())
 }
@@ -145,11 +157,21 @@ mod tests {
     #[test]
     fn the_commands_and_their_checks() {
         let w = Wonder { seconds: 30, freq: 5745, country: Some("gb".into()), save: None };
-        assert_eq!(wonder_command(&w).unwrap(), "/data/local/tmp/oneios/runtime/bin/wifictl wonder --seconds 30 --freq 5745 --country GB");
-        assert_eq!(wonder_command(&Wonder { country: None, ..w }).unwrap(), "/data/local/tmp/oneios/runtime/bin/wifictl wonder --seconds 30 --freq 5745");
-        for bad in [Wonder { seconds: 0, freq: 2437, country: None, save: None }, Wonder { seconds: 601, freq: 2437, country: None, save: None },
-                    Wonder { seconds: 5, freq: 5180, country: None, save: None }, Wonder { seconds: 5, freq: 2437, country: Some("G;".into()), save: None },
-                    Wonder { seconds: 5, freq: 2437, country: Some("GBR".into()), save: None }] {
+        assert_eq!(
+            wonder_command(&w).unwrap(),
+            "/data/local/tmp/oneios/runtime/bin/wifictl wonder --seconds 30 --freq 5745 --country GB"
+        );
+        assert_eq!(
+            wonder_command(&Wonder { country: None, ..w }).unwrap(),
+            "/data/local/tmp/oneios/runtime/bin/wifictl wonder --seconds 30 --freq 5745"
+        );
+        for bad in [
+            Wonder { seconds: 0, freq: 2437, country: None, save: None },
+            Wonder { seconds: 601, freq: 2437, country: None, save: None },
+            Wonder { seconds: 5, freq: 5180, country: None, save: None },
+            Wonder { seconds: 5, freq: 2437, country: Some("G;".into()), save: None },
+            Wonder { seconds: 5, freq: 2437, country: Some("GBR".into()), save: None },
+        ] {
             assert!(wonder_command(&bad).is_err());
         }
         assert_eq!(p2p_command("wlan0").unwrap(), "/data/local/tmp/oneios/runtime/bin/wifictl p2p wlan0");
@@ -168,8 +190,17 @@ p2p: Wonder: wiphy 1 (wonder), interface types monitor\np2p: monitor mode: yes\n
 wonder: /sys/module/wonder: present\nwonder: /system_ext/bin/mosey_server: none\nwonder: /sys/module/wonder/parameters/physical_name: present: wondertap0\n\
 process: 812 /system_ext/bin/mosey_server\nok\n";
         let s = p2p_summary(report);
-        assert_eq!(s, vec!["radios: 2", "interface: wondertap0 (index 51) monitor, wiphy 0", "p2p: Wonder: wiphy 1 (wonder), interface types monitor",
-                           "p2p: for AirDrop iOS needs AWDL: Wonder's raw 802.11 path", "wonder: /sys/module/wonder: present",
-                           "wonder: /sys/module/wonder/parameters/physical_name: present: wondertap0", "process: 812 /system_ext/bin/mosey_server"]);
+        assert_eq!(
+            s,
+            vec![
+                "radios: 2",
+                "interface: wondertap0 (index 51) monitor, wiphy 0",
+                "p2p: Wonder: wiphy 1 (wonder), interface types monitor",
+                "p2p: for AirDrop iOS needs AWDL: Wonder's raw 802.11 path",
+                "wonder: /sys/module/wonder: present",
+                "wonder: /sys/module/wonder/parameters/physical_name: present: wondertap0",
+                "process: 812 /system_ext/bin/mosey_server"
+            ]
+        );
     }
 }

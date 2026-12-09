@@ -82,28 +82,15 @@ pub fn main(so: &Path, check: bool) -> i32 {
     println!("corefp:   imports ({}):", dyn_.imports.len());
     for s in &dyn_.imports {
         let why = bindable(&s.name);
-        let tag = if let Some(why) = why {
-            format!("bound ({why})")
-        } else {
-            "NO BINDING".to_string()
-        };
+        let tag = if let Some(why) = why { format!("bound ({why})") } else { "NO BINDING".to_string() };
         if why.is_none() {
             refusals.push(s.name.clone());
         }
-        println!(
-            "corefp:     {}{}  {}",
-            s.name,
-            s.version.as_ref().map(|v| format!("@{v}")).unwrap_or_default(),
-            tag
-        );
+        println!("corefp:     {}{}  {}", s.name, s.version.as_ref().map(|v| format!("@{v}")).unwrap_or_default(), tag);
     }
     println!("corefp:   exports ({}):", dyn_.exports.len());
     for s in &dyn_.exports {
-        println!(
-            "corefp:     {}{}",
-            s.name,
-            s.version.as_ref().map(|v| format!("@{}", v)).unwrap_or_default()
-        );
+        println!("corefp:     {}{}", s.name, s.version.as_ref().map(|v| format!("@{}", v)).unwrap_or_default());
     }
     let r = &dyn_.relocs;
     println!(
@@ -119,11 +106,7 @@ pub fn main(so: &Path, check: bool) -> i32 {
             );
             0
         } else {
-            println!(
-                "corefp:   check: {} import(s) with no binding: {}",
-                refusals.len(),
-                refusals.join(", ")
-            );
+            println!("corefp:   check: {} import(s) with no binding: {}", refusals.len(), refusals.join(", "));
             1
         }
     } else {

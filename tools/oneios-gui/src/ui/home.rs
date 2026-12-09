@@ -17,8 +17,14 @@ use crate::ui::{Studio, Tab};
 const GRID_MAX: f32 = 1056.0;
 
 pub fn page(s: &Studio, p: &Pal) -> El {
-    let rescan = btn(p, "home-rescan", if s.scanning { "Scanning..." } else { "Rescan" }, ButtonVariant::Neutral, Some(&ic::REFRESH))
-        .on_press(|s: &mut Studio| s.refresh_devices());
+    let rescan = btn(
+        p,
+        "home-rescan",
+        if s.scanning { "Scanning..." } else { "Rescan" },
+        ButtonVariant::Neutral,
+        Some(&ic::REFRESH),
+    )
+    .on_press(|s: &mut Studio| s.refresh_devices());
     let content = col()
         .key("home-grid")
         .w_full()
@@ -33,20 +39,15 @@ pub fn page(s: &Studio, p: &Pal) -> El {
         })
         .child(workflows(p))
         .child(recent_logs(s, p));
-    col()
-        .key("home")
-        .w_full()
-        .h_full()
-        .child(bar("home-bar", crumbs(p, &["OneiOS", "Home"]), Some(rescan)))
-        .child(
-            col()
-                .key("home-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(col().key("home-content").w_full().items_center().child(content)),
-        )
+    col().key("home").w_full().h_full().child(bar("home-bar", crumbs(p, &["OneiOS", "Home"]), Some(rescan))).child(
+        col()
+            .key("home-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(col().key("home-content").w_full().items_center().child(content)),
+    )
 }
 
 fn meta(p: &Pal, key: &str, label: &str, value: String) -> El {
@@ -62,51 +63,62 @@ fn device_card(s: &Studio, p: &Pal, d: &ConnectedDevice) -> El {
     let (title, next) = mode_guidance(d);
     let xnu = s.xnuhost_remote();
     let (xnu_follow, xnu_pull) = (xnu.clone(), xnu);
-    let actions: Vec<El> = match d.platform {
-        DevicePlatform::TrebleBoot => vec![
-            btn(p, "act-follow", "Follow live xnuhost.log", ButtonVariant::Contrast, Some(&ic::TERMINAL))
-                .on_press(move |s: &mut Studio| s.follow_path(xnu_follow.clone())),
-            btn(p, "act-pull", "Pull and analyze", ButtonVariant::Neutral, Some(&ic::DOWNLOAD))
-                .on_press(move |s: &mut Studio| s.pull_remote(xnu_pull.clone())),
-            btn(p, "act-telemetry", "Treble telemetry", ButtonVariant::Neutral, Some(&ic::WINDOW_ANALYTICS)).on_press(|s: &mut Studio| {
-                let spec = commands::treble_live_telemetry(&s.paths, s.serial().as_deref());
-                s.run_hub(spec)
-            }),
-            btn(p, "act-hub", "Treble hub", ButtonVariant::GhostMuted, None).on_press(|s: &mut Studio| s.tab = Tab::Treble),
-        ],
-        DevicePlatform::SamsungOneOs => vec![
-            if d.xnuhost_running {
+    let actions: Vec<El> =
+        match d.platform {
+            DevicePlatform::TrebleBoot => vec![
                 btn(p, "act-follow", "Follow live xnuhost.log", ButtonVariant::Contrast, Some(&ic::TERMINAL))
-                    .on_press(|s: &mut Studio| s.follow_kind("xnuhost"))
-            } else {
-                btn(p, "act-switch", "Switch to iOS", ButtonVariant::Contrast, Some(&ic::ARROW_RIGHT)).on_press(|s: &mut Studio| {
-                    let spec = commands::phone_switch(&s.paths, s.serial().as_deref(), None);
+                    .on_press(move |s: &mut Studio| s.follow_path(xnu_follow.clone())),
+                btn(p, "act-pull", "Pull and analyze", ButtonVariant::Neutral, Some(&ic::DOWNLOAD))
+                    .on_press(move |s: &mut Studio| s.pull_remote(xnu_pull.clone())),
+                btn(p, "act-telemetry", "Treble telemetry", ButtonVariant::Neutral, Some(&ic::WINDOW_ANALYTICS))
+                    .on_press(|s: &mut Studio| {
+                        let spec = commands::treble_live_telemetry(&s.paths, s.serial().as_deref());
+                        s.run_hub(spec)
+                    }),
+                btn(p, "act-hub", "Treble hub", ButtonVariant::GhostMuted, None)
+                    .on_press(|s: &mut Studio| s.tab = Tab::Treble),
+            ],
+            DevicePlatform::SamsungOneOs => vec![
+                if d.xnuhost_running {
+                    btn(p, "act-follow", "Follow live xnuhost.log", ButtonVariant::Contrast, Some(&ic::TERMINAL))
+                        .on_press(|s: &mut Studio| s.follow_kind("xnuhost"))
+                } else {
+                    btn(p, "act-switch", "Switch to iOS", ButtonVariant::Contrast, Some(&ic::ARROW_RIGHT)).on_press(
+                        |s: &mut Studio| {
+                            let spec = commands::phone_switch(&s.paths, s.serial().as_deref(), None);
+                            s.run_hub(spec)
+                        },
+                    )
+                },
+                btn(p, "act-return", "Return to One UI", ButtonVariant::Warning, Some(&ic::ARROW_LEFT)).on_press(
+                    |s: &mut Studio| {
+                        let spec = commands::phone_return(&s.paths, s.serial().as_deref());
+                        s.run_hub(spec)
+                    },
+                ),
+                btn(p, "act-status", "Phone status", ButtonVariant::Neutral, None).on_press(|s: &mut Studio| {
+                    let spec = commands::phone_status(&s.paths, s.serial().as_deref());
                     s.run_hub(spec)
-                })
-            },
-            btn(p, "act-return", "Return to One UI", ButtonVariant::Warning, Some(&ic::ARROW_LEFT)).on_press(|s: &mut Studio| {
-                let spec = commands::phone_return(&s.paths, s.serial().as_deref());
-                s.run_hub(spec)
-            }),
-            btn(p, "act-status", "Phone status", ButtonVariant::Neutral, None).on_press(|s: &mut Studio| {
-                let spec = commands::phone_status(&s.paths, s.serial().as_deref());
-                s.run_hub(spec)
-            }),
-            btn(p, "act-hub", "Samsung hub", ButtonVariant::GhostMuted, None).on_press(|s: &mut Studio| s.tab = Tab::Samsung),
-        ],
-        DevicePlatform::AndroidOneTreble | DevicePlatform::GenericAndroid => vec![
-            btn(p, "act-probe", "Run hardware probe", ButtonVariant::Contrast, Some(&ic::MAGNIFYING_GLASS)).on_press(|s: &mut Studio| {
-                let spec = commands::phone_hw_probe(&s.paths, s.serial().as_deref(), &s.inputs.hw_out.text);
-                s.run_hub_res(spec)
-            }),
-            btn(p, "act-follow", "Follow live xnuhost.log", ButtonVariant::Neutral, Some(&ic::TERMINAL))
-                .on_press(|s: &mut Studio| s.follow_kind("xnuhost")),
-            btn(p, "act-hub", "Treble hub", ButtonVariant::GhostMuted, None).on_press(|s: &mut Studio| s.tab = Tab::Treble),
-        ],
-        DevicePlatform::Fastboot => vec![
-            btn(p, "act-hub", "Open the Treble hub", ButtonVariant::Contrast, Some(&ic::CUBE)).on_press(|s: &mut Studio| s.tab = Tab::Treble),
-        ],
-    };
+                }),
+                btn(p, "act-hub", "Samsung hub", ButtonVariant::GhostMuted, None)
+                    .on_press(|s: &mut Studio| s.tab = Tab::Samsung),
+            ],
+            DevicePlatform::AndroidOneTreble | DevicePlatform::GenericAndroid => vec![
+                btn(p, "act-probe", "Run hardware probe", ButtonVariant::Contrast, Some(&ic::MAGNIFYING_GLASS))
+                    .on_press(|s: &mut Studio| {
+                        let spec = commands::phone_hw_probe(&s.paths, s.serial().as_deref(), &s.inputs.hw_out.text);
+                        s.run_hub_res(spec)
+                    }),
+                btn(p, "act-follow", "Follow live xnuhost.log", ButtonVariant::Neutral, Some(&ic::TERMINAL))
+                    .on_press(|s: &mut Studio| s.follow_kind("xnuhost")),
+                btn(p, "act-hub", "Treble hub", ButtonVariant::GhostMuted, None)
+                    .on_press(|s: &mut Studio| s.tab = Tab::Treble),
+            ],
+            DevicePlatform::Fastboot => vec![
+                btn(p, "act-hub", "Open the Treble hub", ButtonVariant::Contrast, Some(&ic::CUBE))
+                    .on_press(|s: &mut Studio| s.tab = Tab::Treble),
+            ],
+        };
     let st = platform_state(p, d.platform);
     setup_card(p, "device-card", title, next)
         .child(
@@ -132,7 +144,12 @@ fn device_card(s: &Studio, p: &Pal, d: &ConnectedDevice) -> El {
                 .flex_wrap()
                 .child(meta(p, "m-serial", "Serial", d.serial.clone()))
                 .child(meta(p, "m-soc", "SoC", if d.soc.is_empty() { "unknown".into() } else { d.soc.clone() }))
-                .child(meta(p, "m-slot", "Slot", if d.active_slot.is_empty() { "-".into() } else { d.active_slot.clone() }))
+                .child(meta(
+                    p,
+                    "m-slot",
+                    "Slot",
+                    if d.active_slot.is_empty() { "-".into() } else { d.active_slot.clone() },
+                ))
                 .child(meta(p, "m-root", "Root", d.root_status.clone()))
                 .child(meta(p, "m-logs", "Phone logs", d.phone_logs.len().to_string())),
         )
@@ -177,18 +194,53 @@ fn workflows(p: &Pal) -> El {
         .min_w(280.0)
         .gap(2.0)
         .child(group_label(p, "wf-samsung-head", "Samsung / OneOS (S24 Ultra, S25, S26, A56)", None))
-        .child(step(p, "wf-s1", &ic::ARROW_RIGHT, "Switch to iOS and back", "phone switch, phone return, status", Tab::Samsung))
-        .child(step(p, "wf-s2", &ic::DOWNLOAD, "Stage a runtime or kernel", "phone stage, phone manifest --stage", Tab::Samsung))
-        .child(step(p, "wf-s3", &ic::SLIDERS, "Edit xnuhost.conf", "Switches outside image/, no re-stage", Tab::Samsung));
+        .child(step(
+            p,
+            "wf-s1",
+            &ic::ARROW_RIGHT,
+            "Switch to iOS and back",
+            "phone switch, phone return, status",
+            Tab::Samsung,
+        ))
+        .child(step(
+            p,
+            "wf-s2",
+            &ic::DOWNLOAD,
+            "Stage a runtime or kernel",
+            "phone stage, phone manifest --stage",
+            Tab::Samsung,
+        ))
+        .child(step(
+            p,
+            "wf-s3",
+            &ic::SLIDERS,
+            "Edit xnuhost.conf",
+            "Switches outside image/, no re-stage",
+            Tab::Samsung,
+        ));
     let treble = col()
         .key("wf-treble")
         .grow(1.0)
         .min_w(280.0)
         .gap(2.0)
         .child(group_label(p, "wf-treble-head", "Treble / Android One (Mi A3 laurel_sprout)", None))
-        .child(step(p, "wf-t1", &ic::MAGNIFYING_GLASS, "1. Probe the hardware", "phone hw, bridgectl treble, a64 selftest", Tab::Treble))
+        .child(step(
+            p,
+            "wf-t1",
+            &ic::MAGNIFYING_GLASS,
+            "1. Probe the hardware",
+            "phone hw, bridgectl treble, a64 selftest",
+            Tab::Treble,
+        ))
         .child(step(p, "wf-t2", &ic::CODE, "2. Build the non-PAC table", "a64 lower, stage to the phone", Tab::Treble))
-        .child(step(p, "wf-t3", &ic::CUBE, "3. Boot iOS (Treble Boot or slot _b)", "Standalone launcher or the GSI", Tab::Treble));
+        .child(step(
+            p,
+            "wf-t3",
+            &ic::CUBE,
+            "3. Boot iOS (Treble Boot or slot _b)",
+            "Standalone launcher or the GSI",
+            Tab::Treble,
+        ));
     row().key("workflows").w_full().gap(24.0).flex_wrap().child(samsung).child(treble)
 }
 
@@ -201,7 +253,16 @@ fn recent_logs(s: &Studio, p: &Pal) -> El {
                 .child(el().size(8.0, 8.0).radius(4.0).fill(p.success.fg))
                 .child(text(f.name.clone()).font(UI_MED.mono()).color(p.text).grow(1.0).shrink().min_w(0.0).truncate())
                 .child(text(format!("{} · {}", f.source_dir, f.human_size())).font(UI_SMALL).color(p.faint))
-                .child(btn(p, &format!("rp-pull-{}", f.remote_path), "Pull", ButtonVariant::GhostMuted, Some(&ic::DOWNLOAD)).on_press(move |s: &mut Studio| s.pull_remote(pull.clone())))
+                .child(
+                    btn(
+                        p,
+                        &format!("rp-pull-{}", f.remote_path),
+                        "Pull",
+                        ButtonVariant::GhostMuted,
+                        Some(&ic::DOWNLOAD),
+                    )
+                    .on_press(move |s: &mut Studio| s.pull_remote(pull.clone())),
+                )
                 .on_press(move |s: &mut Studio| s.follow_path(follow.clone())),
         )
     });
@@ -215,7 +276,9 @@ fn recent_logs(s: &Studio, p: &Pal) -> El {
                 .on_press(move |s: &mut Studio| s.open_log_file(path.clone())),
         )
     });
-    let empty = |key: &str, t: &str| col().key(key.to_owned()).px(12.0).py(8.0).child(text(t.to_owned()).font(UI).color(p.faint));
+    let empty = |key: &str, t: &str| {
+        col().key(key.to_owned()).px(12.0).py(8.0).child(text(t.to_owned()).font(UI).color(p.faint))
+    };
     row()
         .key("recent")
         .w_full()
@@ -228,7 +291,11 @@ fn recent_logs(s: &Studio, p: &Pal) -> El {
                 .min_w(280.0)
                 .gap(2.0)
                 .child(group_label(p, "recent-phone-head", format!("Live on the phone · {}", phone.len()), None))
-                .child(if phone.is_empty() { empty("recent-phone-empty", "No logs under /data/local/tmp/oneios yet") } else { phone_rows }),
+                .child(if phone.is_empty() {
+                    empty("recent-phone-empty", "No logs under /data/local/tmp/oneios yet")
+                } else {
+                    phone_rows
+                }),
         )
         .child(
             col()
@@ -237,6 +304,10 @@ fn recent_logs(s: &Studio, p: &Pal) -> El {
                 .min_w(280.0)
                 .gap(2.0)
                 .child(group_label(p, "recent-saved-head", format!("Saved locally · {}", s.session_logs.len()), None))
-                .child(if s.session_logs.is_empty() { empty("recent-saved-empty", "Nothing in out/session-logs yet") } else { saved_rows }),
+                .child(if s.session_logs.is_empty() {
+                    empty("recent-saved-empty", "Nothing in out/session-logs yet")
+                } else {
+                    saved_rows
+                }),
         )
 }

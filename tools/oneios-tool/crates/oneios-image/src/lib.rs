@@ -2,9 +2,8 @@
 //! "Rust tools"). Same subcommands, options, output text, exit status and output files, byte for byte.
 //!
 //! In Rust: `profile`, `apfs-info`, `apfs-owners`, `hashes`, `tree-copy`, `seed-pack`, `manifest`, `im4p` (LZFSE by
-//! the lzfse_rust crate: no `lzfse` program) and `verify` of a set folder. The others (`check-ipsw`, `fetch`,
-//! `record-plain`, `aea-info`, `pack`, and `verify` of a `.tar.zst`) are run by the Python tool: this one starts
-//! `python3 -I scripts/image/imagetool.py ...` for them. Only here: `apfs-ls`, `apfs-copy` (apfs/files.rs) and
+//! the lzfse_rust crate: no `lzfse` program), IPSW fetch/check, AEA records, archive pack, and `verify` of a set or
+//! its `.tar.zst` (archive compression still uses the `zstd` program). Only here: `apfs-ls`, `apfs-copy` (apfs/files.rs) and
 //! `apfs-checkpoints` (apfs/check.rs: the checkpoints of a store copied after use, and the checks before a read) and
 //! `aea-decrypt` (aea_decrypt.rs: the IPSW's AEA images, the key from Apple's key service).
 //!
@@ -25,15 +24,16 @@ mod hashes;
 pub mod im4p;
 mod manifest;
 pub use manifest::is_session_config;
-mod profile;
-mod py;
-mod seed;
 mod aea;
 pub mod aea_decrypt;
 mod archive;
+pub mod build_fetch;
 mod ipsw;
+mod profile;
+mod py;
 pub mod rangeserve;
 pub mod remotezip;
+mod seed;
 pub mod transfer;
 pub mod udif;
 
@@ -333,7 +333,8 @@ pub fn usage() -> &'static str {
 
 /// Run `oneios-tool image ARGS...`; `args` are the arguments after the tool's name. Returns the exit status.
 pub fn run(args: &[String]) -> i32 {
-    match <Standalone as clap::Parser>::try_parse_from(std::iter::once("image".to_string()).chain(args.iter().cloned())) {
+    match <Standalone as clap::Parser>::try_parse_from(std::iter::once("image".to_string()).chain(args.iter().cloned()))
+    {
         Ok(parsed) => main(parsed.command),
         Err(e) if !e.use_stderr() => {
             let _ = e.print();
@@ -353,7 +354,14 @@ pub fn hashes_file(image: &str, out: &str, chunk: u64) -> Result<(u64, String), 
 }
 
 /// `image fetch PROFILE INDIR` for `serve`: `keep_parts` false removes the `.part` files of a fetch that ends early.
-pub fn fetch(profile: &str, indir: &str, jobs: usize, only: Option<&str>, source: Option<&str>, keep_parts: bool) -> Result<(), Fail> {
+pub fn fetch(
+    profile: &str,
+    indir: &str,
+    jobs: usize,
+    only: Option<&str>,
+    source: Option<&str>,
+    keep_parts: bool,
+) -> Result<(), Fail> {
     ipsw::fetch(profile, indir, jobs, only, source, keep_parts)
 }
 
@@ -385,6 +393,16 @@ pub fn verify_set(set: &str, quick: bool) -> Result<String, Fail> {
     Ok(manifest::ok_line(&manifest::verify_dir(set, quick)?))
 }
 
+/// Pack a verified image set as a zstd archive and write its SHA-256 sidecar.
+pub fn pack_archive(set: &str, archive_path: &str) -> Result<String, Fail> {
+    archive::pack(set, archive_path)
+}
+
+/// Verify the archive sidecar, tar rules, and every entry against the manifest.
+pub fn check_archive(path: &str) -> Result<(), Fail> {
+    archive::verify_archive(path).map(|_| ())
+}
+
 /// Run a parsed command (oneios-tool's main parses it); the exit status.
 pub fn main(command: Command) -> i32 {
     match dispatch(command) {
@@ -408,7 +426,10 @@ pub(crate) struct Laps {
 
 impl Laps {
     pub(crate) fn start() -> Laps {
-        Laps { on: std::env::var_os("ONEIOS_IMAGE_TIMING").is_some_and(|v| !v.is_empty()), last: std::time::Instant::now() }
+        Laps {
+            on: std::env::var_os("ONEIOS_IMAGE_TIMING").is_some_and(|v| !v.is_empty()),
+            last: std::time::Instant::now(),
+        }
     }
     pub(crate) fn lap(&mut self, part: &str) {
         if self.on {
@@ -421,7 +442,10 @@ impl Laps {
 /// `print(text)`.
 fn say(text: &str) -> Result<(), Fail> {
     let mut out = std::io::stdout().lock();
-    out.write_all(text.as_bytes()).and_then(|_| out.write_all(b"\n")).and_then(|_| out.flush()).map_err(|e| crash!("stdout: {e}"))
+    out.write_all(text.as_bytes())
+        .and_then(|_| out.write_all(b"\n"))
+        .and_then(|_| out.flush())
+        .map_err(|e| crash!("stdout: {e}"))
 }
 
 /// `_load_json(path)`.
@@ -474,13 +498,15 @@ fn dispatch(command: Command) -> Result<(), Fail> {
             let owners_from = first(&owners_from).filter(|s| !s.is_empty());
             let owners_path = first(&owners_path).unwrap_or("");
             let (count, skipped) = seed::tree_copy(&src, &dst, &meta, owners_from, owners_path)?;
-            let more = if skipped.is_empty() { String::new() } else { format!(", skipped {} special files", skipped.len()) };
+            let more =
+                if skipped.is_empty() { String::new() } else { format!(", skipped {} special files", skipped.len()) };
             say(&format!("copied {count} entries{more}"))
         }
         Command::SeedPack { tree, meta, out, epoch, owners, .. } => {
             // Python: int(None) is a TypeError, int("x") a ValueError
             let epoch = first(&epoch).ok_or(Fail::Usage)?;
-            let epoch = py::int(epoch, 10).ok_or_else(|| crash!("--epoch {}: not a whole number", py::repr_str(epoch)))?;
+            let epoch =
+                py::int(epoch, 10).ok_or_else(|| crash!("--epoch {}: not a whole number", py::repr_str(epoch)))?;
             let (count, added, changed) = seed::seed_pack(&tree, &meta, &out, epoch, first(&owners))?;
             let mut info = Value::dict();
             info.set("format", "tar");
@@ -507,15 +533,34 @@ fn dispatch(command: Command) -> Result<(), Fail> {
             say(&manifest::ok_line(&archive::verify_archive(&set)?))
         }
         Command::Im4p { input, out, .. } => say(&im4p::cmd(&input, &out)?),
-        Command::ApfsLs { image, path, volume, newest, checkpoint, apfs } => apfs_tools::ls(&image, path.as_deref().unwrap_or(""), volume.as_deref(), apfs_tools::pick(newest, checkpoint), apfs),
-        Command::ApfsCopy { image, src, dst, volume, newest, checkpoint, apfs } => apfs_tools::copy(&image, &src, &dst, volume.as_deref(), apfs_tools::pick(newest, checkpoint), apfs),
-        Command::ApfsCheckpoints { image } => say(apfs::Container::open(&image, apfs::Pick::Newest)?.report().trim_end()),
-        Command::UdifRaw { input, out, sha256 } => udif::to_raw(&input, &out, sha256.as_deref()).and_then(|r| say(&format!("{}  {}  {out}", r.sha256, r.bytes))),
-        Command::ApfsCheck { image, path, volume, newest, verbose } => apfs_tools::check(&image, path.as_deref().unwrap_or(""), volume.as_deref(), apfs_tools::pick(newest, None), verbose),
+        Command::ApfsLs { image, path, volume, newest, checkpoint, apfs } => apfs_tools::ls(
+            &image,
+            path.as_deref().unwrap_or(""),
+            volume.as_deref(),
+            apfs_tools::pick(newest, checkpoint),
+            apfs,
+        ),
+        Command::ApfsCopy { image, src, dst, volume, newest, checkpoint, apfs } => {
+            apfs_tools::copy(&image, &src, &dst, volume.as_deref(), apfs_tools::pick(newest, checkpoint), apfs)
+        }
+        Command::ApfsCheckpoints { image } => {
+            say(apfs::Container::open(&image, apfs::Pick::Newest)?.report().trim_end())
+        }
+        Command::UdifRaw { input, out, sha256 } => udif::to_raw(&input, &out, sha256.as_deref())
+            .and_then(|r| say(&format!("{}  {}  {out}", r.sha256, r.bytes))),
+        Command::ApfsCheck { image, path, volume, newest, verbose } => apfs_tools::check(
+            &image,
+            path.as_deref().unwrap_or(""),
+            volume.as_deref(),
+            apfs_tools::pick(newest, None),
+            verbose,
+        ),
         Command::CheckIpsw(Raw { args }) => ipsw::cmd_check_ipsw(arg(&args, 0)?, opt(&args, "--source")?),
         Command::Fetch(Raw { args }) => {
             let jobs = match opt(&args, "-j")? {
-                Some(n) => py::int(n, 10).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| crash!("invalid literal for int() with base 10: {}", py::repr_str(n)))?,
+                Some(n) => py::int(n, 10)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| crash!("invalid literal for int() with base 10: {}", py::repr_str(n)))?,
                 None if oneios_common::job::jobs_given() => oneios_common::job::jobs(),
                 None => 8,
             };
@@ -523,11 +568,24 @@ fn dispatch(command: Command) -> Result<(), Fail> {
         }
         Command::RecordPlain(Raw { args }) => ipsw::record_plain(arg(&args, 0)?, arg(&args, 1)?, arg(&args, 2)?),
         Command::AeaInfo(Raw { args }) => aea::cmd_aea_info(arg(&args, 0)?).map(|_| ()),
-        Command::Pack(Raw { args }) => say(&format!("{}  {}", archive::pack(arg(&args, 0)?, arg(&args, 1)?)?, arg(&args, 1)?)),
-        Command::AeaDecrypt { input, out, key_cache, key_file, key, sha256, profile, resume, jobs } => say(&aea_decrypt::cmd(&input, &out, key_cache.as_deref(), key_file.as_deref(), key.as_deref(), sha256.as_deref(), profile.as_deref(), resume, jobs)?),
+        Command::Pack(Raw { args }) => {
+            say(&format!("{}  {}", archive::pack(arg(&args, 0)?, arg(&args, 1)?)?, arg(&args, 1)?))
+        }
+        Command::AeaDecrypt { input, out, key_cache, key_file, key, sha256, profile, resume, jobs } => {
+            say(&aea_decrypt::cmd(
+                &input,
+                &out,
+                key_cache.as_deref(),
+                key_file.as_deref(),
+                key.as_deref(),
+                sha256.as_deref(),
+                profile.as_deref(),
+                resume,
+                jobs,
+            )?)
+        }
     }
 }
-
 
 /// `args[index]`: a missing one is Python's IndexError, which printed the usage.
 fn arg(args: &[String], index: usize) -> Result<&str, Fail> {
@@ -553,6 +611,26 @@ pub fn profile_text(profile: &str, form: &str) -> Result<String, Fail> {
     profile::cmd_profile(&[profile.to_string(), format!("--{form}")])
 }
 
+/// `image tree-copy SRC DST META [--owners-from IMAGE --owners-path DIR]`: the line the command prints.
+/// Used by host image builds with an already-mounted OS volume; the default build reads raw APFS in process.
+pub fn tree_copy_line(
+    src: &str,
+    dst: &str,
+    meta: &str,
+    owners_from: Option<&str>,
+    owners_path: &str,
+) -> Result<String, Fail> {
+    let (count, skipped) = seed::tree_copy(src, dst, meta, owners_from, owners_path)?;
+    let more = if skipped.is_empty() { String::new() } else { format!(", skipped {} special files", skipped.len()) };
+    Ok(format!("copied {count} entries{more}"))
+}
+
+/// The Data volume's name for a macOS APFS seed (`[data] volume_name`, default `Data`).
+pub fn profile_data_volume_name(path: &str) -> Result<String, Fail> {
+    let profile = profile::load_profile(path)?;
+    Ok(profile.table("data").get("volume_name").and_then(Value::as_str).unwrap_or("Data").to_string())
+}
+
 /// `image seed-pack TREE META OUT --epoch N [--owners FILE]`: the JSON line the command prints (build.sh keeps it
 /// as seed.json for `manifest --seed-info`).
 pub fn seed_pack_line(tree: &str, meta: &str, out: &str, epoch: i128, owners: Option<&str>) -> Result<String, Fail> {
@@ -567,9 +645,16 @@ pub fn seed_pack_line(tree: &str, meta: &str, out: &str, epoch: i128, owners: Op
 }
 
 /// `image manifest PROFILE SETDIR [--inputs FILE] [--seed-info FILE] [--tweaks FILE]`: the line it prints.
-pub fn manifest_line(profile: &str, setdir: &str, inputs: Option<&str>, seed_info: Option<&str>, tweaks: Option<&str>) -> Result<String, Fail> {
+pub fn manifest_line(
+    profile: &str,
+    setdir: &str,
+    inputs: Option<&str>,
+    seed_info: Option<&str>,
+    tweaks: Option<&str>,
+) -> Result<String, Fail> {
     let profile = profile::load_profile(profile)?;
-    let (files, bytes) = manifest::make_manifest(&profile, setdir, load_json(inputs)?, load_json(seed_info)?, load_json(tweaks)?)?;
+    let (files, bytes) =
+        manifest::make_manifest(&profile, setdir, load_json(inputs)?, load_json(seed_info)?, load_json(tweaks)?)?;
     Ok(format!("manifest.json: {files} files, {bytes} bytes"))
 }
 

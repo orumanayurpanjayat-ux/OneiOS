@@ -515,6 +515,56 @@ impl RealKgsl {
         }
         base.checked_add(alloc.mmapsize).ok_or(Errno(libc::EOVERFLOW))
     }
+
+    /// True when a 4 KiB KGSL object can be pinned at exactly `addr` (GPU VA == CPU VA); the object is given back.
+    fn svm_addr_pins(&self, addr: u64, flags: u32) -> bool {
+        let Ok(alloc) = self.alloc_svm(4096, flags) else { return false };
+        let pinned = match self.mmap_svm(alloc.id, addr, alloc.mmapsize) {
+            Ok(ptr) => {
+                self.munmap_svm(ptr, alloc.mmapsize);
+                true
+            }
+            Err(_) => false,
+        };
+        self.free_id(alloc.id);
+        pinned
+    }
+
+    /// The low edge of the SVM range for kernels that do not clamp a low `mmap` hint up (Galaxy S23, SM8550, kernel
+    /// 5.15.197: the `0x1000` hint comes back as the top page of the range). Walks down from `hi` in doubling steps
+    /// while a fixed-address object still pins, then bisects the last gap. `None` when not even `hi - 4 KiB` pins.
+    fn find_svm_low_from_top(&self, hi: u64, flags: u32) -> Option<u64> {
+        const PAGE: u64 = 4096;
+        let mut good = hi.checked_sub(PAGE)?;
+        if !self.svm_addr_pins(good, flags) {
+            return None;
+        }
+        let mut step = PAGE;
+        let mut bad = loop {
+            step = step.saturating_mul(2);
+            if step >= hi {
+                break 0;
+            }
+            let addr = hi - step;
+            if self.svm_addr_pins(addr, flags) {
+                good = addr;
+            } else {
+                break addr;
+            }
+        };
+        while good - bad > PAGE {
+            let mid = bad + (((good - bad) / 2) & !(PAGE - 1));
+            if mid <= bad || mid >= good {
+                break;
+            }
+            if self.svm_addr_pins(mid, flags) {
+                good = mid;
+            } else {
+                bad = mid;
+            }
+        }
+        Some(good)
+    }
 }
 
 impl KgslDev for RealKgsl {
@@ -563,6 +613,13 @@ impl KgslDev for RealKgsl {
         let svm_hi = self
             .probe_svm_high(KGSL_MEMFLAGS_USE_CPU_MAP | cache_flag)
             .map_err(|e| format!("KGSL SVM high-bound probe failed: {e}"))?;
+        // A kernel that does not clamp the low hint up returns the top of the range from `probe_svm_low`, and the
+        // window collapses to one page: find the real low edge from the top instead.
+        let svm_lo = if svm_hi.saturating_sub(svm_lo) < MIN_SVM_VA_SIZE {
+            self.find_svm_low_from_top(svm_hi, KGSL_MEMFLAGS_USE_CPU_MAP | cache_flag).unwrap_or(svm_lo)
+        } else {
+            svm_lo
+        };
 
         if svm_hi <= svm_lo {
             return Err(format!("invalid KGSL SVM window: lo=0x{svm_lo:x} hi=0x{svm_hi:x}"));

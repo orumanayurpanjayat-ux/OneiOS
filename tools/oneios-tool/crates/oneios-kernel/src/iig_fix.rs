@@ -44,7 +44,10 @@ mod tests {
     fn a_fixed_copy_is_refused() {
         let iig: String = EDITS.iter().map(|(old, _)| format!("x\n{old}y\n")).collect();
         let fixed = fix(&iig).unwrap();
-        assert!(fixed.contains("re.sub(r'\\[[^\\]]*\\]', '', part.strip())") && fixed.contains("f'#include \"{stem}.h\"\\n',"));
+        assert!(
+            fixed.contains("re.sub(r'\\[[^\\]]*\\]', '', part.strip())")
+                && fixed.contains("f'#include \"{stem}.h\"\\n',")
+        );
         assert!(fix(&fixed).unwrap_err().to_string().starts_with("iig-fix: iig changed:         part = part.strip()"));
     }
 }

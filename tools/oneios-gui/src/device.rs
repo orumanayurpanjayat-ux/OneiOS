@@ -68,13 +68,7 @@ pub struct PhoneLogFile {
 
 impl PhoneLogFile {
     pub fn human_size(&self) -> String {
-        if self.size_bytes >= 1024 * 1024 {
-            format!("{:.1} MiB", self.size_bytes as f64 / (1024.0 * 1024.0))
-        } else if self.size_bytes >= 1024 {
-            format!("{:.1} KiB", self.size_bytes as f64 / 1024.0)
-        } else {
-            format!("{} B", self.size_bytes)
-        }
+        crate::runner::byte_size(self.size_bytes as f64)
     }
 }
 
@@ -119,10 +113,7 @@ impl ConnectedDevice {
 
     /// Preferred live `xnuhost.log` path on the device, checking newest between `session/` and `logs/`.
     pub fn preferred_xnuhost_log(&self) -> Option<&PhoneLogFile> {
-        self.phone_logs
-            .iter()
-            .filter(|f| f.name == "xnuhost.log")
-            .max_by_key(|f| f.modified_secs)
+        self.phone_logs.iter().filter(|f| f.name == "xnuhost.log").max_by_key(|f| f.modified_secs)
     }
 
     /// Concise 1-line runtime summary for headers and cards.
@@ -196,10 +187,7 @@ pub fn parse_adb_devices(output: &str) -> Vec<AdbDeviceRow> {
     let mut rows = Vec::new();
     for raw in output.lines() {
         let line = raw.trim();
-        if line.is_empty()
-            || line.starts_with("List of devices")
-            || line.starts_with('*')
-        {
+        if line.is_empty() || line.starts_with("List of devices") || line.starts_with('*') {
             continue;
         }
         let mut parts = line.split_whitespace();
@@ -221,13 +209,7 @@ pub fn parse_adb_devices(output: &str) -> Vec<AdbDeviceRow> {
                 device = v.to_string();
             }
         }
-        rows.push(AdbDeviceRow {
-            serial: serial.to_string(),
-            state: state.to_string(),
-            product,
-            model,
-            device,
-        });
+        rows.push(AdbDeviceRow { serial: serial.to_string(), state: state.to_string(), product, model, device });
     }
     rows
 }
@@ -245,10 +227,7 @@ pub fn parse_fastboot_devices(output: &str) -> Vec<FastbootDeviceRow> {
             continue;
         };
         let mode = parts.next().unwrap_or("fastboot").to_string();
-        rows.push(FastbootDeviceRow {
-            serial: serial.to_string(),
-            mode,
-        });
+        rows.push(FastbootDeviceRow { serial: serial.to_string(), mode });
     }
     rows
 }
@@ -285,10 +264,7 @@ pub fn classify_device(
         || mfg.contains("samsung")
         || mdl.starts_with("sm-")
         || mdl.contains("galaxy")
-        || matches!(
-            code.as_str(),
-            "e3q" | "dm3q" | "pa3q" | "pa2q" | "a56x" | "e1q" | "e2q"
-        )
+        || matches!(code.as_str(), "e3q" | "dm3q" | "pa3q" | "pa2q" | "a56x" | "e1q" | "e2q")
     {
         return DevicePlatform::SamsungOneOs;
     }
@@ -386,10 +362,18 @@ pub fn parse_adb_probe(output: &str) -> AdbProbeInfo {
         }
     }
 
-    // Sort on-phone logs: xnuhost.log / treble-init.log newest first.
+    // Sort on-phone logs: xnuhost.log first, ioslog.log right after it, then everything else newest first.
+    fn phone_log_rank(name: &str) -> u8 {
+        match name {
+            "xnuhost.log" => 0,
+            "ioslog.log" => 1,
+            _ => 2,
+        }
+    }
     info.phone_logs.sort_by(|a, b| {
-        b.modified_secs
-            .cmp(&a.modified_secs)
+        phone_log_rank(&a.name)
+            .cmp(&phone_log_rank(&b.name))
+            .then_with(|| b.modified_secs.cmp(&a.modified_secs))
             .then_with(|| a.name.cmp(&b.name))
     });
 
@@ -451,16 +435,8 @@ pub fn scan_devices(paths: &RepoPaths) -> DeviceScanReport {
                 if row.state == "device" {
                     let probe = probe_adb_device(&row.serial);
 
-                    let model = if !probe.model.is_empty() {
-                        probe.model.clone()
-                    } else {
-                        row.model.clone()
-                    };
-                    let codename = if !probe.codename.is_empty() {
-                        probe.codename.clone()
-                    } else {
-                        row.device.clone()
-                    };
+                    let model = if !probe.model.is_empty() { probe.model.clone() } else { row.model.clone() };
+                    let codename = if !probe.codename.is_empty() { probe.codename.clone() } else { row.device.clone() };
                     let platform = classify_device(
                         &probe.manufacturer,
                         &model,
@@ -474,9 +450,7 @@ pub fn scan_devices(paths: &RepoPaths) -> DeviceScanReport {
 
                     // Only invoke `oneios-tool phone status` when the OneOS root helper exists
                     // or on Samsung/OneOS — avoids false `oneios_root.sh: No such file` noise on Treble Boot!
-                    let status_summary = if platform == DevicePlatform::SamsungOneOs
-                        || probe.has_oneios_root_sh
-                    {
+                    let status_summary = if platform == DevicePlatform::SamsungOneOs || probe.has_oneios_root_sh {
                         fetch_phone_status_summary(paths, &row.serial)
                     } else {
                         String::new()
@@ -507,16 +481,7 @@ pub fn scan_devices(paths: &RepoPaths) -> DeviceScanReport {
                         phone_status_summary: status_summary,
                     });
                 } else {
-                    let platform = classify_device(
-                        "",
-                        &row.model,
-                        &row.device,
-                        "",
-                        None,
-                        false,
-                        false,
-                        false,
-                    );
+                    let platform = classify_device("", &row.model, &row.device, "", None, false, false, false);
                     report.devices.push(ConnectedDevice {
                         serial: row.serial,
                         connection: ConnectionKind::Adb,
@@ -610,13 +575,8 @@ fn probe_adb_device(serial: &str) -> AdbProbeInfo {
         "  done; ",
         "done"
     );
-    match Command::new("adb")
-        .args(["-s", serial, "shell", probe_cmd])
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            parse_adb_probe(&String::from_utf8_lossy(&out.stdout))
-        }
+    match Command::new("adb").args(["-s", serial, "shell", probe_cmd]).output() {
+        Ok(out) if out.status.success() => parse_adb_probe(&String::from_utf8_lossy(&out.stdout)),
         _ => AdbProbeInfo::default(),
     }
 }
@@ -626,25 +586,12 @@ fn fetch_phone_status_summary(paths: &RepoPaths, serial: &str) -> String {
         return String::new();
     }
     let (prog, mut args) = paths.oneios_tool.invocation();
-    args.extend([
-        "phone".to_string(),
-        "-s".to_string(),
-        serial.to_string(),
-        "status".to_string(),
-    ]);
-    match Command::new(prog)
-        .args(args)
-        .current_dir(&paths.root)
-        .output()
-    {
+    args.extend(["phone".to_string(), "-s".to_string(), serial.to_string(), "status".to_string()]);
+    match Command::new(prog).args(args).current_dir(&paths.root).output() {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            if !stdout.is_empty() {
-                stdout
-            } else {
-                stderr
-            }
+            if !stdout.is_empty() { stdout } else { stderr }
         }
         Err(_) => String::new(),
     }
@@ -743,5 +690,28 @@ phone_log=logs|1714|1796067180|/data/local/tmp/oneios/logs/treble-init.log
         assert_eq!(info.phone_logs[0].name, "xnuhost.log");
         assert_eq!(info.phone_logs[0].size_bytes, 1732835);
         assert_eq!(info.phone_logs[1].name, "treble-init.log");
+    }
+
+    #[test]
+    fn sorts_ioslog_right_after_xnuhost() {
+        let sample = "\
+phone_log=logs|4096|1796069999|/data/local/tmp/oneios/logs/treble-init.log
+phone_log=session|8192|1796069500|/data/local/tmp/oneios/session/ioslog.log
+phone_log=logs|2048|1796069100|/data/local/tmp/oneios/logs/ioslog.log
+phone_log=session|65536|1796069200|/data/local/tmp/oneios/session/xnuhost.log
+phone_log=logs|1024|1796069800|/data/local/tmp/oneios/logs/display.log
+";
+        let info = parse_adb_probe(sample);
+        let paths: Vec<&str> = info.phone_logs.iter().map(|f| f.remote_path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/data/local/tmp/oneios/session/xnuhost.log",
+                "/data/local/tmp/oneios/session/ioslog.log",
+                "/data/local/tmp/oneios/logs/ioslog.log",
+                "/data/local/tmp/oneios/logs/treble-init.log",
+                "/data/local/tmp/oneios/logs/display.log",
+            ]
+        );
     }
 }

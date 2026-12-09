@@ -353,11 +353,29 @@ pub fn set_bssid_filter(size: usize, bssid: &[u8; 6]) -> Option<Vec<u8>> {
     w.finish().map(<[u8]>::to_vec)
 }
 
+/// Wonder vendor subcommands under Google's OUI `0x001a11` (`wonder_ven_cmd.h`).
+pub const WONDER_CMD_SET_FREQUENCY: u32 = 1;
+pub const WONDER_CMD_SET_FILTER: u32 = 2;
+pub const WONDER_CMD_SET_FIXED_TX_RATE: u32 = 3;
+pub const WONDER_CMD_SET_REGULATORY: u32 = 4;
+pub const WONDER_CMD_GET_IF_MAC_ADDR: u32 = 5;
+pub const WONDER_CMD_SET_CHANNEL_SCHEDULE_REQ: u32 = 6;
+pub const WONDER_CMD_GET_MAC_TSF: u32 = 7;
+pub const WONDER_CMD_GET_CAP: u32 = 8;
+pub const WONDER_CMD_SET_FEATURES: u32 = 11;
+
 /// Wonder 1.6 `SET_FEATURES` (vendor subcmd 11) feature IDs (`wonder_vendor_cmd_set_features` in Samsung's `wonder.ko` 1.6.4).
 pub const WONDER_FEATURE_CH_HOPPING: u32 = 0;
 pub const WONDER_FEATURE_AMSDU: u32 = 1;
 pub const WONDER_FEATURE_AMPDU: u32 = 2;
 pub const WONDER_FEATURE_RATE_ADAPTATION: u32 = 3;
+
+/// Bandwidth and role enums in Wonder channel schedule entries (`wonder_ven_cmd.h` / `wondertap.h`).
+pub const WONDER_BW_20: u32 = 0;
+pub const WONDER_BW_40: u32 = 1;
+pub const WONDER_BW_80: u32 = 2;
+pub const WONDER_ROLE_NOP: u32 = 0;
+pub const WONDER_ROLE_STA: u32 = 1;
 
 /// SET_FEATURES (subcmd 11): ATTR_FEATURE_ID (1, u32), ATTR_FEATURE_ENABLE (2, u8).
 ///
@@ -368,6 +386,89 @@ pub fn set_feature(size: usize, feature_id: u32, enable: bool) -> Option<Vec<u8>
     let mut w = nl::Writer::new(size);
     w.u32(1, feature_id).attr(2, &[u8::from(enable)]);
     w.finish().map(<[u8]>::to_vec)
+}
+
+/// One slot entry in `SET_CHANNEL_SCHEDULE_REQ` (subcmd 6, `wonder_vendor_channel_list_entry_attr`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WonderScheduleEntry {
+    pub freq_mhz: u32,
+    pub bw: u32,
+    pub role: u32,
+}
+
+impl WonderScheduleEntry {
+    /// A 20 MHz non-STA passthru channel entry (suitable for AWDL social/data slots).
+    pub const fn nop_20mhz(freq_mhz: u32) -> Self {
+        Self { freq_mhz, bw: WONDER_BW_20, role: WONDER_ROLE_NOP }
+    }
+}
+
+/// Parameters for Wonder 1.6+ `SET_CHANNEL_SCHEDULE_REQ` (subcmd 6, `wonder_vendor_channel_schedule_attr`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelScheduleReq<'a> {
+    pub next_idx: u32,
+    pub dwell_time_tu: u32,
+    pub switch_time_tsf: Option<u32>,
+    pub tsf_offset_us: Option<u32>,
+    pub entries: &'a [WonderScheduleEntry],
+}
+
+/// Encode `SET_CHANNEL_SCHEDULE_REQ` (subcmd 6) vendor data:
+/// `LIST_LEN` (1, u8), `NEXT_IDX` (2, u32), `DWELL_TIME` (3, u32 in TUs), `TSF_OFFSET` (6, u32 us) or
+/// `SWITCH_TIME` (4, u32 TSF), and nested `LIST` (5) of `{ FREQ (1, u32), BW (2, u32), ROLE (3, u32) }`.
+pub fn set_channel_schedule(size: usize, req: &ChannelScheduleReq<'_>) -> Option<Vec<u8>> {
+    let len_u8 = u8::try_from(req.entries.len()).ok()?;
+    if req.tsf_offset_us.is_none() && req.switch_time_tsf.is_none() {
+        return None;
+    }
+    let mut list = nl::Writer::new(size);
+    for (idx, entry) in req.entries.iter().enumerate() {
+        let tag = u16::try_from(idx + 1).ok()?;
+        let mut item = nl::Writer::new(40);
+        item.u32(1, entry.freq_mhz).u32(2, entry.bw).u32(3, entry.role);
+        let item_bytes = item.finish()?.to_vec();
+        list.attr(tag | nl::NESTED, &item_bytes);
+    }
+    let list_bytes = list.finish()?.to_vec();
+    let mut w = nl::Writer::new(size);
+    w.attr(1, &[len_u8]).u32(2, req.next_idx).u32(3, req.dwell_time_tu);
+    if let Some(off) = req.tsf_offset_us {
+        w.u32(6, off);
+    } else if let Some(tsf) = req.switch_time_tsf {
+        w.u32(4, tsf);
+    }
+    w.attr(5 | nl::NESTED, &list_bytes);
+    w.finish().map(<[u8]>::to_vec)
+}
+
+/// Parsed reply from Wonder 1.6+ `GET_MAC_TSF` (vendor subcmd 7, `wonder_vendor_mac_tsf_attr`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WonderMacTsf {
+    pub mac_tsf_us: u64,
+    pub sys_time_before_ns: u64,
+    pub sys_time_after_ns: u64,
+}
+
+/// Parse `GET_MAC_TSF` (subcmd 7) reply attributes (`wonder_vendor_mac_tsf_attr`).
+pub fn mac_tsf_reply(data: &[u8]) -> Option<WonderMacTsf> {
+    let mut out = WonderMacTsf::default();
+    let mut seen_tsf = false;
+    for (t, d) in nl::attrs(data) {
+        match t {
+            1 if d.len() == 4 => {
+                out.mac_tsf_us = u64::from(le::u32(d, 0));
+                seen_tsf = true;
+            }
+            1 if d.len() == 8 => {
+                out.mac_tsf_us = le::u64(d, 0);
+                seen_tsf = true;
+            }
+            2 if d.len() == 8 => out.sys_time_before_ns = le::u64(d, 0),
+            3 if d.len() == 8 => out.sys_time_after_ns = le::u64(d, 0),
+            _ => {}
+        }
+    }
+    seen_tsf.then_some(out)
 }
 
 /// Parsed reply from Wonder `GET_CAP` (vendor subcmd 8).

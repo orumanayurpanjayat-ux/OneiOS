@@ -151,7 +151,8 @@ pub fn blocks(text: &str) -> Vec<Block> {
             close(&mut open, &mut out);
             let head = &text[at..];
             let digits = head.find(|c: char| !c.is_ascii_digit()).unwrap_or(head.len());
-            let mut block = Block { line, cpu: head[..digits].parse().ok(), link_base, ram_base, slide, ..Block::default() };
+            let mut block =
+                Block { line, cpu: head[..digits].parse().ok(), link_base, ram_base, slide, ..Block::default() };
             let message = match head.find("): ") {
                 Some(end) => &head[end + 3..],
                 None => "",
@@ -239,7 +240,10 @@ mod tests {
         assert_eq!(found.len(), 1);
         let b = &found[0];
         assert_eq!((b.line, b.cpu), (3, Some(4)));
-        assert_eq!((b.link_base, b.ram_base, b.slide), (Some(0xfffffff007004000), Some(0x2000004000), Some(0x2ff9000000)));
+        assert_eq!(
+            (b.link_base, b.ram_base, b.slide),
+            (Some(0xfffffff007004000), Some(0x2000004000), Some(0x2ff9000000))
+        );
         assert!(b.text.starts_with("Unexpected fault in kernel physical aperture"));
         let got: Vec<(Kind, u64)> = b.entries.iter().map(|e| (e.kind, e.addr)).collect();
         assert_eq!(
@@ -295,7 +299,12 @@ no frame here
         assert_eq!(found[0].slide, Some(0x2ff9000000));
         assert_eq!(
             found[0].entries.iter().map(|e| (e.kind, e.addr)).collect::<Vec<_>>(),
-            [(Kind::Caller, 0xfffffff007100000), (Kind::Pc, 0x20068c3c50), (Kind::Frame, 0xfffffff007100004), (Kind::Caller, 0xfffffff007100008)]
+            [
+                (Kind::Caller, 0xfffffff007100000),
+                (Kind::Pc, 0x20068c3c50),
+                (Kind::Frame, 0xfffffff007100004),
+                (Kind::Caller, 0xfffffff007100008)
+            ]
         );
         assert_eq!(found[1].slide, Some(0x33f9000000));
         // A frame line with words after its address is not a frame line.

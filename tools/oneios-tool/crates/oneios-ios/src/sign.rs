@@ -62,7 +62,11 @@ pub fn der_value(v: &plist::Value) -> Result<Vec<u8>> {
     Ok(match v {
         plist::Value::Boolean(b) => der(0x01, &[if *b { 0xFF } else { 0x00 }]),
         plist::Value::Integer(i) => {
-            let n = i.as_signed().map(i128::from).or_else(|| i.as_unsigned().map(i128::from)).ok_or_else(|| anyhow!("an integer out of range"))?;
+            let n = i
+                .as_signed()
+                .map(i128::from)
+                .or_else(|| i.as_unsigned().map(i128::from))
+                .ok_or_else(|| anyhow!("an integer out of range"))?;
             der(0x02, &int_bytes(n))
         }
         plist::Value::String(s) => der(0x0C, s.as_bytes()),
@@ -133,7 +137,17 @@ pub fn signature(data: &[u8], identifier: &str, entitlements: Option<&[u8]>) -> 
     let (text_off, text_size) = m.text().ok_or_else(|| anyhow!("no __TEXT segment"))?;
     let length = hash_offset + 32 * n_code;
     let mut d = Vec::with_capacity(length);
-    for w in [0xFADE_0C02u32, length as u32, 0x20400, CS_ADHOC, hash_offset as u32, header as u32, n_special, n_code as u32, limit as u32] {
+    for w in [
+        0xFADE_0C02u32,
+        length as u32,
+        0x20400,
+        CS_ADHOC,
+        hash_offset as u32,
+        header as u32,
+        n_special,
+        n_code as u32,
+        limit as u32,
+    ] {
         d.extend_from_slice(&w.to_be_bytes());
     }
     d.extend_from_slice(&[32, 2, 0, PAGE_SHIFT]);
@@ -148,7 +162,7 @@ pub fn signature(data: &[u8], identifier: &str, entitlements: Option<&[u8]>) -> 
     d.extend_from_slice(&slots);
     d.extend_from_slice(&pages);
     assert_eq!(d.len(), length);
-    let cdhash: String = Sha256::digest(&d)[..20].iter().map(|b| format!("{b:02x}")).collect();
+    let cdhash = oneios_common::hex(&Sha256::digest(&d)[..20]);
     let mut parts: Vec<(u32, Vec<u8>)> = vec![(0, d)];
     parts.extend(special);
     parts.push((0x10000, blob(0xFADE_0B01, b"")));
@@ -205,7 +219,11 @@ fn indexmap_of() -> oneios_json::Map {
 pub fn allocator(repo: &Path) -> Result<PathBuf> {
     let path = match std::env::var_os("IOS_CODESIGN_ALLOCATE").filter(|v| !v.is_empty()) {
         Some(p) => PathBuf::from(p),
-        None => std::env::var_os("IOS_CCTOOLS").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| repo.join("out/ios-toolchain/cctools/bin")).join("codesign_allocate"),
+        None => std::env::var_os("IOS_CCTOOLS")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| repo.join("out/ios-toolchain/cctools/bin"))
+            .join("codesign_allocate"),
     };
     if !crate::is_executable(&path) {
         bail!("no codesign_allocate at {} (scripts/setup/ios-toolchain.sh --ld builds cctools)", path.display());
@@ -224,12 +242,17 @@ pub fn sign(path: &str, identifier: &str, entitlements: Option<&[u8]>, allocate:
     }
     let end = m.signature().map(|(o, _)| o as usize).unwrap_or(data.len());
     let ent_room = entitlements.map(|e| 2 * e.len() + 256).unwrap_or(0);
-    let mut room = 12 + 8 * 5 + 88 + identifier.len() + 1 + 32 * 7 + 32 * ((end + 16).div_ceil(PAGE) + 1) + 12 + 8 + ent_room;
+    let mut room =
+        12 + 8 * 5 + 88 + identifier.len() + 1 + 32 * 7 + 32 * ((end + 16).div_ceil(PAGE) + 1) + 12 + 8 + ent_room;
     room = (room + 15) & !15;
     let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
     let abs = std::fs::canonicalize(path)?;
     let dir = abs.parent().unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(".{}.sign-{}", abs.file_name().and_then(|n| n.to_str()).unwrap_or("file"), std::process::id()));
+    let tmp = dir.join(format!(
+        ".{}.sign-{}",
+        abs.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        std::process::id()
+    ));
     struct Gone<'a>(&'a Path);
     impl Drop for Gone<'_> {
         fn drop(&mut self) {
@@ -273,7 +296,14 @@ pub fn sign(path: &str, identifier: &str, entitlements: Option<&[u8]>, allocate:
     std::fs::write(&tmp, &out)?;
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
     std::fs::rename(&tmp, path)?;
-    Ok(Signed { file: path.to_string(), cdhash, arch, identifier: identifier.to_string(), bytes: out.len(), entitlements: entitlements.is_some() })
+    Ok(Signed {
+        file: path.to_string(),
+        cdhash,
+        arch,
+        identifier: identifier.to_string(),
+        bytes: out.len(),
+        entitlements: entitlements.is_some(),
+    })
 }
 
 /// `ios sign [--identifier ID] [--entitlements PLIST] [--json] FILE...`
@@ -282,14 +312,17 @@ pub fn run(identifier: Option<&str>, entitlements: Option<&str>, json: bool, fil
     let ent = match entitlements {
         Some(p) => {
             let raw = std::fs::read(p).with_context(|| p.to_string())?;
-            plist::Value::from_reader(std::io::Cursor::new(&raw)).with_context(|| format!("{p}: not a property list"))?;
+            plist::Value::from_reader(std::io::Cursor::new(&raw))
+                .with_context(|| format!("{p}: not a property list"))?;
             Some(raw)
         }
         None => None,
     };
     let mut records = Vec::new();
     for path in files {
-        let id = identifier.map(str::to_string).unwrap_or_else(|| Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        let id = identifier.map(str::to_string).unwrap_or_else(|| {
+            Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        });
         records.push(sign(path, &id, ent.as_deref(), &allocate).map_err(|e| anyhow!("{path}: {e:#}"))?);
     }
     if json {
@@ -334,7 +367,10 @@ mod tests {
         let v = plist::Value::from_reader(std::io::Cursor::new(&xml[..])).unwrap();
         let got = der_value(&v).unwrap();
         // b0 { 30 { 0c "a" 30 { 0c "x" 02 ff80 } } 30 { 0c "b" 01 ff } }
-        let want = [0xB0, 0x16, 0x30, 0x0C, 0x0C, 0x01, b'a', 0x30, 0x07, 0x0C, 0x01, b'x', 0x02, 0x02, 0xFF, 0x80, 0x30, 0x06, 0x0C, 0x01, b'b', 0x01, 0x01, 0xFF];
+        let want = [
+            0xB0, 0x16, 0x30, 0x0C, 0x0C, 0x01, b'a', 0x30, 0x07, 0x0C, 0x01, b'x', 0x02, 0x02, 0xFF, 0x80, 0x30, 0x06,
+            0x0C, 0x01, b'b', 0x01, 0x01, 0xFF,
+        ];
         assert_eq!(got, want);
         let real = plist::Value::Real(1.5);
         assert!(der_value(&real).unwrap_err().to_string().contains("float"));

@@ -8,7 +8,11 @@ use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(name = "oneios-tool image tweaks", args_override_self = true, about = "The root tweaks and the image build's userland hook (the port of userland/roottweak and userland/image-hook)")]
+#[command(
+    name = "oneios-tool image tweaks",
+    args_override_self = true,
+    about = "The root tweaks and the image build's userland hook (the port of userland/roottweak and userland/image-hook)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -113,7 +117,14 @@ pub struct ApplyArgs {
 
 impl ApplyArgs {
     pub fn to_apply(&self) -> Apply {
-        let flags = [self.no_setup, self.no_migration, self.no_watchdogs, self.no_awake, self.no_coreanimation, self.no_dictation];
+        let flags = [
+            self.no_setup,
+            self.no_migration,
+            self.no_watchdogs,
+            self.no_awake,
+            self.no_coreanimation,
+            self.no_dictation,
+        ];
         Apply {
             root: self.root.clone().unwrap_or_default(),
             root_image: self.root_image.clone(),
@@ -183,7 +194,7 @@ enum Command {
         #[arg(long = "ignore-owner")]
         ignore_owner: bool,
     },
-    /// the image build's userland hook, API 1: ONEIOS_* as scripts/image/build.sh sets them (userland/image-hook)
+    /// the image build's userland hook, API 1: ONEIOS_* as the Rust image builder sets them (userland/image-hook)
     Hook {
         /// the checkout: its out/userland/{helpers,NativeAdrenoMetal.bundle,camera} are the defaults, as
         /// image-hook's, and its userland/config is read
@@ -277,7 +288,9 @@ fn cdhash(files: &[PathBuf]) -> i32 {
 }
 
 pub fn run(args: &[String]) -> i32 {
-    let cli = match Cli::try_parse_from(std::iter::once("oneios-tool image tweaks".to_string()).chain(args.iter().cloned())) {
+    let cli = match Cli::try_parse_from(
+        std::iter::once("oneios-tool image tweaks".to_string()).chain(args.iter().cloned()),
+    ) {
         Ok(c) => c,
         Err(e) => {
             let _ = e.print();
@@ -302,7 +315,11 @@ pub fn run(args: &[String]) -> i32 {
             for p in &problems {
                 eprintln!("boot-check: {p}");
             }
-            if problems.is_empty() { 0 } else { 1 }
+            if problems.is_empty() {
+                0
+            } else {
+                1
+            }
         }
         Command::Hook { repo, config } => {
             let env = |k: &str| std::env::var(k).ok();

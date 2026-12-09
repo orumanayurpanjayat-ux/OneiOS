@@ -27,6 +27,8 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#include <IOKit/IOWorkLoop.h>
+#include <kern/clock.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSDictionary.h>
@@ -37,6 +39,7 @@
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
+#include "OneiOSRelbufInfo.h"
 
 extern vm_offset_t vm_kernel_slide;
 // The generated bindings (build-oneios-display.py): the parent metaclass's link address and instance size as numbers.
@@ -74,6 +77,13 @@ void oneios_display_client_seen(IOReturn status, int pid, uint32_t type, IOUserC
 void oneios_display_frame_seen(unsigned kind, uint64_t width, uint64_t height);
 void oneios_display_swap_seen(bool accepted, unsigned reason, const void *surface);
 bool oneios_display_wide(void);
+bool oneios_display_relbuf_enabled(void);
+void oneios_display_relbuf_start(IOService *display);
+void oneios_display_relbuf_attach(IOUserClient *client, task_t task);
+bool oneios_display_relbuf_register_port(IOUserClient *client, mach_port_t port, IOReturn *outStatus);
+bool oneios_display_relbuf_enable(IOUserClient *client, uint64_t callback, uint64_t refCon, IOReturn *outStatus);
+void oneios_display_relbuf_detach(IOUserClient *client);
+void oneios_display_relbuf_notify(uint32_t retiredId, uint64_t shownAt);
 }
 
 static void oneios_display_power_on(void);
@@ -104,6 +114,7 @@ boolean_t oneios_display_boot_arg(const char *name, void *value, int size)
         {"sheng-vsync-fixed", 1},           // fixed 1/hz range (v0.1.44 vs v0.1.46 A/B: 60..120 Hz VRR caused 100+ ms CoreAnimation frame holds)
         {"sheng-vsync-grid", 0},            // 1: the vsync tick stays on its absolute 1/hz grid after a late fire (staged/display.rs VSYNC;
                                             //   xnuhost's display-ack=send passes it with sheng-vsync above 60 Hz)
+        {"oneios-display-relbuf", 0},       // opt-in (default 0): 24B156 IOMobileFramebufferRelbufInfo (SupportRelbufInfoCb, type 7, selector 72)
     };
     if (size != (int)sizeof(uint32_t) || !displayEnabled()) return FALSE;
     for (const auto &entry : defaults) {
@@ -308,6 +319,152 @@ bool oneios_display_wide(void)
     uint32_t wide = 0;
     PE_parse_boot_argn("oneios-display-wide", &wide, sizeof wide);
     return wide != 0;
+}
+
+// ---- Opt-in 24B156 IOMobileFramebufferRelbufInfo (oneios-display-relbuf=1, default 0)
+// Ported from brunostjohn/ios-on-switch-lmao (drivers/NativeMobileDisplay/NativeLegacyDisplay.cpp,
+// BSD-2-Clause-Patent, commits e4b1b52919 and a7bb323b42), adapted for arm64e PAC via guarded
+// IOUserClient.cpp hooks (0128-display-relbuf-info.patch) instead of unsigned vtable cloning.
+namespace {
+struct RelbufClientAccess : IOUserClient {
+    using IOUserClient::releaseNotificationPort;
+    using IOUserClient::sendAsyncResult64WithOptions;
+    using IOUserClient::setAsyncReference64;
+};
+
+// Owned by the primary display's work loop: rare client attach/register/enable/detach serialize through
+// gRelbufLoop->runAction(...) so oneios_display_relbuf_notify runs lock-free under the display gate inside retireSwap().
+IOWorkLoop *gRelbufLoop = nullptr;
+oneios_relbuf_info::Table<IOUserClient *, mach_port_t, task_t> gRelbufClients = {};
+
+IOWorkLoop *relbufWorkLoop()
+{
+    return __atomic_load_n(&gRelbufLoop, __ATOMIC_ACQUIRE);
+}
+}  // namespace
+
+bool oneios_display_relbuf_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        uint32_t value = 0;
+        PE_parse_boot_argn("oneios-display-relbuf", &value, sizeof value);
+        cached = (value == 1);
+    }
+    return cached != 0;
+}
+
+void oneios_display_relbuf_start(IOService *display)
+{
+    if (!oneios_display_relbuf_enabled() || !display) return;
+    IOWorkLoop *loop = relbufWorkLoop();
+    if (!loop) {
+        loop = display->getWorkLoop();
+        if (loop) {
+            loop->retain();
+            IOWorkLoop *expected = nullptr;
+            if (!__atomic_compare_exchange_n(&gRelbufLoop, &expected, loop, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                loop->release();
+                loop = expected;
+            }
+        }
+    }
+    if (loop) {
+        display->setProperty("SupportRelbufInfoCb", 1ULL, 32);
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            IOLog("oneios-display: relbuf_info enabled (oneios-display-relbuf=1, SupportRelbufInfoCb=1)\n");
+        }
+    }
+}
+
+void oneios_display_relbuf_attach(IOUserClient *client, task_t task)
+{
+    if (!oneios_display_relbuf_enabled() || !client) return;
+    IOWorkLoop *loop = relbufWorkLoop();
+    if (!loop) return;
+    loop->runAction(
+        [](OSObject *target, void *a0, void *, void *, void *) -> IOReturn {
+            (void)gRelbufClients.attach(static_cast<IOUserClient *>(target), static_cast<task_t>(a0));
+            return kIOReturnSuccess;
+        },
+        client, task);
+}
+
+bool oneios_display_relbuf_register_port(IOUserClient *client, mach_port_t port, IOReturn *outStatus)
+{
+    if (!oneios_display_relbuf_enabled() || !client || !gRelbufClients.maybeTracked(client)) return false;
+    IOWorkLoop *loop = relbufWorkLoop();
+    if (!loop) return false;
+    struct Args {
+        mach_port_t port;
+        mach_port_t replaced;
+        bool ok;
+    } call = {port, MACH_PORT_NULL, false};
+    loop->runAction(
+        [](OSObject *target, void *a0, void *, void *, void *) -> IOReturn {
+            auto *p = static_cast<Args *>(a0);
+            p->ok = gRelbufClients.registerPort(static_cast<IOUserClient *>(target), p->port, p->replaced);
+            return kIOReturnSuccess;
+        },
+        client, &call);
+    if (!call.ok) return false;
+    if (call.replaced != MACH_PORT_NULL) RelbufClientAccess::releaseNotificationPort(call.replaced);
+    if (outStatus) *outStatus = kIOReturnSuccess;
+    return true;
+}
+
+bool oneios_display_relbuf_enable(IOUserClient *client, uint64_t callback, uint64_t refCon, IOReturn *outStatus)
+{
+    if (!oneios_display_relbuf_enabled() || !client || !gRelbufClients.maybeTracked(client)) return false;
+    IOWorkLoop *loop = relbufWorkLoop();
+    if (!loop) return false;
+    struct Args {
+        uint64_t callback;
+        uint64_t refCon;
+        bool ok;
+    } call = {callback, refCon, false};
+    loop->runAction(
+        [](OSObject *target, void *a0, void *, void *, void *) -> IOReturn {
+            auto *p = static_cast<Args *>(a0);
+            p->ok = gRelbufClients.setEnabled(static_cast<IOUserClient *>(target), p->callback, p->refCon);
+            return kIOReturnSuccess;
+        },
+        client, &call);
+    if (!call.ok) return false;
+    if (outStatus) *outStatus = kIOReturnSuccess;
+    return true;
+}
+
+void oneios_display_relbuf_detach(IOUserClient *client)
+{
+    if (!oneios_display_relbuf_enabled() || !client || !gRelbufClients.maybeTracked(client)) return;
+    IOWorkLoop *loop = relbufWorkLoop();
+    if (!loop) return;
+    mach_port_t owned = MACH_PORT_NULL;
+    loop->runAction(
+        [](OSObject *target, void *a0, void *, void *, void *) -> IOReturn {
+            auto *port = static_cast<mach_port_t *>(a0);
+            (void)gRelbufClients.detach(static_cast<IOUserClient *>(target), *port);
+            return kIOReturnSuccess;
+        },
+        client, &owned);
+    if (owned != MACH_PORT_NULL) RelbufClientAccess::releaseNotificationPort(owned);
+}
+
+void oneios_display_relbuf_notify(uint32_t retiredId, uint64_t shownAt)
+{
+    if (!oneios_display_relbuf_enabled() || !retiredId || !gRelbufClients.anyReady()) return;
+    io_user_reference_t payload[oneios_relbuf_info::kPayloadWords];
+    oneios_relbuf_info::packPayload(retiredId, shownAt, shownAt, payload);
+    gRelbufClients.forEachReady([&](mach_port_t port, uint64_t callback, uint64_t refCon, task_t task) {
+        OSAsyncReference64 asyncRef = {};
+        RelbufClientAccess::setAsyncReference64(asyncRef, port, callback, refCon, task);
+        (void)RelbufClientAccess::sendAsyncResult64WithOptions(asyncRef, kIOReturnSuccess, payload,
+                                                               oneios_relbuf_info::kPayloadWords,
+                                                               kIOUserNotifyOptionCanDrop);
+    });
 }
 
 // What the display tells iOS about the panel: the service's property names (and the values of the plain ones), once,

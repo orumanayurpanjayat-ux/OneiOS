@@ -13,18 +13,18 @@ pub mod build;
 pub mod classes;
 mod emit;
 mod hosted;
+pub mod image;
 mod kclasses;
+mod layout;
 mod lead;
 mod lead_between;
 mod lead_imports;
-mod layout;
-pub mod image;
 mod matcher;
 mod merge_reviewed;
 mod native_input;
-mod prelink_xml;
 mod port;
 mod port_fixture;
+mod prelink_xml;
 mod pyset;
 mod record;
 mod records;
@@ -119,7 +119,9 @@ pub fn refused(e: &clap::Error) -> i32 {
 
 /// Run `oneios-tool prelink ARGS...`; `args` are the arguments after the tool's name. Returns the exit status.
 pub fn run(args: &[String]) -> i32 {
-    match <Standalone as clap::Parser>::try_parse_from(std::iter::once("prelink".to_string()).chain(args.iter().cloned())) {
+    match <Standalone as clap::Parser>::try_parse_from(
+        std::iter::once("prelink".to_string()).chain(args.iter().cloned()),
+    ) {
         Ok(parsed) => main(parsed.command),
         Err(e) => {
             let _ = e.print();
@@ -131,7 +133,9 @@ pub fn run(args: &[String]) -> i32 {
 /// A step's command line (`STEP ARGS...`) as the parsed step: `build` runs the audit through it to learn whether
 /// the audit failed or could not run.
 pub(crate) fn parse(args: &[String]) -> anyhow::Result<Command> {
-    <Standalone as clap::Parser>::try_parse_from(std::iter::once("prelink".to_string()).chain(args.iter().cloned())).map(|parsed| parsed.command).map_err(|e| anyhow::anyhow!("{}", e.to_string().trim_end()))
+    <Standalone as clap::Parser>::try_parse_from(std::iter::once("prelink".to_string()).chain(args.iter().cloned()))
+        .map(|parsed| parsed.command)
+        .map_err(|e| anyhow::anyhow!("{}", e.to_string().trim_end()))
 }
 
 /// Run a parsed step (oneios-tool's main parses it); the exit status.
@@ -165,7 +169,9 @@ pub fn main(command: Command) -> i32 {
         Command::LeadImports(args) => return bare(lead_imports::run(args)),
         Command::Build(args) => ("build", build::run(args)),
         Command::Pin { profile } => ("pin", pin(&profile)),
-        Command::Signature { xnuprelink } => ("signature", matcher::matcher_signature(std::path::Path::new(&xnuprelink)).map(|s| println!("{s}"))),
+        Command::Signature { xnuprelink } => {
+            ("signature", matcher::matcher_signature(std::path::Path::new(&xnuprelink)).map(|s| println!("{s}")))
+        }
     };
     match result {
         Ok(()) => 0,
@@ -188,9 +194,6 @@ fn bare(result: anyhow::Result<()>) -> i32 {
 }
 
 fn pin(profile: &str) -> anyhow::Result<()> {
-    use anyhow::Context;
-    let table: toml::Table = std::fs::read_to_string(profile).with_context(|| profile.to_string())?.parse().with_context(|| profile.to_string())?;
-    let pinned = table.get("kernel").and_then(|k| k.get("prelink")).and_then(|p| p.get("kernelcache_sha256")).and_then(|v| v.as_str());
-    println!("{}", pinned.ok_or_else(|| anyhow::anyhow!("{profile}: no [kernel.prelink] kernelcache_sha256"))?);
+    println!("{}", build::pinned(profile)?);
     Ok(())
 }

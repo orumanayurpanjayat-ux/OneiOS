@@ -54,7 +54,11 @@ pub struct Hello {
 
 impl Hello {
     fn bpp(&self) -> u32 {
-        if self.format == RGBA16F { 8 } else { 4 }
+        if self.format == RGBA16F {
+            8
+        } else {
+            4
+        }
     }
     pub fn len(&self) -> usize {
         self.stride as usize * self.height as usize
@@ -72,7 +76,11 @@ pub fn hello(message: &[u8], fds: usize) -> Result<Hello> {
     }
     let [width, height, stride, format] = words(message);
     let h = Hello { width, height, stride, format };
-    if !(format == BGRX8 || format == RGBA16F) || !(1..=16384).contains(&width) || !(1..=16384).contains(&height) || (stride as u64) < width as u64 * h.bpp() as u64 {
+    if !(format == BGRX8 || format == RGBA16F)
+        || !(1..=16384).contains(&width)
+        || !(1..=16384).contains(&height)
+        || (stride as u64) < width as u64 * h.bpp() as u64
+    {
         bail!("display-capture: unusable hello {width}x{height} stride {stride} format {format}");
     }
     Ok(h)
@@ -87,10 +95,20 @@ fn half(h: u16) -> f32 {
     let (sign, exp, mant) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f32);
     let v = match exp {
         0 => mant * (2f32).powi(-24),
-        31 => if mant == 0.0 { f32::INFINITY } else { f32::NAN },
+        31 => {
+            if mant == 0.0 {
+                f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
         e => (1.0 + mant / 1024.0) * (2f32).powi(e - 15),
     };
-    if sign == 1 { -v } else { v }
+    if sign == 1 {
+        -v
+    } else {
+        v
+    }
 }
 
 /// Linear light -> an 8-bit sRGB code (clamped to 0..1: the extended range is cut).
@@ -180,7 +198,12 @@ mod socket {
                     return Err(std::io::Error::last_os_error());
                 }
                 let sock = Socket(OwnedFd::from_raw_fd(fd));
-                if libc::connect(fd, &addr as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t) != 0 {
+                if libc::connect(
+                    fd,
+                    &addr as *const _ as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+                ) != 0
+                {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(sock)
@@ -231,7 +254,11 @@ mod socket {
             let mut data = [0u8; 64];
             // SAFETY: a recv into the local buffer.
             let n = unsafe { libc::recv(self.0.as_raw_fd(), data.as_mut_ptr().cast(), data.len(), 0) };
-            if n <= 0 { Vec::new() } else { data[..n as usize].to_vec() }
+            if n <= 0 {
+                Vec::new()
+            } else {
+                data[..n as usize].to_vec()
+            }
         }
     }
 }
@@ -257,9 +284,19 @@ pub fn run(args: &Args, out: &mut dyn Write) -> Result<()> {
     let h = hello(&message, fds.len())?;
     let memfd = std::fs::File::from(fds.into_iter().next().unwrap());
     // SAFETY: a read-only shared map of xnuhost's frame; xnuhost writes into it while we read (we copy it first).
-    let frame = unsafe { memmap2::MmapOptions::new().len(h.len()).map(&memfd) }.context("display-capture: the frame's memfd")?;
-    writeln!(out, "{:8.1}s hello {}x{} stride {}{}", t(), h.width, h.height, h.stride, if h.format == RGBA16F { " (half floats)" } else { "" })?;
-    let (mut flushes, mut last, mut seen, mut shots, mut looked) = (0u64, None::<[u32; 4]>, String::new(), 0u32, None::<Instant>);
+    let frame = unsafe { memmap2::MmapOptions::new().len(h.len()).map(&memfd) }
+        .context("display-capture: the frame's memfd")?;
+    writeln!(
+        out,
+        "{:8.1}s hello {}x{} stride {}{}",
+        t(),
+        h.width,
+        h.height,
+        h.stride,
+        if h.format == RGBA16F { " (half floats)" } else { "" }
+    )?;
+    let (mut flushes, mut last, mut seen, mut shots, mut looked) =
+        (0u64, None::<[u32; 4]>, String::new(), 0u32, None::<Instant>);
     while args.seconds <= 0.0 || t() < args.seconds {
         if sock.ready(Duration::from_secs(1)) {
             let message = sock.recv();
@@ -286,7 +323,12 @@ pub fn run(args: &Args, out: &mut dyn Write) -> Result<()> {
                     note = format!(" -> {file}");
                 }
                 let last = last.map_or("None".to_string(), |[x, y, w, ht]| format!("({x}, {y}, {w}, {ht})"));
-                writeln!(out, "{:8.1}s {flushes} flushes, last {last}, {} colours sampled, frame {digest}{note}", t(), colours(&h, &picture))?;
+                writeln!(
+                    out,
+                    "{:8.1}s {flushes} flushes, last {last}, {} colours sampled, frame {digest}{note}",
+                    t(),
+                    colours(&h, &picture)
+                )?;
             }
         }
         out.flush()?;
@@ -337,11 +379,20 @@ mod tests {
 
     #[test]
     fn hello_and_flush() {
-        assert_eq!(hello(&message(b"XHD1", [8, 2, 40, 1]), 1).unwrap(), Hello { width: 8, height: 2, stride: 40, format: 1 });
+        assert_eq!(
+            hello(&message(b"XHD1", [8, 2, 40, 1]), 1).unwrap(),
+            Hello { width: 8, height: 2, stride: 40, format: 1 }
+        );
         assert_eq!(hello(&message(b"XHD1", [8, 2, 64, 2]), 1).unwrap().format, RGBA16F);
-        assert_eq!(hello(&message(b"XHD1", [8, 2, 40, 1]), 0).unwrap_err().to_string(), "display-capture: no hello with a memfd");
+        assert_eq!(
+            hello(&message(b"XHD1", [8, 2, 40, 1]), 0).unwrap_err().to_string(),
+            "display-capture: no hello with a memfd"
+        );
         assert!(hello(&message(b"XHDF", [8, 2, 40, 1]), 1).is_err());
-        assert_eq!(hello(&message(b"XHD1", [8, 2, 31, 1]), 1).unwrap_err().to_string(), "display-capture: unusable hello 8x2 stride 31 format 1");
+        assert_eq!(
+            hello(&message(b"XHD1", [8, 2, 31, 1]), 1).unwrap_err().to_string(),
+            "display-capture: unusable hello 8x2 stride 31 format 1"
+        );
         assert!(hello(&message(b"XHD1", [8, 2, 40, 2]), 1).is_err(), "a half-float row is 8 bytes a pixel");
         assert!(hello(&message(b"XHD1", [16385, 2, 65540, 1]), 1).is_err());
         assert!(hello(&message(b"XHD1", [8, 2, 40, 3]), 1).is_err());
@@ -364,7 +415,10 @@ mod tests {
             match kind {
                 b"IHDR" => {
                     assert_eq!(&data[8..], [8, 2, 0, 0, 0]);
-                    size = (u32::from_be_bytes(data[..4].try_into().unwrap()), u32::from_be_bytes(data[4..8].try_into().unwrap()));
+                    size = (
+                        u32::from_be_bytes(data[..4].try_into().unwrap()),
+                        u32::from_be_bytes(data[4..8].try_into().unwrap()),
+                    );
                 }
                 b"IDAT" => idat.extend_from_slice(data),
                 _ => {}

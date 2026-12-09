@@ -83,7 +83,7 @@ static uint64_t transmit_window(struct awdl_core *c, const uint8_t *dst, const s
 
 static int send(struct awdl_core *c, const uint8_t *frame, size_t len, int group, uint64_t now, uint64_t stay)
 {
-    const uint16_t freq = awdl_chan_freq(awdl_core_channel_at(c, now));
+    const uint16_t freq = c->cfg.offload_af ? 0 : awdl_chan_freq(awdl_core_channel_at(c, now));
     const int result = c->host.tx(c->host.ctx, frame, len, freq, stay, group);
     if (result) {
         c->stats.tx_refused++;
@@ -94,7 +94,9 @@ static int send(struct awdl_core *c, const uint8_t *frame, size_t len, int group
 }
 
 #if DEVELOPMENT || DEBUG
+#if defined(SWITCH_AWDL_TCP_TRACE) && SWITCH_AWDL_TCP_TRACE
 static const char *const outcome_names[] = {"acked", "unacked", "expired", "cancelled", "failed"};
+#endif
 
 static struct switch_awdl_data_probe *probe_of(struct awdl_core *c, const struct awdl_peer *p)
 {
@@ -108,6 +110,7 @@ static struct switch_awdl_data_probe *probe_of(struct awdl_core *c, const struct
     return probe;
 }
 
+#if defined(SWITCH_AWDL_TCP_TRACE) && SWITCH_AWDL_TCP_TRACE
 static uint32_t be32(const uint8_t *p)
 {
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
@@ -151,6 +154,40 @@ static void trace_sent(struct awdl_core *c, const struct awdl_txq_entry *e, uint
     if (tracing(c) && awdl_data_msdus(e->frame, e->len, &m, 1, &seq, NULL) == 1)
         trace_tcp(c, "out", &m, e->freq, tsf, -1, seq, outcome);
 }
+#else
+static int tracing(struct awdl_core *c)
+{
+    (void)c;
+    return 0;
+}
+
+static int traced_tcp(const struct awdl_msdu *m)
+{
+    (void)m;
+    return 0;
+}
+
+static void trace_tcp(struct awdl_core *c, const char *direction, const struct awdl_msdu *m, uint16_t freq,
+                      uint64_t tsf, int retry, uint16_t awdl_seq, const char *outcome)
+{
+    (void)c;
+    (void)direction;
+    (void)m;
+    (void)freq;
+    (void)tsf;
+    (void)retry;
+    (void)awdl_seq;
+    (void)outcome;
+}
+
+static void trace_sent(struct awdl_core *c, const struct awdl_txq_entry *e, uint64_t tsf, const char *outcome)
+{
+    (void)c;
+    (void)e;
+    (void)tsf;
+    (void)outcome;
+}
+#endif
 
 int switch_awdl_core_data_probe(struct awdl_core *c, unsigned index, struct switch_awdl_data_probe *out)
 {
@@ -185,12 +222,21 @@ void switch_awdl_core_tx_done(struct awdl_core *c, uint16_t token, enum switch_a
         if (!e->len || !e->in_flight || !switch_awdl_data_token(e->frame, e->len, &named) || named != token)
             continue;
         e->in_flight = 0;
-        if (outcome == SWITCH_AWDL_TX_EXPIRED && e->closes > e->retry_after)
-            e->retry_after = e->closes;
+        if (outcome == SWITCH_AWDL_TX_EXPIRED) {
+            const uint64_t backoff = c->cfg.offload_af ? now + AWDL_AW_US : e->closes;
+            if (backoff > e->retry_after)
+                e->retry_after = backoff;
+        }
         const uint64_t ready_at = outcome == SWITCH_AWDL_TX_EXPIRED && e->retry_after > now ? e->retry_after : now;
         if (ready_at < c->next_data)
             c->next_data = ready_at;
-        const int unsent = outcome == SWITCH_AWDL_TX_EXPIRED || outcome == SWITCH_AWDL_TX_CANCELLED;
+        const int retry_unacked =
+            c->cfg.offload_af && outcome == SWITCH_AWDL_TX_UNACKED && e->retries < 3u && now < e->expires;
+        if (retry_unacked) {
+            ++e->retries;
+            e->frame[1] |= 0x08u;
+        }
+        const int unsent = outcome == SWITCH_AWDL_TX_EXPIRED || outcome == SWITCH_AWDL_TX_CANCELLED || retry_unacked;
 #if DEVELOPMENT || DEBUG
         struct switch_awdl_data_probe *probe = probe_of(c, awdl_core_find(c, e->dst));
         if (probe) {
@@ -201,7 +247,11 @@ void switch_awdl_core_tx_done(struct awdl_core *c, uint16_t token, enum switch_a
                 probe->max_done_us = now - e->handed_at;
             probe->tx_requeued += unsent && now < e->expires;
         }
+#if defined(SWITCH_AWDL_TCP_TRACE) && SWITCH_AWDL_TCP_TRACE
         trace_sent(c, e, tsf, outcome_names[outcome]);
+#else
+        (void)tsf;
+#endif
         if (now)
             e->waiting_since = now;
 #else
@@ -209,7 +259,7 @@ void switch_awdl_core_tx_done(struct awdl_core *c, uint16_t token, enum switch_a
 #endif
         if (unsent && now < e->expires)
             return;
-        c->stats.data_drop += unsent;
+        c->stats.data_drop += (uint32_t)unsent;
         e->len = 0;
         while (c->txq_count && !c->txq[c->txq_head].len) {
             c->txq_head = (c->txq_head + 1) % AWDL_TXQ_FRAMES;
@@ -225,6 +275,11 @@ static int earlier_blocks_peer(const struct awdl_core *c, unsigned before, const
         const struct awdl_txq_entry *e = &c->txq[(c->txq_head + i) % AWDL_TXQ_FRAMES];
         if (!e->len || !awdl_addr_eq(e->dst, dst))
             continue;
+        if (c->cfg.offload_af) {
+            if (!e->in_flight)
+                return 1;
+            continue;
+        }
         if (!e->in_flight || (e->closes <= now && now <= e->closes + SWITCH_AWDL_REPORT_US))
             return 1;
     }
@@ -280,7 +335,7 @@ void awdl_data_forget(struct awdl_core *c, const uint8_t peer[6])
 
 void awdl_data_flush(struct awdl_core *c, uint64_t now)
 {
-    if (!switch_awdl_core_ready(c))
+    if (!switch_awdl_core_ready(c) || c->cfg.offload_data)
         return;
     c->waiting_credit = 0;
     c->next_data = UINT64_MAX;
@@ -294,7 +349,7 @@ void awdl_data_flush(struct awdl_core *c, uint64_t now)
             continue;
         }
         const struct awdl_peer *p = e->group ? NULL : awdl_core_find(c, e->dst);
-        if (now >= e->expires || (!e->group && (!p || !p->reachable || !p->seq.count))) {
+        if (now >= e->expires || (!e->group && (!p || !p->reachable || (!c->cfg.offload_af && !p->seq.count)))) {
 #if DEVELOPMENT || DEBUG
             if (!e->in_flight)
                 trace_sent(c, e, 0, "dropped");
@@ -303,7 +358,17 @@ void awdl_data_flush(struct awdl_core *c, uint64_t now)
             continue;
         }
         const int eligible = !e->in_flight && !blocked && (e->group || !earlier_blocks_peer(c, kept, e->dst, now));
-        const uint64_t stay = eligible ? transmit_window(c, e->dst, p, now, e->retry_after) : 0;
+        uint64_t stay = 0;
+        if (eligible) {
+            if (c->cfg.offload_af) {
+                if (e->retry_after <= now)
+                    stay = e->expires;
+                else if (e->retry_after < c->next_data)
+                    c->next_data = e->retry_after;
+            } else {
+                stay = transmit_window(c, e->dst, p, now, e->retry_after);
+            }
+        }
         if (stay) {
             if (!switch_awdl_core_ready(c)) {
                 blocked = 1;
@@ -315,7 +380,8 @@ void awdl_data_flush(struct awdl_core *c, uint64_t now)
                     handed(c, e, p, now, stay);
                 } else if (result == AWDL_TX_LATE) {
                     e->retry_after = stay;
-                    transmit_window(c, e->dst, p, now, stay);
+                    if (!c->cfg.offload_af)
+                        transmit_window(c, e->dst, p, now, stay);
                 } else if (result != AWDL_TX_BUSY) {
                     c->stats.data_drop++;
                     continue;
@@ -351,7 +417,11 @@ int awdl_core_output(struct awdl_core *c, const uint8_t *eth, size_t len, uint64
         c->stats.data_drop++;  // no such peer: no route (the kernel only knows peers we announced)
         return -2;
     }
-    if (p && !p->seq.count)
+    if (c->cfg.offload_data) {
+        c->stats.data_drop++;
+        return -3;
+    }
+    if (p && !c->cfg.offload_af && !p->seq.count)
         return -2;
     if (c->txq_count == AWDL_TXQ_FRAMES) {
         c->stats.data_drop++;
@@ -366,6 +436,7 @@ int awdl_core_output(struct awdl_core *c, const uint8_t *eth, size_t len, uint64
     e->retry_after = 0;
     e->group = (uint8_t)group;
     e->in_flight = 0;
+    e->retries = 0;
     memcpy(e->dst, eth, 6);
 #if DEVELOPMENT || DEBUG
     e->waiting_since = now;
@@ -378,7 +449,8 @@ int awdl_core_output(struct awdl_core *c, const uint8_t *eth, size_t len, uint64
         const int immediate = switch_awdl_data_immediate_payload(ethertype, eth + 14, len - 14);
         switch_awdl_sched_data_activity(c, p, now, immediate);
     }
-    const uint64_t stay = switch_awdl_core_ready(c) ? transmit_window(c, eth, p, now, 0) : 0;
+    const uint64_t stay =
+        switch_awdl_core_ready(c) ? (c->cfg.offload_af ? e->expires : transmit_window(c, eth, p, now, 0)) : 0;
     if (stay && all_in_flight(c, eth, now)) {
         const int result = send(c, e->frame, e->len, group, now, stay);
         if (!result) {
@@ -399,7 +471,8 @@ int awdl_core_output(struct awdl_core *c, const uint8_t *eth, size_t len, uint64
             c->waiting_credit = 1;
         } else {
             e->retry_after = stay;
-            transmit_window(c, eth, p, now, stay);
+            if (!c->cfg.offload_af)
+                transmit_window(c, eth, p, now, stay);
         }
     } else if (stay && !c->waiting_credit) {
         c->next_data = now;
@@ -413,6 +486,8 @@ int awdl_core_output(struct awdl_core *c, const uint8_t *eth, size_t len, uint64
 
 void awdl_data_rx(struct awdl_core *c, const uint8_t *f, size_t len, const struct awdl_rx_meta *m)
 {
+    if (c->cfg.offload_data)
+        return;
     struct awdl_msdu msdus[AWDL_MAX_MSDUS];
     uint16_t seq = 0;
     int retry = 0;

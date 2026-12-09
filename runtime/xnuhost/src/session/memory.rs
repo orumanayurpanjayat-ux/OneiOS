@@ -17,6 +17,52 @@ use crate::ramfix::{self, Counters, Ramfix};
 /// The host at its lowest (low_watch): a new look at each 64 MiB further down.
 const LOW_STEP: u64 = 64 << 20;
 
+/// Conservative initial limits, to be calibrated with matched phone traces. A deep deficit or a stall
+/// bypasses the budget; missing/stale PSI keeps the old reclaim policy rather than suppressing reclaim.
+const TRIM_DEEP_DEFICIT: u64 = 256 << 20;
+
+#[derive(Clone, Copy)]
+struct TrimPsi {
+    some_us: u64,
+    full_us: u64,
+}
+
+fn parse_trim_psi(text: &str) -> Option<TrimPsi> {
+    let total = |kind| {
+        text.lines().find_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            if fields.next()? != kind {
+                return None;
+            }
+            fields.find_map(|f| f.strip_prefix("total="))?.parse::<u64>().ok()
+        })
+    };
+    Some(TrimPsi { some_us: total("some")?, full_us: total("full")? })
+}
+
+fn trim_budget_allowed(
+    before: TrimPsi,
+    now: TrimPsi,
+    seconds: u64,
+    available: u64,
+    reserve: u64,
+    swap_in: u64,
+) -> bool {
+    if !(1..=10).contains(&seconds)
+        || available < reserve.saturating_sub(TRIM_DEEP_DEFICIT)
+        || swap_in >= config::PRESSURE_SWAP_IN
+    {
+        return false;
+    }
+    // More than 1% full or 10% partial memory stalls in the interval: don't pace. Counter resets are
+    // unknown data, not zero stalls. PSI is system memory stall time, not OneiOS guest-refault attribution.
+    let (Some(some), Some(full)) = (now.some_us.checked_sub(before.some_us), now.full_us.checked_sub(before.full_us))
+    else {
+        return false;
+    };
+    some < seconds * 100_000 && full < seconds * 10_000
+}
+
 /// The memfd's held bytes (st_blocks: swapped pages count too).
 fn held(fd: i32) -> Option<u64> {
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -53,6 +99,8 @@ pub struct MemoryWatch {
     pressure_swap_ins: u64,
     /// the trim's pressure mode (task.rs, "The trim"): on under the headroom (plus TRIM_PRESSURE_MARGIN)
     trim_pressed: bool,
+    trim_budgeted: bool,
+    trim_psi: Option<TrimPsi>,
     /// the host before the prefault (the hold line, held_tick): its memory by user, MemFree, MemAvailable, the THP
     /// counters; and whether the hold line was written
     start: Option<HostLook>,
@@ -107,12 +155,16 @@ impl MemoryWatch {
             return;
         }
         if config.ram_giveback {
-            logi!("memory: ram-giveback=1: the guest's RAM is faulted in as it is used and its free pages are given back (0058); not prefaulted, not locked");
+            logi!(
+                "memory: ram-giveback=1: the guest's RAM is faulted in as it is used and its free pages are given back (0058); not prefaulted, not locked"
+            );
             return;
         }
         crate::hostcalls::update_info(|i| i.features |= XH_FEATURE_RAM_FIXED);
         if !config.ram_prefault {
-            logi!("memory: the guest's RAM is held for the session, not prefaulted (ram-prefault=0); free pages are not given back");
+            logi!(
+                "memory: the guest's RAM is held for the session, not prefaulted (ram-prefault=0); free pages are not given back"
+            );
             return;
         }
         let m = mem::state();
@@ -270,16 +322,39 @@ impl MemoryWatch {
         self.pressure_last = Some(now);
         self.pressure_swap_ins = ins;
         let v = config::proc_values(&config.ram_meminfo, &config::HOST_MEMORY_KEYS);
-        let Some(available) = v[9] else { return };
+        let Some(available) = v[9] else {
+            if self.trim_budgeted {
+                self.trim_budgeted = false;
+                self.trim_psi = None;
+                crate::task::trim_control(self.trim_pressed, false);
+            }
+            return;
+        };
         let reserve = config.ram_session_reserve;
         self.low_watch(config, now, available);
         // The trim's pressure mode (task.rs, "The trim"): with MemAvailable under the headroom (plus
         // TRIM_PRESSURE_MARGIN), tasks idle TASK_TRIM_IDLE_PRESSED s are trimmed; off again PRESSURE_CALM_MARGIN
         // (128 MiB) above that (no flapping at the line).
         let pressed = config::trim_pressure_step(self.trim_pressed, available, reserve);
-        if pressed != self.trim_pressed && config.task_trim {
+        let budgeted = if config.task_trim && crate::task::trim_pacing_enabled(config) {
+            // The real phone's /proc/meminfo and /proc/pressure/memory refer to the same host.
+            // Don't combine synthetic or alternate meminfo samples with unrelated host PSI.
+            let psi = if config.ram_meminfo.as_str() == "/proc/meminfo" {
+                std::fs::read_to_string("/proc/pressure/memory").ok().and_then(|s| parse_trim_psi(&s))
+            } else {
+                None
+            };
+            let previous = std::mem::replace(&mut self.trim_psi, psi);
+            previous
+                .zip(psi)
+                .is_some_and(|(before, after)| trim_budget_allowed(before, after, seconds, available, reserve, rate))
+        } else {
+            false
+        };
+        if config.task_trim && (pressed != self.trim_pressed || budgeted != self.trim_budgeted) {
             self.trim_pressed = pressed;
-            crate::task::trim_pressure(pressed);
+            self.trim_budgeted = budgeted;
+            crate::task::trim_control(pressed, budgeted);
             let what = if pressed {
                 format!(
                     "{}: tasks idle {} s are trimmed",
@@ -289,7 +364,12 @@ impl MemoryWatch {
             } else {
                 format!("tasks idle {} s are trimmed again", config.task_trim_idle)
             };
-            logi!("tasks: trim: host MemAvailable {} MiB: {}", available >> 20, what);
+            logi!(
+                "tasks: trim: host MemAvailable {} MiB: {}, {}",
+                available >> 20,
+                what,
+                if budgeted { "PSI budgeted" } else { "legacy unpaced reclaim" }
+            );
         }
         match self.pressure.step(now, available, rate, seconds, reserve) {
             None => {}
@@ -743,4 +823,24 @@ pub fn ram_choice_log(config: &Config) {
         if config.ram_fit_on { fits.as_str() } else { "nothing else (ram-fit=0)" },
         bound
     );
+}
+
+#[cfg(test)]
+mod trim_budget_tests {
+    use super::*;
+
+    #[test]
+    fn psi_only_budgets_valid_mild_samples() {
+        let b = parse_trim_psi("some avg10=0.00 total=500\nfull avg10=0.00 total=0\n").unwrap();
+        assert!(parse_trim_psi("some total=700\nfull total=nan").is_none());
+        let a = parse_trim_psi("some total=700\nfull total=500\n").unwrap();
+        let reserve = 2048 << 20;
+        assert!(trim_budget_allowed(b, a, 5, reserve - (64 << 20), reserve, 0));
+        assert!(!trim_budget_allowed(b, a, 5, reserve - (257 << 20), reserve, 0));
+        assert!(!trim_budget_allowed(a, b, 5, reserve, reserve, 0));
+        assert!(!trim_budget_allowed(b, a, 11, reserve, reserve, 0));
+        assert!(!trim_budget_allowed(b, a, 5, reserve, reserve, config::PRESSURE_SWAP_IN));
+        assert!(!trim_budget_allowed(b, TrimPsi { some_us: 80_000, full_us: 50_000 }, 5, reserve, reserve, 0));
+        assert!(!trim_budget_allowed(b, TrimPsi { some_us: 501_000, full_us: 0 }, 5, reserve, reserve, 0));
+    }
 }

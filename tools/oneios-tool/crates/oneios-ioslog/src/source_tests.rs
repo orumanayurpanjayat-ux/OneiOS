@@ -1,9 +1,9 @@
 //! Tests of `source.rs` on folders made here (no Apple file): the order of the log files, the string files' index,
 //! the two layouts, and the saved archive.
 
+use super::*;
 use oneios_image::apfs::fuse::Backend;
 use oneios_image::apfs::Pick;
-use super::*;
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("oneios-ioslog-{name}-{}", std::process::id()));
@@ -65,7 +65,16 @@ fn a_mounted_volume_and_its_saved_archive() {
 
     let source = Source::open(vol.to_str().unwrap(), None, Pick::Newest, Backend::Auto).unwrap();
     assert!(!source.archive);
-    assert_eq!(names(&source), ["Special/2.tracev3", "Persist/b.tracev3", "Persist/a.tracev3", "HighVolume/h.tracev3", "Persist/short.tracev3"]);
+    assert_eq!(
+        names(&source),
+        [
+            "Special/2.tracev3",
+            "Persist/b.tracev3",
+            "Persist/a.tracev3",
+            "HighVolume/h.tracev3",
+            "Persist/short.tracev3"
+        ]
+    );
     assert!(source.tracev3[0].label.ends_with("/db/diagnostics/Special/2.tracev3"), "{}", source.tracev3[0].label);
     let timesync: Vec<&str> = source.timesync.iter().map(|i| i.label.rsplit('/').next().unwrap()).collect();
     assert_eq!(timesync, ["0001.timesync", "0002.timesync"]);
@@ -100,5 +109,65 @@ fn a_mounted_volume_and_its_saved_archive() {
 #[test]
 fn extensions() {
     assert!(has_extension("a.tracev3", "tracev3") && has_extension("._a.tracev3", "tracev3"));
-    assert!(!has_extension(".tracev3", "tracev3") && !has_extension("tracev3", "tracev3") && !has_extension("a.tracev3.x", "tracev3"));
+    assert!(
+        !has_extension(".tracev3", "tracev3")
+            && !has_extension("tracev3", "tracev3")
+            && !has_extension("a.tracev3.x", "tracev3")
+    );
+}
+
+#[path = "../../../tests/support/apfs_store.rs"]
+mod apfs_store;
+
+#[test]
+#[ignore]
+fn bench_ioslog_apfs_store_open() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let dir = scratch("bench-open");
+    let data_dir = dir.join("data");
+    const FILE_COUNT: usize = 24;
+    const FILE_SIZE: usize = 2 * 1024 * 1024;
+    const REPS: usize = 5;
+
+    for i in 0..FILE_COUNT {
+        let mut buf = vec![0u8; FILE_SIZE];
+        let hdr = header(1_795_000_000 + (i as u64) * 60, (i as u64) * 1000);
+        buf[..hdr.len()].copy_from_slice(&hdr);
+        // Touch every page so the payload is non-trivial.
+        for page in (4096..FILE_SIZE).step_by(4096) {
+            buf[page] = (i as u8).wrapping_add((page >> 12) as u8);
+        }
+        put(&data_dir, &format!("db/diagnostics/Persist/{:016x}.tracev3", i + 1), &buf);
+    }
+    put(&data_dir, "db/diagnostics/timesync/0001.timesync", b"t1");
+    put(&data_dir, "db/uuidtext/AB/CDEF0123456789ABCDEF0123456789", b"uuidtext");
+
+    let _store = apfs_store::make(&dir, "bench", &data_dir);
+    let img = dir.join("bench.img");
+    let img_str = img.to_str().unwrap();
+
+    let t0 = Instant::now();
+    let mut total_files = 0usize;
+    for _ in 0..REPS {
+        let src = black_box(Source::open(img_str, None, Pick::Newest, Backend::Own).unwrap());
+        assert_eq!(src.tracev3.len(), FILE_COUNT);
+        total_files += src.tracev3.len();
+    }
+    let elapsed = t0.elapsed();
+    let total_ms = elapsed.as_secs_f64() * 1000.0;
+    let ms_per_open = total_ms / REPS as f64;
+    let opens_per_sec = REPS as f64 / elapsed.as_secs_f64();
+    let total_mb = (FILE_COUNT * FILE_SIZE * REPS) as f64 / (1024.0 * 1024.0);
+    black_box(total_files);
+    println!(
+        "BENCH bench_ioslog_apfs_store_open: {:.2} ms ({:.2} ms/open, {:.2} opens/s, {:.1} MB/s logical store)",
+        total_ms,
+        ms_per_open,
+        opens_per_sec,
+        total_mb / elapsed.as_secs_f64()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

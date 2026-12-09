@@ -83,7 +83,13 @@ fn macho(filetype: u32, id: Option<&str>, dylibs: &[&str], syms: &[Sym], code: u
     let sigoff = (stroff + strings.len()).next_multiple_of(16);
     let end = sigoff + room;
     cmds.push(segment("__TEXT", 0x1_0000_0000, text_end as u64, 0, text_end as u64));
-    cmds.push(segment("__LINKEDIT", 0x1_0000_0000 + text_end as u64, ((end - text_end) as u64).next_multiple_of(0x4000), text_end as u64, (end - text_end) as u64));
+    cmds.push(segment(
+        "__LINKEDIT",
+        0x1_0000_0000 + text_end as u64,
+        ((end - text_end) as u64).next_multiple_of(0x4000),
+        text_end as u64,
+        (end - text_end) as u64,
+    ));
     let mut bv = Vec::new();
     for v in [0x32u32, 24, 2, 27 << 16, 26 << 16 | 5 << 8, 0] {
         bv.extend(v.to_le_bytes());
@@ -103,7 +109,8 @@ fn macho(filetype: u32, id: Option<&str>, dylibs: &[&str], syms: &[Sym], code: u
     let sizeofcmds: usize = cmds.iter().map(Vec::len).sum();
     assert_eq!(sizeofcmds, size_cmds);
     let mut f = Vec::with_capacity(end);
-    for v in [0xFEED_FACFu32, 0x0100_000C, 0x8000_0002, filetype, cmds.len() as u32, sizeofcmds as u32, 0x0020_0085, 0] {
+    for v in [0xFEED_FACFu32, 0x0100_000C, 0x8000_0002, filetype, cmds.len() as u32, sizeofcmds as u32, 0x0020_0085, 0]
+    {
         f.extend(v.to_le_bytes());
     }
     for c in &cmds {
@@ -177,16 +184,40 @@ fn macho_check_binds_against_written_stubs() {
     let d = tmp("check");
     let stubs = d.join("tbd");
     // the stubs: libSystem re-exports libsystem_c, which has _printf; Foundation has a class
-    let system = tbd::Stub { install_name: "/usr/lib/libSystem.B.dylib".into(), current_version: Some("1359".into()), reexported: vec!["/usr/lib/system/libsystem_c.dylib".into()], symbols: vec!["_mach_init_routine".into()], ..Default::default() };
-    let libc = tbd::Stub { install_name: "/usr/lib/system/libsystem_c.dylib".into(), umbrella: Some("System".into()), symbols: vec!["_printf".into()], weak: vec!["_weak_def".into()], ..Default::default() };
-    let foundation = tbd::Stub { install_name: "/System/Library/Frameworks/Foundation.framework/Foundation".into(), objc_classes: vec!["NSObject".into()], ..Default::default() };
-    for (path, docs) in [("usr/lib/libSystem.B.tbd", vec![&system, &libc]), ("usr/lib/system/libsystem_c.tbd", vec![&libc]), ("System/Library/Frameworks/Foundation.framework/Foundation.tbd", vec![&foundation])] {
+    let system = tbd::Stub {
+        install_name: "/usr/lib/libSystem.B.dylib".into(),
+        current_version: Some("1359".into()),
+        reexported: vec!["/usr/lib/system/libsystem_c.dylib".into()],
+        symbols: vec!["_mach_init_routine".into()],
+        ..Default::default()
+    };
+    let libc = tbd::Stub {
+        install_name: "/usr/lib/system/libsystem_c.dylib".into(),
+        umbrella: Some("System".into()),
+        symbols: vec!["_printf".into()],
+        weak: vec!["_weak_def".into()],
+        ..Default::default()
+    };
+    let foundation = tbd::Stub {
+        install_name: "/System/Library/Frameworks/Foundation.framework/Foundation".into(),
+        objc_classes: vec!["NSObject".into()],
+        ..Default::default()
+    };
+    for (path, docs) in [
+        ("usr/lib/libSystem.B.tbd", vec![&system, &libc]),
+        ("usr/lib/system/libsystem_c.tbd", vec![&libc]),
+        ("System/Library/Frameworks/Foundation.framework/Foundation.tbd", vec![&foundation]),
+    ] {
         let p = stubs.join(path);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, tbd::write_file(&docs, "arm64e-ios")).unwrap();
     }
     let root = stubs.display().to_string();
-    let libs = ["/usr/lib/libSystem.B.dylib", "/System/Library/Frameworks/Foundation.framework/Foundation", "/usr/lib/libmine.dylib"];
+    let libs = [
+        "/usr/lib/libSystem.B.dylib",
+        "/System/Library/Frameworks/Foundation.framework/Foundation",
+        "/usr/lib/libmine.dylib",
+    ];
     let run = |name: &str, f: &[u8], local: &HashMap<String, String>| -> (bool, String) {
         let p = d.join(name);
         std::fs::write(&p, f).unwrap();
@@ -195,13 +226,28 @@ fn macho_check_binds_against_written_stubs() {
         (ok, String::from_utf8(out).unwrap())
     };
     // a dylib that travels with it
-    let mut mine = macho(MH_DYLIB, Some("/usr/lib/libmine.dylib"), &[], &[Sym { name: "_mine", undefined: false, ordinal: 0, weak: false }], 100, 2048);
+    let mut mine = macho(
+        MH_DYLIB,
+        Some("/usr/lib/libmine.dylib"),
+        &[],
+        &[Sym { name: "_mine", undefined: false, ordinal: 0, weak: false }],
+        100,
+        2048,
+    );
     signed(&mut mine, "mine");
     let mine_path = d.join("libmine.dylib");
     std::fs::write(&mine_path, &mine).unwrap();
-    let local: HashMap<String, String> = [("/usr/lib/libmine.dylib".to_string(), mine_path.display().to_string())].into();
+    let local: HashMap<String, String> =
+        [("/usr/lib/libmine.dylib".to_string(), mine_path.display().to_string())].into();
 
-    let good_syms = [sym("_printf", 1, false), sym("_OBJC_CLASS_$_NSObject", 2, false), sym("_OBJC_METACLASS_$_NSObject", 2, false), sym("_mine", 3, false), sym("_absent", 1, true), sym("_weak_def", 1, false)];
+    let good_syms = [
+        sym("_printf", 1, false),
+        sym("_OBJC_CLASS_$_NSObject", 2, false),
+        sym("_OBJC_METACLASS_$_NSObject", 2, false),
+        sym("_mine", 3, false),
+        sym("_absent", 1, true),
+        sym("_weak_def", 1, false),
+    ];
     let mut good = macho(MH_EXECUTE, None, &libs, &good_syms, 5000, 4096);
     signed(&mut good, "good");
     let (ok, text) = run("good", &good, &local);
@@ -209,15 +255,37 @@ fn macho_check_binds_against_written_stubs() {
     assert!(text.contains("  Mach-O arm64e EXECUTE, ") && text.contains("platform 2 minos 27.0 sdk 26.5"), "{text}");
     assert!(text.contains("  signed: SHA-256 code directory, 4096-byte pages"), "{text}");
     assert!(text.contains("  links /usr/lib/libmine.dylib (travels with it: "), "{text}");
-    assert!(text.contains("  6 undefined symbols: 5 bound to a library whose stub exports them (arm64e-ios), 1 weak and absent"), "{text}");
+    assert!(
+        text.contains(
+            "  6 undefined symbols: 5 bound to a library whose stub exports them (arm64e-ios), 1 weak and absent"
+        ),
+        "{text}"
+    );
     assert!(text.ends_with("PASS\n"), "{text}");
 
     // unsigned, a strong flat symbol, a symbol its library does not export, and a library without a stub
     let bad_syms = [sym("_printf", 1, false), sym("_flat", 0xFE, false), sym("_nope", 2, false)];
-    let bad = macho(MH_EXECUTE, None, &["/usr/lib/libSystem.B.dylib", "/System/Library/Frameworks/Foundation.framework/Foundation", "/usr/lib/libnostub.dylib"], &bad_syms, 5000, 4096);
+    let bad = macho(
+        MH_EXECUTE,
+        None,
+        &[
+            "/usr/lib/libSystem.B.dylib",
+            "/System/Library/Frameworks/Foundation.framework/Foundation",
+            "/usr/lib/libnostub.dylib",
+        ],
+        &bad_syms,
+        5000,
+        4096,
+    );
     let (ok, text) = run("bad", &bad, &HashMap::new());
     assert!(!ok);
-    for want in ["FAIL not signed (oneios-tool ios sign)", "FAIL /usr/lib/libnostub.dylib: no stub in ", "FAIL strong symbol with no library (dynamic_lookup): _flat", "FAIL _nope (from Foundation) is not exported by its stub", "FAILED"] {
+    for want in [
+        "FAIL not signed (oneios-tool ios sign)",
+        "FAIL /usr/lib/libnostub.dylib: no stub in ",
+        "FAIL strong symbol with no library (dynamic_lookup): _flat",
+        "FAIL _nope (from Foundation) is not exported by its stub",
+        "FAILED",
+    ] {
         assert!(text.contains(want), "{want}\n{text}");
     }
     std::fs::remove_dir_all(&d).unwrap();

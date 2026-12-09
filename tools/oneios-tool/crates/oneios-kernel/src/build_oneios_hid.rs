@@ -46,8 +46,12 @@
 use crate::class_record::pylist;
 use crate::gen::{self, fail, Compile, Ctx, Stubs};
 use crate::macho_object::{Entry, Object};
-use crate::staged::{hid::HID, hid_motion::{HID_SLOTS, MOTION_HID, MOTION_KICK, MOTION_PRELUDE, MOTION_TRANSPORT},
-                    hid_pen::{HID_PEN, HID_PEN_ALLOCATE}, hid_transport::HID_TRANSPORT};
+use crate::staged::{
+    hid::HID,
+    hid_motion::{HID_SLOTS, MOTION_HID, MOTION_KICK, MOTION_PRELUDE, MOTION_TRANSPORT},
+    hid_pen::{HID_PEN, HID_PEN_ALLOCATE},
+    hid_transport::HID_TRANSPORT,
+};
 use anyhow::{anyhow, Result};
 use indexmap::IndexMap;
 use oneios_common::json::Value;
@@ -60,14 +64,28 @@ const CONSTRUCTOR: &str = "__ZN11IOHIDDeviceC2EPK11OSMetaClass";
 const DESTRUCTOR: &str = "__ZN11IOHIDDeviceD2Ev";
 const META: &str = "__ZN11IOHIDDevice10gMetaClassE";
 const VTABLE: &str = "__ZTV11IOHIDDevice";
-pub const REQUIRED: [&str; 19] = ["_oneios_hid_input_start", "_droidvm_input_start", "_native_hid_touch_allocate", "_native_hid_input_allocate",
-                              "_native_hid_pen_allocate",
-                             "_oneios_als_device_start", "__GLOBAL__sub_I_NativeHidInput.cpp", "__GLOBAL__sub_I_OneiOSALSDevice.cpp",
-                             "_oneios_hid_parent_meta_link", CONSTRUCTOR,
-                             // sensors-als, 2026-11-25: the motion devices, the SPU channel, the sysctl, the light sensor's wrapper
-                             "_droidvm_motion_hid_allocate", "_oneios_motion_kick", "__GLOBAL__sub_I_DroidVMMotionHid.cpp",
-                             "_droidvm_sensor_processor_register", "__GLOBAL__sub_I_DroidVMSensorProcessor.cpp", "_droidvm_motion_register",
-                             "_oneios_hid_driver_slots", "_oneios_als_spu_wrap", "_oneios_als_spu_wrapped"];
+pub const REQUIRED: [&str; 19] = [
+    "_oneios_hid_input_start",
+    "_droidvm_input_start",
+    "_native_hid_touch_allocate",
+    "_native_hid_input_allocate",
+    "_native_hid_pen_allocate",
+    "_oneios_als_device_start",
+    "__GLOBAL__sub_I_NativeHidInput.cpp",
+    "__GLOBAL__sub_I_OneiOSALSDevice.cpp",
+    "_oneios_hid_parent_meta_link",
+    CONSTRUCTOR,
+    // sensors-als, 2026-11-25: the motion devices, the SPU channel, the sysctl, the light sensor's wrapper
+    "_droidvm_motion_hid_allocate",
+    "_oneios_motion_kick",
+    "__GLOBAL__sub_I_DroidVMMotionHid.cpp",
+    "_droidvm_sensor_processor_register",
+    "__GLOBAL__sub_I_DroidVMSensorProcessor.cpp",
+    "_droidvm_motion_register",
+    "_oneios_hid_driver_slots",
+    "_oneios_als_spu_wrap",
+    "_oneios_als_spu_wrapped",
+];
 const NOT_AN_OBJECT: &str = "build-oneios-hid: not an arm64 Mach-O object";
 
 // ---- The header against the kernelcache's record ----
@@ -94,11 +112,17 @@ pub struct Slot {
 }
 
 pub fn slots(list: &[Value]) -> Result<Vec<Slot>> {
-    list.iter().map(|slot| {
-        Ok(Slot { slot: gen::key_int(slot, "slot")?, diversity_text: gen::key_str(slot, "diversity")?.to_string(),
-                  diversity: gen::key_hex(slot, "diversity")?, family: gen::key(slot, "family")?.as_bool().unwrap_or(false),
-                  linked: gen::key_hex(slot, "linked")? })
-    }).collect()
+    list.iter()
+        .map(|slot| {
+            Ok(Slot {
+                slot: gen::key_int(slot, "slot")?,
+                diversity_text: gen::key_str(slot, "diversity")?.to_string(),
+                diversity: gen::key_hex(slot, "diversity")?,
+                family: gen::key(slot, "family")?.as_bool().unwrap_or(false),
+                linked: gen::key_hex(slot, "linked")?,
+            })
+        })
+        .collect()
 }
 
 /// The vtable `name` of a compiled object; the run ends when the object does not define it.
@@ -113,7 +137,9 @@ pub fn vtable(object: &Object, name: &str) -> Result<Vec<Entry>> {
 /// in the order listed. The pattern is the script's; its `(?<![\w.])` in front (no word character or dot before the
 /// slot number) is checked by hand, since the regex crate has no look-behind.
 pub fn comment_table(text: &str) -> Result<IndexMap<i128, u64>> {
-    let pattern = Regex::new(r"(\d+)(?:, (\d+))? [A-Za-z][\w/()]*(?:\([\w, ]*\))? \((0x[0-9a-f]{4})(?:, (0x[0-9a-f]{4}))?\)").expect("a fixed pattern");
+    let pattern =
+        Regex::new(r"(\d+)(?:, (\d+))? [A-Za-z][\w/()]*(?:\([\w, ]*\))? \((0x[0-9a-f]{4})(?:, (0x[0-9a-f]{4}))?\)")
+            .expect("a fixed pattern");
     let before = Regex::new(r"[\w.]$").expect("a fixed pattern");
     let mut listed = IndexMap::new();
     let mut at = 0;
@@ -123,10 +149,14 @@ pub fn comment_table(text: &str) -> Result<IndexMap<i128, u64>> {
             at = whole.start() + 1;
             continue;
         }
-        let number = |group: usize| -> Result<i128> { found[group].parse().map_err(|_| anyhow!("the header's comment table: {}", &found[group])) };
+        let number = |group: usize| -> Result<i128> {
+            found[group].parse().map_err(|_| anyhow!("the header's comment table: {}", &found[group]))
+        };
         listed.insert(number(1)?, gen::hex(&found[3])?);
         if found.get(2).is_some() {
-            let second = found.get(4).ok_or_else(|| anyhow!("the header's comment table names two slots and one discriminator: {}", whole.as_str()))?;
+            let second = found.get(4).ok_or_else(|| {
+                anyhow!("the header's comment table names two slots and one discriminator: {}", whole.as_str())
+            })?;
             listed.insert(number(2)?, gen::hex(second.as_str())?);
         }
         at = whole.end();
@@ -136,13 +166,22 @@ pub fn comment_table(text: &str) -> Result<IndexMap<i128, u64>> {
 
 /// The check class's vtable against the record: returns {mangled IOHIDDevice function: slot}; stops when the header is
 /// not the record's class. `layout_name` and `header` are the record's file name and the header's text.
-pub fn check_header(layout: &Value, layout_name: &str, header: &str, table: &[Entry]) -> Result<IndexMap<String, usize>> {
+pub fn check_header(
+    layout: &Value,
+    layout_name: &str,
+    header: &str,
+    table: &[Entry],
+) -> Result<IndexMap<String, usize>> {
     let slots = slots(gen::key_list(layout, "slots")?)?;
     if gen::key_hex(layout, "size")? != 0xd0 || !gen::key(layout, "abstract")?.as_bool().unwrap_or(false) {
         fail!("build-oneios-hid: {layout_name}: not the abstract 0xd0-byte class the header asserts");
     }
     if table.len() != slots.len() {
-        fail!("build-oneios-hid: the header gives a vtable of {} slots, the kernelcache's has {}", table.len(), slots.len());
+        fail!(
+            "build-oneios-hid: the header gives a vtable of {} slots, the kernelcache's has {}",
+            table.len(),
+            slots.len()
+        );
     }
     let owned = [0usize, 1, 7]; // destructors and getMetaClass: every class's own
     let pure: Vec<i128> = slots.iter().filter(|s| s.slot >= 168 && !s.family).map(|s| s.slot).collect();
@@ -168,14 +207,25 @@ pub fn check_header(layout: &Value, layout_name: &str, header: &str, table: &[En
         fail!("build-oneios-hid: one abstract slot expected, the record has {}", pylist(&pure));
     }
     let listed = comment_table(header)?;
-    let family: BTreeSet<i128> = slots.iter().filter(|s| s.family).map(|s| s.slot).chain(pure.iter().copied()).collect();
+    let family: BTreeSet<i128> =
+        slots.iter().filter(|s| s.family).map(|s| s.slot).chain(pure.iter().copied()).collect();
     let named: BTreeSet<i128> = listed.keys().copied().collect();
     if named != family {
-        fail!("build-oneios-hid: the header's comment table lists slots {} differently from the record", pylist(named.symmetric_difference(&family)));
+        fail!(
+            "build-oneios-hid: the header's comment table lists slots {} differently from the record",
+            pylist(named.symmetric_difference(&family))
+        );
     }
-    let wrong: Vec<i128> = listed.iter().filter(|(slot, diversity)| **diversity != slots[**slot as usize].diversity).map(|(slot, _)| *slot).collect();
+    let wrong: Vec<i128> = listed
+        .iter()
+        .filter(|(slot, diversity)| **diversity != slots[**slot as usize].diversity)
+        .map(|(slot, _)| *slot)
+        .collect();
     if !wrong.is_empty() {
-        fail!("build-oneios-hid: the header's comment table has other discriminators than the record for slots {}", pylist(&wrong));
+        fail!(
+            "build-oneios-hid: the header's comment table has other discriminators than the record for slots {}",
+            pylist(&wrong)
+        );
     }
     Ok(slot_of)
 }
@@ -234,8 +284,13 @@ fn is_ptrauth_alias(name: &str) -> bool {
 
 /// The assembly of the original functions' stubs and of their targets, for the IOHIDDevice names the objects import;
 /// and the functions bound, by name.
-pub fn bindings(layout: &Value, layout_name: &str, slot_of: &IndexMap<String, usize>, table: &[Entry], imports: &BTreeSet<String>)
-                -> Result<(String, String, Vec<(String, u64)>)> {
+pub fn bindings(
+    layout: &Value,
+    layout_name: &str,
+    slot_of: &IndexMap<String, usize>,
+    table: &[Entry],
+    imports: &BTreeSet<String>,
+) -> Result<(String, String, Vec<(String, u64)>)> {
     let slots = slots(gen::key_list(layout, "slots")?)?;
     let mut functions = Vec::new();
     for name in imports {
@@ -257,13 +312,20 @@ pub fn bindings(layout: &Value, layout_name: &str, slot_of: &IndexMap<String, us
     }
     let meta = gen::key_hex(layout, "meta_class_linked")?;
     let mut lines = vec![
-        format!("// Generated by build-oneios-hid.py from {layout_name} (kernelcache {}...): see there.",
-                gen::first(gen::key_str(layout, "kernelcache_sha256")?, 16)),
-        format!(".globl {META}"), format!(".set {META}, {meta:#x}"),
-        ".section __DATA,__const".to_string(), ".p2align 3".to_string(),
-        ".globl _oneios_hid_parent_meta_link".to_string(), format!("_oneios_hid_parent_meta_link: .quad {meta:#x}"),
-        ".globl _oneios_hid_parent_size".to_string(), format!("_oneios_hid_parent_size: .long {:#x}", gen::key_hex(layout, "size")?),
-        ".text".to_string()];
+        format!(
+            "// Generated by build-oneios-hid.py from {layout_name} (kernelcache {}...): see there.",
+            gen::first(gen::key_str(layout, "kernelcache_sha256")?, 16)
+        ),
+        format!(".globl {META}"),
+        format!(".set {META}, {meta:#x}"),
+        ".section __DATA,__const".to_string(),
+        ".p2align 3".to_string(),
+        ".globl _oneios_hid_parent_meta_link".to_string(),
+        format!("_oneios_hid_parent_meta_link: .quad {meta:#x}"),
+        ".globl _oneios_hid_parent_size".to_string(),
+        format!("_oneios_hid_parent_size: .long {:#x}", gen::key_hex(layout, "size")?),
+        ".text".to_string(),
+    ];
     // A table under the original vtable's name, for calls by qualified name: in a kernel (-fapple-kext) a call such as
     // IOHIDDevice::start(provider) in a subclass loads the function from the named class's vtable and authenticates
     // it as that slot. The compiler reaches the table through the GOT, and a GOT entry for an absolute symbol would
@@ -271,12 +333,22 @@ pub fn bindings(layout: &Value, layout_name: &str, slot_of: &IndexMap<String, us
     // signed for its place here with the original discriminator: the stub of the family's function, or the kernel's
     // own function where the class inherits it. The destructors, getMetaClass and the abstract slot are never called
     // by qualified name: zero. No object's vtable pointer ever points here.
-    lines.extend([".section __DATA,__const".to_string(), ".p2align 3".to_string(), format!(".globl {VTABLE}"), format!("{VTABLE}:"),
-                  " .quad 0".to_string(), " .quad 0".to_string()]);
+    lines.extend([
+        ".section __DATA,__const".to_string(),
+        ".p2align 3".to_string(),
+        format!(".globl {VTABLE}"),
+        format!("{VTABLE}:"),
+        " .quad 0".to_string(),
+        " .quad 0".to_string(),
+    ]);
     for (entry, _) in table.iter().zip(&slots) {
         let name = &entry.symbol;
         let own = !name.contains(CLASS) && name.contains("OneiOSHidLayoutCheck");
-        lines.push(if own { " .quad 0".to_string() } else { format!(" .quad {name}@AUTH(ia,{:#x},addr)", entry.diversity()) });
+        lines.push(if own {
+            " .quad 0".to_string()
+        } else {
+            format!(" .quad {name}@AUTH(ia,{:#x},addr)", entry.diversity())
+        });
     }
     lines.push(".text".to_string());
     // The targets are absolute symbols of a second object: in one file the assembler would resolve the branch itself.
@@ -290,7 +362,11 @@ pub fn bindings(layout: &Value, layout_name: &str, slot_of: &IndexMap<String, us
 
 /// Every owned vtable keeps the original's slots: the discriminators, and the original function wherever the
 /// class does not override it. Returns the slots each owned class fills itself, by vtable name.
-fn owned_slots(objects: &[PathBuf], layout: &Value, slot_of: &IndexMap<String, usize>) -> Result<IndexMap<String, Vec<usize>>> {
+fn owned_slots(
+    objects: &[PathBuf],
+    layout: &Value,
+    slot_of: &IndexMap<String, usize>,
+) -> Result<IndexMap<String, Vec<usize>>> {
     let slots = slots(gen::key_list(layout, "slots")?)?;
     let mut owned = IndexMap::new();
     for path in objects {
@@ -311,7 +387,10 @@ fn owned_slots(objects: &[PathBuf], layout: &Value, slot_of: &IndexMap<String, u
                 }
             }
             let class = &name["__ZTV".len()..];
-            owned.insert(name.clone(), table.iter().enumerate().filter(|(_, entry)| entry.symbol.contains(class)).map(|(i, _)| i).collect());
+            owned.insert(
+                name.clone(),
+                table.iter().enumerate().filter(|(_, entry)| entry.symbol.contains(class)).map(|(i, _)| i).collect(),
+            );
         }
     }
     Ok(owned)
@@ -325,15 +404,37 @@ pub fn main() -> Result<()> {
     let als_source = ctx.repo.join("drivers/brightness/OneiOSALSDevice.cpp");
     // sensors-als, 2026-11-25: the motion sensors (UniXNU-droidvm f9121cd) and the light sensor's dispatch wrapper.
     let package = ctx.repo.join("external/UniXNU-droidvm/package");
-    let (motion_source, spu_source, sysctl_source) =
-        (package.join("DroidVMMotionHid.inc"), package.join("DroidVMSensorProcessor.cpp"), package.join("DroidVMMotion.c"));
+    let (motion_source, spu_source, sysctl_source) = (
+        package.join("DroidVMMotionHid.inc"),
+        package.join("DroidVMSensorProcessor.cpp"),
+        package.join("DroidVMMotion.c"),
+    );
     let als_events = here.join("OneiOSALSEvents.cpp");
     let (layout_path, header_path) = (ctx.layout(&here, "IOHIDDevice")?, here.join("OriginalHidDeviceABI.h"));
-    gen::need_files(&[ctx.repo.join("drivers/sources.txt"), hid_source.clone(), transport_source.clone(), als_source.clone(), layout_path.clone(),
-                      motion_source.clone(), spu_source.clone(), sysctl_source.clone(), als_events.clone(),
-                      header_path.clone(), here.join("OneiOSHidInput.cpp"), here.join("OneiOSSideKeys.inc"), here.join("OneiOSTouchTime.inc"),
-                      ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")],
-                    |path| format!("build-oneios-hid: {} missing (scripts/setup/get-references.sh NativeHidInput; kernel/fetch.sh)", path.display()))?;
+    gen::need_files(
+        &[
+            ctx.repo.join("drivers/sources.txt"),
+            hid_source.clone(),
+            transport_source.clone(),
+            als_source.clone(),
+            layout_path.clone(),
+            motion_source.clone(),
+            spu_source.clone(),
+            sysctl_source.clone(),
+            als_events.clone(),
+            header_path.clone(),
+            here.join("OneiOSHidInput.cpp"),
+            here.join("OneiOSSideKeys.inc"),
+            here.join("OneiOSTouchTime.inc"),
+            ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"),
+        ],
+        |path| {
+            format!(
+                "build-oneios-hid: {} missing (scripts/setup/get-references.sh NativeHidInput; kernel/fetch.sh)",
+                path.display()
+            )
+        },
+    )?;
     let hid_text = gen::read_text(&hid_source)?;
     if !hid_text.contains("NATIVE_HID_SOURCE_API") {
         fail!("build-oneios-hid: {} is not ShengHidInput 24f1f3f or later (its arm64e source): remove external/NativeHidInput and \
@@ -343,8 +444,14 @@ pub fn main() -> Result<()> {
     let layout_name = gen::name(&layout_path);
     let out = ctx.tree.join("build/oneios-hid");
     gen::mkdirs(&out)?;
-    let includes = ["-I".to_string(), gen::s(&here), "-I".to_string(), gen::s(&here.join("include")), "-I".to_string(),
-                    gen::s(&ctx.repo.join("drivers/brightness"))];
+    let includes = [
+        "-I".to_string(),
+        gen::s(&here),
+        "-I".to_string(),
+        gen::s(&here.join("include")),
+        "-I".to_string(),
+        gen::s(&ctx.repo.join("drivers/brightness")),
+    ];
     let compile = Compile { ctx: &ctx, shown: 8000 };
     let compile_source = |universe: &str, source: &Path, object: PathBuf, extra: &[&str]| -> Result<PathBuf> {
         let arguments: Vec<String> = includes.iter().cloned().chain(extra.iter().map(|e| e.to_string())).collect();
@@ -357,8 +464,11 @@ pub fn main() -> Result<()> {
     let table = vtable(&Object::parse(&probe_data, NOT_AN_OBJECT)?, "__ZTV20OneiOSHidLayoutCheck")?;
     let slot_of = check_header(&layout, &layout_name, &gen::read_text(&header_path)?, &table)?;
     let slot_count = gen::key_list(&layout, "slots")?.len();
-    println!("build-oneios-hid: OriginalHidDeviceABI.h is the kernelcache's IOHIDDevice: {slot_count} slots with its \
-              discriminators, {} functions of the family placed, 0xd0 bytes", slot_of.len());
+    println!(
+        "build-oneios-hid: OriginalHidDeviceABI.h is the kernelcache's IOHIDDevice: {slot_count} slots with its \
+              discriminators, {} functions of the family placed, 0xd0 bytes",
+        slot_of.len()
+    );
 
     let staged = out.join("NativeHidInput.cpp"); // the same file name: the static initializer is named after it
     gen::write_text(&staged, &staged_hid_slots(staged_hid_pen(staged_hid(hid_text)?)?)?)?;
@@ -367,10 +477,20 @@ pub fn main() -> Result<()> {
     let als = compile_source("iokit", &als_source, out.join("OneiOSALSDevice.o"), &[])?;
     // Its queue and event pages come from the kernel map (DROIDVM_INPUT_DYNAMIC), as on the iPadOS 27 board.
     let staged = out.join("DroidVMVirtioInput.c");
-    gen::write_text(&staged, &staged_motion_transport(staged_transport(gen::read_text(&transport_source)?,
-                                               &gen::read_text(&here.join("OneiOSSideKeys.inc"))?,
-                                               &gen::read_text(&here.join("OneiOSTouchTime.inc"))?)?)?)?;
-    let transport = compile_source("mach", &staged, out.join("DroidVMVirtioInput.o"), &["-DDROIDVM_INPUT_DYNAMIC=1", "-mgeneral-regs-only"])?;
+    gen::write_text(
+        &staged,
+        &staged_motion_transport(staged_transport(
+            gen::read_text(&transport_source)?,
+            &gen::read_text(&here.join("OneiOSSideKeys.inc"))?,
+            &gen::read_text(&here.join("OneiOSTouchTime.inc"))?,
+        )?)?,
+    )?;
+    let transport = compile_source(
+        "mach",
+        &staged,
+        out.join("DroidVMVirtioInput.o"),
+        &["-DDROIDVM_INPUT_DYNAMIC=1", "-mgeneral-regs-only"],
+    )?;
     // The motion sensors (sensors-als, 2026-11-25): DroidVMMotionHid.inc in a unit of its own (its class registers in a
     // module load of its own, OneiOSHidInput.cpp), the SPU command channel (its own module load, as upstream), the sysctl.
     let staged = out.join("DroidVMMotionHid.cpp"); // the static initializer is named after it
@@ -386,7 +506,13 @@ pub fn main() -> Result<()> {
     // subclasses (NativeHidInput, OneiOSALSDevice, AppleSPUHIDDevice) are objects[2..5], for owned_slots below.
     for object in [hid, als, motion, spu] {
         let late = object.with_extension("late.o");
-        gen::late_object(&objcopy, &object, &late, &["__DATA,__mod_init_func"], &format!("__GLOBAL__sub_I_{}.cpp", gen::stem(&object)))?;
+        gen::late_object(
+            &objcopy,
+            &object,
+            &late,
+            &["__DATA,__mod_init_func"],
+            &format!("__GLOBAL__sub_I_{}.cpp", gen::stem(&object)),
+        )?;
         objects.push(late);
     }
     objects.extend([sysctl, events]);
@@ -396,7 +522,9 @@ pub fn main() -> Result<()> {
     for path in &objects {
         let data = gen::read_bytes(path)?;
         let object = Object::parse(&data, NOT_AN_OBJECT)?;
-        imports.extend(object.undefined().filter(|name| !is_ptrauth_alias(name) && name.contains(CLASS)).map(str::to_string));
+        imports.extend(
+            object.undefined().filter(|name| !is_ptrauth_alias(name) && name.contains(CLASS)).map(str::to_string),
+        );
     }
     // The metaclass is an absolute symbol: wherever it is read from (a GOT entry or the class's superClass pointer)
     // the value may be the link address. Its one use is as the superclass each static initializer passes, which
@@ -405,20 +533,44 @@ pub fn main() -> Result<()> {
     for path in &objects {
         let data = gen::read_bytes(path)?;
         if Object::parse(&data, NOT_AN_OBJECT)?.undefined().any(|name| name.contains(&format!("{CLASS}9metaClassE"))) {
-            fail!("build-oneios-hid: {} uses IOHIDDevice::metaClass (OSDynamicCast to the original class): not bound", gen::name(path));
+            fail!(
+                "build-oneios-hid: {} uses IOHIDDevice::metaClass (OSDynamicCast to the original class): not bound",
+                gen::name(path)
+            );
         }
     }
     let (stubs, targets, functions) = bindings(&layout, &layout_name, &slot_of, &table, &imports)?;
-    objects.extend(gen::assemble(&ctx.record("iokit")?, &out, &[("IOHIDDevice-bindings", &stubs), ("IOHIDDevice-originals", &targets)])?);
+    objects.extend(gen::assemble(
+        &ctx.record("iokit")?,
+        &out,
+        &[("IOHIDDevice-bindings", &stubs), ("IOHIDDevice-originals", &targets)],
+    )?);
     let owned = owned_slots(&objects[2..5], &layout, &slot_of)?;
 
     let archive = out.join("liboneioshid.a");
     gen::archive(&archive, &objects)?;
     gen::require_definitions(&ctx, &archive, &REQUIRED)?;
-    gen::write_objects(&ctx, &out, None, &[hid_source, transport_source, here.join("OneiOSSideKeys.inc"), here.join("OneiOSHidInput.cpp"), als_source,
-                                           header_path, layout_path, motion_source, spu_source, sysctl_source, als_events])?;
+    gen::write_objects(
+        &ctx,
+        &out,
+        None,
+        &[
+            hid_source,
+            transport_source,
+            here.join("OneiOSSideKeys.inc"),
+            here.join("OneiOSHidInput.cpp"),
+            als_source,
+            header_path,
+            layout_path,
+            motion_source,
+            spu_source,
+            sysctl_source,
+            als_events,
+        ],
+    )?;
     write_report(&out, &layout, &functions, &owned)?;
-    let owns: Vec<String> = owned.iter().map(|(name, slots)| format!("{} owns {} slots", &name[5..], slots.len())).collect();
+    let owns: Vec<String> =
+        owned.iter().map(|(name, slots)| format!("{} owns {} slots", &name[5..], slots.len())).collect();
     println!("build-oneios-hid: {} ({} objects, {} original IOHIDDevice functions bound at their {} iPhone18,2 addresses; {})",
              archive.display(), objects.len(), functions.len(), ctx.build, owns.join(", "));
     Ok(())
@@ -426,7 +578,12 @@ pub fn main() -> Result<()> {
 
 /// report.json: the kernelcache the record is of, each bound function's linked address, the slots each owned class
 /// fills. build-oneios-net.py wrote the same file for its archive.
-pub fn write_report(out: &Path, layout: &Value, functions: &[(String, u64)], owned: &IndexMap<String, Vec<usize>>) -> Result<()> {
+pub fn write_report(
+    out: &Path,
+    layout: &Value,
+    functions: &[(String, u64)],
+    owned: &IndexMap<String, Vec<usize>>,
+) -> Result<()> {
     let mut report = Value::dict();
     report.set("kernelcache_sha256", gen::key_str(layout, "kernelcache_sha256")?);
     let mut bound = Value::dict();
@@ -451,26 +608,27 @@ mod tests {
     use std::collections::BTreeSet;
 
     fn sample_layout() -> oneios_common::json::Value {
-        oneios_common::json::parse(r#"{
+        oneios_common::json::parse(
+            r#"{
             "kernelcache_sha256": "0123456789abcdef0123456789abcdef",
             "meta_class_linked": "0xfffffe000a001000",
             "size": "0xd0",
             "constructor": {"linked": "0xfffffe000a002000"},
             "base_destructor": {"linked": "0xfffffe000a002010"},
             "slots": []
-        }"#).unwrap()
+        }"#,
+        )
+        .unwrap()
     }
 
     #[test]
     fn bindings_ignore_weak_ptrauth_linker_aliases() {
         let layout = sample_layout();
         let slot_of = IndexMap::new();
-        let imports: BTreeSet<String> = [
-            CONSTRUCTOR,
-            META,
-            VTABLE,
-            "l__ZN11IOHIDDevice10conformsToEjj.ptrauth",
-        ].into_iter().map(str::to_string).collect();
+        let imports: BTreeSet<String> = [CONSTRUCTOR, META, VTABLE, "l__ZN11IOHIDDevice10conformsToEjj.ptrauth"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         let (stubs, _targets, functions) = bindings(&layout, "test.json", &slot_of, &[], &imports).unwrap();
         assert_eq!(functions, vec![(CONSTRUCTOR.to_string(), 0xfffffe000a002000)]);
         assert!(!stubs.contains(".ptrauth"), "{stubs}");
@@ -480,9 +638,7 @@ mod tests {
     fn bindings_still_refuse_real_unknown_parent_imports() {
         let layout = sample_layout();
         let slot_of = IndexMap::new();
-        let imports: BTreeSet<String> = [
-            "__ZN11IOHIDDevice10conformsToEjj",
-        ].into_iter().map(str::to_string).collect();
+        let imports: BTreeSet<String> = ["__ZN11IOHIDDevice10conformsToEjj"].into_iter().map(str::to_string).collect();
         let error = bindings(&layout, "test.json", &slot_of, &[], &imports).unwrap_err().to_string();
         assert!(error.contains("__ZN11IOHIDDevice10conformsToEjj"), "{error}");
     }

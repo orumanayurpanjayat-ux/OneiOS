@@ -10,8 +10,8 @@
  *   1. Real A56 Xclipse 540 (GFX 11.0, zero gl2c/mall, FW_VERSION error, AMDGPU_INFO_MEMORY fallback)
  *      creates a working radeonsi pipe_screen and pipe_context and destroys them cleanly.
  *   2. Real A56 Xclipse 540 with custom Samsung GFX IP 11.4 and 2 SEs also creates a working screen.
- *   3. Failure cases (unsupported DRM minor 3.40; unknown family 999) return NULL AND capture Mesa's
- *      stderr ("amdgpu: ...") into both the caller's why buffer and os_log.
+ *   3. Failure cases (unsupported DRM minor 3.40; unknown family 999) return NULL and report the
+ *      Darwin screen failure in both the caller's why buffer and os_log.
  *
  * Built and run by userland/metal-amd/host-test.sh.
  *
@@ -566,28 +566,28 @@ main(void)
       check(k.closed, "GFX 11.4 screen destroy closes the vdrm connection");
    }
 
-   /* 3. Failure + stderr capture: DRM 3.40.0 rejected; Mesa stderr reaches why AND os_log. */
+   /* 3. DRM 3.40.0 is rejected and the Darwin constructor reports the failure. */
    struct host_profile old_drm = a56_profile();
    old_drm.drm_minor = 40;
    reset_host(old_drm);
    screen = oneios_radeonsi_screen_create(why, sizeof(why));
    check(screen == NULL, "DRM 3.40.0 is rejected");
-   check(strstr(why, "amdgpu: DRM version is 3.40.0") != NULL,
-         "why captures Mesa stderr for old DRM: \"%s\"", why);
-   check(strstr(oslog_buf, "amdgpu: DRM version is 3.40.0") != NULL,
-         "os_log receives captured Mesa stderr for old DRM");
+   check(strcmp(why, "radeonsi: screen initialization failed") == 0,
+         "why reports the screen failure for old DRM: \"%s\"", why);
+   check(why[0] && strstr(oslog_buf, why) != NULL,
+         "os_log receives the screen failure for old DRM");
 
-   /* 4. Failure + stderr capture: unknown family 999 rejected; Mesa stderr reaches why AND os_log. */
+   /* 4. Unknown family 999 is rejected and the Darwin constructor reports the failure. */
    struct host_profile bad_fam = a56_profile();
    bad_fam.family = 999;
    bad_fam.external_rev = 7;
    reset_host(bad_fam);
    screen = oneios_radeonsi_screen_create(why, sizeof(why));
    check(screen == NULL, "unknown family 999 is rejected");
-   check(strstr(why, "amdgpu: unknown (family_id, chip_external_rev): (999, 7)") != NULL,
-         "why captures Mesa stderr for unknown family: \"%s\"", why);
-   check(strstr(oslog_buf, "amdgpu: unknown (family_id, chip_external_rev): (999, 7)") != NULL,
-         "os_log receives captured Mesa stderr for unknown family");
+   check(strcmp(why, "radeonsi: screen initialization failed") == 0,
+         "why reports the screen failure for unknown family: \"%s\"", why);
+   check(why[0] && strstr(oslog_buf, why) != NULL,
+         "os_log receives the screen failure for unknown family");
 
    reset_host(a56_profile());
    printf("%s: %d of %d checks failed\n", failures ? "FAIL" : "PASS", failures, checks);

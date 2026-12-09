@@ -152,23 +152,13 @@ impl WordSet {
 }
 
 /// `llvm-mc` on one batch of words. The result has one entry per word; `None` = invalid encoding.
-fn llvm_batch(
-    words: &[u32],
-    args: &[&str],
-    tmp: &Path,
-    tag: usize,
-    keep_text: bool,
-) -> Result<Vec<Option<Box<str>>>> {
+fn llvm_batch(words: &[u32], args: &[&str], tmp: &Path, tag: usize, keep_text: bool) -> Result<Vec<Option<Box<str>>>> {
     let path = tmp.join(format!("batch-{tag}-{}.txt", std::process::id()));
     {
         let mut f = std::io::BufWriter::new(fs::File::create(&path)?);
         for w in words {
             let b = w.to_le_bytes();
-            writeln!(
-                f,
-                "0x{:02x} 0x{:02x} 0x{:02x} 0x{:02x}",
-                b[0], b[1], b[2], b[3]
-            )?;
+            writeln!(f, "0x{:02x} 0x{:02x} 0x{:02x} 0x{:02x}", b[0], b[1], b[2], b[3])?;
         }
     }
     let input = fs::File::open(&path)?;
@@ -193,9 +183,7 @@ fn llvm_batch(
         }
     }
     let out = String::from_utf8_lossy(&output.stdout);
-    let mut valid = out
-        .lines()
-        .filter(|l| l.starts_with('\t') && !l[1..].starts_with('.'));
+    let mut valid = out.lines().filter(|l| l.starts_with('\t') && !l[1..].starts_with('.'));
     let mut res = Vec::with_capacity(words.len());
     let mut misses = 0usize;
     for bad in invalid {
@@ -203,11 +191,7 @@ fn llvm_batch(
             res.push(None);
         } else {
             match valid.next() {
-                Some(l) => res.push(Some(if keep_text {
-                    l.trim().replace('\t', " ").into()
-                } else {
-                    "".into()
-                })),
+                Some(l) => res.push(Some(if keep_text { l.trim().replace('\t', " ").into() } else { "".into() })),
                 None => {
                     misses += 1;
                     res.push(None)
@@ -221,12 +205,7 @@ fn llvm_batch(
     Ok(res)
 }
 
-pub(crate) fn llvm_all(
-    words: &[u32],
-    args: &[&str],
-    tmp: &Path,
-    keep_text: bool,
-) -> Result<Vec<Option<Box<str>>>> {
+pub(crate) fn llvm_all(words: &[u32], args: &[&str], tmp: &Path, keep_text: bool) -> Result<Vec<Option<Box<str>>>> {
     let parts: Vec<_> = words
         .par_chunks(BATCH)
         .enumerate()
@@ -316,10 +295,7 @@ pub(crate) fn lr_dead_after(r: &Range, code: &[bool], site: usize) -> bool {
                 break;
             }
             // ldp x?, x30, [Xn...] / ldr x30, [Xn...]: x30 is only written when the base is not x30
-            if w & 0xffc0_0000 == 0xa940_0000
-                || w & 0xffc0_0000 == 0xa8c0_0000
-                || w & 0xffc0_0000 == 0xa9c0_0000
-            {
+            if w & 0xffc0_0000 == 0xa940_0000 || w & 0xffc0_0000 == 0xa8c0_0000 || w & 0xffc0_0000 == 0xa9c0_0000 {
                 let (rt, rn, rt2) = (w & 31, (w >> 5) & 31, (w >> 10) & 31);
                 if rn != 30 && (rt == 30 || rt2 == 30) {
                     break;
@@ -351,9 +327,7 @@ pub(crate) fn lr_dead_after(r: &Range, code: &[bool], site: usize) -> bool {
                     break;
                 }
                 // conditional branches: the register fields do not matter for x30 unless cbz/tbz tests x30
-                if (w & 0x7e00_0000 == 0x3400_0000 || w & 0x7e00_0000 == 0x3600_0000)
-                    && w & 31 == 30
-                {
+                if (w & 0x7e00_0000 == 0x3400_0000 || w & 0x7e00_0000 == 0x3600_0000) && w & 31 == 30 {
                     return false;
                 }
                 at += 1;
@@ -361,9 +335,7 @@ pub(crate) fn lr_dead_after(r: &Range, code: &[bool], site: usize) -> bool {
             }
             if !next {
                 // ret, br, brk, udf, hlt
-                let trap = w & 0xffe0_001f == 0xd420_0000
-                    || w & 0xffe0_001f == 0xd440_0000
-                    || w & 0xffff_0000 == 0;
+                let trap = w & 0xffe0_001f == 0xd420_0000 || w & 0xffe0_001f == 0xd440_0000 || w & 0xffff_0000 == 0;
                 if trap {
                     break;
                 }
@@ -399,19 +371,14 @@ pub(crate) fn prove(r: &Range, starts: &[u64], invalid: &WordSet) -> Vec<bool> {
             let is_adrp = |w: u32| w & 0x9f00_0000 == 0x9000_0000;
             let is_mid = |w: u32| w & 0xff80_0000 == 0x9100_0000 || w & 0xffc0_0000 == 0xf940_0000;
             let is_jump = |w: u32| {
-                w & 0xffff_fc1f == 0xd61f_0000
-                    || w & 0xffff_f800 == 0xd61f_0800
-                    || w & 0xffff_f800 == 0xd71f_0800
+                w & 0xffff_fc1f == 0xd61f_0000 || w & 0xffff_f800 == 0xd61f_0800 || w & 0xffff_f800 == 0xd71f_0800
             };
             for i in 0..n {
                 if !is_adrp(r.words[i]) {
                     continue;
                 }
                 for len in [2usize, 3] {
-                    if i + len < n
-                        && r.words[i + 1..i + len].iter().all(|&w| is_mid(w))
-                        && is_jump(r.words[i + len])
-                    {
+                    if i + len < n && r.words[i + 1..i + len].iter().all(|&w| is_mid(w)) && is_jump(r.words[i + len]) {
                         code[i..=i + len].iter_mut().for_each(|c| *c = true);
                         break;
                     }
@@ -423,17 +390,11 @@ pub(crate) fn prove(r: &Range, starts: &[u64], invalid: &WordSet) -> Vec<bool> {
     let mut stack = Vec::new();
     for (i, &s) in inside.iter().enumerate() {
         let a = ((s - r.addr) / 4) as usize;
-        let b = inside
-            .get(i + 1)
-            .map(|&e| ((e - r.addr) / 4) as usize)
-            .unwrap_or(n);
+        let b = inside.get(i + 1).map(|&e| ((e - r.addr) / 4) as usize).unwrap_or(n);
         if a >= n || !s.is_multiple_of(4) {
             continue;
         }
-        if r.words[a..b.min(n)]
-            .iter()
-            .all(|&w| !stops_walk(w, invalid))
-        {
+        if r.words[a..b.min(n)].iter().all(|&w| !stops_walk(w, invalid)) {
             code[a..b.min(n)].iter_mut().for_each(|c| *c = true);
             continue;
         }
@@ -489,9 +450,7 @@ fn sysreg_allowed(text: &str) -> bool {
         "DMB" | "ISB" | "CLREX" => true,
         "DSB" => !t.contains("NXS"),
         "DC" => {
-            ["ZVA", "CVAC", "CIVAC", "CVAU"]
-                .iter()
-                .any(|x| t.contains(x))
+            ["ZVA", "CVAC", "CIVAC", "CVAU"].iter().any(|x| t.contains(x))
                 && !t.contains("CVAP")
                 && !t.contains("CVADP")
         }
@@ -556,11 +515,7 @@ pub(crate) fn cache_units(cache: &Cache) -> Result<Vec<Unit<'_>>> {
             file,
             ranges,
             starts: dsc::image_function_starts(cache, &macho),
-            symbols: if want_syms {
-                dsc::image_symbols(cache, &macho)
-            } else {
-                Vec::new()
-            },
+            symbols: if want_syms { dsc::image_symbols(cache, &macho) } else { Vec::new() },
         });
     }
     covered.sort();
@@ -579,17 +534,8 @@ pub(crate) fn cache_units(cache: &Cache) -> Result<Vec<Unit<'_>>> {
             continue;
         }
         let off = fileoff as usize;
-        if let Some(words) = cache.files[file]
-            .data()
-            .get(off..off + (size as usize & !3))
-            .and_then(word_bytes)
-        {
-            let ranges = vec![Range {
-                addr: start,
-                words,
-                stub: true,
-                section: "<no section>".into(),
-            }];
+        if let Some(words) = cache.files[file].data().get(off..off + (size as usize & !3)).and_then(word_bytes) {
+            let ranges = vec![Range { addr: start, words, stub: true, section: "<no section>".into() }];
             units.push(Unit {
                 name: format!("<stub island>{}", cache.files[file].suffix),
                 root: false,
@@ -625,14 +571,7 @@ pub(crate) fn macho_unit<'a>(name: String, slice: &'a [u8], macho: &Macho) -> Un
             .unwrap_or_default(),
         _ => Vec::new(),
     };
-    Unit {
-        name,
-        root: true,
-        file: None,
-        ranges,
-        starts,
-        symbols: Vec::new(),
-    }
+    Unit { name, root: true, file: None, ranges, starts, symbols: Vec::new() }
 }
 
 /// Words no decoder knows: they stop the code walk. Needs `llvm-mc`.
@@ -649,13 +588,7 @@ pub(crate) fn undecodable_words(units: &[Unit], tmp: &Path) -> Result<WordSet> {
     let unique = seen.to_vec();
     drop(seen);
     let base = llvm_all(&unique, BASE, tmp, false)?;
-    let newer: Vec<u32> = unique
-        .iter()
-        .copied()
-        .zip(base)
-        .filter(|(_, d)| d.is_none())
-        .map(|(w, _)| w)
-        .collect();
+    let newer: Vec<u32> = unique.iter().copied().zip(base).filter(|(_, d)| d.is_none()).map(|(w, _)| w).collect();
     let full_args = [format!("-mattr={FULL_ATTR}")];
     let full_ref: Vec<&str> = full_args.iter().map(|s| s.as_str()).collect();
     let full = llvm_all(&newer, &full_ref, tmp, false)?;
@@ -668,13 +601,7 @@ pub(crate) fn undecodable_words(units: &[Unit], tmp: &Path) -> Result<WordSet> {
     Ok(invalid)
 }
 
-pub fn run(
-    cache_path: Option<&Path>,
-    roots: &[PathBuf],
-    outdir: &Path,
-    sample: usize,
-    all_slices: bool,
-) -> Result<()> {
+pub fn run(cache_path: Option<&Path>, roots: &[PathBuf], outdir: &Path, sample: usize, all_slices: bool) -> Result<()> {
     fs::create_dir_all(outdir)?;
     let tmp = outdir.join("tmp");
     fs::create_dir_all(&tmp)?;
@@ -688,14 +615,8 @@ pub fn run(
         units = cache_units(cache)?;
     }
     if let (Some(cache), Some(main)) = (&cache, cache_path) {
-        let want: Vec<u64> = cache
-            .images
-            .iter()
-            .filter(|(_, p)| HOT.iter().any(|h| p == h))
-            .map(|(a, _)| *a)
-            .collect();
-        let names: HashMap<&str, u64> =
-            cache.images.iter().map(|(a, p)| (p.as_str(), *a)).collect();
+        let want: Vec<u64> = cache.images.iter().filter(|(_, p)| HOT.iter().any(|h| p == h)).map(|(a, _)| *a).collect();
+        let names: HashMap<&str, u64> = cache.images.iter().map(|(a, p)| (p.as_str(), *a)).collect();
         match dsc::cache_local_symbols(main, cache, &want) {
             Ok(mut local) => {
                 for u in units.iter_mut() {
@@ -722,9 +643,7 @@ pub fn run(
     paths.sort();
     if sample != 0 && paths.len() > sample {
         let step = paths.len() as f64 / sample as f64;
-        paths = (0..sample)
-            .map(|i| paths[(i as f64 * step) as usize].clone())
-            .collect();
+        paths = (0..sample).map(|i| paths[(i as f64 * step) as usize].clone()).collect();
     }
     let mut root_maps: Vec<(String, Map)> = Vec::new();
     for p in &paths {
@@ -846,21 +765,12 @@ pub fn run(
         .iter()
         .copied()
         .zip(a13_new.iter().map(|d| d.is_some()))
-        .chain(
-            system.iter().copied().zip(
-                sysnames
-                    .iter()
-                    .zip(a13_sys.iter())
-                    .map(|(f, a)| f.is_some() && f == a),
-            ),
-        )
+        .chain(system.iter().copied().zip(sysnames.iter().zip(a13_sys.iter()).map(|(f, a)| f.is_some() && f == a)))
         .collect();
 
     // LLVM prints the SME aliases for any CPU; A13 has no SME.
     for (w, d) in system.iter().zip(&sysnames) {
-        if d.as_deref()
-            .is_some_and(|t| t.starts_with("smstart") || t.starts_with("smstop"))
-        {
+        if d.as_deref().is_some_and(|t| t.starts_with("smstart") || t.starts_with("smstop")) {
             a13_of.insert(*w, false);
         }
     }
@@ -868,26 +778,15 @@ pub fn run(
     let mut classes: Vec<Class> = Vec::new();
     let mut class_ids: HashMap<(String, String, String, bool), u16> = HashMap::new();
     let mut class_of = |group: &str, feature: &str, mnemonic: &str, a13: bool| -> u16 {
-        let key = (
-            group.to_string(),
-            feature.to_string(),
-            mnemonic.to_string(),
-            a13,
-        );
+        let key = (group.to_string(), feature.to_string(), mnemonic.to_string(), a13);
         *class_ids.entry(key).or_insert_with(|| {
-            classes.push(Class {
-                group: group.into(),
-                feature: feature.into(),
-                mnemonic: mnemonic.into(),
-                a13,
-            });
+            classes.push(Class { group: group.into(), feature: feature.into(), mnemonic: mnemonic.into(), a13 });
             (classes.len() - 1) as u16
         })
     };
     let mut word_class: HashMap<u32, u16> = HashMap::new();
     let mut check = String::new();
-    let (mut lse_llvm, mut lse_hand_agree, mut pac_llvm, mut pac_hand_agree) =
-        (0u64, 0u64, 0u64, 0u64);
+    let (mut lse_llvm, mut lse_hand_agree, mut pac_llvm, mut pac_hand_agree) = (0u64, 0u64, 0u64, 0u64);
     let mut word_text: HashMap<u32, String> = HashMap::new();
     for (w, text) in &decoded {
         let w = *w;
@@ -899,10 +798,7 @@ pub fn run(
                 if a64::lse_decode(w).is_some() {
                     lse_hand_agree += 1;
                 } else {
-                    let _ = writeln!(
-                        check,
-                        "lse: llvm says {text} ({w:#010x}), hand decoder says no"
-                    );
+                    let _ = writeln!(check, "lse: llvm says {text} ({w:#010x}), hand decoder says no");
                 }
                 "lse"
             }
@@ -911,10 +807,7 @@ pub fn run(
                 if a64::pac_lower(w).is_some() {
                     pac_hand_agree += 1;
                 } else {
-                    let _ = writeln!(
-                        check,
-                        "pauth: llvm says {text} ({w:#010x}), hand decoder says no"
-                    );
+                    let _ = writeln!(check, "pauth: llvm says {text} ({w:#010x}), hand decoder says no");
                 }
                 "pac-nonhint"
             }
@@ -923,30 +816,17 @@ pub fn run(
             "fullfp16" => "fp16",
             f => f,
         };
-        let id = class_of(
-            group,
-            feature,
-            &mn,
-            a13_of.get(&w).copied().unwrap_or(false),
-        );
+        let id = class_of(group, feature, &mn, a13_of.get(&w).copied().unwrap_or(false));
         word_class.insert(w, id);
         word_text.insert(w, text.to_string());
     }
     // Reverse check of the hand decoders: a word they claim must be in the LLVM class.
     for &w in &newer {
         if a64::lse_decode(w).is_some() && feature_of.get(&w) != Some(&"lse") {
-            let _ = writeln!(
-                check,
-                "lse: hand decoder claims {w:#010x}, llvm feature {:?}",
-                feature_of.get(&w)
-            );
+            let _ = writeln!(check, "lse: hand decoder claims {w:#010x}, llvm feature {:?}", feature_of.get(&w));
         }
         if a64::pac_lower(w).is_some() && feature_of.get(&w) != Some(&"pauth") {
-            let _ = writeln!(
-                check,
-                "pauth: hand decoder claims {w:#010x}, llvm feature {:?}",
-                feature_of.get(&w)
-            );
+            let _ = writeln!(check, "pauth: hand decoder claims {w:#010x}, llvm feature {:?}", feature_of.get(&w));
         }
     }
     // Hints: words of the hint space a newer architecture gives a meaning; NOP here.
@@ -964,12 +844,7 @@ pub fn run(
         let _ = writeln!(sysreg_lines, "{w:#010x}\t{text}\t{allowed}");
         if !allowed {
             let m = mnemonic_of(&text);
-            let id = class_of(
-                "system",
-                &m,
-                &text,
-                a13_of.get(&w).copied().unwrap_or(false),
-            );
+            let id = class_of("system", &m, &text, a13_of.get(&w).copied().unwrap_or(false));
             word_class.insert(w, id);
             word_text.insert(w, text);
         }
@@ -1034,13 +909,7 @@ pub fn run(
                             if k.a13
                                 && matches!(
                                     k.group.as_str(),
-                                    "fp16"
-                                        | "fp16fml"
-                                        | "complxnum"
-                                        | "dotprod"
-                                        | "jsconv"
-                                        | "sha3"
-                                        | "rcpc-imm"
+                                    "fp16" | "fp16fml" | "complxnum" | "dotprod" | "jsconv" | "sha3" | "rcpc-imm"
                                 )
                             {
                                 c.hot_sites.push((r.addr + i as u64 * 4, w, 1));
@@ -1094,13 +963,7 @@ pub fn run(
 
 /// Free r-x bytes per cache file: zero runs of 32 bytes or more in executable mappings that no section of any image owns,
 /// and that are not Mach-O headers (nonzero). The trampolines can go there: any slot in a file reaches every site in it.
-fn write_slack(
-    outdir: &Path,
-    cache: &Cache,
-    units: &[Unit],
-    counts: &[UnitCount],
-    cache_units: usize,
-) -> Result<()> {
+fn write_slack(outdir: &Path, cache: &Cache, units: &[Unit], counts: &[UnitCount], cache_units: usize) -> Result<()> {
     let mut sections: Vec<(u64, u64)> = Vec::new();
     for (address, _) in &cache.images {
         let Ok(head) = cache.read(*address, 32) else {
@@ -1137,9 +1000,7 @@ fn write_slack(
                 let off = (i - start) as usize;
                 if bytes[off..off + 4] == [0; 4] {
                     let mut j = i;
-                    while j + 4 <= b
-                        && bytes[(j - start) as usize..(j - start) as usize + 4] == [0; 4]
-                    {
+                    while j + 4 <= b && bytes[(j - start) as usize..(j - start) as usize + 4] == [0; 4] {
                         j += 4;
                     }
                     let run = j - i;
@@ -1197,11 +1058,7 @@ fn write_slack(
         let _ = writeln!(
             s,
             "{}\t{a}\t{b}\t{c}\t{u}\t{}\t{}\t{}\t{}\t{need}",
-            if cf.suffix.is_empty() {
-                "main"
-            } else {
-                &cf.suffix
-            },
+            if cf.suffix.is_empty() { "main" } else { &cf.suffix },
             l.0,
             l.1,
             l.2,
@@ -1294,12 +1151,7 @@ fn write_reports(
         "group\tfeature\tmnemonic\ta13\tcache_linear\tcache_proven\troot_linear\troot_proven\tunique_words\tunits\n",
     );
     let mut order: Vec<usize> = (0..classes.len()).collect();
-    order.sort_by_key(|&i| {
-        (
-            classes[i].group.clone(),
-            std::cmp::Reverse(tot[i].linear_cache),
-        )
-    });
+    order.sort_by_key(|&i| (classes[i].group.clone(), std::cmp::Reverse(tot[i].linear_cache)));
     for &i in &order {
         let (c, t) = (&classes[i], &tot[i]);
         let _ = writeln!(
@@ -1322,15 +1174,8 @@ fn write_reports(
     let mut groups: Vec<String> = classes.iter().map(|c| c.group.clone()).collect();
     groups.sort();
     groups.dedup();
-    let gi: HashMap<&str, usize> = groups
-        .iter()
-        .enumerate()
-        .map(|(i, g)| (g.as_str(), i))
-        .collect();
-    let mut s = format!(
-        "unit\twords\tproven\tundecodable\tamx\t{}\n",
-        groups.join("\t")
-    );
+    let gi: HashMap<&str, usize> = groups.iter().enumerate().map(|(i, g)| (g.as_str(), i)).collect();
+    let mut s = format!("unit\twords\tproven\tundecodable\tamx\t{}\n", groups.join("\t"));
     let mut per_group = vec![(0u64, 0u64, 0u64, 0u64, 0u64); groups.len()];
     let mut a13_group = vec![(0u64, 0u64, 0u64); groups.len()];
     for (i, c) in counts.iter().enumerate() {
@@ -1398,39 +1243,20 @@ fn write_reports(
     for (i, c) in counts.iter().enumerate() {
         for (w, (n, p)) in &c.lse_words {
             let l = a64::lse_decode(*w).unwrap();
-            let e = forms
-                .entry((l.op, l.size, l.acquire, l.release))
-                .or_default();
+            let e = forms.entry((l.op, l.size, l.acquire, l.release)).or_default();
             if i < cache_units {
                 e.0 += n;
                 e.1 += p;
-                lse_by_size[if l.op == LseOp::Casp {
-                    4
-                } else {
-                    l.size as usize
-                }] += n;
+                lse_by_size[if l.op == LseOp::Casp { 4 } else { l.size as usize }] += n;
             } else {
                 e.2 += n;
                 e.3 += p;
             }
         }
     }
-    let mut s = String::from(
-        "op\tsize\tacquire\trelease\tcache_linear\tcache_proven\troot_linear\troot_proven\n",
-    );
+    let mut s = String::from("op\tsize\tacquire\trelease\tcache_linear\tcache_proven\troot_linear\troot_proven\n");
     for ((op, size, a, r), (l, p, rl, rp)) in &forms {
-        let _ = writeln!(
-            s,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            op_key(*op),
-            size,
-            a,
-            r,
-            l,
-            p,
-            rl,
-            rp
-        );
+        let _ = writeln!(s, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", op_key(*op), size, a, r, l, p, rl, rp);
     }
     fs::write(outdir.join("lse-forms.tsv"), &s)?;
     // Apple-only opcode space
@@ -1444,10 +1270,7 @@ fn write_reports(
             } else {
                 e.1 += n
             }
-            apple_images
-                .entry(*w)
-                .or_default()
-                .push((*n, units[i].name.clone()));
+            apple_images.entry(*w).or_default().push((*n, units[i].name.clone()));
         }
     }
     let mut s = String::from("word\tcache\troot\ttop_units\n");
@@ -1464,25 +1287,14 @@ fn write_reports(
     for (u, c) in units.iter().zip(counts).skip(cache_units) {
         let n: u64 = c.lse_words.values().map(|v| v.0).sum();
         if n != 0 {
-            let _ = writeln!(
-                s,
-                "{}\t{n}\t{}\t{}\t{}",
-                u.name,
-                c.lse_lr_dead,
-                c.lse_sp_base,
-                c.lse_words.len()
-            );
+            let _ = writeln!(s, "{}\t{n}\t{}\t{}\t{}", u.name, c.lse_lr_dead, c.lse_sp_base, c.lse_words.len());
         }
     }
     fs::write(outdir.join("root-lse.tsv"), s)?;
-    let (dead, sp): (u64, u64) = counts
-        .iter()
-        .take(cache_units)
-        .fold((0, 0), |a, c| (a.0 + c.lse_lr_dead, a.1 + c.lse_sp_base));
-    let (rdead, rsp): (u64, u64) = counts
-        .iter()
-        .skip(cache_units)
-        .fold((0, 0), |a, c| (a.0 + c.lse_lr_dead, a.1 + c.lse_sp_base));
+    let (dead, sp): (u64, u64) =
+        counts.iter().take(cache_units).fold((0, 0), |a, c| (a.0 + c.lse_lr_dead, a.1 + c.lse_sp_base));
+    let (rdead, rsp): (u64, u64) =
+        counts.iter().skip(cache_units).fold((0, 0), |a, c| (a.0 + c.lse_lr_dead, a.1 + c.lse_sp_base));
     let liveness = format!(
         "- LSE proven sites where x30 is dead (bl to a shared trampoline is enough): cache {dead}, root {rdead}; with SP as base: cache {sp}, root {rsp}\n"
     );
@@ -1528,12 +1340,7 @@ fn write_reports(
                 *per_fn_other.entry(name).or_default() += 1;
             }
         }
-        let safe = u
-            .name
-            .rsplit('/')
-            .next()
-            .unwrap_or("x")
-            .replace(['+', ' '], "_");
+        let safe = u.name.rsplit('/').next().unwrap_or("x").replace(['+', ' '], "_");
         fs::write(outdir.join(format!("hot-{safe}.tsv")), lines)?;
         let mut v: Vec<_> = per_fn.into_iter().collect();
         v.sort_by_key(|e| std::cmp::Reverse(e.1));
@@ -1555,8 +1362,7 @@ fn write_reports(
     let mut md_layout = String::new();
     if let Some(cache) = cache {
         write_slack(outdir, cache, units, counts, cache_units)?;
-        let mut per_file: Vec<(u64, u64, HashMap<u32, u64>)> =
-            vec![(0, 0, HashMap::new()); cache.files.len()];
+        let mut per_file: Vec<(u64, u64, HashMap<u32, u64>)> = vec![(0, 0, HashMap::new()); cache.files.len()];
         for (u, c) in units.iter().zip(counts).take(cache_units) {
             if let Some(f) = u.file {
                 for (w, (n, _)) in &c.lse_words {
@@ -1570,10 +1376,7 @@ fn write_reports(
         let mut s = String::from("start\tend\tsize\tfile\tmaxprot\tgap_to_next\ttrailing_zero_bytes\tlse_sites_in_file\tlse_unique_in_file\n");
         for (i, (start, size, file, fileoff, maxprot)) in regions.iter().enumerate() {
             let end = start + size;
-            let gap = regions
-                .get(i + 1)
-                .map(|r| r.0.saturating_sub(end))
-                .unwrap_or(0);
+            let gap = regions.get(i + 1).map(|r| r.0.saturating_sub(end)).unwrap_or(0);
             let mut trailing = 0u64;
             if maxprot & dsc::VM_PROT_EXECUTE != 0 {
                 let d = cache.files[*file].data();
@@ -1586,11 +1389,7 @@ fn write_reports(
             let _ = writeln!(
                 s,
                 "{start:#x}\t{end:#x}\t{size}\t{}\t{maxprot}\t{gap}\t{trailing}\t{}\t{}",
-                if cache.files[*file].suffix.is_empty() {
-                    "main"
-                } else {
-                    &cache.files[*file].suffix
-                },
+                if cache.files[*file].suffix.is_empty() { "main" } else { &cache.files[*file].suffix },
                 f.0,
                 f.2.len()
             );
@@ -1624,11 +1423,7 @@ fn write_reports(
                 let ps = dsc::u32_at(f.data(), m.slide_offset as usize + 4)?;
                 Ok(format!(
                     "{}\t{:#x}\t{:#x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    if f.suffix.is_empty() {
-                        "main"
-                    } else {
-                        &f.suffix
-                    },
+                    if f.suffix.is_empty() { "main" } else { &f.suffix },
                     m.address,
                     m.flags,
                     c.pages,
@@ -1645,11 +1440,7 @@ fn write_reports(
             })
             .collect::<Result<Vec<_>>>()?;
         for r in &results {
-            let v: Vec<u64> = r
-                .split('\t')
-                .skip(3)
-                .map(|x| x.parse().unwrap_or(0))
-                .collect();
+            let v: Vec<u64> = r.split('\t').skip(3).map(|x| x.parse().unwrap_or(0)).collect();
             total.pages += v[0];
             total.pages_with_rebases += v[1];
             total.plain += v[2];
@@ -1681,11 +1472,7 @@ fn write_reports(
     // census.md
     let mut md = String::new();
     let _ = writeln!(md, "# a64-census\n");
-    let _ = writeln!(
-        md,
-        "Decoder: `llvm-mc` (`llvm-mc --version` of this host), base `{}`.\n",
-        BASE[0]
-    );
+    let _ = writeln!(md, "Decoder: `llvm-mc` (`llvm-mc --version` of this host), base `{}`.\n", BASE[0]);
     let _ = writeln!(
         md,
         "- cache units {cache_units}; root Mach-O files {root_files}; root arm64e slices {}",
@@ -1703,7 +1490,10 @@ fn write_reports(
         (wr * 4) >> 20,
         pr as f64 * 100.0 / wr.max(1) as f64
     );
-    let _ = writeln!(md, "- unique words {unique}; invalid on Cortex-A73 {newer}; of those, decoded with all features {decoded}");
+    let _ = writeln!(
+        md,
+        "- unique words {unique}; invalid on Cortex-A73 {newer}; of those, decoded with all features {decoded}"
+    );
     md.push_str(&md_layout);
     md.push_str(&liveness);
     let _ = writeln!(
@@ -1713,20 +1503,15 @@ fn write_reports(
     for (g, name) in groups.iter().enumerate() {
         let e = per_group[g];
         let a = a13_group[g];
-        let _ = writeln!(
-            md,
-            "| {name} | {} | {} | {} | {} | {} | {} | {} |",
-            e.0, e.1, a.0, e.4, e.2, e.3, a.1
-        );
+        let _ = writeln!(md, "| {name} | {} | {} | {} | {} | {} | {} | {} |", e.0, e.1, a.0, e.4, e.2, e.3, a.1);
     }
-    let (amxc, amxr, amxpc): (u64, u64, u64) =
-        counts.iter().enumerate().fold((0, 0, 0), |a, (i, c)| {
-            if i < cache_units {
-                (a.0 + c.amx, a.1, a.2 + c.amx_proven)
-            } else {
-                (a.0, a.1 + c.amx, a.2)
-            }
-        });
+    let (amxc, amxr, amxpc): (u64, u64, u64) = counts.iter().enumerate().fold((0, 0, 0), |a, (i, c)| {
+        if i < cache_units {
+            (a.0 + c.amx, a.1, a.2 + c.amx_proven)
+        } else {
+            (a.0, a.1 + c.amx, a.2)
+        }
+    });
     let _ = writeln!(
         md,
         "| AMX word shape `(insn & 0xfffffc00) == 0x00201000` (undecodable in LLVM; 'proven' = both neighbour words decode) | {amxc} | {amxpc} | {amxpc} | | {amxr} | | |"
@@ -1742,12 +1527,7 @@ fn write_reports(
     let _ = writeln!(md, "|---|{}", "---:|".repeat(groups.len()));
     for (name, row) in &hot_rows {
         let cols: Vec<String> = row.iter().map(|n| n.to_string()).collect();
-        let _ = writeln!(
-            md,
-            "| {} | {} |",
-            name.rsplit('/').next().unwrap_or(name),
-            cols.join(" | ")
-        );
+        let _ = writeln!(md, "| {} | {} |", name.rsplit('/').next().unwrap_or(name), cols.join(" | "));
     }
     let _ = writeln!(
         md,

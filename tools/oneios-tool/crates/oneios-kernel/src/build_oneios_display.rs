@@ -40,7 +40,10 @@
 
 use crate::gen::{self, fail, Compile, Ctx, Stubs};
 use crate::macho_object::Object;
-use crate::staged::{display::{DISPLAY, LEGACY, SCANOUT, VSYNC}, display_header};
+use crate::staged::{
+    display::{DISPLAY, LEGACY, RELBUF, SCANOUT, VSYNC},
+    display_header,
+};
 use anyhow::{anyhow, Result};
 use oneios_common::json::Value;
 use siphasher::sip::SipHasher24;
@@ -49,30 +52,60 @@ use std::path::{Path, PathBuf};
 
 pub const CLASS: &str = "IOMobileFramebufferLegacy";
 const META: &str = "__ZN25IOMobileFramebufferLegacy10gMetaClassE";
-const REQUIRED: [&str; 9] = ["__ZTV25IOMobileFramebufferLegacy", "_native_legacy_display_probe", "_native_legacy_display_late_probe",
-                             "__GLOBAL__sub_I_NativeLegacyDisplay.cpp", "__ZN19NativeLegacyDisplay10gMetaClassE", "_oneios_display_parent_meta_link",
-                             "_droidvm_virtio_gpu_display_start", "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass", "_native_legacy_vsync_notify"];
+const REQUIRED: [&str; 15] = [
+    "__ZTV25IOMobileFramebufferLegacy",
+    "_native_legacy_display_probe",
+    "_native_legacy_display_late_probe",
+    "__GLOBAL__sub_I_NativeLegacyDisplay.cpp",
+    "__ZN19NativeLegacyDisplay10gMetaClassE",
+    "_oneios_display_parent_meta_link",
+    "_droidvm_virtio_gpu_display_start",
+    "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass",
+    "_native_legacy_vsync_notify",
+    "_oneios_display_relbuf_start",
+    "_oneios_display_relbuf_attach",
+    "_oneios_display_relbuf_notify",
+    "_oneios_display_relbuf_register_port",
+    "_oneios_display_relbuf_enable",
+    "_oneios_display_relbuf_detach",
+];
 /// The probes of other archives the staged probe would start: not ours.
-const NO_PROBE: [&str; 5] = ["native_keystore_probe", "sheng_cpufreq_probe", "sheng_gpu_power_probe", "native_touch_probe", "native_hid_input_probe"];
+const NO_PROBE: [&str; 5] = [
+    "native_keystore_probe",
+    "sheng_cpufreq_probe",
+    "sheng_gpu_power_probe",
+    "native_touch_probe",
+    "native_hid_input_probe",
+];
 /// Prototypes of the original slots the owned backend overrides or calls; every other slot is an opaque dispatch target.
 const PROTOTYPES: [(&str, &str); 13] = [
-    ("isMainDisplay", "bool isMainDisplay()"), ("getDotPitch", "IOReturn getDotPitch(uint32_t *)"),
+    ("isMainDisplay", "bool isMainDisplay()"),
+    ("getDotPitch", "IOReturn getDotPitch(uint32_t *)"),
     ("supportedFrameInfo", "IOReturn supportedFrameInfo(uint32_t,uint32_t *,char *,uint32_t *)=0"),
-    ("getDisplayDimensions", "void getDisplayDimensions(uint32_t *,uint32_t *)"), ("startHardware", "bool startHardware()"),
-    ("kickSwapQueue", "void kickSwapQueue()"), ("completeCurrentSwap", "void completeCurrentSwap()"),
+    ("getDisplayDimensions", "void getDisplayDimensions(uint32_t *,uint32_t *)"),
+    ("startHardware", "bool startHardware()"),
+    ("kickSwapQueue", "void kickSwapQueue()"),
+    ("completeCurrentSwap", "void completeCurrentSwap()"),
     ("validateSwap", "bool validateSwap(const OriginalLegacySwapRequest *)"),
     ("getRefreshAttributes", "bool getRefreshAttributes(uint64_t *,bool)"),
     ("collectCompletionReports", "IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0"),
     ("applyStateRequest", "int applyStateRequest(OriginalLegacyStateRequest *,bool)"),
     ("cancelSwapsAfterTimeout", "bool cancelSwapsAfterTimeout()"),
-    ("create_default_fb_surface", "void create_default_fb_surface()")];
+    ("create_default_fb_surface", "void create_default_fb_surface()"),
+];
 
 /// The probe's entries are OneiOSDisplay.cpp's to wrap, and the probes of other archives it starts are not ours.
 fn probe_defines() -> Vec<String> {
-    ["-DNATIVE_LEGACY_PLAIN_NUB=1", "-DPE_parse_boot_argn=oneios_display_boot_arg",
-     "-Dnative_legacy_display_probe=oneios_native_legacy_display_probe",
-     "-Dnative_legacy_display_late_probe=oneios_native_legacy_display_late_probe"].iter().map(|d| d.to_string())
-        .chain(NO_PROBE.iter().map(|name| format!("-D{name}=oneios_display_no_probe"))).collect()
+    [
+        "-DNATIVE_LEGACY_PLAIN_NUB=1",
+        "-DPE_parse_boot_argn=oneios_display_boot_arg",
+        "-Dnative_legacy_display_probe=oneios_native_legacy_display_probe",
+        "-Dnative_legacy_display_late_probe=oneios_native_legacy_display_late_probe",
+    ]
+    .iter()
+    .map(|d| d.to_string())
+    .chain(NO_PROBE.iter().map(|name| format!("-D{name}=oneios_display_no_probe")))
+    .collect()
 }
 
 fn require(value: bool, why: impl FnOnce() -> String) -> Result<()> {
@@ -100,7 +133,8 @@ impl Abi {
         let value = gen::read_json(path)?;
         let mut slots = Vec::new();
         for slot in gen::key_list(&value, "slots")? {
-            let pair = slot.as_list().filter(|p| p.len() == 2).ok_or_else(|| anyhow!("a slot is not [target, diversity]"))?;
+            let pair =
+                slot.as_list().filter(|p| p.len() == 2).ok_or_else(|| anyhow!("a slot is not [target, diversity]"))?;
             slots.push((gen::hex(pair[0].as_str().unwrap_or(""))?, gen::hex(pair[1].as_str().unwrap_or(""))?));
         }
         Ok(Abi { value, file: gen::name(path), slots })
@@ -144,26 +178,40 @@ pub fn header(abi: &Abi) -> Result<String> {
     }
     let mut renames = String::new();
     for (base, pair) in gen::key(value, "names")?.as_dict().unwrap_or(&[]) {
-        let pair = pair.as_list().filter(|p| p.len() == 2).ok_or_else(|| anyhow!("names: {base} is not [name, suffix]"))?;
+        let pair =
+            pair.as_list().filter(|p| p.len() == 2).ok_or_else(|| anyhow!("names: {base} is not [name, suffix]"))?;
         let (name, suffix) = (pair[0].as_str().unwrap_or(""), pair[1].as_str().unwrap_or(""));
         let mangled = format!("_ZN25{CLASS}{}{name}{suffix}", name.chars().count());
         // abi['methods'].get(base) or int(base[len('opaque'):])
         let slot = match methods.get(base).and_then(Value::as_int).filter(|slot| *slot != 0) {
             Some(slot) => slot as usize,
-            None => base.get("opaque".len()..).and_then(|n| n.parse().ok()).ok_or_else(|| anyhow!("names: {base} names no slot"))?,
+            None => base
+                .get("opaque".len()..)
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(|| anyhow!("names: {base} names no slot"))?,
         };
-        require(abi.slots.get(slot).is_some_and(|s| s.1 == discriminator(&mangled)),
-                || format!("the reviewed name {name} has not the diversity of slot {slot}"))?;
+        require(abi.slots.get(slot).is_some_and(|s| s.1 == discriminator(&mangled)), || {
+            format!("the reviewed name {name} has not the diversity of slot {slot}")
+        })?;
         renames += &format!("#define {base} {name}\n");
     }
-    let leaves = gen::key_list(value, "leaves")?.iter().map(|i| format!("LEAF({})", shown(i))).collect::<Vec<_>>().join(" ");
+    let leaves =
+        gen::key_list(value, "leaves")?.iter().map(|i| format!("LEAF({})", shown(i))).collect::<Vec<_>>().join(" ");
     let instance_size = gen::key_str(value, "instance_size")?;
     let field = |of: &Value, name: &str| of.get(name).map(shown).unwrap_or_default();
-    let mut text = display_header::template(&abi.file, CLASS, instance_size, &leaves, &renames, |name| field(display, name),
-                                            |name| field(request, name));
+    let mut text = display_header::template(
+        &abi.file,
+        CLASS,
+        instance_size,
+        &leaves,
+        &renames,
+        |name| field(display, name),
+        |name| field(request, name),
+    );
     for i in 168..abi.slots.len() {
         if let Some(method) = by_slot.get(&(i as i128)) {
-            let prototype = PROTOTYPES.iter().find(|(name, _)| name == method).ok_or_else(|| anyhow!("KeyError: {method:?}"))?.1;
+            let prototype =
+                PROTOTYPES.iter().find(|(name, _)| name == method).ok_or_else(|| anyhow!("KeyError: {method:?}"))?.1;
             text += &format!(" virtual {prototype};\n");
         } else if pure.contains(&i) {
             text += &format!(" virtual __attribute__((noreturn)) void opaque{i}()=0;\n");
@@ -182,7 +230,10 @@ fn is_ptrauth_alias(name: &str) -> bool {
     name.starts_with("l_") && name.ends_with(".ptrauth")
 }
 
-fn unbound_parent_imports<'a>(undefined: impl Iterator<Item = &'a str>, bindings: &BTreeMap<String, u64>) -> Vec<&'a str> {
+fn unbound_parent_imports<'a>(
+    undefined: impl Iterator<Item = &'a str>,
+    bindings: &BTreeMap<String, u64>,
+) -> Vec<&'a str> {
     undefined
         .filter(|name| !is_ptrauth_alias(name))
         .filter(|name| name.contains(CLASS) && !bindings.contains_key(*name))
@@ -204,17 +255,25 @@ pub struct Bound {
 pub fn bind(data: &[u8], abi: &Abi) -> Result<Bound> {
     let (slots, pure, slide) = (&abi.slots, abi.pure(), abi.slide()?);
     let object = Object::parse(data, "build-oneios-display: NativeLegacyDisplay.o is not an arm64 Mach-O object")?;
-    let vtable = object.symbols.iter().find(|sym| sym.name == "__ZTV19NativeLegacyDisplay").map(|sym| sym.value)
-        .ok_or_else(|| anyhow!("build-oneios-display: NativeLegacyDisplay.o defines no __ZTV19NativeLegacyDisplay"))?;
+    let vtable =
+        object.symbols.iter().find(|sym| sym.name == "__ZTV19NativeLegacyDisplay").map(|sym| sym.value).ok_or_else(
+            || anyhow!("build-oneios-display: NativeLegacyDisplay.o defines no __ZTV19NativeLegacyDisplay"),
+        )?;
     let entries = object.signed_pointers(vtable)?;
     let compiled: Vec<_> = (0..slots.len()).map(|i| entries.get(&(vtable + 16 + i as u64 * 8))).collect();
-    require(compiled.iter().all(Option::is_some) && !entries.contains_key(&(vtable + 16 + slots.len() as u64 * 8)),
-            || format!("the owned vtable has not exactly {} entries", slots.len()))?;
+    require(
+        compiled.iter().all(Option::is_some) && !entries.contains_key(&(vtable + 16 + slots.len() as u64 * 8)),
+        || format!("the owned vtable has not exactly {} entries", slots.len()),
+    )?;
     let compiled: Vec<_> = compiled.into_iter().flatten().collect();
     for (i, entry) in compiled.iter().enumerate() {
         let word = entry.word;
-        require(word >> 63 != 0 && entry.address() && entry.key() == 0 && entry.diversity() == slots[i].1,
-                || format!("slot {i} ({}) is not signed with IA, address diversity and the original diversity {:#x}", entry.symbol, slots[i].1))?;
+        require(word >> 63 != 0 && entry.address() && entry.key() == 0 && entry.diversity() == slots[i].1, || {
+            format!(
+                "slot {i} ({}) is not signed with IA, address diversity and the original diversity {:#x}",
+                entry.symbol, slots[i].1
+            )
+        })?;
     }
     let family = abi.family()?;
     let mut bindings = BTreeMap::new();
@@ -227,17 +286,24 @@ pub fn bind(data: &[u8], abi: &Abi) -> Result<Bound> {
         if name.starts_with("__ZN19NativeLegacyDisplay") || name.starts_with("__ZNK19NativeLegacyDisplay") {
             owned.push(i);
         } else if name.contains(&format!("25{CLASS}")) {
-            require(!pure.contains(&i), || format!("slot {i} is abstract in the original and the backend does not implement it"))?;
+            require(!pure.contains(&i), || {
+                format!("slot {i} is abstract in the original and the backend does not implement it")
+            })?;
             let linked = slots[i].0 + slide;
-            require(bindings.get(name).is_none_or(|address| *address == linked), || format!("{name} names two original addresses"))?;
+            require(bindings.get(name).is_none_or(|address| *address == linked), || {
+                format!("{name} names two original addresses")
+            })?;
             bindings.insert(name.clone(), linked);
         } else {
-            require(i < 168 && !family.contains(&slots[i].0),
-                    || format!("slot {i} ({name}) is the kernel's here and the family's in the original"))?;
+            require(i < 168 && !family.contains(&slots[i].0), || {
+                format!("slot {i} ({name}) is the kernel's here and the family's in the original")
+            })?;
             native.push(i);
         }
     }
-    require(pure.iter().all(|slot| owned.contains(slot)), || "an original abstract slot is not implemented by the owned backend".to_string())?;
+    require(pure.iter().all(|slot| owned.contains(slot)), || {
+        "an original abstract slot is not implemented by the owned backend".to_string()
+    })?;
     let unbound = unbound_parent_imports(object.undefined(), &bindings);
     require(unbound.is_empty(), || format!("original-class imports without a binding: {}", unbound.join(", ")))?;
     Ok(Bound { bindings, owned, native, compiled: compiled.iter().map(|entry| entry.symbol.clone()).collect() })
@@ -258,8 +324,14 @@ pub fn assembly(abi: &Abi, bound: &Bound) -> Result<(String, String)> {
     let mut bindings = bound.bindings.clone();
     let meta = bindings.remove(META).ok_or_else(|| anyhow!("KeyError: {META:?}"))?;
     bindings.remove(&format!("__ZTV25{CLASS}"));
-    let mut table = vec![".section __DATA,__const".to_string(), ".p2align 3".to_string(), format!(".globl __ZTV25{CLASS}"),
-                         format!("__ZTV25{CLASS}:"), " .quad 0".to_string(), " .quad 0".to_string()];
+    let mut table = vec![
+        ".section __DATA,__const".to_string(),
+        ".p2align 3".to_string(),
+        format!(".globl __ZTV25{CLASS}"),
+        format!("__ZTV25{CLASS}:"),
+        " .quad 0".to_string(),
+        " .quad 0".to_string(),
+    ];
     for (i, (target, diversity)) in abi.slots.iter().enumerate() {
         let name = if pure.contains(&i) {
             "___cxa_pure_virtual".to_string()
@@ -275,13 +347,20 @@ pub fn assembly(abi: &Abi, bound: &Bound) -> Result<(String, String)> {
         table.push(format!(" .quad {name}@AUTH(ia,{diversity:#x},addr)"));
     }
     let mut lines = vec![
-        format!("// Generated by build-oneios-display.py from {} (kernelcache {}...): see there.", abi.file,
-                gen::first(gen::key_str(&abi.value, "kernelcache_sha256")?, 16)),
-        format!(".globl {META}"), format!(".set {META}, {meta:#x}"),
-        ".section __DATA,__const".to_string(), ".p2align 3".to_string(),
-        ".globl _oneios_display_parent_meta_link".to_string(), format!("_oneios_display_parent_meta_link: .quad {meta:#x}"),
+        format!(
+            "// Generated by build-oneios-display.py from {} (kernelcache {}...): see there.",
+            abi.file,
+            gen::first(gen::key_str(&abi.value, "kernelcache_sha256")?, 16)
+        ),
+        format!(".globl {META}"),
+        format!(".set {META}, {meta:#x}"),
+        ".section __DATA,__const".to_string(),
+        ".p2align 3".to_string(),
+        ".globl _oneios_display_parent_meta_link".to_string(),
+        format!("_oneios_display_parent_meta_link: .quad {meta:#x}"),
         ".globl _oneios_display_parent_size".to_string(),
-        format!("_oneios_display_parent_size: .long {:#x}", gen::key_hex(&abi.value, "instance_size")?)];
+        format!("_oneios_display_parent_size: .long {:#x}", gen::key_hex(&abi.value, "instance_size")?),
+    ];
     lines.extend(table);
     lines.push(".text".to_string());
     // The targets are absolute symbols of a second object: in one file the assembler would resolve the branch itself;
@@ -295,19 +374,30 @@ pub fn assembly(abi: &Abi, bound: &Bound) -> Result<(String, String)> {
 
 /// LegacyDisplayProbe.cpp with the lines of staged/display.rs.
 pub fn staged_text(text: String) -> Result<String> {
-    gen::replace_once(text, DISPLAY, |anchor| format!("build-oneios-display: LegacyDisplayProbe.cpp no longer has exactly one {}", anchor.trim()))
+    gen::replace_once(text, DISPLAY, |anchor| {
+        format!("build-oneios-display: LegacyDisplayProbe.cpp no longer has exactly one {}", anchor.trim())
+    })
 }
 
 /// NativeLegacyDisplay.cpp with staged/display.rs's LEGACY refresh policy: the slowest reported rate and optional fixed
 /// rate for animation pacing (sheng-vsync-min, sheng-vsync-fixed), then the vsync tick's absolute-grid opt-in
 /// (sheng-vsync-grid, staged/display.rs VSYNC).
 pub fn staged_legacy(text: String) -> Result<String> {
-    gen::replace_once(text, LEGACY, |anchor| format!("build-oneios-display: NativeLegacyDisplay.cpp no longer has exactly one {}", anchor.trim()))
+    gen::replace_once(text, LEGACY, |anchor| {
+        format!("build-oneios-display: NativeLegacyDisplay.cpp no longer has exactly one {}", anchor.trim())
+    })
 }
 
 /// NativeLegacyDisplay.cpp's vsyncTick with staged/display.rs's VSYNC (sheng-vsync-grid).
 pub fn staged_vsync(text: String) -> Result<String> {
     gen::replace_once(text, VSYNC, |anchor| {
+        format!("build-oneios-display: NativeLegacyDisplay.cpp no longer has exactly one {}", anchor.trim())
+    })
+}
+
+/// NativeLegacyDisplay.cpp with staged/display.rs's opt-in RELBUF (oneios-display-relbuf=1, default 0).
+pub fn staged_relbuf(text: String) -> Result<String> {
+    gen::replace_once(text, RELBUF, |anchor| {
         format!("build-oneios-display: NativeLegacyDisplay.cpp no longer has exactly one {}", anchor.trim())
     })
 }
@@ -333,13 +423,30 @@ pub fn main() -> Result<()> {
     let adreno = ctx.repo.join("external/NativeAdreno");
     let abi_path = ctx.layout(&here, "legacy-display")?;
     let out = ctx.tree.join("build/native-legacy-display");
-    let sources = [display.join("NativeLegacyDisplay.cpp"), display.join("NativeLegacyRequest.h"), display.join("NativeGOPPresenter.cpp"),
-                   display.join("NativeGOPWire.h"), display.join("NativeHalfCodes.h"), package.join("LegacyDisplayProbe.cpp"),
-                   package.join("DroidVMVirtioGpuDisplay.cpp"), package.join("DroidVMVirtioGpu.h"), here.join("OneiOSDisplay.cpp"), abi_path.clone()];
-    let mut needed = vec![ctx.repo.join("drivers/sources.txt"), ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")];
+    let sources = [
+        display.join("NativeLegacyDisplay.cpp"),
+        display.join("NativeLegacyRequest.h"),
+        display.join("NativeGOPPresenter.cpp"),
+        display.join("NativeGOPWire.h"),
+        display.join("NativeHalfCodes.h"),
+        package.join("LegacyDisplayProbe.cpp"),
+        package.join("DroidVMVirtioGpuDisplay.cpp"),
+        package.join("DroidVMVirtioGpu.h"),
+        here.join("OneiOSDisplay.cpp"),
+        here.join("OneiOSRelbufInfo.h"),
+        abi_path.clone(),
+    ];
+    let mut needed =
+        vec![ctx.repo.join("drivers/sources.txt"), ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")];
     needed.extend(sources.iter().cloned());
-    gen::need_files(&needed, |path| format!("build-oneios-display: {} missing (scripts/setup/get-references.sh NativeMobileDisplay UniXNU-droidvm; \
-                                             {} is made by port-legacy-display.py)", path.display(), gen::name(&abi_path)))?;
+    gen::need_files(&needed, |path| {
+        format!(
+            "build-oneios-display: {} missing (scripts/setup/get-references.sh NativeMobileDisplay UniXNU-droidvm; \
+                                             {} is made by port-legacy-display.py)",
+            path.display(),
+            gen::name(&abi_path)
+        )
+    })?;
     let abi = Abi::load(&abi_path)?;
     // The class as `prelink classes` read it from this build's kernelcache: the record must give its size and vtable. 24B156's
     // class is 8 bytes larger than 24A446's; a record carried over with the old size would put our fields on its last ones.
@@ -357,31 +464,53 @@ pub fn main() -> Result<()> {
     // A class's static initializer registers it: it must run inside the probe's module load, not with the kernel's own.
     let late = |object: PathBuf| -> Result<PathBuf> {
         let late = object.with_extension("late.o");
-        gen::late_object(&objcopy, &object, &late, &["__DATA,__mod_init_func"], &format!("__GLOBAL__sub_I_{}.cpp", gen::stem(&object)))?;
+        gen::late_object(
+            &objcopy,
+            &object,
+            &late,
+            &["__DATA,__mod_init_func"],
+            &format!("__GLOBAL__sub_I_{}.cpp", gen::stem(&object)),
+        )?;
         Ok(late)
     };
     let flags = |items: &[&str]| -> Vec<String> { items.iter().map(|item| item.to_string()).collect() };
     let (out_s, display_s, package_s) = (gen::s(&out), gen::s(&display), gen::s(&package));
 
-    // Staged with the slowest refresh rate reported (staged/display.rs LEGACY), then the vsync tick's grid (VSYNC);
-    // its headers stay in the reference.
+    // Staged with the slowest refresh rate reported (staged/display.rs LEGACY), the vsync tick's grid (VSYNC),
+    // and opt-in 24B156 relbuf_info hooks (RELBUF, default off); its headers stay in the reference.
     let legacy = out.join("NativeLegacyDisplay.cpp");
-    gen::write_text(&legacy, &staged_vsync(staged_legacy(gen::read_text(&display.join("NativeLegacyDisplay.cpp"))?)?)?)?;
-    let native = compile_cpp(&legacy,
-                             &flags(&["-I", &out_s, "-I", &display_s, "-DPE_parse_boot_argn=oneios_display_boot_arg"]))?;
+    gen::write_text(
+        &legacy,
+        &staged_relbuf(staged_vsync(staged_legacy(gen::read_text(&display.join("NativeLegacyDisplay.cpp"))?)?)?)?,
+    )?;
+    let native = compile_cpp(
+        &legacy,
+        &flags(&["-I", &out_s, "-I", &display_s, "-DPE_parse_boot_argn=oneios_display_boot_arg"]),
+    )?;
     let bound = bind(&gen::read_bytes(&native)?, &abi)?;
     let staged = out.join("LegacyDisplayProbe.cpp");
-    let mut objects = vec![late(native)?, late(compile_cpp(&display.join("NativeGOPPresenter.cpp"), &flags(&["-I", &display_s]))?)?];
+    let mut objects =
+        vec![late(native)?, late(compile_cpp(&display.join("NativeGOPPresenter.cpp"), &flags(&["-I", &display_s]))?)?];
     gen::write_text(&staged, &staged_text(gen::read_text(&package.join("LegacyDisplayProbe.cpp"))?)?)?;
-    objects.push(compile_cpp(&staged, &flags(&["-I", &package_s]).into_iter().chain(probe_defines()).collect::<Vec<_>>())?);
+    objects.push(compile_cpp(
+        &staged,
+        &flags(&["-I", &package_s]).into_iter().chain(probe_defines()).collect::<Vec<_>>(),
+    )?);
     // DYNAMIC as the transport in liboneiosgpu.a: its scratch entries are allocated when the display starts. Staged with
     // the scanout format of each surface (staged/display.rs SCANOUT).
     let scanout = out.join("DroidVMVirtioGpuDisplay.cpp");
     gen::write_text(&scanout, &staged_scanout(gen::read_text(&package.join("DroidVMVirtioGpuDisplay.cpp"))?)?)?;
-    objects.push(compile_cpp(&scanout, &flags(&["-I", &package_s, "-I", &gen::s(&adreno), "-DDROIDVM_VIRTIO_GPU_DYNAMIC=1"]))?);
+    objects.push(compile_cpp(
+        &scanout,
+        &flags(&["-I", &package_s, "-I", &gen::s(&adreno), "-DDROIDVM_VIRTIO_GPU_DYNAMIC=1"]),
+    )?);
     objects.push(compile_cpp(&here.join("OneiOSDisplay.cpp"), &[])?);
     let (stubs, targets) = assembly(&abi, &bound)?;
-    objects.extend(gen::assemble(&record, &out, &[(&format!("{CLASS}-bindings"), &stubs), (&format!("{CLASS}-originals"), &targets)])?);
+    objects.extend(gen::assemble(
+        &record,
+        &out,
+        &[(&format!("{CLASS}-bindings"), &stubs), (&format!("{CLASS}-originals"), &targets)],
+    )?);
     let archive = out.join("libNativeLegacyDisplay.late.a");
     gen::archive(&archive, &objects)?;
     gen::require_definitions(&ctx, &archive, &REQUIRED)?;
@@ -415,13 +544,21 @@ pub fn main() -> Result<()> {
 /// The display record against `prelink classes`' record of the same kernelcache (kernel/prelink/classes-<build>-v54.json):
 /// the same kernelcache, instance size, vtable and slot count.
 pub fn check_class(record: &Value, classes: &Value) -> Result<()> {
-    let class = classes.get("classes").and_then(|c| c.get(CLASS)).ok_or_else(|| anyhow!("build-oneios-display: the class record has no {CLASS}"))?;
+    let class = classes
+        .get("classes")
+        .and_then(|c| c.get(CLASS))
+        .ok_or_else(|| anyhow!("build-oneios-display: the class record has no {CLASS}"))?;
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
-    let pairs = [("kernelcache_sha256", text(record, "kernelcache_sha256"), text(classes, "kernelcache_sha256")),
-                 ("instance_size", text(record, "instance_size"), text(class, "size")),
-                 ("vtable", text(record, "vtable"), text(class, "vtable")),
-                 ("slots", record.get("slots").and_then(Value::as_list).map(|l| l.len().to_string()),
-                  class.get("slots").and_then(Value::as_int).map(|n| n.to_string()))];
+    let pairs = [
+        ("kernelcache_sha256", text(record, "kernelcache_sha256"), text(classes, "kernelcache_sha256")),
+        ("instance_size", text(record, "instance_size"), text(class, "size")),
+        ("vtable", text(record, "vtable"), text(class, "vtable")),
+        (
+            "slots",
+            record.get("slots").and_then(Value::as_list).map(|l| l.len().to_string()),
+            class.get("slots").and_then(Value::as_int).map(|n| n.to_string()),
+        ),
+    ];
     for (key, ours, theirs) in pairs {
         if ours.is_none() || ours != theirs {
             fail!("build-oneios-display: the display record's {key} is {ours:?}, the kernelcache's {CLASS} has {theirs:?} \
@@ -436,7 +573,10 @@ mod class_check {
     use oneios_common::json::Value;
 
     fn record(size: &str) -> Value {
-        oneios_common::json::parse(&format!(r#"{{"kernelcache_sha256":"k","instance_size":"{size}","vtable":"0x10","slots":[1,2]}}"#)).unwrap()
+        oneios_common::json::parse(&format!(
+            r#"{{"kernelcache_sha256":"k","instance_size":"{size}","vtable":"0x10","slots":[1,2]}}"#
+        ))
+        .unwrap()
     }
 
     #[test]

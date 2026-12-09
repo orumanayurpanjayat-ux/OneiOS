@@ -67,15 +67,18 @@ constexpr uint32_t kRingSize = 64 * 1024;
 constexpr IOOptionBits kSharedOptions =
     static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
 constexpr uint32_t kMaxRequest = 4096;
-// Standard Apple AWDL MTU is 1484 (40 B AWDL data encap + 1484 = 1524 B <= 1600 B OW_AWDL_MAX_FRAME).
+// Our bridge's 40 B AWDL data encap (awdl_wire.c awdl_data_encap: eth frame len + 26 on air) puts an MTU of 1560
+// exactly at the 1600 B OW_AWDL_MAX_FRAME the host advertises in OW_AWDL_CAPS (and up to 1600 B jumbo 0x88b5 in both
+// directions): 1560 instead of Apple's 1484 is ~5% more TCP payload per MSS and fewer AirDrop chunks per file.
 // Fall back to 1420 when talking to an older xnuhost whose OW_AWDL_CAPS.max_frame is 1476.
-constexpr uint32_t kOneiOSAwdlMtuFull = 1484;
+constexpr uint32_t kOneiOSAwdlMtuFull = 1560;
 constexpr uint32_t kOneiOSAwdlMtuFallback = 1420;
 
 IOLock *gLock;     // protects core, facade, event ring, peer state and host bridge state
 IOLock *gSend;     // serialises awdl0 ifOutput (taken before gLock)
 int gCapable = -1; // -1 waiting for host OW_AWDL_CAPS, 0 off, 1 on
 int gAwdlActive;   // atomic 0/1 mirror of gHostRunning for lock-free Bluetooth coex queries
+uint32_t gInfraFreqAtomic; // atomic mirror of gInfraFreq (MHz) for lock-free Bluetooth coex queries
 uint32_t gProbeEnabled; // boot-arg oneios-awdl-probe=1 enables awdl_core TCP/data probe lines
 bool gBootDisabled;
 bool gStackReady;
@@ -224,7 +227,7 @@ void tuneChannelLocked(uint16_t freq)
         return;
     ow_awdl_channel ch = {};
     ch.freq_mhz = freq;
-    ch.dwell_us = 0;
+    ch.dwell_us = 65536; // one 4-AW social slot hint for Wonder 1.6+ SET_CHANNEL_SCHEDULE_REQ
     if (oneios_wifi_send_msg(OW_AWDL_CHANNEL, &ch, sizeof ch) == 0)
         gActiveFreq = freq;
 }
@@ -674,9 +677,20 @@ int awdlRequest(ifnet_t ifp, bool set, apple80211req &rq)
     if (rq.req_len > kMaxRequest || (set && rq.req_len && !rq.req_data))
         return EINVAL;
     const uint32_t capacity = rq.req_len;
-    uint8_t *data = capacity ? static_cast<uint8_t *>(IOMallocZeroData(capacity)) : nullptr;
-    if (capacity && !data)
-        return ENOMEM;
+    uint8_t stackBuf[512];
+    uint8_t *heapBuf = nullptr;
+    uint8_t *data = nullptr;
+    if (capacity > 0) {
+        if (capacity <= sizeof stackBuf) {
+            memset(stackBuf, 0, capacity);
+            data = stackBuf;
+        } else {
+            heapBuf = static_cast<uint8_t *>(IOMallocZeroData(capacity));
+            if (!heapBuf)
+                return ENOMEM;
+            data = heapBuf;
+        }
+    }
     int e = 0;
     if (set && capacity && rq.req_data)
         e = copyin(rq.req_data, data, capacity);
@@ -685,6 +699,8 @@ int awdlRequest(ifnet_t ifp, bool set, apple80211req &rq)
         IOLockLock(gLock);
         if (ifp != gIf) {
             e = ENXIO;
+        } else if (set && rq.req_type == A80211_IOC_COMPANION_SKYWALK_IF_CREATE) {
+            e = EOPNOTSUPP;
         } else {
             e = a80211_awdl_request(&gFacade, static_cast<int>(set), rq.req_type, &rq.req_val, data, &length, capacity,
                                     nowTsf());
@@ -700,8 +716,8 @@ int awdlRequest(ifnet_t ifp, bool set, apple80211req &rq)
         e = copyout(data, rq.req_data, length);
     if (!e && !set)
         rq.req_len = length;
-    if (data)
-        IOFreeData(data, capacity);
+    if (heapBuf)
+        IOFreeData(heapBuf, capacity);
     drain();
     return e;
 }
@@ -1073,7 +1089,13 @@ void publishService()
         s->setProperty("IOMACAddress", mac);
         mac->release();
     }
-    if (!s->attach(platform) || !s->start(platform)) {
+    if (!s->attach(platform)) {
+        s->release();
+        IOLog("ONEIOS AWDL: registry entry for %s did not attach\n", gName);
+        return;
+    }
+    if (!s->start(platform)) {
+        s->detach(platform);
         s->release();
         IOLog("ONEIOS AWDL: registry entry for %s did not start\n", gName);
         return;
@@ -1231,24 +1253,20 @@ bool allocateStack()
     if (gStackReady)
         return true;
     gLock = IOLockAlloc();
-    if (!gLock)
+    gSend = gLock ? IOLockAlloc() : nullptr;
+    gCore = gSend ? static_cast<awdl_core *>(IOMallocZero(awdl_core_size())) : nullptr;
+    gTimer = gCore ? thread_call_allocate_with_priority(timerFired, nullptr, THREAD_CALL_PRIORITY_HIGH) : nullptr;
+    gDeferred = gTimer ? thread_call_allocate_with_options(deferredWork, nullptr, THREAD_CALL_PRIORITY_HIGH,
+                                                           THREAD_CALL_OPTIONS_ONCE) : nullptr;
+    gCreate = gDeferred ? thread_call_allocate(createInterface, nullptr) : nullptr;
+    if (!gCreate) {
+        if (gDeferred) { thread_call_free(gDeferred); gDeferred = nullptr; }
+        if (gTimer) { thread_call_free(gTimer); gTimer = nullptr; }
+        if (gCore) { IOFree(gCore, awdl_core_size()); gCore = nullptr; }
+        if (gSend) { IOLockFree(gSend); gSend = nullptr; }
+        if (gLock) { IOLockFree(gLock); gLock = nullptr; }
         return false;
-    gSend = IOLockAlloc();
-    if (!gSend)
-        return false;
-    gCore = static_cast<awdl_core *>(IOMallocZero(awdl_core_size()));
-    if (!gCore)
-        return false;
-    gTimer = thread_call_allocate_with_priority(timerFired, nullptr, THREAD_CALL_PRIORITY_HIGH);
-    if (!gTimer)
-        return false;
-    gDeferred = thread_call_allocate_with_options(deferredWork, nullptr, THREAD_CALL_PRIORITY_HIGH,
-                                                  THREAD_CALL_OPTIONS_ONCE);
-    if (!gDeferred)
-        return false;
-    gCreate = thread_call_allocate(createInterface, nullptr);
-    if (!gCreate)
-        return false;
+    }
     gStackReady = true;
     return true;
 }
@@ -1316,8 +1334,14 @@ extern "C" int oneios_awdl_active(void)
     return __atomic_load_n(&gAwdlActive, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
 }
 
+extern "C" uint32_t oneios_awdl_infra_freq(void)
+{
+    return __atomic_load_n(&gInfraFreqAtomic, __ATOMIC_ACQUIRE);
+}
+
 extern "C" void oneios_awdl_set_infra(uint16_t freq_mhz)
 {
+    __atomic_store_n(&gInfraFreqAtomic, static_cast<uint32_t>(freq_mhz), __ATOMIC_RELEASE);
     if (!gLock)
         return;
     IOLockLock(gLock);

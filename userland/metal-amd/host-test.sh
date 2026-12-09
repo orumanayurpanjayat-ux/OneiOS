@@ -16,7 +16,7 @@
 # 4. screen    tests/radeonsi_screen_test.c: oneios_radeonsi_screen_create() over the Darwin vdrm backend and Mesa's
 #              full radeonsi + amdgpu_winsys + addrlib + ACO stack, driven by a fake IOKit host returning the exact
 #              Galaxy A56 (SM-A566E, Xclipse 540, DRM 3.49.0, family 147, 0x73a0, GB_ADDR_CONFIG 0x142, 0 SDMA) values,
-#              plus failure cases proving Mesa stderr capture into why and os_log.
+#              plus failure reporting into why and os_log and an import check for stderr redirection.
 # One line each at the end (pass or FAIL); the exit status is the number of FAILs. Needs: the Linux libdrm (2.4.133 or
 # newer, with libdrm_amdgpu), meson, ninja, bison, flex, python3 with mako and PyYAML (Mesa's build), cc.
 set -u
@@ -89,7 +89,7 @@ vdrm() {
 screen() {
   # End-to-end radeonsi screen test over the Darwin vdrm backend with exact Galaxy A56 (SM-A566E) Xclipse 540
   # hardware values (DRM 3.49.0, device 0x73a0, rev 0, family 147, GB_ADDR_CONFIG 0x142, GFXx4 COMPUTEx3, 0 SDMA),
-  # plus stderr capture into why + os_log on failure.
+  # plus failure reporting into why + os_log without redirecting the caller's stderr.
   obj=src/gallium/targets/oneios-radeonsi/liboneios_radeonsi.so.p/oneios_radeonsi.c.o
   cmd=$(cd "$BUILD" && ninja -t commands "$obj" | tail -1)
   flags=$(printf '%s\n' "$cmd" | tr ' ' '\n' | grep -E '^-(I|D|std=|f)' | grep -v -e '-fdiagnostics' -e '-fvisibility' | sed "s|^-I\([^/]\)|-I$BUILD/\1|")
@@ -121,6 +121,11 @@ screen() {
       "$src" >> "$t/build.log" 2>&1 || { head -40 "$t/build.log"; return 1; }
     objs="$objs $o"
   done
+  imports=$(nm -u "$t/oneios_radeonsi.c.o") || return 1
+  if printf '%s\n' "$imports" | awk '$NF ~ /^(dup2|pipe)$/ { found = 1 } END { exit !found }'; then
+    echo "screen: the Darwin screen constructor imports stderr redirection calls"
+    return 1
+  fi
   # shellcheck disable=SC2086
   c++ -o "$t/radeonsi_screen_test" -Wl,--allow-multiple-definition $objs \
     -Wl,--start-group $libs -Wl,--end-group \

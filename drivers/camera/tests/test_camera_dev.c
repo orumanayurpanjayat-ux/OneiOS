@@ -51,9 +51,34 @@ int main(void)
   c = (struct oneios_camera_command){ .command = 77 };
   CHECK(oca_command(&s, &c) == 22);
 
+  // Torch commands: role 0 (default) or 1..=TELE5, level 0..=1000; never mutates streaming state.
+  struct oca_state torch_before = s;
+  c = (struct oneios_camera_command){ .command = ONEIOS_CAMERA_TORCH, .a = 0, .b = 750 };
+  CHECK(oca_command(&s, &c) == 0 && !memcmp(&torch_before, &s, sizeof s));
+  c = (struct oneios_camera_command){ .command = ONEIOS_CAMERA_TORCH, .a = ONEIOS_CAMERA_WIDE, .b = 1000 };
+  CHECK(oca_command(&s, &c) == 0);
+  c = (struct oneios_camera_command){ .command = ONEIOS_CAMERA_TORCH, .a = ONEIOS_CAMERA_TELE5 + 1, .b = 500 };
+  CHECK(oca_command(&s, &c) == 19);
+  c = (struct oneios_camera_command){ .command = ONEIOS_CAMERA_TORCH, .a = ONEIOS_CAMERA_WIDE, .b = 1001 };
+  CHECK(oca_command(&s, &c) == 22);
+
   struct oc_request r;
   oca_request(&s, &r);
   CHECK(r.code == OC_CMD_START && r.role == OC_ROLE_TELE5 && r.width == 1920 && r.height == 1080 && r.fps == 30);
+
+  // Torch request role selection: explicit role kept; role 0 picks active non-front sensor, else OC_ROLE_NONE.
+  c = (struct oneios_camera_command){ .command = ONEIOS_CAMERA_TORCH, .a = ONEIOS_CAMERA_WIDE, .b = 500 };
+  oca_torch_request(&s, &c, &r);
+  CHECK(r.code == OC_CMD_TORCH && r.role == OC_ROLE_WIDE && r.width == 500);
+  c = (struct oneios_camera_command){ .command = ONEIOS_CAMERA_TORCH, .a = 0, .b = 800 };
+  oca_torch_request(&s, &c, &r);
+  CHECK(r.code == OC_CMD_TORCH && r.role == OC_ROLE_TELE5 && r.width == 800);
+  struct oca_state front = s;
+  front.sensor = ONEIOS_CAMERA_FRONT;
+  oca_torch_request(&front, &c, &r);
+  CHECK(r.code == OC_CMD_TORCH && r.role == OC_ROLE_NONE && r.width == 800);
+  oca_torch_request(NULL, &c, &r);
+  CHECK(r.code == OC_CMD_TORCH && r.role == OC_ROLE_NONE && r.width == 800);
 
   // Frames from the host: only one whose sizes agree with each other and with what was written.
   struct oc_frame f = { .magic = OC_FRAME_MAGIC, .sequence = 7, .timestamp_ns = 0x1122334455667788ull, .width = 1280, .height = 720, .stride = 1280,

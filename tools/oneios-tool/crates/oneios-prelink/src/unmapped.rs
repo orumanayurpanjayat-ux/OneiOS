@@ -58,7 +58,10 @@ struct Cache<'a> {
 
 impl Cache<'_> {
     fn owner(&self, address: u64) -> String {
-        self.owners.iter().find(|(b, e, ..)| *b <= address && address < *e).map_or("?".to_string(), |(_, _, n, seg)| format!("{n} {seg}"))
+        self.owners
+            .iter()
+            .find(|(b, e, ..)| *b <= address && address < *e)
+            .map_or("?".to_string(), |(_, _, n, seg)| format!("{n} {seg}"))
     }
 
     fn word(&self, address: u64) -> Result<u32> {
@@ -80,7 +83,12 @@ impl Cache<'_> {
         let out = String::from_utf8_lossy(&child.wait_with_output()?.stdout).into_owned();
         // the instructions are the lines that start with a tab; the directives (.text) start with a tab and a dot
         let lines = out.lines().filter(|l| l.starts_with('\t') && !l.starts_with("\t."));
-        Ok(lines.enumerate().map(|(i, l)| format!("  {:#x}:{}", address + 4 * i as u64, l.split_whitespace().collect::<Vec<_>>().join(" "))).collect())
+        Ok(lines
+            .enumerate()
+            .map(|(i, l)| {
+                format!("  {:#x}:{}", address + 4 * i as u64, l.split_whitespace().collect::<Vec<_>>().join(" "))
+            })
+            .collect())
     }
 
     /// adrp x17; add x17; ldr x16, [x17]; braa x16, x17 -> the slot's fixup target. (the target, the slot)
@@ -167,7 +175,9 @@ impl Cache<'_> {
 pub fn run(args: Args) -> Result<()> {
     let raw = oneios_common::Map::open(&args.kernelcache)?;
     let report = json::load(&args.report)?;
-    let number = |key: &str| report.get(key).and_then(Value::as_str).ok_or_else(|| anyhow!("{}: no {key}", args.report)).and_then(unhex);
+    let number = |key: &str| {
+        report.get(key).and_then(Value::as_str).ok_or_else(|| anyhow!("{}: no {key}", args.report)).and_then(unhex)
+    };
     let (slide, link) = (number("collection_slide")?, number("native_link_address")?);
     let functions = match &args.map {
         Some(map) => json::load(map)?.get("functions").cloned().ok_or_else(|| anyhow!("{map}: no functions"))?,
@@ -183,7 +193,16 @@ pub fn run(args: Args) -> Result<()> {
     }
     let mut starts = kernel.function_starts()?;
     starts.sort_unstable();
-    let reader = Cache { raw: &raw, kernel_ranges: kernel.mapped(), fixups: cache.fixups()?, cache, kernel, owners, starts, functions };
+    let reader = Cache {
+        raw: &raw,
+        kernel_ranges: kernel.mapped(),
+        fixups: cache.fixups()?,
+        cache,
+        kernel,
+        owners,
+        starts,
+        functions,
+    };
     for text in &args.address {
         reader.answer(&args, text, slide, link)?;
     }

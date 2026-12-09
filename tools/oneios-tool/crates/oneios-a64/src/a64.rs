@@ -135,15 +135,7 @@ pub fn lse_decode(w: u32) -> Option<Lse> {
             8 => LseOp::Swp,
             _ => return None,
         };
-        return Some(Lse {
-            op,
-            size,
-            acquire: w & (1 << 23) != 0,
-            release: w & (1 << 22) != 0,
-            rs,
-            rt,
-            rn,
-        });
+        return Some(Lse { op, size, acquire: w & (1 << 23) != 0, release: w & (1 << 22) != 0, rs, rt, rn });
     }
     None
 }
@@ -187,8 +179,8 @@ pub fn rcpc2_decode(w: u32) -> Option<(&'static str, bool, bool, i32)> {
 /// Same rules as UniXNU-zeta `scripts/zeta_userland_pauth.py` (BSD-2-Clause-Patent), checked against `llvm-mc` in the census.
 pub fn pac_lower(w: u32) -> Option<Result<(&'static str, u32), &'static str>> {
     const DP1: [&str; 18] = [
-        "pacia", "pacib", "pacda", "pacdb", "autia", "autib", "autda", "autdb", "paciza", "pacizb",
-        "pacdza", "pacdzb", "autiza", "autizb", "autdza", "autdzb", "xpaci", "xpacd",
+        "pacia", "pacib", "pacda", "pacdb", "autia", "autib", "autda", "autdb", "paciza", "pacizb", "pacdza", "pacdzb",
+        "autiza", "autizb", "autdza", "autdzb", "xpaci", "xpacd",
     ];
     if w & 0xffff_0000 == 0xdac1_0000 {
         let (opcode, rn) = ((w >> 10) & 0x3f, (w >> 5) & 31);
@@ -233,35 +225,18 @@ pub fn pac_lower(w: u32) -> Option<Result<(&'static str, u32), &'static str>> {
         return Some(Err("ERETAA/ERETAB cannot run at EL0"));
     }
     if w & 0xff20_0400 == 0xf820_0400 {
-        let name = if w & 0x0080_0000 != 0 {
-            "ldrab"
-        } else {
-            "ldraa"
-        };
+        let name = if w & 0x0080_0000 != 0 { "ldrab" } else { "ldraa" };
         let offset = (((w >> 22) & 1) << 9) | ((w >> 12) & 0x1ff);
-        let offset = (if offset & 0x200 != 0 {
-            offset as i32 - 1024
-        } else {
-            offset as i32
-        }) * 8;
+        let offset = (if offset & 0x200 != 0 { offset as i32 - 1024 } else { offset as i32 }) * 8;
         let (writeback, regs) = ((w >> 11) & 1 != 0, w & 0x3ff);
         if writeback && (-256..=255).contains(&offset) {
-            return Some(Ok((
-                name,
-                0xf840_0c00 | (((offset as u32) & 0x1ff) << 12) | regs,
-            )));
+            return Some(Ok((name, 0xf840_0c00 | (((offset as u32) & 0x1ff) << 12) | regs)));
         }
         if !writeback && offset >= 0 {
-            return Some(Ok((
-                name,
-                0xf940_0000 | (((offset / 8) as u32) << 10) | regs,
-            )));
+            return Some(Ok((name, 0xf940_0000 | (((offset / 8) as u32) << 10) | regs)));
         }
         if !writeback && offset >= -256 {
-            return Some(Ok((
-                name,
-                0xf840_0000 | (((offset as u32) & 0x1ff) << 12) | regs,
-            )));
+            return Some(Ok((name, 0xf840_0000 | (((offset as u32) & 0x1ff) << 12) | regs)));
         }
         return Some(Err("LDRA offset fits no ordinary load"));
     }
@@ -270,8 +245,7 @@ pub fn pac_lower(w: u32) -> Option<Result<(&'static str, u32), &'static str>> {
 
 /// Branch shape for the code walk. `next`: control goes on to the next word. `target`: a static target.
 pub fn flow(w: u32, pc: u64) -> (bool, Option<u64>) {
-    let imm =
-        |bits: u32, shift: u32| -> i64 { (((w >> shift) as i64) << (64 - bits)) >> (64 - bits) };
+    let imm = |bits: u32, shift: u32| -> i64 { (((w >> shift) as i64) << (64 - bits)) >> (64 - bits) };
     if w & 0xfc00_0000 == 0x1400_0000 {
         return (false, Some(pc.wrapping_add((imm(26, 0) * 4) as u64))); // b
     }
@@ -312,13 +286,7 @@ pub mod enc {
         0x887f_0000 | ((sz & 1) << 30) | ((acq as u32) << 15) | (rt2 << 10) | (rn << 5) | rt
     }
     pub fn stxp(sz: u32, rel: bool, rs: u32, rt: u32, rt2: u32, rn: u32) -> u32 {
-        0x8820_0000
-            | ((sz & 1) << 30)
-            | (rs << 16)
-            | ((rel as u32) << 15)
-            | (rt2 << 10)
-            | (rn << 5)
-            | rt
+        0x8820_0000 | ((sz & 1) << 30) | (rs << 16) | ((rel as u32) << 15) | (rt2 << 10) | (rn << 5) | rt
     }
     pub const CLREX: u32 = 0xd503_3f5f;
     pub const RET: u32 = 0xd65f_03c0;
@@ -455,12 +423,7 @@ pub fn lse_trampoline(l: &Lse) -> Vec<u32> {
         busy.push(l.rt + 1);
     }
     let mut free = (9..=17).filter(|r| !busy.contains(r));
-    let (s0, s1, s2, s3) = (
-        free.next().unwrap(),
-        free.next().unwrap(),
-        free.next().unwrap(),
-        free.next().unwrap(),
-    );
+    let (s0, s1, s2, s3) = (free.next().unwrap(), free.next().unwrap(), free.next().unwrap(), free.next().unwrap());
     let x = l.size == 3;
     let (a, r, n) = (l.acquire, l.release, l.rn);
     let sized = l.size; // load/store size field
@@ -541,11 +504,7 @@ pub fn lse_trampoline(l: &Lse) -> Vec<u32> {
             c.push(str_sp(s4, 32));
             if l.size < 2 {
                 let b = 8u32 << l.size;
-                c.push(if signed {
-                    sxt(false, s4, l.rs, b)
-                } else {
-                    and_low(s4, l.rs, b)
-                });
+                c.push(if signed { sxt(false, s4, l.rs, b) } else { and_low(s4, l.rs, b) });
             } else {
                 c.push(mov(x, s4, l.rs));
             }
@@ -600,12 +559,7 @@ pub fn fp16cmp_decode(w: u32) -> Option<Fp16Cmp> {
     if zero && rm != 0 {
         return None;
     }
-    Some(Fp16Cmp {
-        signal: opc & 16 != 0,
-        zero,
-        rn,
-        rm,
-    })
+    Some(Fp16Cmp { signal: opc & 16 != 0, zero, rn, rm })
 }
 
 /// The half compare as a single compare: `fcvt s, h` is exact (every half value is a single value; a signaling NaN gives
@@ -655,10 +609,7 @@ pub fn fp16mov_decode(w: u32) -> Option<Fp16Mov> {
     let imm8 = (w >> 13) & 0xff;
     let (sign, b6, b54, frac) = (imm8 >> 7, (imm8 >> 6) & 1, (imm8 >> 4) & 3, imm8 & 15);
     let exp = ((b6 ^ 1) << 4) | (b6 << 3) | (b6 << 2) | b54;
-    Some(Fp16Mov {
-        rd: w & 31,
-        half: ((sign << 15) | (exp << 10) | (frac << 6)) as u16,
-    })
+    Some(Fp16Mov { rd: w & 31, half: ((sign << 15) | (exp << 10) | (frac << 6)) as u16 })
 }
 
 /// `movz w16, #half; fmov Sd, w16`: FMOV (scalar, immediate) clears the other bits of the vector register;
@@ -718,10 +669,7 @@ pub fn one_word(w: u32, rules: &Rules) -> Option<Result<(&'static str, u32), &'s
         if let Some((name, load, sign, imm)) = rcpc2_decode(w) {
             if imm == 0 && !sign {
                 let (rn, rt) = ((w >> 5) & 31, w & 31);
-                let new = (w & 0xc000_0000)
-                    | if load { 0x08df_fc00 } else { 0x089f_fc00 }
-                    | (rn << 5)
-                    | rt;
+                let new = (w & 0xc000_0000) | if load { 0x08df_fc00 } else { 0x089f_fc00 } | (rn << 5) | rt;
                 return Some(Ok((name, new)));
             }
             return Some(Err("LDAPUR/STLUR with offset or sign extension"));
@@ -759,10 +707,7 @@ pub const OBJC_EOR_CLS: u32 = 0xca10_014a;
 /// where `miss` is the target of the `cbz x9` of the next probe. Same address, inside the restartable range, no new memory
 /// access. `words[i]` must be the first `eor`. Returns the new first word.
 pub fn objc_bucket_race(words: &[u32], i: usize) -> Option<u32> {
-    if i == 0
-        || words.get(i).copied()? != OBJC_EOR_SEL
-        || words.get(i + 1).copied()? != OBJC_EOR_CLS
-    {
+    if i == 0 || words.get(i).copied()? != OBJC_EOR_SEL || words.get(i + 1).copied()? != OBJC_EOR_CLS {
         return None;
     }
     let imm19 = |w: u32| (((w >> 5) & 0x7_ffff) as i32) << 13 >> 13;
@@ -796,37 +741,17 @@ pub struct Rules {
 
 impl Rules {
     pub fn parse(s: &str) -> Result<Rules, String> {
-        let mut r = Rules {
-            pac: false,
-            rcpc: false,
-            lse: false,
-            sysreg: false,
-            slide: false,
-            fp16: false,
-        };
+        let mut r = Rules { pac: false, rcpc: false, lse: false, sysreg: false, slide: false, fp16: false };
         for t in s.split(',') {
             match t {
-                "all" => {
-                    r = Rules {
-                        pac: true,
-                        rcpc: true,
-                        lse: true,
-                        sysreg: true,
-                        slide: true,
-                        fp16: true,
-                    }
-                }
+                "all" => r = Rules { pac: true, rcpc: true, lse: true, sysreg: true, slide: true, fp16: true },
                 "pac" => r.pac = true,
                 "rcpc" => r.rcpc = true,
                 "lse" => r.lse = true,
                 "sysreg" => r.sysreg = true,
                 "slide" => r.slide = true,
                 "fp16" => r.fp16 = true,
-                o => {
-                    return Err(format!(
-                        "unknown rule {o} (all, pac, rcpc, lse, sysreg, slide, fp16)"
-                    ))
-                }
+                o => return Err(format!("unknown rule {o} (all, pac, rcpc, lse, sysreg, slide, fp16)")),
             }
         }
         Ok(r)
@@ -841,16 +766,10 @@ mod tests {
     fn lse_forms() {
         // casal w0, w1, [x2]: llvm-mc -show-encoding
         let c = lse_decode(0x88e0_fc41).unwrap();
-        assert_eq!(
-            (c.op, c.size, c.acquire, c.release, c.rs, c.rt, c.rn),
-            (LseOp::Cas, 2, true, true, 0, 1, 2)
-        );
+        assert_eq!((c.op, c.size, c.acquire, c.release, c.rs, c.rt, c.rn), (LseOp::Cas, 2, true, true, 0, 1, 2));
         // ldaddal x0, x1, [x2]
         let c = lse_decode(0xf8e0_0041).unwrap();
-        assert_eq!(
-            (c.op, c.size, c.acquire, c.release),
-            (LseOp::Add, 3, true, true)
-        );
+        assert_eq!((c.op, c.size, c.acquire, c.release), (LseOp::Add, 3, true, true));
         // swpb w0, w1, [x2]
         let c = lse_decode(0x3820_8041).unwrap();
         assert_eq!((c.op, c.size), (LseOp::Swp, 0));
@@ -868,51 +787,11 @@ mod tests {
     #[test]
     fn fp16cmp_forms() {
         // fcmp h2, h0 / fcmp h2, #0.0 (CoreGraphics), fcmp h0, h1 (QuartzCore)
-        assert_eq!(
-            fp16cmp_decode(0x1ee0_2040),
-            Some(Fp16Cmp {
-                signal: false,
-                zero: false,
-                rn: 2,
-                rm: 0
-            })
-        );
-        assert_eq!(
-            fp16cmp_decode(0x1ee0_2048),
-            Some(Fp16Cmp {
-                signal: false,
-                zero: true,
-                rn: 2,
-                rm: 0
-            })
-        );
-        assert_eq!(
-            fp16cmp_decode(0x1ee1_2000),
-            Some(Fp16Cmp {
-                signal: false,
-                zero: false,
-                rn: 0,
-                rm: 1
-            })
-        );
-        assert_eq!(
-            fp16cmp_decode(0x1ee1_2010),
-            Some(Fp16Cmp {
-                signal: true,
-                zero: false,
-                rn: 0,
-                rm: 1
-            })
-        ); // fcmpe h0, h1
-        assert_eq!(
-            fp16cmp_decode(0x1ee0_2018),
-            Some(Fp16Cmp {
-                signal: true,
-                zero: true,
-                rn: 0,
-                rm: 0
-            })
-        ); // fcmpe h0, #0.0
+        assert_eq!(fp16cmp_decode(0x1ee0_2040), Some(Fp16Cmp { signal: false, zero: false, rn: 2, rm: 0 }));
+        assert_eq!(fp16cmp_decode(0x1ee0_2048), Some(Fp16Cmp { signal: false, zero: true, rn: 2, rm: 0 }));
+        assert_eq!(fp16cmp_decode(0x1ee1_2000), Some(Fp16Cmp { signal: false, zero: false, rn: 0, rm: 1 }));
+        assert_eq!(fp16cmp_decode(0x1ee1_2010), Some(Fp16Cmp { signal: true, zero: false, rn: 0, rm: 1 })); // fcmpe h0, h1
+        assert_eq!(fp16cmp_decode(0x1ee0_2018), Some(Fp16Cmp { signal: true, zero: true, rn: 0, rm: 0 })); // fcmpe h0, #0.0
         assert!(fp16cmp_decode(0x1ee1_2008).is_none()); // #0.0 form with Rm != 0: not an encoding
         assert!(fp16cmp_decode(0x1e20_2040).is_none()); // fcmp s2, s0 is ARMv8.0
         assert!(fp16cmp_decode(0x1e60_2040).is_none()); // fcmp d2, d0
@@ -921,34 +800,11 @@ mod tests {
         let t = fp16cmp_trampoline(&fp16cmp_decode(0x1ef1_2200).unwrap()); // fcmp h16, h17 (llvm-mc: 0x1ef12200)
         assert_eq!(
             &t[..4],
-            &[
-                enc::sub_sp(TRAMP_FRAME),
-                enc::stp_q_sp(18, 19, 0),
-                enc::stp_x16_x17(),
-                enc::mrs_fpcr(17)
-            ]
+            &[enc::sub_sp(TRAMP_FRAME), enc::stp_q_sp(18, 19, 0), enc::stp_x16_x17(), enc::mrs_fpcr(17)]
         );
-        assert_eq!(
-            &t[7..10],
-            &[
-                enc::fcvt_s_h(18, 16),
-                enc::fcvt_s_h(19, 17),
-                enc::fcmp_s(18, 19, false, false)
-            ]
-        );
-        assert_eq!(
-            &t[12..],
-            &[
-                enc::ldp_x16_x17(),
-                enc::ldp_q_sp(18, 19, 0),
-                enc::add_sp(TRAMP_FRAME),
-                RET
-            ]
-        );
-        assert_eq!(
-            fp16cmp_trampoline(&fp16cmp_decode(0x1ee0_2048).unwrap()).len(),
-            15
-        ); // the #0.0 form converts one operand
+        assert_eq!(&t[7..10], &[enc::fcvt_s_h(18, 16), enc::fcvt_s_h(19, 17), enc::fcmp_s(18, 19, false, false)]);
+        assert_eq!(&t[12..], &[enc::ldp_x16_x17(), enc::ldp_q_sp(18, 19, 0), enc::add_sp(TRAMP_FRAME), RET]);
+        assert_eq!(fp16cmp_trampoline(&fp16cmp_decode(0x1ee0_2048).unwrap()).len(), 15); // the #0.0 form converts one operand
         assert_eq!(enc::tbz_w(17, 26, 4), 0x36d0_0091);
         assert_eq!(enc::msr_fpcr(16), 0xd51b_4410);
         assert_eq!(enc::stp_q_sp(16, 17, 0), 0xad00_47f0);
@@ -966,34 +822,13 @@ mod tests {
     #[test]
     fn fp16mov_forms() {
         // llvm-mc: fmov h1, #1.0 = 0x1eee1001; fmov h0, #0.5 = 0x1eec1000; fmov h31, #-2.0 = 0x1ef0101f
-        assert_eq!(
-            fp16mov_decode(0x1eee_1001),
-            Some(Fp16Mov {
-                rd: 1,
-                half: 0x3c00
-            })
-        );
-        assert_eq!(
-            fp16mov_decode(0x1eec_1000),
-            Some(Fp16Mov {
-                rd: 0,
-                half: 0x3800
-            })
-        );
-        assert_eq!(
-            fp16mov_decode(0x1ef0_101f),
-            Some(Fp16Mov {
-                rd: 31,
-                half: 0xc000
-            })
-        );
+        assert_eq!(fp16mov_decode(0x1eee_1001), Some(Fp16Mov { rd: 1, half: 0x3c00 }));
+        assert_eq!(fp16mov_decode(0x1eec_1000), Some(Fp16Mov { rd: 0, half: 0x3800 }));
+        assert_eq!(fp16mov_decode(0x1ef0_101f), Some(Fp16Mov { rd: 31, half: 0xc000 }));
         assert!(fp16mov_decode(0x1e2e_1001).is_none()); // fmov s1, #1.0 is ARMv8.0
         assert!(fp16mov_decode(0x1eee_1021).is_none()); // bits 9:5 must be zero
         assert_eq!(
-            fp16mov_trampoline(&Fp16Mov {
-                rd: 1,
-                half: 0x3c00
-            }),
+            fp16mov_trampoline(&Fp16Mov { rd: 1, half: 0x3c00 }),
             vec![
                 enc::sub_sp(TRAMP_FRAME),
                 0xf900_03f0,
@@ -1018,14 +853,8 @@ mod tests {
     #[test]
     fn pac() {
         assert_eq!(pac_lower(0xd65f_0fff).unwrap().unwrap(), ("retab", RET));
-        assert_eq!(
-            pac_lower(0xd71f_0a11).unwrap().unwrap(),
-            ("braa", 0xd61f_0200)
-        ); // braa x16, x17 -> br x16
-        assert_eq!(
-            pac_lower(0xd63f_0a1f).unwrap().unwrap(),
-            ("blraaz", 0xd63f_0200)
-        ); // blraaz x16 -> blr x16
+        assert_eq!(pac_lower(0xd71f_0a11).unwrap().unwrap(), ("braa", 0xd61f_0200)); // braa x16, x17 -> br x16
+        assert_eq!(pac_lower(0xd63f_0a1f).unwrap().unwrap(), ("blraaz", 0xd63f_0200)); // blraaz x16 -> blr x16
         assert_eq!(pac_lower(0xdac1_0c11).unwrap().unwrap().1, NOP); // pacdb x17, x0
         assert_eq!(pac_lower(0xdac1_47f1).unwrap().unwrap().1, NOP); // xpacd x17
         assert_eq!(pac_lower(0x9ac0_3020).unwrap().unwrap().1, 0xd280_0000); // pacga x0, x1, x0 -> movz x0,#0
@@ -1044,31 +873,13 @@ mod tests {
     #[test]
     fn objc_race() {
         // objc_msgSend hit path: b.ne +16; eor; eor; brab x17, x10; cbz x9, +0x450
-        let w = [
-            0x5400_0081,
-            OBJC_EOR_SEL,
-            OBJC_EOR_CLS,
-            0xd71f_0e2a,
-            0xb400_2289,
-        ];
+        let w = [0x5400_0081, OBJC_EOR_SEL, OBJC_EOR_CLS, 0xd71f_0e2a, 0xb400_2289];
         let new = objc_bucket_race(&w, 1).unwrap();
         assert_eq!(new, 0xb400_0000 | ((0x45c / 4) << 5) | 17);
         assert!(objc_bucket_race(&w, 0).is_none());
-        let other = [
-            0x5400_0081,
-            OBJC_EOR_SEL,
-            0xca10_014b,
-            0xd71f_0e2a,
-            0xb400_2289,
-        ];
+        let other = [0x5400_0081, OBJC_EOR_SEL, 0xca10_014b, 0xd71f_0e2a, 0xb400_2289];
         assert!(objc_bucket_race(&other, 1).is_none());
-        let not_cbz = [
-            0x5400_0081,
-            OBJC_EOR_SEL,
-            OBJC_EOR_CLS,
-            0xd71f_0e2a,
-            0xb400_2288,
-        ];
+        let not_cbz = [0x5400_0081, OBJC_EOR_SEL, OBJC_EOR_CLS, 0xd71f_0e2a, 0xb400_2288];
         assert!(objc_bucket_race(&not_cbz, 1).is_none());
     }
 

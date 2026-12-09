@@ -63,10 +63,28 @@ ocd_list(void)
 	struct oc_request ask = { .code = OC_CMD_INFO };
 	struct oc_reply reply;
 
-	if (d.ncameras == 0 && oneios_camera_command(&ask, &reply) == 0 && reply.status == 0 && reply.count <= OC_MAX_CAMERAS) {
+	if (d.ncameras == 0 && oneios_camera_up() && oneios_camera_command(&ask, &reply) == 0 && reply.status == 0 &&
+	    reply.count <= OC_MAX_CAMERAS) {
 		memcpy(d.cameras, reply.cameras, sizeof(d.cameras));
 		d.ncameras = reply.count;
 	}
+}
+
+/* Sends a validated ONEIOS_CAMERA_TORCH command to the host. Called with ocd_lock held; does not require d.open. */
+static int
+ocd_torch(const struct oneios_camera_command *command)
+{
+	struct oc_request req;
+	struct oc_reply reply;
+
+	if (!oneios_camera_up()) {
+		return ENXIO;
+	}
+	oca_torch_request(d.open ? &d.state : NULL, command, &req);
+	if (oneios_camera_command(&req, &reply)) {
+		return EIO;
+	}
+	return (int)reply.status;
 }
 
 static void
@@ -219,18 +237,26 @@ oneios_camera_session_command(const struct oneios_camera_command *command)
 			e = have ? 0 : ENODEV;
 		}
 	} else if (!e && command->command == ONEIOS_CAMERA_TORCH) {
-		struct oc_request req = {
-			.code = OC_CMD_TORCH,
-			.role = command->a ? command->a : d.state.sensor,
-			.width = command->b,
-		};
-		struct oc_reply reply;
+		e = ocd_torch(command);
+	}
+	lck_mtx_unlock(&ocd_lock);
+	return e;
+}
 
-		if (oneios_camera_command(&req, &reply)) {
-			e = EIO;
-		} else {
-			e = (int)reply.status;
-		}
+int
+oneios_camera_session_torch(uint32_t role, uint32_t level_milli)
+{
+	struct oneios_camera_command command = {
+		.command = ONEIOS_CAMERA_TORCH,
+		.a = role,
+		.b = level_milli,
+	};
+	int e;
+
+	lck_mtx_lock(&ocd_lock);
+	e = oca_command(&d.state, &command);
+	if (!e) {
+		e = ocd_torch(&command);
 	}
 	lck_mtx_unlock(&ocd_lock);
 	return e;

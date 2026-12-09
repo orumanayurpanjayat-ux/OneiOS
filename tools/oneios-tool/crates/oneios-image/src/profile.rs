@@ -57,7 +57,9 @@ fn convert(v: toml::Value, datetime: &mut bool) -> Value {
 fn is_segment(s: &str) -> bool {
     let s = py::before_newline(s).as_bytes();
     match s.first() {
-        Some(c) if c.is_ascii_alphanumeric() || *c == b'_' => s[1..].iter().all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(c)),
+        Some(c) if c.is_ascii_alphanumeric() || *c == b'_' => {
+            s[1..].iter().all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(c))
+        }
         _ => false,
     }
 }
@@ -101,7 +103,11 @@ pub fn load_profile(path: &str) -> Result<Profile, Fail> {
             "str" => matches!(v, Value::Str(_)),
             _ => py::as_int(v).is_some(),
         };
-        if ok { Ok(v) } else { Err(missing()) }
+        if ok {
+            Ok(v)
+        } else {
+            Err(missing())
+        }
     };
 
     if !py::eq_int(p.get("schema"), PROFILE_SCHEMA) {
@@ -184,7 +190,10 @@ pub fn load_profile(path: &str) -> Result<Profile, Fail> {
         match m.get("udif") {
             None | Some(Value::Bool(false)) => {}
             Some(Value::Bool(true)) => {
-                if !matches!(name, "os" | "systemos" | "app") || ends || !m.get("path").unwrap().as_str().unwrap().ends_with(".dmg") {
+                if !matches!(name, "os" | "systemos" | "app")
+                    || ends
+                    || !m.get("path").unwrap().as_str().unwrap().ends_with(".dmg")
+                {
                     return Err(err!("{path}: member {name}: udif is for a volume whose path ends in .dmg"));
                 }
             }
@@ -342,7 +351,13 @@ pub fn cmd_profile(args: &[String]) -> Result<String, Fail> {
                 role.to_string(),
                 m.get("path").and_then(Value::as_str).unwrap_or("").to_string(),
                 input_name(m),
-                if py::truthy(m.get("aea")) { "1".into() } else if is_udif(m) { "2".into() } else { "0".into() },
+                if py::truthy(m.get("aea")) {
+                    "1".into()
+                } else if is_udif(m) {
+                    "2".into()
+                } else {
+                    "0".into()
+                },
                 m.get("size").map_or(String::new(), py::str_value),
                 file.to_string(),
             ];
@@ -373,7 +388,10 @@ mod tests {
             match check_set_path(bad, "what") {
                 Err(Fail::Error(m)) => assert_eq!(
                     m,
-                    format!("what: {} is not a set path (segments of letters, digits and ._+-, no leading dot)", py::repr_str(bad))
+                    format!(
+                        "what: {} is not a set path (segments of letters, digits and ._+-, no leading dot)",
+                        py::repr_str(bad)
+                    )
                 ),
                 _ => panic!("{bad:?} passed"),
             }
@@ -387,7 +405,10 @@ mod tests {
         let profile = load_profile(&path).unwrap();
         assert_eq!(profile.text("os", "build"), "0T1");
         assert_eq!(profile.p.get("_file").unwrap().as_str(), Some("test.toml"));
-        assert_eq!(profile.p.get("_sha256").unwrap().as_str().unwrap(), oneios_common::sha256_hex(profile_text().as_bytes()));
+        assert_eq!(
+            profile.p.get("_sha256").unwrap().as_str().unwrap(),
+            oneios_common::sha256_hex(profile_text().as_bytes())
+        );
         assert_eq!(input_name(profile.member_of("os").unwrap()), "001-00001-001.dmg");
         assert_eq!(input_name(profile.member_of("app").unwrap()), "001-00003-001.dmg");
 
@@ -406,7 +427,10 @@ mod tests {
         assert_eq!(lines[3], "trust-static\tFirmware/001-00001-001.dmg.aea.trustcache\t001-00001-001.dmg.aea.trustcache\t0\t100\ttrust/static.trustcache");
         assert_eq!(lines[12], "restore\tRestore.plist\tRestore.plist\t0\t100\t-");
         let json = cmd_profile(&[path]).unwrap();
-        assert!(json.starts_with("{\n  \"schema\": 1,\n  \"os\": {\n    \"name\": \"ios-0.0.1-0T1-iTest1,1\","), "{json}");
+        assert!(
+            json.starts_with("{\n  \"schema\": 1,\n  \"os\": {\n    \"name\": \"ios-0.0.1-0T1-iTest1,1\","),
+            "{json}"
+        );
         assert!(json.contains("\"chip_id\": 4660,"));
         assert!(json.ends_with(",\n  \"_file\": \"test.toml\"\n}\n"), "{json}");
     }
@@ -450,7 +474,9 @@ mod tests {
         }
         let missing = tmp.path("none.toml");
         match load_profile(&missing) {
-            Err(Fail::Error(m)) => assert_eq!(m, format!("{missing}: [Errno 2] No such file or directory: '{missing}'")),
+            Err(Fail::Error(m)) => {
+                assert_eq!(m, format!("{missing}: [Errno 2] No such file or directory: '{missing}'"))
+            }
             _ => panic!("a missing profile passed"),
         }
     }

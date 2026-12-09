@@ -75,6 +75,8 @@ impl<T: EventSink + ?Sized> EventSink for std::sync::Arc<T> {
 
 /// The multitouch slots a reader keeps.
 pub const SLOTS: usize = 16;
+const KEY_WAKEUP: u16 = 143; // Linux input-event-codes.h
+const WAKE_REPEAT_NS: i64 = 800_000_000;
 const SIDE_KEYS: [u16; 3] = [KEY_VOLUMEDOWN, KEY_VOLUMEUP, KEY_POWER];
 
 /// An event as read, its time on CLOCK_MONOTONIC.
@@ -136,6 +138,8 @@ pub struct Source<S> {
     pub sink: S,
     pub name: String,
     pub touch: bool,
+    wake_gesture: bool,
+    last_wake_ns: Option<i64>,
     /// after SYN_DROPPED, until the next SYN_REPORT
     pub dropping: bool,
     pub fd: Option<std::os::fd::OwnedFd>,
@@ -253,6 +257,8 @@ impl<S: EventSink> Source<S> {
             sink,
             name: clip(name, 23), // C's char name[24]
             touch,
+            wake_gesture: false,
+            last_wake_ns: None,
             dropping: false,
             fd: None,
             read_state: None,
@@ -340,6 +346,7 @@ impl<S: EventSink> Source<S> {
         }
         crate::frame_path::touch(scan_ns.max(0) as u64 / 1000); // the frame line's touch -> next flush
         crate::gpu3d_kgsl::touch_activity(self.timing.frames == 0);
+        crate::task::trim_touch_activity();
         let read = if now_ns > scan_ns { now_ns - scan_ns } else { 0 };
         let merged_now = self.sink.merged();
         if self.timing.frames == 0 {
@@ -450,6 +457,10 @@ impl<S: EventSink> Source<S> {
 
     /// Events read at `now_ns` (CLOCK_MONOTONIC) = `now_counter` (CNTVCT, `hz` ticks a second), to the guest.
     pub fn feed(&mut self, events: &[Event], now_ns: i64, now_counter: u64, hz: u64) {
+        self.feed_with_display(events, now_ns, now_counter, hz, onebridges::brightness::display_on());
+    }
+
+    fn feed_with_display(&mut self, events: &[Event], now_ns: i64, now_counter: u64, hz: u64, display_on: bool) {
         for v in events {
             if self.dropping {
                 if v.kind == EV_SYN && v.code == SYN_REPORT {
@@ -465,6 +476,23 @@ impl<S: EventSink> Source<S> {
                     _ => {}
                 },
                 EV_KEY => {
+                    if v.code == KEY_WAKEUP {
+                        // The controller detects the gesture in low-power mode. Forward a press only
+                        // while the guest is dark; this asks it to wake, not to unlock.
+                        if self.wake_gesture
+                            && !display_on
+                            && v.value == 1
+                            && self.last_wake_ns.is_none_or(|last| now_ns.saturating_sub(last) >= WAKE_REPEAT_NS)
+                        {
+                            self.last_wake_ns = Some(now_ns);
+                            for value in [1, 0] {
+                                self.send(EV_KEY, KEY_POWER, value);
+                                self.sink.event(EV_SYN, SYN_REPORT, 0);
+                            }
+                            logi!("input: native touchscreen wake gesture sent to the guest");
+                        }
+                        continue;
+                    }
                     // Drop Linux power-key autorepeat (value == 2) rather than forwarding synthetic repeats to iOS.
                     if v.code == KEY_POWER && v.value == 2 {
                         continue;
@@ -676,6 +704,7 @@ pub fn start(
     height: u32,
     touch_exclusive: bool,
     read_keys: bool,
+    wake_gesture: bool,
 ) -> Result<(), Failed> {
     let mut devices = Devices { sources: Vec::new(), pen: None };
     let mut have_touch = false;
@@ -779,6 +808,15 @@ pub fn start(
             if keys { " keys" } else { "" }
         );
         let mut s = Source::new(dev.clone(), if touch { "touch" } else { &name }, touch);
+        s.wake_gesture = wake_gesture
+            && touch
+            && touch_exclusive
+            && read_keys
+            && name == "sec_touchscreen"
+            && evdev::bit(&key, KEY_WAKEUP as usize);
+        if s.wake_gesture {
+            logi!("input: native touchscreen supports hardware wake (guest display off only)");
+        }
         s.fd = Some(fd);
         s.read_state = Some(read_state);
         devices.sources.push(s);

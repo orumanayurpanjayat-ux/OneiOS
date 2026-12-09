@@ -323,8 +323,24 @@ are at the top of this file.
     `helper.rs`), `Core::set_torch` (`core.rs`), and `camctl torch off|1..100` (`camctl.rs`, with `camctl list` showing
     `flash(1..N)` from `ANDROID_FLASH_INFO_AVAILABLE` / `ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL`).
   - `backend_hal.rs` / `backend_hal/ffi.rs`: calls AIDL v2 `ICameraDevice::turnOnTorchWithStrengthLevel` (method 7,
-    vtable-verified in S24 Ultra `camx.device-impl.so`) or `setTorchMode` (method 6) when idle, patches
-    `ANDROID_FLASH_MODE` (`0x40002`) in capture request settings when the rear camera is streaming, and falls back to
-    Qualcomm `pm8350c-flash-led` (`/sys/class/leds/led:torch_0/brightness`) or `/sys/class/camera/flash/rear_flash`.
-  - Cleanup guarantee: `HalBackend::drop`, `NdkBackend::drop`, `Core::drop`, `helper.rs` exit, and `virtio_camera::reset`
-    all turn torch OFF so returning to One UI never leaves the flashlight stuck on.
+    vtable-verified in S24 Ultra `camx.device-impl.so`) or `setTorchMode` (method 6) when idle (resolving physical
+    sub-cameras to their parent logical camera), patches `ANDROID_FLASH_MODE` (`0x40002`) in capture request settings
+    when the rear camera is streaming, and falls back to Qualcomm `pm8350c-flash-led`
+    (`/sys/class/leds/led:torch_{0..3}/brightness`, `torch-light0`) or `/sys/class/camera/flash/rear_flash`.
+  - Logical multi-camera physical sub-camera discovery (`2026-12-07`, host-tested, not yet phone-booted): `meta.rs`
+    parses `ANDROID_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS` (`0x1a0000`, `CamInfo::physical_ids()`), `backend_hal/ffi.rs`
+    queries `getPhysicalCameraCharacteristics` (method 1) for hidden physical sub-cameras, opens them through their
+    parent logical camera with `write_configuration_for(..., physical_camera_id)`, and routes torch control through the
+    parent logical camera.
+  - Stuck-ON failsafe & cleanup guarantee: `force_sysfs_torch_off()` sweeps `led:torch_{0..3}`, `torch-light0`,
+    `led:switch_{0..1}`, and `rear_flash` whenever AIDL `setTorchMode(off)` fails (in `set_torch(..., 0)` or
+    `HalBackend::drop`), `NdkBackend::drop`, `Core::drop`, `helper.rs` exit, `virtio_camera::reset`, and
+    `runtime/scripts/oneios_return.sh` (`torch_off`) all turn torch OFF so returning to One UI never leaves the
+    flashlight stuck on.
+    Since 2026-12-08 (issue #121) both leave `led:torch_N/brightness` alone where a `led:switch_N` node exists: on a
+    Qualcomm flash driver the switch lights the LED and `torch_N` holds the torch current One UI's camera HAL set (10
+    with the torch off on an SM-S938B), and zeroing it left One UI's flashlight dead until a restart. The switch saves
+    every flash node in `control/base/torch` and the return writes One UI's values back (`torch: ... -> 10 (One UI's
+    value)` in `return.log`); a lit switch node or `rear_flash` is still zeroed, and `torch_N` only on a phone without
+    switch nodes. Host-tested (`force_sysfs_torch_off_at_keeps_torch_current_beside_a_switch`, the return's
+    `torch_off` on a fake sysfs); not booted.

@@ -11,8 +11,8 @@ use rune_theme_opencode::icons as ic;
 
 use crate::ui::pal::{BODY, Pal, UI, UI_MED, UI_SMALL};
 use crate::ui::widgets::{
-    action_row, btn, group_label, keycaps, list_row, modal, mode_badge, nav_button, platform_state,
-    state_badge, status_dot, toast, toast_close, tree_row,
+    action_row, btn, group_label, keycaps, list_row, modal, mode_badge, nav_button, platform_state, state_badge,
+    status_dot, toast, toast_close, tree_row,
 };
 use crate::ui::{ConsoleId, RunStatus, Shortcut, Studio, Tab, build, console, home, logs, samsung, treble};
 
@@ -42,13 +42,8 @@ pub fn view(s: &Studio, cx: &mut Cx<Studio>) -> El {
         .mb(INSET)
         .child(page.grow(1.0).min_h(0.0))
         .children(s.drawer_open.then(|| drawer(s, p)));
-    let body = row()
-        .key("body")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .children(s.sidebar_open.then(|| sidebar(s, p)))
-        .child(frame);
+    let body =
+        row().key("body").w_full().grow(1.0).min_h(0.0).children(s.sidebar_open.then(|| sidebar(s, p))).child(frame);
     let mut window = col()
         .key("window")
         .role("window")
@@ -148,9 +143,12 @@ fn sidebar(s: &Studio, p: &Pal) -> El {
         .on_press(|s: &mut Studio| s.refresh_devices())
         .child(icon(&ic::REFRESH, 14.0).color(if s.scanning { p.icon } else { p.icon_muted }));
     let devices = if s.scan.devices.is_empty() {
-        col().key("no-devices").w_full().px(8.0).py(6.0).child(
-            text(if s.scanning { "Scanning USB..." } else { "No phone on USB" }).font(UI).color(p.faint),
-        )
+        col()
+            .key("no-devices")
+            .w_full()
+            .px(8.0)
+            .py(6.0)
+            .child(text(if s.scanning { "Scanning USB..." } else { "No phone on USB" }).font(UI).color(p.faint))
     } else {
         let sel = s.serial();
         s.scan.devices.iter().fold(col().key("devices").w_full().gap(2.0), |c, d| {
@@ -218,7 +216,8 @@ fn drawer(s: &Studio, p: &Pal) -> El {
         .child(console::status_badge(p, c.status))
         .child(el().grow(1.0))
         .children((c.status == RunStatus::Running).then(|| {
-            btn(p, "drawer-stop", "Stop", ButtonVariant::Danger, Some(&ic::STOP)).on_press(move |s: &mut Studio| s.cancel(id))
+            btn(p, "drawer-stop", "Stop", ButtonVariant::Danger, Some(&ic::STOP))
+                .on_press(move |s: &mut Studio| s.cancel(id))
         }))
         .child(btn(p, "drawer-copy", "Copy", ButtonVariant::GhostMuted, Some(&ic::COPY)).on_press_tx(
             move |s: &mut Studio, tx: &mut Tx| {
@@ -226,33 +225,74 @@ fn drawer(s: &Studio, p: &Pal) -> El {
                 s.copy(t, "console output", tx);
             },
         ))
-        .child(btn(p, "drawer-clear", "Clear", ButtonVariant::GhostMuted, None).on_press(move |s: &mut Studio| {
-            match id {
+        .child(btn(p, "drawer-clear", "Clear", ButtonVariant::GhostMuted, None).on_press(
+            move |s: &mut Studio| match id {
                 ConsoleId::Hub => s.hub.clear(),
                 ConsoleId::Build => s.build.clear(),
                 ConsoleId::Analyzer => s.analyzer.clear(),
-            }
-        }))
-        .child(nav_button(p, "drawer-close", "Close console", &ic::CLOSE, false).on_press(|s: &mut Studio| s.drawer_open = false));
+            },
+        ))
+        .child(
+            nav_button(p, "drawer-close", "Close console", &ic::CLOSE, false)
+                .on_press(|s: &mut Studio| s.drawer_open = false),
+        );
     col()
         .key("drawer")
         .w_full()
         .child(bar)
         .children((!c.preview.is_empty()).then(|| {
-            text(format!("$ {}", c.preview)).key("drawer-cmd").font(UI_SMALL.mono()).color(p.faint).px(16.0).pb(4.0).truncate()
+            text(format!("$ {}", c.preview))
+                .key("drawer-cmd")
+                .font(UI_SMALL.mono())
+                .color(p.faint)
+                .px(16.0)
+                .pb(4.0)
+                .truncate()
         }))
-        .child(console::body(s, p, id, "drawer-lines", 220.0, "Run a phone, Treble or build command to stream its output here."))
+        .children(
+            (id == ConsoleId::Build && c.status == RunStatus::Running)
+                .then(|| {
+                    if c.progress_lanes.is_empty() {
+                        c.progress.as_ref().map(|progress| progress.label())
+                    } else {
+                        Some(c.progress_lanes.values().map(|progress| progress.label()).collect::<Vec<_>>().join("\n"))
+                    }
+                })
+                .flatten()
+                .filter(|label| !label.is_empty())
+                .map(|label| {
+                    text(label).key("drawer-progress").font(UI_SMALL).color(p.info.fg).px(16.0).pb(4.0).wrap()
+                }),
+        )
+        .child(console::body(
+            s,
+            p,
+            id,
+            "drawer-lines",
+            220.0,
+            "Run a phone, Treble or build command to stream its output here.",
+        ))
 }
 
 fn toasts(s: &Studio, p: &Pal) -> Option<El> {
     if s.toasts.is_empty() {
         return None;
     }
-    let stack = s.toasts.iter().fold(col().key("toast-stack").role("region").label("Notifications").gap(8.0).items_end(), |c, t| {
-        let id = t.id;
-        let lead = if t.error { (&ic::CIRCLE_EXCLAMATION, p.danger.fg) } else { (&ic::CIRCLE_CHECK, p.success.fg) };
-        c.child(toast(p, &format!("toast-{id}"), Some(lead), &t.title, None, toast_close(p).on_press(move |s: &mut Studio| s.dismiss_toast(id))))
-    });
+    let stack = s.toasts.iter().fold(
+        col().key("toast-stack").role("region").label("Notifications").gap(8.0).items_end(),
+        |c, t| {
+            let id = t.id;
+            let lead = if t.error { (&ic::CIRCLE_EXCLAMATION, p.danger.fg) } else { (&ic::CIRCLE_CHECK, p.success.fg) };
+            c.child(toast(
+                p,
+                &format!("toast-{id}"),
+                Some(lead),
+                &t.title,
+                None,
+                toast_close(p).on_press(move |s: &mut Studio| s.dismiss_toast(id)),
+            ))
+        },
+    );
     Some(stack.pin(None, None, Some(32.0), Some(48.0)).raise())
 }
 
@@ -283,7 +323,12 @@ const ENTRIES: &[(&str, &str, Option<&str>, Action)] = &[
     ("Pull xnuhost.log", "Copy it to out/session-logs/ and open it", None, Action::PullXnuhost),
     ("Home", "The phone, its mode and the next step", Some("1"), Action::Tab(Tab::Home)),
     ("Samsung / OneOS", "Switch, return, staging, the OneOS app, xnuhost.conf", Some("2"), Action::Tab(Tab::Samsung)),
-    ("Treble / Android One", "Probe, non-PAC table, standalone launcher, slot _b GSI", Some("3"), Action::Tab(Tab::Treble)),
+    (
+        "Treble / Android One",
+        "Probe, non-PAC table, standalone launcher, slot _b GSI",
+        Some("3"),
+        Action::Tab(Tab::Treble),
+    ),
     ("Build", "Build targets and fast host tests (no QEMU)", Some("4"), Action::Tab(Tab::Build)),
     ("Logs", "Live phone logs, saved sessions, analyzers, copy", Some("5"), Action::Tab(Tab::Logs)),
     ("Rescan devices", "ADB and Fastboot, xnuhost PIDs, phone logs", Some("R"), Action::Scan),
@@ -402,8 +447,14 @@ fn palette(s: &Studio, p: &Pal) -> Vec<El> {
             .on_press_tx(move |s: &mut Studio, tx: &mut Tx| run_action(s, action, tx));
         c.child(r)
     });
-    let rows = if m.is_empty() { col().key("palette-rows").padding(16.0).child(text("No command matches").font(UI).color(p.faint)) } else { rows };
-    let dialog = col().key("palette").w_full().max_h(520.0).child(input).child(col().key("palette-scroll").w_full().shrink().min_h(0.0).scroll(rune::ScrollSpec::default()).child(rows));
+    let rows = if m.is_empty() {
+        col().key("palette-rows").padding(16.0).child(text("No command matches").font(UI).color(p.faint))
+    } else {
+        rows
+    };
+    let dialog = col().key("palette").w_full().max_h(520.0).child(input).child(
+        col().key("palette-scroll").w_full().shrink().min_h(0.0).scroll(rune::ScrollSpec::default()).child(rows),
+    );
     // A press on the scrim closes it, as Desktop's outside press does.
     modal("palette", p, 680.0, Some(96.0), dialog, |s: &mut Studio| s.palette_open = false)
 }

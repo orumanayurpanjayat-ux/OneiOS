@@ -11,16 +11,8 @@ use crate::ui::pal::{Pal, UI, UI_MED, UI_SMALL};
 use crate::ui::widgets::{actions, bar, btn, crumbs, field, filter_field, labeled, mode_badge, section, state_badge};
 use crate::ui::{Studio, Tab};
 
-const CURATED: &[&str] = &[
-    "session-mode",
-    "wifi",
-    "bluetooth",
-    "haptics",
-    "pen",
-    "non-pac-emu",
-    "ram-fit-terms",
-    "timer-coalesce",
-];
+const CURATED: &[&str] =
+    &["session-mode", "wifi", "bluetooth", "haptics", "pen", "non-pac-emu", "ram-fit-terms", "timer-coalesce"];
 
 pub fn page(s: &Studio, p: &Pal) -> El {
     let end = s.active_device().map(|d| mode_badge(p, d.platform));
@@ -34,6 +26,7 @@ pub fn page(s: &Studio, p: &Pal) -> El {
         .gap(28.0)
         .child(session(p))
         .child(staging(s, p))
+        .child(system_apps(p))
         .child(app(s, p))
         .child(conf(s, p));
     col()
@@ -56,15 +49,23 @@ fn session(p: &Pal) -> El {
     let main = actions(
         "sam-main",
         vec![
-            btn(p, "sam-switch", "Switch to iOS", ButtonVariant::Contrast, Some(&ic::ARROW_RIGHT)).on_press(|s: &mut Studio| {
-                let vc = s.inputs.version_code.text.trim().to_string();
-                let spec = commands::phone_switch(&s.paths, s.serial().as_deref(), (!vc.is_empty()).then_some(vc.as_str()));
-                s.run_hub(spec)
-            }),
-            btn(p, "sam-return", "Return to One UI", ButtonVariant::Warning, Some(&ic::ARROW_LEFT)).on_press(|s: &mut Studio| {
-                let spec = commands::phone_return(&s.paths, s.serial().as_deref());
-                s.run_hub(spec)
-            }),
+            btn(p, "sam-switch", "Switch to iOS", ButtonVariant::Contrast, Some(&ic::ARROW_RIGHT)).on_press(
+                |s: &mut Studio| {
+                    let vc = s.inputs.version_code.text.trim().to_string();
+                    let spec = commands::phone_switch(
+                        &s.paths,
+                        s.serial().as_deref(),
+                        (!vc.is_empty()).then_some(vc.as_str()),
+                    );
+                    s.run_hub(spec)
+                },
+            ),
+            btn(p, "sam-return", "Return to One UI", ButtonVariant::Warning, Some(&ic::ARROW_LEFT)).on_press(
+                |s: &mut Studio| {
+                    let spec = commands::phone_return(&s.paths, s.serial().as_deref());
+                    s.run_hub(spec)
+                },
+            ),
             btn(p, "sam-follow", "Follow live xnuhost.log", ButtonVariant::Neutral, Some(&ic::TERMINAL))
                 .on_press(|s: &mut Studio| s.follow_kind("xnuhost")),
         ],
@@ -88,11 +89,13 @@ fn session(p: &Pal) -> El {
                 let spec = commands::phone_display_restart(&s.paths, s.serial().as_deref());
                 s.run_hub(spec)
             }),
-            btn(p, "sam-pull", "Pull iOS log", ButtonVariant::GhostMuted, Some(&ic::DOWNLOAD)).on_press(|s: &mut Studio| {
-                let target = s.inputs.ioslog_target.text.clone();
-                let spec = commands::phone_pull_log(&s.paths, s.serial().as_deref(), &target);
-                s.run_hub_res(spec)
-            }),
+            btn(p, "sam-pull", "Pull iOS log", ButtonVariant::GhostMuted, Some(&ic::DOWNLOAD)).on_press(
+                |s: &mut Studio| {
+                    let target = s.inputs.ioslog_target.text.clone();
+                    let spec = commands::phone_pull_log(&s.paths, s.serial().as_deref(), &target);
+                    s.run_hub_res(spec)
+                },
+            ),
         ],
     );
     section(
@@ -104,33 +107,103 @@ fn session(p: &Pal) -> El {
     )
 }
 
+fn system_apps(p: &Pal) -> El {
+    section(
+        p,
+        "sam-system-apps",
+        "System apps",
+        "In One UI, prepare stock apps before booting an upgrade or request a rebuild if stock apps show cloud icons. Switch to iOS to apply, then clear the request after checking the apps.",
+        actions(
+            "sam-system-app-actions",
+            vec![
+                btn(p, "sam-app-prepare", "Prepare upgrade", ButtonVariant::Neutral, None).on_press(
+                    |s: &mut Studio| {
+                        let spec = commands::phone_system_apps(
+                            &s.paths,
+                            s.serial().as_deref(),
+                            "prepare-upgrade",
+                            "Prepare system apps for upgrade",
+                        );
+                        s.run_hub(spec)
+                    },
+                ),
+                btn(p, "sam-app-restore", "Restore stock app registrations", ButtonVariant::Neutral, None).on_press(
+                    |s: &mut Studio| {
+                        let spec = commands::phone_system_apps(
+                            &s.paths,
+                            s.serial().as_deref(),
+                            "restore",
+                            "Rebuild stock app registrations",
+                        );
+                        s.run_hub(spec)
+                    },
+                ),
+                btn(p, "sam-app-clear", "Clear request", ButtonVariant::GhostMuted, None).on_press(|s: &mut Studio| {
+                    let spec = commands::phone_system_apps(
+                        &s.paths,
+                        s.serial().as_deref(),
+                        "clear",
+                        "Clear system app request",
+                    );
+                    s.run_hub(spec)
+                }),
+            ],
+        ),
+    )
+}
+
 fn staging(s: &Studio, p: &Pal) -> El {
     let fields = row()
         .key("stage-fields")
         .w_full()
         .gap(12.0)
         .flex_wrap()
-        .child(labeled(p, "l-vc", "versionCode for Switch (optional)", field(p, "in-vc", &s.inputs.version_code, "e.g. 580", |s: &mut Studio| &mut s.inputs.version_code)))
-        .child(labeled(p, "l-rt", "Runtime directory", field(p, "in-rt", &s.inputs.stage_runtime, "out/stage/runtime", |s: &mut Studio| &mut s.inputs.stage_runtime)))
-        .child(labeled(p, "l-mf", "Image files (kernel.kc, ...)", field(p, "in-mf", &s.inputs.stage_manifest, "out/kernel/24A446", |s: &mut Studio| &mut s.inputs.stage_manifest)));
+        .child(labeled(
+            p,
+            "l-vc",
+            "versionCode for Switch (optional)",
+            field(p, "in-vc", &s.inputs.version_code, "e.g. 580", |s: &mut Studio| &mut s.inputs.version_code),
+        ))
+        .child(labeled(
+            p,
+            "l-rt",
+            "Runtime directory",
+            field(p, "in-rt", &s.inputs.stage_runtime, "out/stage/runtime", |s: &mut Studio| {
+                &mut s.inputs.stage_runtime
+            }),
+        ))
+        .child(labeled(
+            p,
+            "l-mf",
+            "Image files (kernel.kc, ...)",
+            field(p, "in-mf", &s.inputs.stage_manifest, "out/kernel/24B156", |s: &mut Studio| {
+                &mut s.inputs.stage_manifest
+            }),
+        ));
     let buttons = actions(
         "stage-actions",
         vec![
-            btn(p, "stage-rt", "Stage runtime", ButtonVariant::Neutral, Some(&ic::DOWNLOAD)).on_press(|s: &mut Studio| {
-                let dir = s.inputs.stage_runtime.text.clone();
-                let spec = commands::phone_stage(&s.paths, s.serial().as_deref(), "runtime", &dir);
-                s.run_hub_res(spec)
-            }),
-            btn(p, "stage-rt-asis", "Stage runtime as is", ButtonVariant::GhostMuted, None).on_press(|s: &mut Studio| {
-                let dir = s.inputs.stage_runtime.text.clone();
-                let spec = commands::phone_stage(&s.paths, s.serial().as_deref(), "runtime-asis", &dir);
-                s.run_hub_res(spec)
-            }),
-            btn(p, "stage-mf", "Stage image files", ButtonVariant::Neutral, Some(&ic::DOWNLOAD)).on_press(|s: &mut Studio| {
-                let dir = s.inputs.stage_manifest.text.clone();
-                let spec = commands::phone_manifest_stage(&s.paths, s.serial().as_deref(), &dir);
-                s.run_hub_res(spec)
-            }),
+            btn(p, "stage-rt", "Stage runtime", ButtonVariant::Neutral, Some(&ic::DOWNLOAD)).on_press(
+                |s: &mut Studio| {
+                    let dir = s.inputs.stage_runtime.text.clone();
+                    let spec = commands::phone_stage(&s.paths, s.serial().as_deref(), "runtime", &dir);
+                    s.run_hub_res(spec)
+                },
+            ),
+            btn(p, "stage-rt-asis", "Stage runtime as is", ButtonVariant::GhostMuted, None).on_press(
+                |s: &mut Studio| {
+                    let dir = s.inputs.stage_runtime.text.clone();
+                    let spec = commands::phone_stage(&s.paths, s.serial().as_deref(), "runtime-asis", &dir);
+                    s.run_hub_res(spec)
+                },
+            ),
+            btn(p, "stage-mf", "Stage image files", ButtonVariant::Neutral, Some(&ic::DOWNLOAD)).on_press(
+                |s: &mut Studio| {
+                    let dir = s.inputs.stage_manifest.text.clone();
+                    let spec = commands::phone_manifest_stage(&s.paths, s.serial().as_deref(), &dir);
+                    s.run_hub_res(spec)
+                },
+            ),
         ],
     );
     section(
@@ -146,15 +219,27 @@ fn app(s: &Studio, p: &Pal) -> El {
     let body = col()
         .w_full()
         .gap(12.0)
-        .child(labeled(p, "l-apk", "APK path or CI tag (empty: the one built here)", field(p, "in-apk", &s.inputs.app_apk, "optional", |s: &mut Studio| &mut s.inputs.app_apk)))
+        .child(labeled(
+            p,
+            "l-apk",
+            "APK path or CI tag (empty: the one built here)",
+            field(p, "in-apk", &s.inputs.app_apk, "optional", |s: &mut Studio| &mut s.inputs.app_apk),
+        ))
         .child(actions(
             "app-actions",
             vec![
-                btn(p, "app-install", "Install or update", ButtonVariant::Neutral, Some(&ic::DOWNLOAD)).on_press(|s: &mut Studio| {
-                    let apk = s.inputs.app_apk.text.trim().to_string();
-                    let spec = commands::app_cmd(&s.paths, s.serial().as_deref(), "install", (!apk.is_empty()).then_some(apk.as_str()));
-                    s.run_hub(spec)
-                }),
+                btn(p, "app-install", "Install or update", ButtonVariant::Neutral, Some(&ic::DOWNLOAD)).on_press(
+                    |s: &mut Studio| {
+                        let apk = s.inputs.app_apk.text.trim().to_string();
+                        let spec = commands::app_cmd(
+                            &s.paths,
+                            s.serial().as_deref(),
+                            "install",
+                            (!apk.is_empty()).then_some(apk.as_str()),
+                        );
+                        s.run_hub(spec)
+                    },
+                ),
                 btn(p, "app-scripts", "Stage scripts", ButtonVariant::GhostMuted, None).on_press(|s: &mut Studio| {
                     let spec = commands::app_cmd(&s.paths, s.serial().as_deref(), "stage-scripts", None);
                     s.run_hub(spec)
@@ -206,7 +291,10 @@ fn visible_switches(s: &Studio) -> Vec<&SwitchSpec> {
     } else {
         s.switches
             .iter()
-            .filter(|w| w.name.to_ascii_lowercase().contains(&q) || w.help.to_ascii_lowercase().contains(&q))
+            .filter(|w| {
+                crate::logs::contains_ignore_ascii_case(&w.name, &q)
+                    || crate::logs::contains_ignore_ascii_case(&w.help, &q)
+            })
             .take(24)
             .collect()
     };
@@ -227,8 +315,14 @@ fn switch_row(s: &Studio, p: &Pal, w: &SwitchSpec) -> El {
         let on = current.as_deref() == Some(opt.as_str());
         let (k, v) = (w.name.clone(), opt.clone());
         r.child(
-            btn(p, &format!("sw-{}-{}", w.name, opt), opt.clone(), if on { ButtonVariant::Contrast } else { ButtonVariant::GhostMuted }, None)
-                .on_press(move |s: &mut Studio| set_conf(s, k.clone(), v.clone())),
+            btn(
+                p,
+                &format!("sw-{}-{}", w.name, opt),
+                opt.clone(),
+                if on { ButtonVariant::Contrast } else { ButtonVariant::GhostMuted },
+                None,
+            )
+            .on_press(move |s: &mut Studio| set_conf(s, k.clone(), v.clone())),
         )
     });
     let name = w.name.clone();
@@ -261,8 +355,14 @@ fn conf(s: &Studio, p: &Pal) -> El {
     let top = actions(
         "conf-top",
         vec![
-            btn(p, "conf-read", if s.conf_loaded { "Reload from phone" } else { "Read from phone" }, ButtonVariant::Neutral, Some(&ic::REFRESH))
-                .on_press(|s: &mut Studio| s.refresh_phone_conf()),
+            btn(
+                p,
+                "conf-read",
+                if s.conf_loaded { "Reload from phone" } else { "Read from phone" },
+                ButtonVariant::Neutral,
+                Some(&ic::REFRESH),
+            )
+            .on_press(|s: &mut Studio| s.refresh_phone_conf()),
             btn(p, "conf-clear", "Reset all", ButtonVariant::Danger, None).on_press(|s: &mut Studio| {
                 let spec = commands::phone_conf_clear(&s.paths, s.serial().as_deref());
                 s.run_hub(spec);
@@ -276,8 +376,18 @@ fn conf(s: &Studio, p: &Pal) -> El {
         .gap(8.0)
         .items_end()
         .flex_wrap()
-        .child(labeled(p, "l-ck", "Key", field(p, "in-ck", &s.inputs.conf_key, "e.g. wifi", |s: &mut Studio| &mut s.inputs.conf_key)))
-        .child(labeled(p, "l-cv", "Value", field(p, "in-cv", &s.inputs.conf_val, "e.g. auto", |s: &mut Studio| &mut s.inputs.conf_val)))
+        .child(labeled(
+            p,
+            "l-ck",
+            "Key",
+            field(p, "in-ck", &s.inputs.conf_key, "e.g. wifi", |s: &mut Studio| &mut s.inputs.conf_key),
+        ))
+        .child(labeled(
+            p,
+            "l-cv",
+            "Value",
+            field(p, "in-cv", &s.inputs.conf_val, "e.g. auto", |s: &mut Studio| &mut s.inputs.conf_val),
+        ))
         .child(btn(p, "conf-set", "Set", ButtonVariant::Neutral, None).on_press(|s: &mut Studio| {
             let (k, v) = (s.inputs.conf_key.text.trim().to_string(), s.inputs.conf_val.text.trim().to_string());
             set_conf(s, k, v)
@@ -287,19 +397,33 @@ fn conf(s: &Studio, p: &Pal) -> El {
             unset_conf(s, k)
         }));
     let active = if s.conf_entries.is_empty() {
-        text(if s.conf_loaded { "No overrides: the phone runs its defaults." } else { "Read from phone to see its overrides." }).font(UI).color(p.faint)
+        text(if s.conf_loaded {
+            "No overrides: the phone runs its defaults."
+        } else {
+            "Read from phone to see its overrides."
+        })
+        .font(UI)
+        .color(p.faint)
     } else {
-        s.conf_entries.iter().fold(row().key("conf-active").gap(6.0).flex_wrap(), |r, e| r.child(state_badge(p.info, format!("{}={}", e.key, e.value))))
+        s.conf_entries.iter().fold(row().key("conf-active").gap(6.0).flex_wrap(), |r, e| {
+            r.child(state_badge(p.info, format!("{}={}", e.key, e.value)))
+        })
     };
-    let table = visible_switches(s).into_iter().fold(col().key("conf-table").w_full(), |c, w| c.child(switch_row(s, p, w)));
+    let table =
+        visible_switches(s).into_iter().fold(col().key("conf-table").w_full(), |c, w| c.child(switch_row(s, p, w)));
     let body = col()
         .w_full()
         .gap(12.0)
         .child(top)
         .child(active)
-        .child(filter_field(p, "conf-filter", &s.inputs.conf_filter, "Filter switches by name or help", |s: &mut Studio| &mut s.inputs.conf_filter, |s: &mut Studio, _| {
-            s.inputs.conf_filter = rune::TextEdit::new("")
-        }))
+        .child(filter_field(
+            p,
+            "conf-filter",
+            &s.inputs.conf_filter,
+            "Filter switches by name or help",
+            |s: &mut Studio| &mut s.inputs.conf_filter,
+            |s: &mut Studio, _| s.inputs.conf_filter = rune::TextEdit::new(""),
+        ))
         .child(table)
         .child(manual);
     section(

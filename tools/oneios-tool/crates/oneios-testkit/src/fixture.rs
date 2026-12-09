@@ -29,7 +29,8 @@ fn hosted_kernel() -> Vec<u8> {
         put32(at, value);
     }
     // (command offset, vmaddr low word, file offset, file size, initial protection)
-    for (at, va, fileoff, filesize, prot) in [(32, 0x0700_4000u32, 176u32, 30u32, 5u32), (104, 0x0800_0000, 208, 16, 3)] {
+    for (at, va, fileoff, filesize, prot) in [(32, 0x0700_4000u32, 176u32, 30u32, 5u32), (104, 0x0800_0000, 208, 16, 3)]
+    {
         put32(at, 0x19);
         put32(at + 4, 72);
         put32(at + 24, va);
@@ -39,7 +40,17 @@ fn hosted_kernel() -> Vec<u8> {
         put32(at + 56, 7);
         put32(at + 60, prot);
     }
-    for (at, insn) in [(176, MRS_MPIDR | 3), (180, 0xd503_201f), (184, MRS_MPIDR | 17), (188, 0xd65f_03c0), (192, MRS_MPIDR), (196, 0xaa00_03e0), (200, 0xd503_245f), (208, MRS_MPIDR | 1), (212, 0x1234_5678)] {
+    for (at, insn) in [
+        (176, MRS_MPIDR | 3),
+        (180, 0xd503_201f),
+        (184, MRS_MPIDR | 17),
+        (188, 0xd65f_03c0),
+        (192, MRS_MPIDR),
+        (196, 0xaa00_03e0),
+        (200, 0xd503_245f),
+        (208, MRS_MPIDR | 1),
+        (212, 0x1234_5678),
+    ] {
         put32(at, insn);
     }
     data
@@ -47,7 +58,21 @@ fn hosted_kernel() -> Vec<u8> {
 
 /// One odc cpio record.
 fn cpio(out: &mut Vec<u8>, name: &str, mode: u32, data: &[u8]) {
-    write!(out, "070707{:06o}{:06o}{:06o}{:06o}{:06o}{:06o}{:06o}{:011o}{:06o}{:011o}", 1, 2, mode, 0, 0, 1, 0, 0, name.len() + 1, data.len()).unwrap();
+    write!(
+        out,
+        "070707{:06o}{:06o}{:06o}{:06o}{:06o}{:06o}{:06o}{:011o}{:06o}{:011o}",
+        1,
+        2,
+        mode,
+        0,
+        0,
+        1,
+        0,
+        0,
+        name.len() + 1,
+        data.len()
+    )
+    .unwrap();
     out.extend_from_slice(name.as_bytes());
     out.push(0);
     out.extend_from_slice(data);
@@ -78,10 +103,25 @@ fn sdk_payload() -> Result<Vec<u8>> {
     cpio(&mut archive, &format!("{PLATFORM}/CoreEntitlements/V2/Acceleration.h"), 0o100644, acceleration.as_bytes());
     cpio(&mut archive, &format!("{PLATFORM}/CoreEntitlements/Current"), 0o120755, b"V2");
     cpio(&mut archive, &format!("{PLATFORM}/TrustCache/API.h"), 0o100644, b"/* made-up stand-in: TrustCache */\n");
-    cpio(&mut archive, &format!("{PLATFORM}/CodeSignature/Entitlements.h"), 0o100644, b"/* made-up stand-in: CodeSignature */\n");
-    cpio(&mut archive, &format!("{PLATFORM}/TrustedExecutionMonitor/API.h"), 0o100644, b"/* made-up stand-in: TXM */\n");
+    cpio(
+        &mut archive,
+        &format!("{PLATFORM}/CodeSignature/Entitlements.h"),
+        0o100644,
+        b"/* made-up stand-in: CodeSignature */\n",
+    );
+    cpio(
+        &mut archive,
+        &format!("{PLATFORM}/TrustedExecutionMonitor/API.h"),
+        0o100644,
+        b"/* made-up stand-in: TXM */\n",
+    );
     cpio(&mut archive, &format!("{PLATFORM}/Other/NotKept.h"), 0o100644, b"/* outside the four folders */\n");
-    cpio(&mut archive, "./System/Library/Frameworks/Kernel.framework/Versions/A/Headers/other.h", 0o100644, b"/* outside */\n");
+    cpio(
+        &mut archive,
+        "./System/Library/Frameworks/Kernel.framework/Versions/A/Headers/other.h",
+        0o100644,
+        b"/* outside */\n",
+    );
     cpio(&mut archive, "TRAILER!!!", 0, b"");
     pbzx(&archive)
 }
@@ -89,15 +129,24 @@ fn sdk_payload() -> Result<Vec<u8>> {
 fn kdk_payload() -> Result<Vec<u8>> {
     let mut archive = Vec::new();
     cpio(&mut archive, "./System/Library/Kernels/kernel", 0o100755, b"made-up: no kernel");
-    cpio(&mut archive, "./System/Library/KernelSupport/CoreEntitlements/V2/Kernel.h", 0o100644, b"/* made-up stand-in for the KDK's Kernel.h */\n");
+    cpio(
+        &mut archive,
+        "./System/Library/KernelSupport/CoreEntitlements/V2/Kernel.h",
+        0o100644,
+        b"/* made-up stand-in for the KDK's Kernel.h */\n",
+    );
     cpio(&mut archive, "./System/Library/KernelSupport/Later/not-read.a", 0o100644, b"the reader stops here");
-    archive.extend_from_slice(b"these bytes are no cpio record: a reader that goes on fails here, and then some more of them");
+    archive.extend_from_slice(
+        b"these bytes are no cpio record: a reader that goes on fails here, and then some more of them",
+    );
     pbzx(&archive)
 }
 
 fn kdk_pkg() -> Result<Vec<u8>> {
     let (sdk, kdk) = (sdk_payload()?, kdk_payload()?);
-    let payload = |offset: usize, length: usize| format!("<file><name>Payload</name><type>file</type><data><offset>{offset}</offset><length>{length}</length><encoding style=\"application/octet-stream\"/></data></file>");
+    let payload = |offset: usize, length: usize| {
+        format!("<file><name>Payload</name><type>file</type><data><offset>{offset}</offset><length>{length}</length><encoding style=\"application/octet-stream\"/></data></file>")
+    };
     let toc = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xar><toc><file><name>KDK_SDK.pkg</name><type>directory</type>{}</file><file><name>KDK.pkg</name><type>directory</type>{}</file><file><name>Distribution</name><type>file</type><data><offset>{}</offset><length>4</length><encoding style=\"application/x-gzip\"/></data></file></toc></xar>\n",
         payload(0, sdk.len()),
@@ -119,7 +168,6 @@ fn kdk_pkg() -> Result<Vec<u8>> {
     out.extend_from_slice(b"dist");
     Ok(out)
 }
-
 
 /// A minimal signed arm64e Mach-O of FILETYPE (2 MH_EXECUTE, 6 MH_DYLIB, 8 MH_BUNDLE): an LC_BUILD_VERSION for iOS
 /// 27.0, PAYLOAD as its code, an embedded signature with one SHA-256 code directory of IDENTIFIER (4 KiB pages; ad

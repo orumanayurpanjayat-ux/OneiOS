@@ -104,7 +104,10 @@ fn lines(doc: &str, first: usize) -> Result<Vec<Line>> {
         if body.is_empty() || body.starts_with('#') {
             continue;
         }
-        if raw.contains('\t') && raw.len() - raw.trim_start().len() > 0 && raw[..raw.len() - raw.trim_start().len()].contains('\t') {
+        if raw.contains('\t')
+            && raw.len() - raw.trim_start().len() > 0
+            && raw[..raw.len() - raw.trim_start().len()].contains('\t')
+        {
             bail!("line {number}: a tab in the indentation");
         }
         let mut indent = trimmed.len() - body.len();
@@ -150,7 +153,11 @@ fn unquote(s: &str) -> Result<String> {
 
 /// The scalars of a flow sequence `[ a, 'b', ... ]`.
 fn flow(s: &str) -> Result<Y> {
-    let inner = s.trim().strip_prefix('[').and_then(|x| x.trim_end().strip_suffix(']')).ok_or_else(|| anyhow!("{s:?}: not a flow sequence"))?;
+    let inner = s
+        .trim()
+        .strip_prefix('[')
+        .and_then(|x| x.trim_end().strip_suffix(']'))
+        .ok_or_else(|| anyhow!("{s:?}: not a flow sequence"))?;
     let mut items = Vec::new();
     let (mut cur, mut quote) = (String::new(), None::<char>);
     let mut chars = inner.chars().peekable();
@@ -244,7 +251,8 @@ fn block(ls: &[Line], i: &mut usize, indent: usize) -> Result<Y> {
         if l.indent > indent {
             bail!("line {}: indented more than its mapping", l.number);
         }
-        let (key, rest) = split_key(&l.text).ok_or_else(|| anyhow!("line {}: not a 'key: value' line: {:?}", l.number, l.text))?;
+        let (key, rest) =
+            split_key(&l.text).ok_or_else(|| anyhow!("line {}: not a 'key: value' line: {:?}", l.number, l.text))?;
         *i += 1;
         let v = if !rest.is_empty() {
             value(rest)?
@@ -336,7 +344,11 @@ pub fn exports(text: &str, target: &str) -> Result<Vec<Exports>> {
                 }
             }
         }
-        let install_name = d.get("install-name").and_then(Y::as_str).ok_or_else(|| anyhow!("a document has no install-name"))?.to_string();
+        let install_name = d
+            .get("install-name")
+            .and_then(Y::as_str)
+            .ok_or_else(|| anyhow!("a document has no install-name"))?
+            .to_string();
         out.push(Exports { install_name, symbols, reexports });
     }
     Ok(out)
@@ -362,9 +374,51 @@ pub struct Stub {
 /// A scalar as plain text when YAML reads it back as the same string, else single-quoted.
 fn scalar(s: &str) -> String {
     let plain = !s.is_empty()
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.' | b'/' | b'-' | b'+' | b'@' | b'<' | b'>' | b'(' | b')' | b'=' | b'~' | b'^' | b';'))
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'$'
+                        | b'.'
+                        | b'/'
+                        | b'-'
+                        | b'+'
+                        | b'@'
+                        | b'<'
+                        | b'>'
+                        | b'('
+                        | b')'
+                        | b'='
+                        | b'~'
+                        | b'^'
+                        | b';'
+                )
+        })
         && !s.starts_with(['-', '@', '<', '>', '(', ')', '=', '~', '^', ';', '.', '+'])
-        && !matches!(s, "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "True" | "False" | "Null" | "Yes" | "No" | "On" | "Off" | "TRUE" | "FALSE" | "NULL" | "YES" | "NO" | "ON" | "OFF")
+        && !matches!(
+            s,
+            "true"
+                | "false"
+                | "null"
+                | "yes"
+                | "no"
+                | "on"
+                | "off"
+                | "True"
+                | "False"
+                | "Null"
+                | "Yes"
+                | "No"
+                | "On"
+                | "Off"
+                | "TRUE"
+                | "FALSE"
+                | "NULL"
+                | "YES"
+                | "NO"
+                | "ON"
+                | "OFF"
+        )
         && s.parse::<f64>().is_err();
     if plain {
         s.to_string()
@@ -546,25 +600,49 @@ exports:
         let docs = exports(&text, "arm64e-ios").unwrap();
         assert_eq!(docs.len(), 2);
         assert_eq!(docs[0].reexports, vec!["/usr/lib/a.dylib", "/usr/lib/b.dylib"]);
-        for s in ["_a", "_$s3Foo", "-[Weird name]", "true", "_w", "_tls", "_OBJC_CLASS_$_Cls", "_OBJC_METACLASS_$_Cls", "_OBJC_EHTYPE_$_Eh", "_OBJC_IVAR_$_Cls._i"] {
+        for s in [
+            "_a",
+            "_$s3Foo",
+            "-[Weird name]",
+            "true",
+            "_w",
+            "_tls",
+            "_OBJC_CLASS_$_Cls",
+            "_OBJC_METACLASS_$_Cls",
+            "_OBJC_EHTYPE_$_Eh",
+            "_OBJC_IVAR_$_Cls._i",
+        ] {
             assert!(docs[0].symbols.contains(s), "{s}");
         }
         assert_eq!(docs[0].symbols.len(), 10);
         assert!(docs[1].symbols.contains("_in_a"));
         let parsed = parse(&text).unwrap();
         assert_eq!(parsed[0].get("current-version").and_then(Y::as_str), Some("382.5.3"));
-        assert_eq!(parsed[0].get("parent-umbrella").unwrap().items()[0].get("umbrella").and_then(Y::as_str), Some("System"));
+        assert_eq!(
+            parsed[0].get("parent-umbrella").unwrap().items()[0].get("umbrella").and_then(Y::as_str),
+            Some("System")
+        );
     }
 
     #[test]
     fn the_layout_of_the_24a446_stubs() {
         // usr/lib/libAmber.tbd as `ipsw dyld tbd` wrote it for 24A446 (the text is not Apple's: names only)
-        let stub = Stub { install_name: "/usr/lib/libAmber.dylib".into(), current_version: Some("1".into()), symbols: vec!["_AmberDiskImagePluginCreate".into()], ..Default::default() };
+        let stub = Stub {
+            install_name: "/usr/lib/libAmber.dylib".into(),
+            current_version: Some("1".into()),
+            symbols: vec!["_AmberDiskImagePluginCreate".into()],
+            ..Default::default()
+        };
         assert_eq!(
             write_file(&[&stub], "arm64e-ios"),
             "--- !tapi-tbd\ntbd-version:          4\ntargets:              [ arm64e-ios ]\ninstall-name:         '/usr/lib/libAmber.dylib'\ncurrent-version:      1\nexports:\n  - targets:          [ arm64e-ios ]\n    symbols:          [ _AmberDiskImagePluginCreate ]\n...\n"
         );
-        let two = Stub { install_name: "/usr/lib/dyld".into(), symbols: vec!["__dyld_start".into(), "_lldb_image_notifier".into()], objc_classes: vec!["A".into()], ..Default::default() };
+        let two = Stub {
+            install_name: "/usr/lib/dyld".into(),
+            symbols: vec!["__dyld_start".into(), "_lldb_image_notifier".into()],
+            objc_classes: vec!["A".into()],
+            ..Default::default()
+        };
         assert_eq!(
             write_doc(&two, "arm64e-ios"),
             "--- !tapi-tbd\ntbd-version:          4\ntargets:              [ arm64e-ios ]\ninstall-name:         '/usr/lib/dyld'\nexports:\n  - targets:          [ arm64e-ios ]\n    symbols:          [ __dyld_start,\n                       _lldb_image_notifier ]\n    objc-classes:    [ A ]\n"

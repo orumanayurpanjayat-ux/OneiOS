@@ -75,7 +75,13 @@ pub struct Args {
 /// A function's features: (the counted keys sorted by key, its size, its count of calls out).
 type Features = (Vec<(String, u32)>, u64, usize);
 
-fn features(image: &Image, start: u64, end: u64, call_name: &dyn Fn(u64) -> Option<String>, data_name: &dyn Fn(u64) -> Option<String>) -> Features {
+fn features(
+    image: &Image,
+    start: u64,
+    end: u64,
+    call_name: &dyn Fn(u64) -> Option<String>,
+    data_name: &dyn Fn(u64) -> Option<String>,
+) -> Features {
     let Some(blob) = image.read(start, end - start) else { return (Vec::new(), end - start, 0) };
     let scanned = scan(blob, start);
     let (mut found, mut count): (BTreeMap<String, u32>, usize) = (BTreeMap::new(), 0);
@@ -128,7 +134,8 @@ fn first_name(symbols: &Symbols, address: u64) -> Option<String> {
 
 /// The symbols inside the image's code segments, sorted.
 fn code_starts(image: &Image, symbols: &Symbols) -> Vec<u64> {
-    let code: Vec<(u64, u64)> = image.segments.iter().filter(|s| s.name.contains("EXEC")).map(|s| (s.va, s.va + s.size)).collect();
+    let code: Vec<(u64, u64)> =
+        image.segments.iter().filter(|s| s.name.contains("EXEC")).map(|s| (s.va, s.va + s.size)).collect();
     let mut starts: Vec<u64> = symbols.keys().copied().filter(|a| code.iter().any(|(b, e)| b <= a && a < e)).collect();
     starts.sort_unstable();
     starts
@@ -175,7 +182,9 @@ impl Aligner<'_> {
     fn original(&mut self, i: usize) {
         if !self.cache_o.contains_key(&i) {
             let end = self.starts.get(i + 1).copied().unwrap_or(self.starts[i] + 64);
-            let f = features(&self.kernel, self.starts[i], end, &|a| self.name_of.get(&a).cloned(), &|a| self.data_of.get(&a).cloned());
+            let f = features(&self.kernel, self.starts[i], end, &|a| self.name_of.get(&a).cloned(), &|a| {
+                self.data_of.get(&a).cloned()
+            });
             self.cache_o.insert(i, f);
         }
     }
@@ -185,7 +194,9 @@ impl Aligner<'_> {
             return;
         }
         let other = self.shape.as_ref().and_then(|shape| {
-            self.symbols[&self.ref_starts[j]].iter().find_map(|name| shape.by_name.get(name).filter(|p| p.len() == 1).map(|p| p[0]))
+            self.symbols[&self.ref_starts[j]]
+                .iter()
+                .find_map(|name| shape.by_name.get(name).filter(|p| p.len() == 1).map(|p| p[0]))
         });
         let f = match (other, &self.shape) {
             (Some(at), Some(shape)) => {
@@ -208,7 +219,8 @@ impl Aligner<'_> {
         let ((fo, so, co), (fr, sr, cr)) = (&self.cache_o[&i], &self.cache_r[&j]);
         let (mut shared, mut union, mut meta_only_here) = (0u32, 0u32, false);
         let (mut a, mut b) = (0, 0);
-        let fo: Vec<&(String, u32)> = fo.iter().filter(|(k, _)| hidden.is_empty() || !hidden.contains(&k[2..])).collect();
+        let fo: Vec<&(String, u32)> =
+            fo.iter().filter(|(k, _)| hidden.is_empty() || !hidden.contains(&k[2..])).collect();
         while a < fo.len() || b < fr.len() {
             let order = match (fo.get(a), fr.get(b)) {
                 (Some(x), Some(y)) => x.0.cmp(&y.0),
@@ -234,7 +246,9 @@ impl Aligner<'_> {
                 }
             }
         }
-        let mut score = (if union != 0 { 2.0 * shared as f64 / union as f64 } else { 0.0 }) + 1.0 - so.abs_diff(*sr) as f64 / (*so).max(*sr) as f64 + (if co == cr { 0.3 } else { 0.0 });
+        let mut score = (if union != 0 { 2.0 * shared as f64 / union as f64 } else { 0.0 }) + 1.0
+            - so.abs_diff(*sr) as f64 / (*so).max(*sr) as f64
+            + (if co == cr { 0.3 } else { 0.0 });
         if meta_only_here {
             score = score.min(self.threshold - 0.01);
         }
@@ -267,9 +281,12 @@ impl Aligner<'_> {
             }
             at += 1;
         }
-        let mut windows: Vec<((usize, usize), (usize, usize))> = before.iter().flat_map(|a| after.iter().map(move |b| (*a, *b))).collect();
+        let mut windows: Vec<((usize, usize), (usize, usize))> =
+            before.iter().flat_map(|a| after.iter().map(move |b| (*a, *b))).collect();
         windows.sort_by_key(|(a, b)| b.0 - a.0);
-        let ((a, ra), (b, rb)) = windows.into_iter().find(|((a, ra), (b, rb))| b - a <= WINDOW && *rb > ra + 1 && rb - ra <= 3 * (b - a) + 8)?;
+        let ((a, ra), (b, rb)) = windows
+            .into_iter()
+            .find(|((a, ra), (b, rb))| b - a <= WINDOW && *rb > ra + 1 && rb - ra <= 3 * (b - a) + 8)?;
         let (left, right): (Vec<usize>, Vec<usize>) = ((a + 1..b).collect(), (ra + 1..rb).collect());
         let hidden_names: HashSet<String> = hidden.iter().filter_map(|h| self.name_of.get(h).cloned()).collect();
         let (n, k) = (left.len(), right.len());
@@ -303,11 +320,18 @@ impl Aligner<'_> {
             while x > 0 || y > 0 {
                 let orig = |s: &mut Aligner, x: usize| {
                     s.original(left[x - 1]);
-                    vec![hex(s.starts[left[x - 1]]), s.name_of.get(&s.starts[left[x - 1]]).cloned().unwrap_or_else(none), s.cache_o[&left[x - 1]].1.to_string()]
+                    vec![
+                        hex(s.starts[left[x - 1]]),
+                        s.name_of.get(&s.starts[left[x - 1]]).cloned().unwrap_or_else(none),
+                        s.cache_o[&left[x - 1]].1.to_string(),
+                    ]
                 };
                 let refr = |s: &mut Aligner, y: usize| {
                     s.reference(right[y - 1]);
-                    vec![first_name(&s.symbols, s.ref_starts[right[y - 1]]).unwrap_or_else(none), s.cache_r[&right[y - 1]].1.to_string()]
+                    vec![
+                        first_name(&s.symbols, s.ref_starts[right[y - 1]]).unwrap_or_else(none),
+                        s.cache_r[&right[y - 1]].1.to_string(),
+                    ]
                 };
                 match back[x][y] {
                     0 => {
@@ -474,7 +498,11 @@ pub fn run(args: Args) -> Result<()> {
     let mut targets: Vec<u64> = cache
         .fixups()?
         .iter()
-        .filter(|(site, fix)| aligner.index.contains_key(&fix.target) && !aligner.name_of.contains_key(&fix.target) && !kernel_ranges.iter().any(|(b, e)| b <= *site && *site < e))
+        .filter(|(site, fix)| {
+            aligner.index.contains_key(&fix.target)
+                && !aligner.name_of.contains_key(&fix.target)
+                && !kernel_ranges.iter().any(|(b, e)| b <= *site && *site < e)
+        })
         .map(|(_, fix)| fix.target)
         .collect();
     targets.sort_unstable();
@@ -490,7 +518,9 @@ pub fn run(args: Args) -> Result<()> {
             if aligner.name_of.contains_key(&target) {
                 continue;
             }
-            let Some((names, score, shared, union, before, after, kind)) = aligner.predict(target, &HashSet::new(), false) else {
+            let Some((names, score, shared, union, before, after, kind)) =
+                aligner.predict(target, &HashSet::new(), false)
+            else {
                 refused.add("no alignment", 1);
                 continue;
             };
@@ -498,7 +528,8 @@ pub fn run(args: Args) -> Result<()> {
                 refused.add("below the threshold", 1);
                 continue;
             }
-            let Some(usable) = names.iter().find(|name| native_names.get(*name) == Some(&1) && !taken.contains(*name)) else {
+            let Some(usable) = names.iter().find(|name| native_names.get(*name) == Some(&1) && !taken.contains(*name))
+            else {
                 refused.add("name absent, ambiguous or already paired", 1);
                 continue;
             };
@@ -523,7 +554,10 @@ pub fn run(args: Args) -> Result<()> {
         }
         aligner.cache_o.clear();
     }
-    let reference_name = std::path::Path::new(&args.reference).file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| anyhow!("--reference names no file"))?;
+    let reference_name = std::path::Path::new(&args.reference)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| anyhow!("--reference names no file"))?;
     let count = |kind: &'static str, right: bool| tally.get(&(kind, right)).copied().unwrap_or(0);
     let mut holdout = Value::dict();
     for kind in ["features", "position"] {

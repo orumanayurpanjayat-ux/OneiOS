@@ -21,6 +21,12 @@ oneios_awdl_active(void)
 	return 0;
 }
 
+__attribute__((weak)) uint32_t
+oneios_awdl_infra_freq(void)
+{
+	return 0;
+}
+
 void
 obt_h4_reset(struct obt_h4 *p)
 {
@@ -266,8 +272,9 @@ obt_fix_event(struct obt_shim *s, uint8_t *e, size_t n)
  *  - 0x0c6d Write LE Host Support: Simultaneous_LE_Host must be 0x00 since Core 4.1 (negroni 0337).
  *  - 0x200c LE Set Scan Enable / 0x2042 LE Set Extended Scan Enable: clear Filter_Duplicates while bluetoothd has
  *    requested Broadcom's 0xfce2 sub-op 0x1e duplicate-filter bypass for AirDrop BLE discovery.
- *  - 0x200b LE Set Scan Parameters / 0x2041 LE Set Extended Scan Parameters: while AWDL is active, shape scan
- *    windows to <=10 ms and <=10% passive / <=20% active duty cycle so BLE scans do not starve 2.4 GHz AWDL.
+ *  - 0x200b LE Set Scan Parameters / 0x2041 LE Set Extended Scan Parameters: 3-mode coex clamping
+ *    (NONE; AWDL_5G <=10 ms, <=25% passive / <=33% active when 5 GHz or unassociated + AWDL active;
+ *    2G <=10 ms, <=10% passive / <=20% active on 2.4 GHz Wi-Fi infra).
  */
 int
 obt_fix_command(const struct obt_shim *s, uint8_t *c, size_t n)
@@ -286,10 +293,15 @@ obt_fix_command(const struct obt_shim *s, uint8_t *c, size_t n)
 		c[5] = 0;
 		return 1;
 	}
-	if (((s != NULL && s->awdl_active) || oneios_awdl_active() != 0) &&
-	    (op == ONEIOS_COEX_OP_LE_SCAN_PARAMS || op == ONEIOS_COEX_OP_LE_EXT_SCAN_PARAMS) &&
+	if ((op == ONEIOS_COEX_OP_LE_SCAN_PARAMS || op == ONEIOS_COEX_OP_LE_EXT_SCAN_PARAMS) &&
 	    (size_t)c[3] + 4u == n) {
-		return oneios_bt_coex_le_scan_shape(true, op, c + 4, c[3]) ? 1 : 0;
+		const bool awdl_active = (s != NULL && s->awdl_active) || oneios_awdl_active() != 0;
+		const uint32_t infra_freq =
+		    (s != NULL && s->infra_freq_mhz != 0) ? s->infra_freq_mhz : oneios_awdl_infra_freq();
+		const unsigned mode = oneios_bt_coex_le_scan_clamp_mode(awdl_active, infra_freq);
+		if (mode != ONEIOS_COEX_LE_CLAMP_NONE) {
+			return oneios_bt_coex_le_scan_shape_mode(mode, op, c + 4, c[3]) ? 1 : 0;
+		}
 	}
 	return 0;
 }

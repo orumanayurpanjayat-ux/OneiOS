@@ -39,20 +39,29 @@ use anyhow::Result;
 // The symbols the archive must define. The class-meta symbols are mangled C++ with Mach-O's added leading
 // underscore — the names `llvm-nm` prints for the archive this generates (verified on the real archive: the
 // leaf-user-client metaclasses of the three entitled spellings, the base implementation class, the service).
-const REQUIRED: [&str; 8] =
-    ["_oneios_fairplay_start", "_native_fairplay_allocate", "__GLOBAL__sub_I_OneiOSFairPlay.cpp",
-     "__ZN13FairPlayIOKit10gMetaClassE",
-     "__ZN23FairPlayIOKitUserClient10gMetaClassE",
-     "__ZN40com_apple_driver_FairPlayIOKitUserClient10gMetaClassE",
-     "__ZN21AvpFairPlayUserClient10gMetaClassE",
-     "__ZN36com_apple_driver_TestIOKitUserClient10gMetaClassE"];
+const REQUIRED: [&str; 8] = [
+    "_oneios_fairplay_start",
+    "_native_fairplay_allocate",
+    "__GLOBAL__sub_I_OneiOSFairPlay.cpp",
+    "__ZN13FairPlayIOKit10gMetaClassE",
+    "__ZN23FairPlayIOKitUserClient10gMetaClassE",
+    "__ZN40com_apple_driver_FairPlayIOKitUserClient10gMetaClassE",
+    "__ZN21AvpFairPlayUserClient10gMetaClassE",
+    "__ZN36com_apple_driver_TestIOKitUserClient10gMetaClassE",
+];
 
 pub fn main() -> Result<()> {
     let ctx = Ctx::new("build-oneios-fairplay", "run through the kernel build")?;
     let here = ctx.repo.join("kernel/patches/oneios-hosted/fairplay");
     let source = here.join("OneiOSFairPlay.cpp");
-    gen::need_files(&[ctx.repo.join("drivers/sources.txt"), source.clone(), ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")],
-                    |path| format!("build-oneios-fairplay: {} missing", path.display()))?;
+    gen::need_files(
+        &[
+            ctx.repo.join("drivers/sources.txt"),
+            source.clone(),
+            ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"),
+        ],
+        |path| format!("build-oneios-fairplay: {} missing", path.display()),
+    )?;
     let out = ctx.tree.join("build/oneios-fairplay");
     gen::mkdirs(&out)?;
     let record = ctx.record("iokit")?;
@@ -61,8 +70,13 @@ pub fn main() -> Result<()> {
     // The classes' static initializer registers them: it must run inside the board's module load, not with the
     // kernel's own initializers. Out of __mod_init_func, and global so oneios_fairplay_start can call it.
     let late = out.join("OneiOSFairPlay.late.o");
-    gen::late_object(&gen::which("llvm-objcopy", "objcopy"), &object, &late,
-                     &["__DATA,__mod_init_func"], "__GLOBAL__sub_I_OneiOSFairPlay.cpp")?;
+    gen::late_object(
+        &gen::which("llvm-objcopy", "objcopy"),
+        &object,
+        &late,
+        &["__DATA,__mod_init_func"],
+        "__GLOBAL__sub_I_OneiOSFairPlay.cpp",
+    )?;
     let archive = out.join("liboneiosfairplay.a");
     gen::archive(&archive, &[late])?;
     gen::require_definitions(&ctx, &archive, &REQUIRED)?;
@@ -72,4 +86,6 @@ pub fn main() -> Result<()> {
 }
 
 /// The late object's initializer symbol, for the patch's call.
-pub fn late_init_symbol() -> &'static str { "__GLOBAL__sub_I_OneiOSFairPlay.cpp" }
+pub fn late_init_symbol() -> &'static str {
+    "__GLOBAL__sub_I_OneiOSFairPlay.cpp"
+}

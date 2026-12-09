@@ -1,8 +1,10 @@
 // CI (the apk and apk-macos jobs of .github/workflows/release.yml): `./gradlew --init-script <this> test` prints every unit
 // test as it starts and ends, with the whole exception of a failure, so that a test that hangs is the last
-// "STARTED" line of the log and a failure shows its message without the report. Changes nothing else of the build.
+// "STARTED" line of the log and a failure shows its message without the report, and runs JUnit test classes in
+// parallel across the runner's CPU cores.
 allprojects {
     tasks.withType(Test).configureEach {
+        maxParallelForks = Math.max(2, Runtime.runtime.availableProcessors())
         testLogging {
             events 'started', 'passed', 'skipped', 'failed'
             exceptionFormat 'full'

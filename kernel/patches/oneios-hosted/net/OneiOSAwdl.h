@@ -23,8 +23,11 @@ void oneios_awdl_init(const uint8_t mac[6], const char country[2]);
 // Returns 1 if en0 should advertise Apple80211 capability bit 32 (AWDL), 0 otherwise.
 int oneios_awdl_capable(void);
 
-// Lock-free query for Bluetooth coexistence (drivers/bluetooth/oneios_bt_h4.c): 1 while Wonder AWDL is active.
+// Lock-free queries for Bluetooth coexistence (drivers/bluetooth/oneios_bt_h4.c):
+//   oneios_awdl_active():     1 while Wonder AWDL is active.
+//   oneios_awdl_infra_freq(): current en0 infrastructure frequency in MHz (0 when unassociated).
 int oneios_awdl_active(void);
+uint32_t oneios_awdl_infra_freq(void);
 
 // Apple80211 requests handled on en0 on behalf of awdl0:
 //   VIRTUAL_IF_CREATE (94), VIRTUAL_IF_DELETE (95), VIRTUAL_IF_STATE (503).

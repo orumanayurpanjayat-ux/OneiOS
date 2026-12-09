@@ -219,11 +219,11 @@ pub enum Count {
     /// raises that kicked the iOS thread a vCPU waits for straight away (task::kick)
     KicksDirect,
     /// fix-mach-rpc: sched_setaffinity calls that put an iOS thread with its vCPU (thread_run), and the ticks
-    /// thread_run spent before the release (placement, uclamp, the queue)
+    /// thread_run spent before the release (placement, uclamp, the queue); placement requests, not migrations
     Places,
     PrepTicks,
     /// 2026-11-23: sched_setattr calls that set a vCPU thread's own uclamp.min (cpu::own_uclamp); of `Places`, those
-    /// that moved the iOS thread to the other kind of core (E <-> P); and the iOS threads' turns (counter ticks of
+    /// that requested a placement on the other kind of core (E <-> P); and the iOS threads' turns (counter ticks of
     /// thread_run, as TicksUser) by the kernel's class of the thread (cpu::hint_class): realtime, UI, default, background
     VcpuUclampSets,
     PlacesAcross,
@@ -249,6 +249,8 @@ pub struct Perf {
     pub ret_at: Counter,
     pub ret_idle: Counter,
     pub ret_kind: Counter,
+    /// Used only by this vCPU’s task::run adaptive spin policy, not by perf readers.
+    pub last_user_turn_ticks: Counter,
 }
 
 impl Default for Perf {
@@ -266,6 +268,7 @@ impl Perf {
             ret_at: Counter::new(),
             ret_idle: Counter::new(),
             ret_kind: Counter::new(),
+            last_user_turn_ticks: Counter::new(),
         }
     }
 
@@ -389,7 +392,9 @@ fn thread_cpu_ns(v: &Vcpu) -> u64 {
 
 /// How long a thread of this process waited runnable for a host CPU, in ns (/proc/self/task/TID/schedstat: run time,
 /// wait time, timeslices; CONFIG_SCHED_INFO), 0 if unknown. One named file per vCPU per report, as [`thread_psr`].
-fn thread_wait_ns(tid: i32) -> u64 {
+/// The vCPU thread's runnable-not-running ns since boot (Linux's proc_pid_schedstat), 0 with no thread or no
+/// CONFIG_SCHED_INFO. frame-gap-probe reads it per flush too (pub for cpu.rs; the probe is opt-in).
+pub(crate) fn thread_wait_ns(tid: i32) -> u64 {
     if tid <= 0 {
         return 0;
     }
@@ -410,6 +415,16 @@ fn thread_psr(tid: i32) -> i32 {
     let Some(close) = line.rfind(')') else { return -1 };
     // after ") ": field 3 (state) onwards; the processor is field 39
     line[close + 1..].split(' ').nth(37).and_then(|f| f.trim().parse().ok()).unwrap_or(-1)
+}
+
+/// Deltas from the already-maintained vCPU counters. No extra sampling or work in the trap path.
+fn trap_delta(now: &Snapshot, then: Option<&Snapshot>) -> [u64; 4] {
+    let delta = |k: usize| now.traps[k].saturating_sub(then.map_or(0, |t| t.traps[k]));
+    let sys = delta(XH_TRAP_SYSCALL as usize);
+    let fault = delta(XH_TRAP_FAULT as usize);
+    let irq = delta(XH_TRAP_INTERRUPT as usize);
+    let total = (0..now.traps.len()).map(delta).sum::<u64>();
+    [sys, fault, irq, total - sys - fault - irq]
 }
 
 /// The report now (`xh_perf_log`): since the start (the stop, SIGQUIT), else since the last report.
@@ -440,9 +455,9 @@ pub fn log(since_start: bool) {
             sum.counts[k] += p.counts[k] - then.map_or(0, |t| t.counts[k]);
         }
     }
-    let traps: u64 = sum.traps.iter().sum();
-    let (sys, fault, irq) =
-        (sum.traps[XH_TRAP_SYSCALL as usize], sum.traps[XH_TRAP_FAULT as usize], sum.traps[XH_TRAP_INTERRUPT as usize]);
+    let kinds = trap_delta(&sum, None);
+    let [sys, fault, irq, other] = kinds;
+    let traps: u64 = kinds.iter().sum();
     use Count::*;
     logi!(
         "perf: {:.1} s{}: {} task traps ({:.0}/s): syscall {}, fault {}, interrupt {}, other {}; futex sleeps: vCPU {}, \
@@ -455,7 +470,7 @@ pub fn log(since_start: bool) {
         sys,
         fault,
         irq,
-        traps - sys - fault - irq,
+        other,
         sum.count(HostSleeps),
         sum.count(TaskSleeps),
         sum.h[Step::Up as usize].n,
@@ -485,10 +500,10 @@ pub fn log(since_start: bool) {
         sum.count(KicksAgain)
     );
     // fix-mach-rpc (2026-11-15): what a release costs on the host before its hand-off (the `down` line starts after
-    // it), and how often an iOS thread was put on another vCPU's core (one sched_setaffinity each).
+    // it), and how often it requested a placement. Only a host scheduling trace establishes actual migrations.
     let releases = sum.h[Step::Down as usize].n.max(1);
     logi!(
-        "perf:   release: {} iOS threads put with another vCPU's core (sched_setaffinity), {} of them across E and P; the \
+        "perf:   release: {} affinity requests (sched_setaffinity hook), {} targeting a different E/P core class; the \
          host's work before each release {:.2} us on average (placement, uclamp, the queue)",
         sum.count(Places),
         sum.count(PlacesAcross),
@@ -525,13 +540,16 @@ pub fn log(since_start: bool) {
         let wait_then = if since_start { 0 } else { r.last_wait_ns[i] };
         let user = p.count(TicksUser) - then.map_or(0, |t| t.count(TicksUser));
         let idle = p.count(TicksIdle) - then.map_or(0, |t| t.count(TicksIdle));
-        let t: u64 = (0..16).map(|k| p.traps[k] - then.map_or(0, |t| t.traps[k])).sum();
+        let kinds = trap_delta(p, then);
+        let [sys, fault, irq, other] = kinds;
+        let t: u64 = kinds.iter().sum();
         let w = wall as f64;
         let kern = w - user as f64 - idle as f64;
         if v.started.load(Relaxed) && w > 0.0 {
             logi!(
                 "perf: cpu{}: {:.0}% of a core; of its wall time {:.0}% kernel, {:.0}% an iOS thread's turn, {:.0}% idle; \
-                 {:.0} traps/s; last on host CPU {}; waited for a host CPU {:.0}% (runnable, not running)",
+                 {:.0} traps/s; last on host CPU {}; waited for a host CPU {:.0}% (runnable, not running); \
+                 trap counts: syscall {sys}, fault {fault}, interrupt {irq}, other {other}",
                 i,
                 if cpu_ns >= cpu_then { (cpu_ns - cpu_then) as f64 / 1e7 / seconds } else { 0.0 },
                 if kern > 0.0 { 100.0 * kern / w } else { 0.0 },
@@ -619,6 +637,20 @@ mod tests {
         assert!(text.iter().any(|l| l.contains("perf:   queue: 5 maps and unmaps joined")));
         assert!(text.iter().any(|l| l.contains("perf:   up (trap->vCPU)    n        1  mean    2.50")), "{text:?}");
         assert!(!text.iter().any(|l| l.contains("kernel: fault")));
+    }
+
+    #[test]
+    fn trap_counts_are_per_vcpu_window() {
+        let mut old = Snapshot::default();
+        old.traps[XH_TRAP_SYSCALL as usize] = 80;
+        old.traps[XH_TRAP_FAULT as usize] = 50;
+        let mut now = old.clone();
+        now.traps[XH_TRAP_SYSCALL as usize] += 9;
+        now.traps[XH_TRAP_FAULT as usize] += 6;
+        now.traps[XH_TRAP_INTERRUPT as usize] = 2;
+        now.traps[15] = 1;
+        assert_eq!(trap_delta(&now, Some(&old)), [9, 6, 2, 1]);
+        assert_eq!(trap_delta(&now, None), [89, 56, 2, 1]);
     }
 
     #[test]

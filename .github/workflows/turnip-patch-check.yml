@@ -1,0 +1,34 @@
+# Validate the actual OneiOS Mesa patch staging/apply order using public source pins.
+# This does not build Apple-target guest binaries or require an iOS SDK.
+name: Turnip patch stack
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/turnip-patch-check.yml'
+      - 'kernel/pins.sh'
+      - 'scripts/setup/get-references.sh'
+      - 'tools/oneios-tool/crates/oneios-tool/src/build_metal.rs'
+      - 'tools/oneios-tool/crates/oneios-ios/src/metal.rs'
+      - 'userland/metal/*.patch'
+permissions:
+  contents: read
+jobs:
+  apply:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fetch the public source pins
+        run: |
+          set -euo pipefail
+          kernel/fetch.sh Droid-VM-UniXNU
+          scripts/setup/get-references.sh mesa-droidvm
+      - name: Apply the production Turnip patch stack
+        env:
+          ONEIOS_TEST_UNIXNU: ${{ github.workspace }}/external/Droid-VM-UniXNU
+          ONEIOS_TEST_MESA: ${{ github.workspace }}/external/mesa-droidvm
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool \
+            --bin oneios-tool turnip_patch_stack_at_pin -- --ignored --nocapture

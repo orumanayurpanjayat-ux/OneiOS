@@ -13,10 +13,11 @@
 //! /data/misc/perfetto-traces, which is removed after the copy.
 use crate::adb::{Adb, STAGE};
 use anyhow::{bail, Context, Result};
-use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::copy;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The trace on the phone while it is recorded.
+/// Prefix of a uniquely named trace on the phone while it is recorded.
 pub const TRACE_FILE: &str = "/data/misc/perfetto-traces/oneios-cpu.pftrace";
 
 /// The read: one line per item, `cpu N key value ...`, `cpuset NAME CPUS`, `thread TID PSR NI NAME | cpuset | uclamp`,
@@ -110,7 +111,8 @@ pub fn render(out: &str) -> String {
     for line in out.lines() {
         if let Some(c) = parse_cpu(line) {
             let cap = c.get("smax");
-            let capped = !cap.is_empty() && cap != c.get("max") && cap.parse::<u64>().ok() < c.get("max").parse::<u64>().ok();
+            let capped =
+                !cap.is_empty() && cap != c.get("max") && cap.parse::<u64>().ok() < c.get("max").parse::<u64>().ok();
             text += &format!(
                 "cpu{} {:<12} capacity {:>4}  domain cpus {:<6} governor {:<10} top {} (cpuinfo_max_freq; table top {}){}{}  now {}\n",
                 c.n,
@@ -140,8 +142,15 @@ pub fn render(out: &str) -> String {
         } else if let Some(v) = line.strip_prefix("thread ") {
             let w: Vec<&str> = v.split_whitespace().collect();
             if w.len() >= 4 {
-                text += &format!("  thread {:<7} on cpu{:<2} nice {:>3}  {:<16} cpuset {:<20} uclamp min/max {}\n", w[0], w[1], w[2], w[3],
-                                 w.get(4).unwrap_or(&"?"), w.get(5).unwrap_or(&"?"));
+                text += &format!(
+                    "  thread {:<7} on cpu{:<2} nice {:>3}  {:<16} cpuset {:<20} uclamp min/max {}\n",
+                    w[0],
+                    w[1],
+                    w[2],
+                    w[3],
+                    w.get(4).unwrap_or(&"?"),
+                    w.get(5).unwrap_or(&"?")
+                );
             }
         } else if let Some(v) = line.strip_prefix("ios ") {
             let (psr, min) = v.split_once(' ').unwrap_or((v, ""));
@@ -157,6 +166,68 @@ pub fn render(out: &str) -> String {
     text
 }
 
+/// Perfetto's failure must not be hidden by a successful ls/wc on a stale file.
+fn trace_script(path: &str, seconds: u64) -> String {
+    // Perfetto's lightweight CLI accepts named ftrace events as well as presets, so existing scheduler
+    // metadata stays available without relying on the less-stable --txt option.
+    format!(
+        "set -e\nperfetto -o {path} -t {seconds}s -b 32mb sched freq idle \
+         sched/sched_waking sched/sched_wakeup sched/sched_migrate_task >&2\nwc -c < {path}\n"
+    )
+}
+
+fn trace_bytes(out: &str) -> Result<u64> {
+    let n: u64 = out.trim().parse().context("invalid Perfetto trace byte count")?;
+    if n == 0 {
+        bail!("Perfetto produced an empty trace");
+    }
+    Ok(n)
+}
+
+fn validate_trace_transfer(success: bool, actual: u64, expected: u64) -> Result<()> {
+    if !success {
+        bail!("adb exec-out failed while copying the CPU trace");
+    }
+    if expected == 0 || actual != expected {
+        bail!("CPU trace incomplete: received {actual} bytes, expected {expected}");
+    }
+    Ok(())
+}
+
+/// Copy to a sibling temporary file; publish the evidence only after checking both exit status and size.
+fn pull_trace(adb: &Adb, remote: &str, local: &str, tag: &str, expected: u64) -> Result<u64> {
+    let partial = format!("{local}.partial.{tag}");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&partial)
+        .with_context(|| format!("cannot create {partial}"))?;
+    let result = (|| -> Result<u64> {
+        let mut child = adb.exec_out(&adb.root_cmd(&format!("cat {remote}")))?;
+        let copied = match child.stdout.as_mut() {
+            Some(stdout) => copy(stdout, &mut file).context("copying the CPU trace"),
+            None => Err(anyhow::anyhow!("no output from adb")),
+        };
+        if copied.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        let n = copied?;
+        validate_trace_transfer(status.success(), n, expected)?;
+        file.sync_all()?;
+        Ok(n)
+    })();
+    drop(file);
+    let result = result.and_then(|n| {
+        fs::rename(&partial, local).with_context(|| format!("cannot publish {local}"))?;
+        Ok(n)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    result
+}
+
 /// `phone cpu`.
 pub fn cpu(adb: &Adb, trace: Option<u64>, out: Option<&str>) -> Result<()> {
     adb.need_root()?;
@@ -166,14 +237,21 @@ pub fn cpu(adb: &Adb, trace: Option<u64>, out: Option<&str>) -> Result<()> {
     }
     print!("{}", render(&r.out));
     if let Some(seconds) = trace {
+        if seconds == 0 || seconds > u64::from(u32::MAX) / 1000 {
+            bail!("CPU trace duration is outside Perfetto's positive millisecond range");
+        }
         let local = out.unwrap_or("oneios-cpu.pftrace");
-        println!("trace: {seconds} s of sched, freq and idle (perfetto) ...");
-        adb.root_ok(&format!("perfetto -o {TRACE_FILE} -t {seconds}s sched freq idle >/dev/null 2>&1; ls -l {TRACE_FILE}\n"), "perfetto")?;
-        let mut child = adb.exec_out(&adb.root_cmd(&format!("cat {TRACE_FILE}")))?;
-        let mut file = File::create(local).with_context(|| format!("cannot write {local}"))?;
-        let n = copy(child.stdout.as_mut().context("no output from adb")?, &mut file)?;
-        child.wait()?;
-        adb.root(&format!("rm -f {TRACE_FILE}\n"))?;
+        let tag = format!("{}.{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos());
+        let remote = format!("{TRACE_FILE}.{tag}");
+        println!("trace: {seconds} s of scheduling, wakeups, migrations, frequency and idle (Perfetto; events depend on kernel support) ...");
+        let result = (|| -> Result<u64> {
+            let expected = trace_bytes(&adb.root_ok(&trace_script(&remote, seconds), "perfetto")?)?;
+            pull_trace(adb, &remote, local, &tag, expected)
+        })();
+        if let Err(e) = adb.root_ok(&format!("rm -f {remote}\n"), "CPU trace cleanup") {
+            eprintln!("CPU trace cleanup warning: {e:#}");
+        }
+        let n = result?;
         println!("trace: {n} bytes in {local} (open it in ui.perfetto.dev)");
     }
     Ok(())
@@ -193,6 +271,26 @@ mod tests {
     }
 
     #[test]
+    fn trace_capture_and_copy_fail_closed() {
+        let s = trace_script("/data/misc/perfetto-traces/test.pftrace", 5);
+        assert!(s.starts_with("set -e\n"));
+        assert!(s.contains(" -t 5s -b 32mb sched freq idle "));
+        for event in ["sched/sched_waking", "sched/sched_wakeup", "sched/sched_migrate_task"] {
+            assert!(s.contains(event), "missing trace event {event}");
+        }
+        assert!(s.contains(">&2\nwc -c < "));
+        assert!(!s.contains("; ls"));
+        assert_eq!(trace_bytes(" 123\n").unwrap(), 123);
+        assert!(trace_bytes("0").is_err());
+        assert!(trace_bytes("error").is_err());
+        assert!(validate_trace_transfer(true, 123, 123).is_ok());
+        assert!(validate_trace_transfer(false, 123, 123).is_err());
+        assert!(validate_trace_transfer(true, 122, 123).is_err());
+        assert!(validate_trace_transfer(true, 124, 123).is_err());
+        assert!(validate_trace_transfer(true, 0, 0).is_err());
+    }
+
+    #[test]
     fn a_cpu_line_and_its_report() {
         let line = "cpu 7 midr 0x00000000411fd821 cap 1024 cluster 0 online 1 related 7 max 3052800 smax 2400000 smin 480000 cur 2400000 gov schedutil boostf 3398400 top 3052800";
         let c = parse_cpu(line).unwrap();
@@ -201,7 +299,11 @@ mod tests {
         assert_eq!(c.get("boostf"), "3398400");
         assert_eq!(core_name(c.get("midr")), "Cortex-X4");
         let text = render(&format!("{line}\nboost 1\ncpuset top-app 0-7\ncpuset background 0-1\nxnuhost 1234 cpuset /top-app allowed 0-7\nthread 1240 7 0 xnu-cpu7 /top-app 1024/1024/\nios 7 1024\nios 7 1024\nios 0 0\n"));
-        assert!(text.contains("cpu7 Cortex-X4") && text.contains("CAPPED: scaling_max_freq 2400.0 MHz") && text.contains("boost 3398400"));
+        assert!(
+            text.contains("cpu7 Cortex-X4")
+                && text.contains("CAPPED: scaling_max_freq 2400.0 MHz")
+                && text.contains("boost 3398400")
+        );
         assert!(text.contains("cpuset top-app") && text.contains("thread 1240") && text.contains("xnu-cpu7"));
         assert!(text.contains("cpu7  uclamp.min 1024: 2 threads") && text.contains("cpu0  uclamp.min    0: 1 threads"));
         // an empty value is kept as empty, not as the next key
@@ -209,6 +311,9 @@ mod tests {
         assert_eq!(c.get("cluster"), "");
         assert_eq!(c.get("online"), "1");
         assert_eq!(c.get("boostf"), "");
-        assert!(!render("cpu 0 midr 0x410fd801 cap 325 related 0,1 max 2265600 smax 2265600 gov schedutil top 2265600").contains("CAPPED"));
+        assert!(!render(
+            "cpu 0 midr 0x410fd801 cap 325 related 0,1 max 2265600 smax 2265600 gov schedutil top 2265600"
+        )
+        .contains("CAPPED"));
     }
 }

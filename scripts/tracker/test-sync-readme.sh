@@ -87,17 +87,17 @@ for r in "${readers[@]}"; do
   # 1. --dry-run formatting
   run --dry-run > "$d/dry.md" || bad "$r: --dry-run exit $?"
   run > "$d/default.md"; cmp -s "$d/dry.md" "$d/default.md" && ok "$r: --dry-run is the default" || bad "$r: default differs from --dry-run"
-  has "$d/dry.md" '| Wi-Fi | ✅ works | Works \| with a pipe and a tab and a line | 2026-11-21 | [docs/x.md@0123456](https://github.com/o/r/blob/0123456789abcdef/docs/x.md#part) |' "$r: pipe, tab, newline escaped; GitHub blob source label"
-  has "$d/dry.md" '| Boot | ✅ works | Boots &lt;!-- tracker:devices:end --> fine | 2026-11-22 | README#what-works |' "$r: '<' escaped, a non-URL source as text"
-  has "$d/dry.md" '| GPU | ❌ broken | — | 2026-11-23 | — |' "$r: empty detail, missing source"
-  has "$d/dry.md" '| cam | 🟡 in progress | half | — | — |' "$r: no area_name, no updated, null source"
+  has "$d/dry.md" '| **Works (2)** | Boot, Wi-Fi |' "$r: compact works row sorted by name"
+  has "$d/dry.md" '| **In progress (1)** | cam |' "$r: compact in-progress row with fallback area_slug"
+  has "$d/dry.md" '| **Not working (1)** | GPU |' "$r: compact broken row"
+  has "$d/dry.md" '| **Unknown / out of scope (1)** | SMS |' "$r: compact unknown row"
   hasnt "$d/dry.md" 'macOS only' "$r: a non-iOS status is left out"
-  has "$d/dry.md" 'Unknown or not a goal: SMS.' "$r: unknown areas listed in one line"
-  has "$d/dry.md" 'Areas: 2 works, 1 in progress, 1 broken, 1 unknown.' "$r: area counts"
+  has "$d/dry.md" '2 works, 1 in progress, 1 not working, 1 unknown' "$r: area counts"
   has "$d/dry.md" '**Best result:** Home Screen \| returns to One UI' "$r: best result escaped"
-  has "$d/dry.md" '**GPU:** GPU X, Forwarded (`virtio-gpu`): A -> B; 30-60 fps (idle); 2 known GPU issue(s), 1 not fixed.' "$r: GPU summary"
-  has "$d/dry.md" '**Features:** Pen (✅ works).' "$r: features"
-  has "$d/dry.md" '[iOSOnAnd tracker](https://tracker.test/device/home-ph): **in-progress**, iOS 27.0.1 (device record updated 2026-11-20)' "$r: home header"
+  has "$d/dry.md" '| **GPU** | GPU X, Forwarded (`virtio-gpu`); 30-60 fps; 1 open GPU issue(s) (2 tracked) |' "$r: compact GPU row"
+  has "$d/dry.md" '| **Features** | Pen (works) |' "$r: features row without emojis"
+  hasnt "$d/dry.md" '✅' "$r: no emojis in rendered output"
+  has "$d/dry.md" '[iOSOnAnd tracker](https://tracker.test/device/home-ph): **in-progress**, iOS 27.0.1 (updated 2026-11-20)' "$r: home header"
   has "$d/dry.md" '| ![Test Home](docs/images/home.jpg) | Test Home (TH-1, SoC A) — **this repo** · [docs/home.md](docs/home.md) · [tracker](https://tracker.test/device/home-ph) | primary | in-progress, iOS 27.0.1 (updated 2026-11-20) | Home Screen \| returns to One UI |' "$r: home device row"
   has "$d/dry.md" '|  | Test Port (TP-2, SoC B) — [someone/Port](https://github.com/someone/Port), [other/Port2](https://github.com/other/Port2) · [tracker](https://tracker.test/device/port-ph) | ported via [someone/Port](https://github.com/someone/Port) | working | — |' "$r: port row: no photo, missing optional fields"
   has "$d/dry.md" '|  | Not Listed (NL-3) — [lone/Fork](https://github.com/lone/Fork) · [docs/forks.md](docs/forks.md) | fork only (devices.tsv) | not on the tracker yet | — |' "$r: a device not on the tracker"
@@ -110,7 +110,7 @@ for r in "${readers[@]}"; do
   cmp -s "$d/outside" "$T/expect-outside" && ok "$r: --write keeps everything outside the markers byte for byte" \
     || { bad "$r: --write changed text outside the markers"; diff "$T/expect-outside" "$d/outside" >&2 || true; }
   hasnt "$d/README.md" 'stale' "$r: --write removed the old blocks"
-  has "$d/README.md" '| Wi-Fi | ✅ works |' "$r: --write put the new home block in"
+  has "$d/README.md" '| **Works (2)** | Boot, Wi-Fi |' "$r: --write put the new home block in"
   has "$d/README.md" '| Test Port (TP-2, SoC B)' "$r: --write put the new devices table in"
   cp "$d/README.md" "$d/README.once"
   run --write "$d/README.md" > "$d/write2.out"
@@ -118,9 +118,9 @@ for r in "${readers[@]}"; do
 
   # 3. --check
   run --check "$d/README.md" > /dev/null 2>&1 && ok "$r: --check passes after --write" || bad "$r: --check failed after --write"
-  sed 's/| Wi-Fi | ✅ works |/| Wi-Fi | ❌ broken |/' "$d/README.md" > "$d/README.drift"
+  sed 's/Boot, Wi-Fi/Boot, Broken/' "$d/README.md" > "$d/README.drift"
   set +e; run --check "$d/README.drift" > "$d/check.out" 2>&1; rc=$?; set -e
-  [ $rc = 1 ] && grep -q '^-| Wi-Fi | ❌ broken |' "$d/check.out" && ok "$r: --check exits 1 with a diff when drifted" || bad "$r: --check on drift: exit $rc"
+  [ $rc = 1 ] && grep -q '^-.*Boot, Broken' "$d/check.out" && ok "$r: --check exits 1 with a diff when drifted" || bad "$r: --check on drift: exit $rc"
   run --check "$T/README.md" > /dev/null 2>&1 && bad "$r: --check passed a stale README" || ok "$r: --check fails a stale README"
 
   # missing or broken markers

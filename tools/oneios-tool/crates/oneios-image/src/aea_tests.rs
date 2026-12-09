@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn quiet(_: String) {}
 
-
 /// Plain bytes that compress some, not all.
 fn sample(n: usize) -> Vec<u8> {
     let mut x = 0x2545F491u32;
@@ -17,7 +16,11 @@ fn sample(n: usize) -> Vec<u8> {
             x ^= x << 13;
             x ^= x >> 17;
             x ^= x << 5;
-            if (i / 3000) % 2 == 0 { (i % 251) as u8 } else { x as u8 }
+            if (i / 3000) % 2 == 0 {
+                (i % 251) as u8
+            } else {
+                x as u8
+            }
         })
         .collect()
 }
@@ -29,7 +32,11 @@ struct Dir(PathBuf);
 impl Dir {
     fn new(name: &str) -> Dir {
         static N: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!("oneios-aea-{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let dir = std::env::temp_dir().join(format!(
+            "oneios-aea-{name}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Dir(dir)
@@ -70,7 +77,12 @@ fn run(dir: &Dir, archive: &[u8], o: &AeaOptions) -> Result<(AeaDone, Vec<u8>), 
 }
 
 fn leftovers(dir: &Dir) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(&dir.0).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != "in.aea").collect();
+    let mut names: Vec<String> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "in.aea")
+        .collect();
     names.sort();
     names
 }
@@ -86,7 +98,11 @@ fn round_trips() {
     let cases: Vec<(&str, usize, Spec)> = vec![
         ("stored, sha256, 3 clusters and a short segment", 4096 * 9 + 100, Spec::default()),
         ("lzfse, murmur", 4096 * 13 + 1, Spec { compression: b'e', checksum: 1, ..Spec::default() }),
-        ("lzfse, no checksum, no padding", 4096 * 8, Spec { compression: b'e', checksum: 0, padding: 0, ..Spec::default() }),
+        (
+            "lzfse, no checksum, no padding",
+            4096 * 8,
+            Spec { compression: b'e', checksum: 0, padding: 0, ..Spec::default() },
+        ),
         ("one cluster, one segment", 10, Spec { per_cluster: 1, ..Spec::default() }),
         ("empty", 0, Spec::default()),
         ("large segments", 300_000, Spec { segment: 65536, per_cluster: 3, compression: b'e', ..Spec::default() }),
@@ -96,9 +112,14 @@ fn round_trips() {
         let archive = encrypt(&plain, &KEY, &spec);
         for jobs in [1, 4] {
             let dir = Dir::new("rt");
-            let (done, got) = run(&dir, &archive, &AeaOptions { jobs, ..opts(AeaKey::Raw(KEY)) }).unwrap_or_else(|e| panic!("{what}, {jobs} jobs: {e}"));
+            let (done, got) = run(&dir, &archive, &AeaOptions { jobs, ..opts(AeaKey::Raw(KEY)) })
+                .unwrap_or_else(|e| panic!("{what}, {jobs} jobs: {e}"));
             assert!(got == plain, "{what}, {jobs} jobs: the plain file differs");
-            assert_eq!((done.bytes, done.sha256.as_str(), done.key_from, done.resumed_from), (n as u64, hex_sha(&plain).as_str(), "given", 0), "{what}");
+            assert_eq!(
+                (done.bytes, done.sha256.as_str(), done.key_from, done.resumed_from),
+                (n as u64, hex_sha(&plain).as_str(), "given", 0),
+                "{what}"
+            );
             assert_eq!(done.encrypted, archive.len() as u64);
             assert_eq!(leftovers(&dir), vec!["out.img".to_string()], "{what}: only the output is left");
         }
@@ -149,7 +170,9 @@ fn every_changed_byte_is_refused() {
     let e = run(&dir, &bad, &opts(AeaKey::Raw(KEY))).unwrap_err().to_string();
     assert!(e.contains("segment") && e.contains("of cluster 2"), "{e}");
     // cut short, and one byte more
-    for (what, bytes) in [("cut", archive[..archive.len() - 1].to_vec()), ("longer", [archive.clone(), vec![0]].concat())] {
+    for (what, bytes) in
+        [("cut", archive[..archive.len() - 1].to_vec()), ("longer", [archive.clone(), vec![0]].concat())]
+    {
         let dir = Dir::new("size");
         let e = run(&dir, &bytes, &opts(AeaKey::Raw(KEY))).unwrap_err().to_string();
         assert!(e.contains("its root header says"), "{what}: {e}");
@@ -173,14 +196,21 @@ fn the_plain_sha256_asked_for_is_checked() {
     let plain = sample(30000);
     let archive = encrypt(&plain, &KEY, &Spec::default());
     let dir = Dir::new("sha");
-    let e = run(&dir, &archive, &AeaOptions { plain_sha256: Some("0".repeat(64)), ..opts(AeaKey::Raw(KEY)) }).unwrap_err().to_string();
+    let e = run(&dir, &archive, &AeaOptions { plain_sha256: Some("0".repeat(64)), ..opts(AeaKey::Raw(KEY)) })
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("was expected: nothing was kept"), "{e}");
     assert!(leftovers(&dir).is_empty());
     // right: done; and again with the output there: nothing is done, no key is needed
     let want = Some(hex_sha(&plain));
     let (done, _) = run(&dir, &archive, &AeaOptions { plain_sha256: want.clone(), ..opts(AeaKey::Raw(KEY)) }).unwrap();
     assert!(!done.already);
-    let again = aea_decrypt(&dir.path("in.aea"), &dir.path("out.img"), &AeaOptions { plain_sha256: want, ..opts(AeaKey::Raw([0; 32])) }).unwrap();
+    let again = aea_decrypt(
+        &dir.path("in.aea"),
+        &dir.path("out.img"),
+        &AeaOptions { plain_sha256: want, ..opts(AeaKey::Raw([0; 32])) },
+    )
+    .unwrap();
     assert!(again.already && again.key_from == "none");
     let e = aea_decrypt(&dir.path("in.aea"), &dir.path("out.img"), &opts(AeaKey::Raw(KEY))).unwrap_err().to_string();
     assert!(e.contains("is there already"), "{e}");
@@ -240,14 +270,15 @@ fn a_stop_removes_the_part_unless_resume() {
 
 // ---------------------------------------------------------------- the key service
 
-
 #[test]
 fn the_wrapped_key_opens_with_the_services_key_only() {
     let (pem, response) = service_key(7, &KEY);
     assert_eq!(unwrap_key(&pem, &response).unwrap(), KEY);
     let (other, _) = service_key(8, &KEY);
     assert!(unwrap_key(&other, &response).unwrap_err().contains("does not open"));
-    assert!(unwrap_key("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n", &response).unwrap_err().contains("not a P-256 private key"));
+    assert!(unwrap_key("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n", &response)
+        .unwrap_err()
+        .contains("not a P-256 private key"));
     assert!(unwrap_key(&pem, b"{}").unwrap_err().contains("no enc-request"));
 }
 
@@ -284,7 +315,8 @@ fn the_service_key_comes_over_http_and_is_cached() {
     std::thread::spawn(move || crate::rangeserve::serve_on(listener, root, Default::default()));
     let url = format!("http://127.0.0.1:{port}/Tk3y_id=");
     let plain = sample(12000);
-    let fields = vec![("com.apple.wkms.fcs-response".into(), response), ("com.apple.wkms.fcs-key-url".into(), url.into_bytes())];
+    let fields =
+        vec![("com.apple.wkms.fcs-response".into(), response), ("com.apple.wkms.fcs-key-url".into(), url.into_bytes())];
     let archive = encrypt(&plain, &KEY, &Spec { fields, ..Spec::default() });
     let dir = Dir::new("svc");
     let cache = dir.0.join("keys");
@@ -311,7 +343,10 @@ fn an_archive_without_key_service_fields_says_so() {
     let e = run(&dir, &archive, &opts(AeaKey::Service { cache: None })).unwrap_err().to_string();
     assert!(e.contains("no com.apple.wkms.fcs-key-url field"), "{e}");
     // an https URL only
-    let fields = vec![("com.apple.wkms.fcs-response".into(), b"{}".to_vec()), ("com.apple.wkms.fcs-key-url".into(), b"http://example.com/k".to_vec())];
+    let fields = vec![
+        ("com.apple.wkms.fcs-response".into(), b"{}".to_vec()),
+        ("com.apple.wkms.fcs-key-url".into(), b"http://example.com/k".to_vec()),
+    ];
     let archive = encrypt(&sample(100), &KEY, &Spec { fields, ..Spec::default() });
     let e = run(&dir, &archive, &opts(AeaKey::Service { cache: None })).unwrap_err().to_string();
     assert!(e.contains("not https"), "{e}");

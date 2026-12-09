@@ -65,16 +65,29 @@ impl<'a> Object<'a> {
         while let Some(command) = commands.next().map_err(broken)? {
             if let Some((segment, section_data)) = command.segment_64().map_err(broken)? {
                 for section in segment.sections(LE, section_data).map_err(broken)? {
-                    let relocations = section.relocations(LE, data).map_err(broken)?
-                        .iter().map(|r| (r.r_word0.get(LE), r.r_word1.get(LE))).collect();
-                    sections.push(Sect { va: section.addr(LE), size: section.size(LE), fileoff: section.offset(LE), relocations });
+                    let relocations = section
+                        .relocations(LE, data)
+                        .map_err(broken)?
+                        .iter()
+                        .map(|r| (r.r_word0.get(LE), r.r_word1.get(LE)))
+                        .collect();
+                    sections.push(Sect {
+                        va: section.addr(LE),
+                        size: section.size(LE),
+                        fileoff: section.offset(LE),
+                        relocations,
+                    });
                 }
             } else if let Some(symtab) = command.symtab().map_err(broken)? {
                 let table = symtab.symbols::<MachHeader64<LE>, _>(LE, data).map_err(broken)?;
                 symbols.clear();
                 for nlist in table.iter() {
                     let name = nlist.name(LE, table.strings()).map_err(broken)?;
-                    symbols.push(Sym { name: String::from_utf8_lossy(name).into_owned(), value: nlist.n_value(LE), kind: nlist.n_type() });
+                    symbols.push(Sym {
+                        name: String::from_utf8_lossy(name).into_owned(),
+                        value: nlist.n_value(LE),
+                        kind: nlist.n_type(),
+                    });
                 }
             }
         }
@@ -90,12 +103,22 @@ impl<'a> Object<'a> {
                 continue;
             }
             for &(offset, bits) in &section.relocations {
-                if bits >> 27 & 1 != 0 && bits >> 25 & 3 == 3 && bits >> 28 == ARM64_RELOC_AUTHENTICATED_POINTER as u32 {
+                if bits >> 27 & 1 != 0 && bits >> 25 & 3 == 3 && bits >> 28 == ARM64_RELOC_AUTHENTICATED_POINTER as u32
+                {
                     let at = section.fileoff as usize + offset as usize;
-                    let word = self.data.get(at..at + 8).ok_or_else(|| anyhow!("a relocation points outside the object"))?;
-                    let symbol = self.symbols.get((bits & 0xffffff) as usize).ok_or_else(|| anyhow!("a relocation names no symbol"))?;
-                    entries.insert(section.va + offset as u64,
-                                   Entry { symbol: symbol.name.clone(), word: u64::from_le_bytes(word.try_into().expect("8 bytes")) });
+                    let word =
+                        self.data.get(at..at + 8).ok_or_else(|| anyhow!("a relocation points outside the object"))?;
+                    let symbol = self
+                        .symbols
+                        .get((bits & 0xffffff) as usize)
+                        .ok_or_else(|| anyhow!("a relocation names no symbol"))?;
+                    entries.insert(
+                        section.va + offset as u64,
+                        Entry {
+                            symbol: symbol.name.clone(),
+                            word: u64::from_le_bytes(word.try_into().expect("8 bytes")),
+                        },
+                    );
                 }
             }
         }
@@ -105,7 +128,9 @@ impl<'a> Object<'a> {
     /// The entries of vtable `name` from its first slot on (16 bytes after the symbol), while they are
     /// authenticated pointers. None when the object does not define `name` in a section.
     pub fn vtable(&self, name: &str) -> Result<Option<Vec<Entry>>> {
-        let Some(start) = self.symbols.iter().find(|sym| sym.name == name && sym.kind & 0xe == 0xe).map(|sym| sym.value) else {
+        let Some(start) =
+            self.symbols.iter().find(|sym| sym.name == name && sym.kind & 0xe == 0xe).map(|sym| sym.value)
+        else {
             return Ok(None);
         };
         let entries = self.signed_pointers(start)?;
@@ -121,8 +146,11 @@ impl<'a> Object<'a> {
     /// The vtables an object defines for its own classes: `__ZTV...` defined in a section, the metaclasses'
     /// aside.
     pub fn own_vtables(&self) -> Vec<String> {
-        self.symbols.iter().filter(|sym| sym.name.starts_with("__ZTV") && sym.kind & 0xe == 0xe && !sym.name.contains("9MetaClassE"))
-            .map(|sym| sym.name.clone()).collect()
+        self.symbols
+            .iter()
+            .filter(|sym| sym.name.starts_with("__ZTV") && sym.kind & 0xe == 0xe && !sym.name.contains("9MetaClassE"))
+            .map(|sym| sym.name.clone())
+            .collect()
     }
 
     /// The undefined external names (`kind == 1`).

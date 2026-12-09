@@ -76,14 +76,8 @@ fn scan_range(r: &Range, code: &[bool], rules: &Rules, p: &mut UnitPlan) {
         if rules.pac && w == a64::OBJC_EOR_SEL && code[i] && code.get(i + 1) == Some(&true) {
             if let Some(new) = a64::objc_bucket_race(r.words, i) {
                 p.edits.push(Edit { addr, old: w, new });
-                p.edits.push(Edit {
-                    addr: addr + 4,
-                    old: a64::OBJC_EOR_CLS,
-                    new: a64::NOP,
-                });
-                *p.counts
-                    .entry("objc cache bucket: imp 0 is a miss".into())
-                    .or_default() += 1;
+                p.edits.push(Edit { addr: addr + 4, old: a64::OBJC_EOR_CLS, new: a64::NOP });
+                *p.counts.entry("objc cache bucket: imp 0 is a miss".into()).or_default() += 1;
             }
         }
         if let Some(o) = a64::one_word(w, rules) {
@@ -93,16 +87,12 @@ fn scan_range(r: &Range, code: &[bool], rules: &Rules, p: &mut UnitPlan) {
                         p.edits.push(Edit { addr, old: w, new });
                         *p.counts.entry(format!("one-word {name}")).or_default() += 1;
                     } else {
-                        *p.counts
-                            .entry(format!("left, not proven code: {name}"))
-                            .or_default() += 1;
+                        *p.counts.entry(format!("left, not proven code: {name}")).or_default() += 1;
                     }
                 }
                 Err(why) => {
                     if code[i] {
-                        *p.counts
-                            .entry(format!("left for the kernel: {why}"))
-                            .or_default() += 1;
+                        *p.counts.entry(format!("left for the kernel: {why}")).or_default() += 1;
                     }
                 }
             }
@@ -111,36 +101,22 @@ fn scan_range(r: &Range, code: &[bool], rules: &Rules, p: &mut UnitPlan) {
         if rules.lse {
             if let Some(l) = a64::lse_decode(w) {
                 if !code[i] {
-                    *p.counts
-                        .entry("left, not proven code: lse".into())
-                        .or_default() += 1;
+                    *p.counts.entry("left, not proven code: lse".into()).or_default() += 1;
                     continue;
                 }
                 if let Some(why) = a64::lse_refuses(&l) {
-                    *p.counts
-                        .entry(format!("left for the kernel: lse {why}"))
-                        .or_default() += 1;
+                    *p.counts.entry(format!("left for the kernel: lse {why}")).or_default() += 1;
                     continue;
                 }
-                p.sites.push(LseSite {
-                    addr,
-                    word: w,
-                    lr_dead: census::lr_dead_after(r, code, i),
-                });
+                p.sites.push(LseSite { addr, word: w, lr_dead: census::lr_dead_after(r, code, i) });
             }
         }
         if rules.fp16 && a64::fp16_lowerable(w) {
             if !code[i] {
-                *p.counts
-                    .entry("left, not proven code: fp16 fcmp/fmov".into())
-                    .or_default() += 1;
+                *p.counts.entry("left, not proven code: fp16 fcmp/fmov".into()).or_default() += 1;
                 continue;
             }
-            p.sites.push(LseSite {
-                addr,
-                word: w,
-                lr_dead: census::lr_dead_after(r, code, i),
-            });
+            p.sites.push(LseSite { addr, word: w, lr_dead: census::lr_dead_after(r, code, i) });
         }
     }
 }
@@ -156,11 +132,7 @@ fn zero_slots(bytes: &[u8], base: u64, taken: &[(u64, u64)], out: &mut Vec<(u64,
             let off = (i - base) as usize;
             if bytes[off..off + 16].iter().all(|&x| x == 0) {
                 let mut j = i + 16;
-                while j + 16 <= b
-                    && bytes[(j - base) as usize..(j - base) as usize + 16]
-                        .iter()
-                        .all(|&x| x == 0)
-                {
+                while j + 16 <= b && bytes[(j - base) as usize..(j - base) as usize + 16].iter().all(|&x| x == 0) {
                     j += 16;
                 }
                 if j - i >= 64 {
@@ -195,11 +167,7 @@ impl Allocator {
     fn new(mut slots: Vec<(u64, u64)>) -> Allocator {
         slots.sort();
         let used = vec![0; slots.len()];
-        Allocator {
-            slots,
-            used,
-            bytes: 0,
-        }
+        Allocator { slots, used, bytes: 0 }
     }
     /// Lowest free address in `[lo, hi)` with room for `size` bytes.
     fn alloc(&mut self, lo: u64, hi: u64, size: u64) -> Option<u64> {
@@ -274,10 +242,8 @@ fn plan_lse(mut sites: Vec<LseSite>, slots: Vec<(u64, u64)>) -> LsePlan {
                          near: Option<u64>|
              -> Option<u64> {
                 let list = placed.entry(s.word).or_default();
-                if let Some(&t) = list
-                    .iter()
-                    .rev()
-                    .find(|&&t| t >= lo && t < hi && near.is_none_or(|n| t.abs_diff(n) < REACH))
+                if let Some(&t) =
+                    list.iter().rev().find(|&&t| t >= lo && t < hi && near.is_none_or(|n| t.abs_diff(n) < REACH))
                 {
                     return Some(t);
                 }
@@ -299,11 +265,7 @@ fn plan_lse(mut sites: Vec<LseSite>, slots: Vec<(u64, u64)>) -> LsePlan {
             if s.lr_dead {
                 match tramp(&mut lp, &mut alloc, &mut placed, None) {
                     Some(t) => {
-                        lp.edits.push(Edit {
-                            addr: s.addr,
-                            old: s.word,
-                            new: site_edit(t, true),
-                        });
+                        lp.edits.push(Edit { addr: s.addr, old: s.word, new: site_edit(t, true) });
                         lp.bl_sites += 1;
                     }
                     None => {
@@ -329,11 +291,7 @@ fn plan_lse(mut sites: Vec<LseSite>, slots: Vec<(u64, u64)>) -> LsePlan {
                 for (k, w) in words.iter().enumerate() {
                     lp.code.push((stub + k as u64 * 4, *w));
                 }
-                lp.edits.push(Edit {
-                    addr: s.addr,
-                    old: s.word,
-                    new: site_edit(stub, false),
-                });
+                lp.edits.push(Edit { addr: s.addr, old: s.word, new: site_edit(stub, false) });
                 lp.stub_sites += 1;
                 lp.stub_bytes += STUB_BYTES;
             }
@@ -344,10 +302,7 @@ fn plan_lse(mut sites: Vec<LseSite>, slots: Vec<(u64, u64)>) -> LsePlan {
         .left_sites
         .iter()
         .filter(|&&a| {
-            sites
-                .binary_search_by_key(&a, |s| s.addr)
-                .ok()
-                .is_some_and(|k| a64::fp16_lowerable(sites[k].word))
+            sites.binary_search_by_key(&a, |s| s.addr).ok().is_some_and(|k| a64::fp16_lowerable(sites[k].word))
         })
         .count() as u64;
     lp
@@ -365,10 +320,7 @@ impl RwMap {
         let f = OpenOptions::new().read(true).write(true).open(path)?;
         let len = f.metadata()?.len() as usize;
         if len == 0 {
-            return Ok(RwMap {
-                ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),
-                len: 0,
-            });
+            return Ok(RwMap { ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(), len: 0 });
         }
         // SAFETY: shared writable mapping of a file this process just made and only it uses; bounds checked by slices.
         let ptr = unsafe {
@@ -384,10 +336,7 @@ impl RwMap {
         if ptr == libc::MAP_FAILED {
             bail!("mmap {}", path.display());
         }
-        Ok(RwMap {
-            ptr: ptr as *mut u8,
-            len,
-        })
+        Ok(RwMap { ptr: ptr as *mut u8, len })
     }
     fn bytes(&mut self) -> &mut [u8] {
         // SAFETY: the mapping made in open(), exclusive by &mut self.
@@ -414,9 +363,7 @@ fn hex(b: &[u8]) -> String {
 }
 
 fn be32(b: &[u8], at: usize) -> Result<u32> {
-    let s = b
-        .get(at..at + 4)
-        .ok_or_else(|| anyhow!("signature read at {at:#x} out of range"))?;
+    let s = b.get(at..at + 4).ok_or_else(|| anyhow!("signature read at {at:#x} out of range"))?;
     Ok(u32::from_be_bytes(s.try_into().unwrap()))
 }
 
@@ -441,13 +388,7 @@ fn code_directories(d: &[u8], sig: usize) -> Result<Vec<(usize, usize)>> {
 
 /// Pure-Rust FIPS 180-4 SHA-1 for legacy CodeDirectory slots (`hash_type == 1`), avoiding extra crate dependencies.
 fn sha1_digest(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [
-        0x6745_2301,
-        0xefcd_ab89,
-        0x98ba_dcfe,
-        0x1032_5476,
-        0xc3d2_e1f0,
-    ];
+    let mut h: [u32; 5] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
     padded.extend_from_slice(data);
@@ -472,12 +413,7 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
                 40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdcu32),
                 _ => (b ^ c ^ d, 0xca62_c1d6u32),
             };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
+            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi);
             e = d;
             d = c;
             c = b.rotate_left(30);
@@ -555,9 +491,7 @@ fn rebuilt_signature(code: &[u8], sig: &[u8], page_shift: u32) -> Result<(Vec<u8
         let at = be32(sig, 16 + 8 * slot)? as usize;
         let magic = be32(sig, at)?;
         let len = be32(sig, at + 4)? as usize;
-        let blob = sig
-            .get(at..at + len)
-            .ok_or_else(|| anyhow!("blob out of range"))?;
+        let blob = sig.get(at..at + len).ok_or_else(|| anyhow!("blob out of range"))?;
         if magic == CSMAGIC_CD {
             if cdhash.is_some() {
                 bail!("two CodeDirectories in a cache file");
@@ -672,19 +606,15 @@ fn fips_seals(cache: &Cache) -> Result<Vec<FipsSeal>> {
         if field.size != 32 {
             continue;
         }
-        let Some(text) = m
-            .sections
-            .iter()
-            .find(|s| s.name == "__text" && (s.segment == "__TEXT" || s.segment == "__TEXT_EXEC"))
+        let Some(text) =
+            m.sections.iter().find(|s| s.name == "__text" && (s.segment == "__TEXT" || s.segment == "__TEXT_EXEC"))
         else {
             continue;
         };
         if text.fileoff as u64 != text.addr - *address {
             continue;
         }
-        let (Some((tf, to, room)), Some((ff, fo, _))) =
-            (cache.locate(text.addr), cache.locate(field.addr))
-        else {
+        let (Some((tf, to, room)), Some((ff, fo, _))) = (cache.locate(text.addr), cache.locate(field.addr)) else {
             continue;
         };
         if room < text.size || tf != ff {
@@ -720,32 +650,11 @@ impl Totals {
 }
 
 fn lse_summary(s: &mut String, lp: &LsePlan, slot_total: u64) {
-    let _ = writeln!(
-        s,
-        "| LSE sites: bl to a shared trampoline | {} |",
-        lp.bl_sites
-    );
-    let _ = writeln!(
-        s,
-        "| LSE sites: b to a stub that saves x30 | {} |",
-        lp.stub_sites
-    );
-    let _ = writeln!(
-        s,
-        "| LSE sites: no free space in reach (left for the kernel) | {} |",
-        lp.left_no_space
-    );
-    let _ = writeln!(
-        s,
-        "| trampolines placed / unique LSE words | {} / {} |",
-        lp.trampolines,
-        lp.words.len()
-    );
-    let _ = writeln!(
-        s,
-        "| bytes used: trampolines + stubs | {} + {} |",
-        lp.tramp_bytes, lp.stub_bytes
-    );
+    let _ = writeln!(s, "| LSE sites: bl to a shared trampoline | {} |", lp.bl_sites);
+    let _ = writeln!(s, "| LSE sites: b to a stub that saves x30 | {} |", lp.stub_sites);
+    let _ = writeln!(s, "| LSE sites: no free space in reach (left for the kernel) | {} |", lp.left_no_space);
+    let _ = writeln!(s, "| trampolines placed / unique LSE words | {} / {} |", lp.trampolines, lp.words.len());
+    let _ = writeln!(s, "| bytes used: trampolines + stubs | {} + {} |", lp.tramp_bytes, lp.stub_bytes);
     let _ = writeln!(
         s,
         "| free r-x bytes offered (zero runs of 64 bytes or more outside sections, plus dead images) | {slot_total} |"
@@ -770,10 +679,7 @@ pub fn run(
     let rules = Rules::parse(rules).map_err(|e| anyhow!(e))?;
     if !plan_only {
         if outdir.exists() && fs::read_dir(outdir)?.next().is_some() {
-            bail!(
-                "{} exists and is not empty: the tool never writes over old output",
-                outdir.display()
-            );
+            bail!("{} exists and is not empty: the tool never writes over old output", outdir.display());
         }
         fs::create_dir_all(outdir)?;
     } else {
@@ -781,21 +687,9 @@ pub fn run(
     }
     let tmp = outdir.join("tmp");
     let mut report = String::from("# a64-lower report\n\n");
-    let _ = writeln!(
-        report,
-        "Rules: {rules:?}. Page shift: {page_shift} (0 = keep). Dead images: {dead:?}.\n"
-    );
+    let _ = writeln!(report, "Rules: {rules:?}. Page shift: {page_shift} (0 = keep). Dead images: {dead:?}.\n");
     if let Some(c) = cache_path {
-        lower_cache(
-            c,
-            outdir,
-            &tmp,
-            &rules,
-            page_shift,
-            dead,
-            plan_only,
-            &mut report,
-        )?;
+        lower_cache(c, outdir, &tmp, &rules, page_shift, dead, plan_only, &mut report)?;
     }
     if !machos.is_empty() {
         lower_machos(machos, outdir, &tmp, &rules, plan_only, &mut report)?;
@@ -810,10 +704,7 @@ pub fn run(
 /// `__text` would turn that code into a stray `add sp, sp, #176`. So a dead image must have no such load-time code.
 fn dead_image_runs_code(m: &Macho) -> Option<String> {
     m.sections.iter().find_map(|s| match s.flags & 0xff {
-        0x09 | 0x15 | 0x16 if s.size != 0 => Some(format!(
-            "section {} has {} bytes of initializers",
-            s.name, s.size
-        )),
+        0x09 | 0x15 | 0x16 if s.size != 0 => Some(format!("section {} has {} bytes of initializers", s.name, s.size)),
         _ if (s.name == "__objc_nlclslist" || s.name == "__objc_nlcatlist") && s.size != 0 => {
             Some(format!("section {} has +load code", s.name))
         }
@@ -839,11 +730,8 @@ fn lower_cache(
     let invalid = census::undecodable_words(&units, tmp)?;
     eprintln!("[{:?}] decoded", started.elapsed());
     let is_dead = |u: &Unit| dead.iter().any(|d| u.name.contains(d.as_str()));
-    let plans: Vec<UnitPlan> = units
-        .par_iter()
-        .filter(|u| !is_dead(u))
-        .map(|u| plan_unit(u, &invalid, rules))
-        .collect();
+    let plans: Vec<UnitPlan> =
+        units.par_iter().filter(|u| !is_dead(u)).map(|u| plan_unit(u, &invalid, rules)).collect();
     let mut totals = Totals::default();
     let mut edits = Vec::new();
     let mut sites = Vec::new();
@@ -853,12 +741,7 @@ fn lower_cache(
         sites.extend(p.sites);
     }
     drop(invalid);
-    eprintln!(
-        "[{:?}] planned {} one-word edits, {} LSE sites",
-        started.elapsed(),
-        edits.len(),
-        sites.len()
-    );
+    eprintln!("[{:?}] planned {} one-word edits, {} LSE sites", started.elapsed(), edits.len(), sites.len());
 
     // Free space
     let mut taken: Vec<(u64, u64)> = Vec::new();
@@ -899,15 +782,8 @@ fn lower_cache(
         for (address, path) in &cache.images {
             let head = cache.read(*address, 32)?;
             let m = Macho::parse(cache.read(*address, 32 + dsc::u32_at(head, 20)? as usize)?)?;
-            let text: u64 = m
-                .instruction_sections()
-                .filter(|s| s.name == "__text")
-                .map(|s| s.size)
-                .sum();
-            let f = cache
-                .locate(*address)
-                .map(|l| cache.files[l.0].suffix.clone())
-                .unwrap_or_default();
+            let text: u64 = m.instruction_sections().filter(|s| s.name == "__text").map(|s| s.size).sum();
+            let f = cache.locate(*address).map(|l| cache.files[l.0].suffix.clone()).unwrap_or_default();
             let _ = writeln!(t, "{address:#x}\t{f}\t{text}\t{path}");
         }
         fs::write(outdir.join("images-layout.tsv"), t)?;
@@ -928,11 +804,7 @@ fn lower_cache(
         lp.stub_bytes
     );
     let mut s = String::new();
-    let _ = writeln!(
-        s,
-        "## Cache `{}`\n\n| What | Count |\n|---|---:|",
-        main.display()
-    );
+    let _ = writeln!(s, "## Cache `{}`\n\n| What | Count |\n|---|---:|", main.display());
     for (k, v) in &totals.counts {
         let _ = writeln!(s, "| {k} | {v} |");
     }
@@ -947,11 +819,7 @@ fn lower_cache(
     let _ = writeln!(
         s,
         "| slide info v5 auth rebases {} | {auth_entries} |",
-        if rules.slide {
-            "rewritten to plain"
-        } else {
-            "left (rule off)"
-        }
+        if rules.slide { "rewritten to plain" } else { "left (rule off)" }
     );
     report.push_str(&s);
     let mut wlist = String::new();
@@ -972,16 +840,11 @@ fn lower_cache(
         out_paths.push(target);
     }
     eprintln!("[{:?}] copied", started.elapsed());
-    let mut maps = out_paths
-        .iter()
-        .map(|p| RwMap::open(p))
-        .collect::<Result<Vec<_>>>()?;
+    let mut maps = out_paths.iter().map(|p| RwMap::open(p)).collect::<Result<Vec<_>>>()?;
     let mut changed = vec![false; cache.files.len()];
     // Apply: old value checked first
     let locate = |addr: u64| -> Result<(usize, usize)> {
-        let (f, off, _) = cache
-            .locate(addr)
-            .ok_or_else(|| anyhow!("{addr:#x} not mapped"))?;
+        let (f, off, _) = cache.locate(addr).ok_or_else(|| anyhow!("{addr:#x} not mapped"))?;
         Ok((f, off))
     };
     for e in edits.iter().chain(lp.edits.iter()) {
@@ -1050,8 +913,7 @@ fn lower_cache(
         let (ocd, olen) = orig[0];
         let orig_cdhash = hex(&Sha256::digest(&f.data()[ocd..ocd + olen])[..20]);
         let new_cdhash = if page_shift != 0 {
-            let sig =
-                f.data()[f.sig_offset as usize..(f.sig_offset + f.sig_size) as usize].to_vec();
+            let sig = f.data()[f.sig_offset as usize..(f.sig_offset + f.sig_size) as usize].to_vec();
             let limit = f.sig_offset as usize;
             let length = rebuilt_length(&sig, page_shift, limit)?;
             let new_size = length.div_ceil(SIGNATURE_ALIGN) * SIGNATURE_ALIGN;
@@ -1059,8 +921,7 @@ fn lower_cache(
             {
                 let mut m = RwMap::open(path)?;
                 let d = m.bytes();
-                d[HEADER_SIGNATURE_SIZE..HEADER_SIGNATURE_SIZE + 8]
-                    .copy_from_slice(&(new_size as u64).to_le_bytes());
+                d[HEADER_SIGNATURE_SIZE..HEADER_SIGNATURE_SIZE + 8].copy_from_slice(&(new_size as u64).to_le_bytes());
                 let code = &d[..limit];
                 let (blob, hash) = rebuilt_signature(code, &sig, page_shift)?;
                 if blob.len() != length {
@@ -1118,16 +979,11 @@ fn lower_machos(
                 files.push((f, rel));
             }
         } else {
-            let name = p
-                .file_name()
-                .ok_or_else(|| anyhow!("no file name in {}", p.display()))?;
+            let name = p.file_name().ok_or_else(|| anyhow!("no file name in {}", p.display()))?;
             files.push((p.clone(), PathBuf::from(name)));
         }
     }
-    let maps = files
-        .iter()
-        .map(|(f, _)| Map::open(f))
-        .collect::<Result<Vec<_>>>()?;
+    let maps = files.iter().map(|(f, _)| Map::open(f)).collect::<Result<Vec<_>>>()?;
     struct Slice<'a> {
         file: usize,
         off: usize,
@@ -1138,9 +994,7 @@ fn lower_machos(
     for (i, m) in maps.iter().enumerate() {
         let d = m.bytes();
         let all = dsc::macho_slices(d);
-        let plain_too = all
-            .iter()
-            .any(|(o, l)| Macho::parse(&d[*o..*o + *l]).is_ok_and(|x| x.cpusubtype & 0xff != 2));
+        let plain_too = all.iter().any(|(o, l)| Macho::parse(&d[*o..*o + *l]).is_ok_and(|x| x.cpusubtype & 0xff != 2));
         if plain_too {
             continue; // a fat file with a plain arm64 slice: the kernel takes that slice; the arm64e one stays unused
         }
@@ -1151,12 +1005,7 @@ fn lower_machos(
                 continue;
             }
             let unit = census::macho_unit(files[i].1.display().to_string(), s, &macho);
-            slices.push(Slice {
-                file: i,
-                off,
-                macho,
-                unit,
-            });
+            slices.push(Slice { file: i, off, macho, unit });
         }
     }
     let units: Vec<&Unit> = slices.iter().map(|s| &s.unit).collect();
@@ -1197,8 +1046,7 @@ fn lower_machos(
             let text = sl.macho.segment("__TEXT");
             let mut slots = Vec::new();
             if let Some(t) = text {
-                let mut taken: Vec<(u64, u64)> =
-                    vec![(t.vmaddr, t.vmaddr + 32 + sl.macho.sizeofcmds as u64)];
+                let mut taken: Vec<(u64, u64)> = vec![(t.vmaddr, t.vmaddr + 32 + sl.macho.sizeofcmds as u64)];
                 for x in &sl.macho.sections {
                     taken.push((x.addr, x.addr + x.size));
                 }
@@ -1222,11 +1070,7 @@ fn lower_machos(
                 .chain(lp.edits.iter())
                 .filter_map(|e| Some((map_off(e.addr)?, e.old, e.new)))
                 .collect();
-            let code = lp
-                .code
-                .iter()
-                .filter_map(|(a, w)| Some((map_off(*a)?, *w)))
-                .collect();
+            let code = lp.code.iter().filter_map(|(a, w)| Some((map_off(*a)?, *w))).collect();
             Done {
                 file: sl.file,
                 off: sl.off,
@@ -1246,9 +1090,8 @@ fn lower_machos(
     let mut totals = Totals::default();
     let (mut bl, mut stub, mut left, mut bytes, mut slot_bytes) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut left_binaries = 0u64;
-    let mut table = String::from(
-        "file\tone_word_edits\tlse_bl\tlse_stub\tlse_left_no_space\ttramp_bytes\tfree_bytes\n",
-    );
+    let mut table =
+        String::from("file\tone_word_edits\tlse_bl\tlse_stub\tlse_left_no_space\ttramp_bytes\tfree_bytes\n");
     let mut words: Vec<u32> = Vec::new();
     for x in &done {
         totals.add(&x.counts);
@@ -1285,11 +1128,11 @@ fn lower_machos(
         let _ = writeln!(s, "| {k} | {v} |");
     }
     let _ = writeln!(s, "| LSE sites: bl / stub | {bl} / {stub} |");
-    let _ = writeln!(s, "| LSE sites left, no free space in the file's __TEXT (for the kernel) | {left} in {left_binaries} files |");
     let _ = writeln!(
         s,
-        "| trampoline + stub bytes / free __TEXT bytes | {bytes} / {slot_bytes} |"
+        "| LSE sites left, no free space in the file's __TEXT (for the kernel) | {left} in {left_binaries} files |"
     );
+    let _ = writeln!(s, "| trampoline + stub bytes / free __TEXT bytes | {bytes} / {slot_bytes} |");
     report.push_str(&s);
     if plan_only {
         return Ok(());
@@ -1300,64 +1143,53 @@ fn lower_machos(
         m.entry(d.file).or_default().push(d);
         m
     });
-    files
-        .par_iter()
-        .enumerate()
-        .try_for_each(|(i, (src, rel))| -> Result<()> {
-            let target = root.join(rel);
-            if let Some(p) = target.parent() {
-                fs::create_dir_all(p)?;
+    files.par_iter().enumerate().try_for_each(|(i, (src, rel))| -> Result<()> {
+        let target = root.join(rel);
+        if let Some(p) = target.parent() {
+            fs::create_dir_all(p)?;
+        }
+        fs::copy(src, &target)?;
+        let Some(list) = by_file.get(&i) else {
+            return Ok(());
+        };
+        let mut m = RwMap::open(&target)?;
+        let d = m.bytes();
+        for x in list {
+            for (off, old, new) in &x.edits {
+                let at = x.off + off;
+                let cur = u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+                if cur != *old {
+                    bail!("{}: {off:#x}: expected {old:#x}, found {cur:#x}", rel.display());
+                }
+                d[at..at + 4].copy_from_slice(&new.to_le_bytes());
             }
-            fs::copy(src, &target)?;
-            let Some(list) = by_file.get(&i) else {
-                return Ok(());
-            };
-            let mut m = RwMap::open(&target)?;
-            let d = m.bytes();
-            for x in list {
-                for (off, old, new) in &x.edits {
-                    let at = x.off + off;
-                    let cur = u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
-                    if cur != *old {
-                        bail!(
-                            "{}: {off:#x}: expected {old:#x}, found {cur:#x}",
-                            rel.display()
-                        );
-                    }
-                    d[at..at + 4].copy_from_slice(&new.to_le_bytes());
+            for (off, w) in &x.code {
+                let at = x.off + off;
+                let cur = u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+                if cur != 0 {
+                    bail!("{}: trampoline at {off:#x} lands on nonzero word {cur:#x}", rel.display());
                 }
-                for (off, w) in &x.code {
-                    let at = x.off + off;
-                    let cur = u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
-                    if cur != 0 {
-                        bail!(
-                            "{}: trampoline at {off:#x} lands on nonzero word {cur:#x}",
-                            rel.display()
-                        );
+                d[at..at + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            // CPU_SUBTYPE_ARM64_ALL: the header, and the fat entry if this is a fat file
+            d[x.off + 8..x.off + 12].copy_from_slice(&0u32.to_le_bytes());
+            if x.off != 0 {
+                let n = u32::from_be_bytes(d[4..8].try_into().unwrap()) as usize;
+                for e in 0..n {
+                    let a = 8 + e * 20;
+                    if u32::from_be_bytes(d[a + 8..a + 12].try_into().unwrap()) as usize == x.off {
+                        d[a + 4..a + 8].copy_from_slice(&0u32.to_be_bytes());
                     }
-                    d[at..at + 4].copy_from_slice(&w.to_le_bytes());
-                }
-                // CPU_SUBTYPE_ARM64_ALL: the header, and the fat entry if this is a fat file
-                d[x.off + 8..x.off + 12].copy_from_slice(&0u32.to_le_bytes());
-                if x.off != 0 {
-                    let n = u32::from_be_bytes(d[4..8].try_into().unwrap()) as usize;
-                    for e in 0..n {
-                        let a = 8 + e * 20;
-                        if u32::from_be_bytes(d[a + 8..a + 12].try_into().unwrap()) as usize
-                            == x.off
-                        {
-                            d[a + 4..a + 8].copy_from_slice(&0u32.to_be_bytes());
-                        }
-                    }
-                }
-                let s = &d[x.off..];
-                let m = Macho::parse(s)?;
-                if let Some((sig, _)) = m.code_signature {
-                    rehash_in_place(d, x.off, sig as usize)?;
                 }
             }
-            Ok(())
-        })?;
+            let s = &d[x.off..];
+            let m = Macho::parse(s)?;
+            if let Some((sig, _)) = m.code_signature {
+                rehash_in_place(d, x.off, sig as usize)?;
+            }
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -1497,36 +1329,12 @@ pub fn run_runtime_table(
     let _ = writeln!(report, "| hash pages | {} |", stats.hash_pages);
     let _ = writeln!(report, "| zero-slack pages | {} |", stats.zero_pages);
     let _ = writeln!(report, "| edits | {} |", stats.total_edits);
-    let _ = writeln!(
-        report,
-        "| zero-slack trampoline words | {} |",
-        stats.total_zero_words
-    );
-    let _ = writeln!(
-        report,
-        "| page-safe one-word edits omitted | {} |",
-        stats.filtered_page_safe_edits
-    );
-    let _ = writeln!(
-        report,
-        "| FIPS pages excluded | {} |",
-        stats.fips_pages_excluded
-    );
-    let _ = writeln!(
-        report,
-        "| header pages excluded | {} |",
-        stats.header_pages_excluded
-    );
-    let _ = writeln!(
-        report,
-        "| duplicate hash pages merged | {} |",
-        stats.dedup_hash_pages
-    );
-    let _ = writeln!(
-        report,
-        "| hash collisions skipped | {} |",
-        stats.skipped_hash_collisions
-    );
+    let _ = writeln!(report, "| zero-slack trampoline words | {} |", stats.total_zero_words);
+    let _ = writeln!(report, "| page-safe one-word edits omitted | {} |", stats.filtered_page_safe_edits);
+    let _ = writeln!(report, "| FIPS pages excluded | {} |", stats.fips_pages_excluded);
+    let _ = writeln!(report, "| header pages excluded | {} |", stats.header_pages_excluded);
+    let _ = writeln!(report, "| duplicate hash pages merged | {} |", stats.dedup_hash_pages);
+    let _ = writeln!(report, "| hash collisions skipped | {} |", stats.skipped_hash_collisions);
     let _ = writeln!(report, "| output bytes | {} |", stats.output_bytes);
 
     if let Some(dir) = report_dir {
@@ -1548,20 +1356,13 @@ fn lower_cache_runtime_table(
 ) -> Result<(ShaCounts, ShaCounts)> {
     let started = std::time::Instant::now();
     let cache = Cache::open(main)?;
-    builder.set_shared_region(
-        cache.shared_region_start,
-        cache.shared_region_size,
-        cache.max_slide,
-    );
+    builder.set_shared_region(cache.shared_region_start, cache.shared_region_size, cache.max_slide);
 
     let units = census::cache_units(&cache)?;
     eprintln!("[{:?}] {} units", started.elapsed(), units.len());
     let invalid = census::undecodable_words(&units, tmp)?;
     eprintln!("[{:?}] decoded", started.elapsed());
-    let plans: Vec<UnitPlan> = units
-        .par_iter()
-        .map(|u| plan_unit(u, &invalid, rules))
-        .collect();
+    let plans: Vec<UnitPlan> = units.par_iter().map(|u| plan_unit(u, &invalid, rules)).collect();
     drop(invalid);
 
     let mut totals = Totals::default();
@@ -1594,10 +1395,7 @@ fn lower_cache_runtime_table(
         for s in &m.sections {
             taken.push((s.addr, s.addr + s.size));
         }
-        let has_fips_section = m
-            .sections
-            .iter()
-            .any(|s| s.name == "__fips_hmacs" && s.size != 0);
+        let has_fips_section = m.sections.iter().any(|s| s.name == "__fips_hmacs" && s.size != 0);
         if seal_addrs.contains(address) || has_fips_section {
             let mut added = false;
             for seg in &m.segments {
@@ -1613,10 +1411,7 @@ fn lower_cache_runtime_table(
                 }
             }
             for s in &m.sections {
-                if s.name == "__text"
-                    && (s.segment == "__TEXT" || s.segment == "__TEXT_EXEC")
-                    && s.size > 0
-                {
+                if s.name == "__text" && (s.segment == "__TEXT" || s.segment == "__TEXT_EXEC") && s.size > 0 {
                     let lo = s.addr & !0xfff;
                     let hi = s
                         .addr
@@ -1640,11 +1435,7 @@ fn lower_cache_runtime_table(
     // header page (otherwise `mmap` sees patched bytes while `pread` sees zeros).
     for f in &cache.files {
         if let Some(m) = f.mappings.first() {
-            let hdr_end = f
-                .header_end()?
-                .max(0x4000)
-                .div_ceil(0x4000)
-                .saturating_mul(0x4000);
+            let hdr_end = f.header_end()?.max(0x4000).div_ceil(0x4000).saturating_mul(0x4000);
             taken.push((m.address, m.address.saturating_add(hdr_end.min(m.size))));
         }
     }
@@ -1720,9 +1511,7 @@ fn lower_cache_runtime_table(
     // Words inside a DSC dylib's `mach_header_64` + load commands (below its `min_word_idx`) are metadata, never
     // code: xnuhost refuses a whole page whose table edits reach below that word, so drop them here.
     let in_load_commands = |addr: u64| -> bool {
-        dsc_hdr_min_word
-            .get(&(addr & !0xfff))
-            .is_some_and(|&min_word| (((addr & 0xfff) / 4) as usize) < min_word)
+        dsc_hdr_min_word.get(&(addr & !0xfff)).is_some_and(|&min_word| (((addr & 0xfff) / 4) as usize) < min_word)
     };
     let mut skipped_load_command_words = 0u64;
     let mut kept_edits = Vec::new();
@@ -1800,10 +1589,7 @@ fn lower_cache_runtime_table(
         }
         let page_va = e.addr & !0xfff;
         if range_contains(&fips_ranges, page_va) || range_contains(&header_ranges, page_va) {
-            bail!(
-                "internal error: edit at {:#x} landed on excluded page",
-                e.addr
-            );
+            bail!("internal error: edit at {:#x} landed on excluded page", e.addr);
         }
         let word_idx = ((e.addr & 0xfff) / 4) as u16;
         if in_load_commands(e.addr) {
@@ -1812,15 +1598,7 @@ fn lower_cache_runtime_table(
                 e.addr
             );
         }
-        insert_pending_edit(
-            &mut dsc_pages,
-            page_va,
-            word_idx,
-            e.old,
-            e.new,
-            false,
-            &format!("{:#x}", e.addr),
-        )?;
+        insert_pending_edit(&mut dsc_pages, page_va, word_idx, e.old, e.new, false, &format!("{:#x}", e.addr))?;
     }
     for &(addr, w) in &lp.code {
         if (addr & 3) != 0 {
@@ -1838,20 +1616,9 @@ fn lower_cache_runtime_table(
             bail!("internal error: trampoline at {addr:#x} landed on excluded page");
         }
         let word_idx = ((addr & 0xfff) / 4) as u16;
-        insert_pending_edit(
-            &mut dsc_pages,
-            page_va,
-            word_idx,
-            0,
-            w,
-            true,
-            &format!("{addr:#x}"),
-        )?;
+        insert_pending_edit(&mut dsc_pages, page_va, word_idx, 0, w, true, &format!("{addr:#x}"))?;
     }
-    let dsc_header_pages_lowered = dsc_pages
-        .keys()
-        .filter(|va| dsc_hdr_min_word.contains_key(va))
-        .count();
+    let dsc_header_pages_lowered = dsc_pages.keys().filter(|va| dsc_hdr_min_word.contains_key(va)).count();
     eprintln!(
         "[{:?}] dyld-cache dylib header pages: {} lowered past load commands, {} load-command words skipped",
         started.elapsed(),
@@ -1887,9 +1654,7 @@ fn lower_cache_runtime_table(
                 let mut zero_words = Vec::with_capacity(pending.edits.len());
                 for (word_idx, (expected_old, new_word)) in pending.edits {
                     if expected_old != 0 {
-                        bail!(
-                            "all-zero page {page_va:#x} word {word_idx}: non-zero expected_old {expected_old:#x}"
-                        );
+                        bail!("all-zero page {page_va:#x} word {word_idx}: non-zero expected_old {expected_old:#x}");
                     }
                     zero_words.push(ZeroWord { word_idx, new_word });
                 }
@@ -1904,18 +1669,9 @@ fn lower_cache_runtime_table(
                     let word_edits: Vec<WordEdit> = pending
                         .edits
                         .into_iter()
-                        .map(|(word_idx, (expected_old, new_word))| WordEdit {
-                            word_idx,
-                            expected_old,
-                            new_word,
-                        })
+                        .map(|(word_idx, (expected_old, new_word))| WordEdit { word_idx, expected_old, new_word })
                         .collect();
-                    builder.add_hash_page(
-                        sha,
-                        Some(page_va),
-                        word_edits,
-                        pending.has_trampoline,
-                    )?;
+                    builder.add_hash_page(sha, Some(page_va), word_edits, pending.has_trampoline)?;
                 }
             }
         }
@@ -1928,32 +1684,18 @@ fn lower_cache_runtime_table(
     );
 
     let mut s = String::new();
-    let _ = writeln!(
-        s,
-        "## Cache `{}`\n\n| What | Count |\n|---|---:|",
-        main.display()
-    );
+    let _ = writeln!(s, "## Cache `{}`\n\n| What | Count |\n|---|---:|", main.display());
     for (k, v) in &totals.counts {
         let _ = writeln!(s, "| {k} | {v} |");
     }
     lse_summary(&mut s, &lp, slot_total);
-    let _ = writeln!(
-        s,
-        "| dyld-cache dylib header pages lowered past load commands | {dsc_header_pages_lowered} |"
-    );
-    let _ = writeln!(
-        s,
-        "| load-command words skipped on those pages | {skipped_load_command_words} |"
-    );
+    let _ = writeln!(s, "| dyld-cache dylib header pages lowered past load commands | {dsc_header_pages_lowered} |");
+    let _ = writeln!(s, "| load-command words skipped on those pages | {skipped_load_command_words} |");
     for img in &fips_images {
         let _ = writeln!(s, "| FIPS __TEXT excluded | {img} |");
     }
     report.push_str(&s);
-    eprintln!(
-        "[{:?}] runtime table cache pass done ({} hash/zero pages collected)",
-        started.elapsed(),
-        page_vas.len()
-    );
+    eprintln!("[{:?}] runtime table cache pass done ({} hash/zero pages collected)", started.elapsed(), page_vas.len());
     Ok((exec_sha_counts, mod_dsc_sha_counts))
 }
 
@@ -1978,16 +1720,11 @@ fn lower_machos_runtime_table(
                 files.push((f, rel));
             }
         } else {
-            let name = p
-                .file_name()
-                .ok_or_else(|| anyhow!("no file name in {}", p.display()))?;
+            let name = p.file_name().ok_or_else(|| anyhow!("no file name in {}", p.display()))?;
             files.push((p.clone(), PathBuf::from(name)));
         }
     }
-    let maps = files
-        .iter()
-        .map(|(f, _)| Map::open(f))
-        .collect::<Result<Vec<_>>>()?;
+    let maps = files.iter().map(|(f, _)| Map::open(f)).collect::<Result<Vec<_>>>()?;
 
     struct Slice<'a> {
         file: usize,
@@ -2000,9 +1737,7 @@ fn lower_machos_runtime_table(
     for (i, m) in maps.iter().enumerate() {
         let d = m.bytes();
         let all = dsc::macho_slices(d);
-        let plain_too = all
-            .iter()
-            .any(|(o, l)| Macho::parse(&d[*o..*o + *l]).is_ok_and(|x| x.cpusubtype & 0xff != 2));
+        let plain_too = all.iter().any(|(o, l)| Macho::parse(&d[*o..*o + *l]).is_ok_and(|x| x.cpusubtype & 0xff != 2));
         if plain_too {
             continue;
         }
@@ -2013,13 +1748,7 @@ fn lower_machos_runtime_table(
                 continue;
             }
             let unit = census::macho_unit(files[i].1.display().to_string(), s, &macho);
-            slices.push(Slice {
-                file: i,
-                off,
-                len,
-                macho,
-                unit,
-            });
+            slices.push(Slice { file: i, off, len, macho, unit });
         }
     }
     if slices.is_empty() {
@@ -2093,13 +1822,8 @@ fn lower_machos_runtime_table(
         .map(|sl| -> Result<SliceDone> {
             let s = &maps[sl.file].bytes()[sl.off..sl.off + sl.len];
             let plan = plan_unit(&sl.unit, &invalid, rules);
-            let signed_header_bytes =
-                table::macho_signed_header_bytes(s).unwrap_or(table::CS_PAGE_BYTES);
-            let is_fips = sl
-                .macho
-                .sections
-                .iter()
-                .any(|sec| sec.name == "__fips_hmacs" && sec.size != 0);
+            let signed_header_bytes = table::macho_signed_header_bytes(s).unwrap_or(table::CS_PAGE_BYTES);
+            let is_fips = sl.macho.sections.iter().any(|sec| sec.name == "__fips_hmacs" && sec.size != 0);
             let mut fips_file_ranges: Vec<(u64, u64)> = Vec::new();
             if is_fips {
                 for seg in &sl.macho.segments {
@@ -2125,8 +1849,7 @@ fn lower_machos_runtime_table(
             };
             let is_header_off = |page_off: usize| -> bool {
                 (page_off as u64) < signed_header_bytes
-                    || s.get(page_off..page_off + 8)
-                        .is_some_and(table::is_macho_header_page)
+                    || s.get(page_off..page_off + 8).is_some_and(table::is_macho_header_page)
             };
 
             let mut excluded_fips: BTreeSet<usize> = BTreeSet::new();
@@ -2174,8 +1897,7 @@ fn lower_machos_runtime_table(
             // outside signed_header_bytes and FIPS __TEXT (standalone Mach-Os cannot use ZeroPageEntry).
             let mut slots = Vec::new();
             if let Some(t) = sl.macho.segment("__TEXT") {
-                let mut taken: Vec<(u64, u64)> =
-                    vec![(t.vmaddr, t.vmaddr + 32 + sl.macho.sizeofcmds as u64)];
+                let mut taken: Vec<(u64, u64)> = vec![(t.vmaddr, t.vmaddr + 32 + sl.macho.sizeofcmds as u64)];
                 for x in &sl.macho.sections {
                     taken.push((x.addr, x.addr + x.size));
                 }
@@ -2203,8 +1925,7 @@ fn lower_machos_runtime_table(
                             true
                         } else {
                             let sha: [u8; 32] = Sha256::digest(page).into();
-                            macho_sha_counts.get(&sha).copied().unwrap_or(0) > 1
-                                || dsc_exec_shas.contains_key(&sha)
+                            macho_sha_counts.get(&sha).copied().unwrap_or(0) > 1 || dsc_exec_shas.contains_key(&sha)
                         }
                     };
                     if unusable {
@@ -2227,10 +1948,7 @@ fn lower_machos_runtime_table(
                 }
                 let orig = dsc::u32_at(s, off)?;
                 if orig != old {
-                    bail!(
-                        "{}+{off:#x}: expected {old:#x}, found {orig:#x}",
-                        sl.unit.name
-                    );
+                    bail!("{}+{off:#x}: expected {old:#x}, found {orig:#x}", sl.unit.name);
                 }
                 let page_off = (off & !0xfff) as u64;
                 let word_idx = ((off & 0xfff) / 4) as u16;
@@ -2251,11 +1969,7 @@ fn lower_machos_runtime_table(
                 }
                 let orig = dsc::u32_at(s, off)?;
                 if orig != e.old {
-                    bail!(
-                        "{}+{off:#x}: expected {:#x}, found {orig:#x}",
-                        sl.unit.name,
-                        e.old
-                    );
+                    bail!("{}+{off:#x}: expected {:#x}, found {orig:#x}", sl.unit.name, e.old);
                 }
                 let page_off = (off & !0xfff) as u64;
                 let word_idx = ((off & 0xfff) / 4) as u16;
@@ -2279,10 +1993,7 @@ fn lower_machos_runtime_table(
                 }
                 let orig = dsc::u32_at(s, off)?;
                 if orig != 0 {
-                    bail!(
-                        "{}+{off:#x}: trampoline lands on nonzero word {orig:#x}",
-                        sl.unit.name
-                    );
+                    bail!("{}+{off:#x}: trampoline lands on nonzero word {orig:#x}", sl.unit.name);
                 }
                 let page_off = (off & !0xfff) as u64;
                 let word_idx = ((off & 0xfff) / 4) as u16;
@@ -2304,10 +2015,7 @@ fn lower_machos_runtime_table(
                 let avail = s.len().saturating_sub(off).min(page_len);
                 buf[..avail].copy_from_slice(&s[off..off + avail]);
                 if table::is_all_zero(&buf) {
-                    bail!(
-                        "{}+{off:#x}: internal error: standalone Mach-O edit landed on all-zero page",
-                        sl.unit.name
-                    );
+                    bail!("{}+{off:#x}: internal error: standalone Mach-O edit landed on all-zero page", sl.unit.name);
                 }
                 let sha: [u8; 32] = Sha256::digest(buf).into();
                 pages.push((sha, pending));
@@ -2361,21 +2069,17 @@ fn lower_machos_runtime_table(
         hdr_excl += x.header_excluded;
         filtered_safe += x.filtered_page_safe;
         for (sha, pending) in x.pages {
-            let unmod_in_macho = macho_sha_counts.get(&sha).copied().unwrap_or(1)
-                > mod_macho_sha_counts.get(&sha).copied().unwrap_or(0);
-            let unmod_in_dsc = dsc_exec_shas.get(&sha).copied().unwrap_or(0)
-                > dsc_mod_shas.get(&sha).copied().unwrap_or(0);
+            let unmod_in_macho =
+                macho_sha_counts.get(&sha).copied().unwrap_or(1) > mod_macho_sha_counts.get(&sha).copied().unwrap_or(0);
+            let unmod_in_dsc =
+                dsc_exec_shas.get(&sha).copied().unwrap_or(0) > dsc_mod_shas.get(&sha).copied().unwrap_or(0);
             if unmod_in_macho || unmod_in_dsc {
                 builder.record_unmodified_collision(sha, pending.has_trampoline);
             } else {
                 let word_edits: Vec<WordEdit> = pending
                     .edits
                     .into_iter()
-                    .map(|(word_idx, (expected_old, new_word))| WordEdit {
-                        word_idx,
-                        expected_old,
-                        new_word,
-                    })
+                    .map(|(word_idx, (expected_old, new_word))| WordEdit { word_idx, expected_old, new_word })
                     .collect();
                 builder.add_hash_page(sha, None, word_edits, pending.has_trampoline)?;
             }
@@ -2394,14 +2098,8 @@ fn lower_machos_runtime_table(
         let _ = writeln!(s, "| {k} | {v} |");
     }
     let _ = writeln!(s, "| LSE sites: bl / stub | {bl} / {stub} |");
-    let _ = writeln!(
-        s,
-        "| LSE sites left, no free space (for the kernel) | {left} |"
-    );
-    let _ = writeln!(
-        s,
-        "| trampoline + stub bytes / usable __TEXT bytes | {bytes} / {slot_bytes} |"
-    );
+    let _ = writeln!(s, "| LSE sites left, no free space (for the kernel) | {left} |");
+    let _ = writeln!(s, "| trampoline + stub bytes / usable __TEXT bytes | {bytes} / {slot_bytes} |");
     report.push_str(&s);
     Ok(())
 }
@@ -2409,18 +2107,9 @@ fn lower_machos_runtime_table(
 /// `a64 verify`: read both copies and check every difference. Independent of the planner: it decodes the old word and
 /// the new word again, walks branches to trampolines, decodes the new code with `llvm-mc` for `cortex-a73`, verifies
 /// signatures, and compares each slide chain.
-pub fn verify(
-    orig: &Path,
-    lowered: &Path,
-    dead: &[String],
-    macho_orig: Option<&Path>,
-) -> Result<()> {
+pub fn verify(orig: &Path, lowered: &Path, dead: &[String], macho_orig: Option<&Path>) -> Result<()> {
     let name = orig.file_name().ok_or_else(|| anyhow!("no file name"))?;
-    let new_main = if lowered.is_dir() {
-        lowered.join(name)
-    } else {
-        lowered.to_path_buf()
-    };
+    let new_main = if lowered.is_dir() { lowered.join(name) } else { lowered.to_path_buf() };
     let a = Cache::open(orig)?;
     let b = Cache::open(&new_main)?;
     if a.files.len() != b.files.len() {
@@ -2459,25 +2148,17 @@ pub fn verify(
     for seal in &seals {
         let d = b.files[seal.file].data();
         if hmac_sha256(&d[seal.text..seal.text + seal.size])[..] != d[seal.field..seal.field + 32] {
-            let _ = writeln!(
-                problems,
-                "{}: FIPS HMAC does not match the new code",
-                seal.path
-            );
+            let _ = writeln!(problems, "{}: FIPS HMAC does not match the new code", seal.path);
         } else {
-            *counts
-                .entry("FIPS HMAC matches the new code".into())
-                .or_default() += 1;
+            *counts.entry("FIPS HMAC matches the new code".into()).or_default() += 1;
         }
     }
     for (start, size, file, fileoff) in a.executable_regions() {
         let ad = a.files[file].data();
         let bd = b.files[file].data();
         let (x, y) = (
-            ad.get(fileoff as usize..(fileoff + size) as usize)
-                .ok_or_else(|| anyhow!("orig region out of range"))?,
-            bd.get(fileoff as usize..(fileoff + size) as usize)
-                .ok_or_else(|| anyhow!("new region out of range"))?,
+            ad.get(fileoff as usize..(fileoff + size) as usize).ok_or_else(|| anyhow!("orig region out of range"))?,
+            bd.get(fileoff as usize..(fileoff + size) as usize).ok_or_else(|| anyhow!("new region out of range"))?,
         );
         let xw = census::word_bytes(x).ok_or_else(|| anyhow!("unaligned region"))?;
         let yw = census::word_bytes(y).ok_or_else(|| anyhow!("unaligned region"))?;
@@ -2492,27 +2173,17 @@ pub fn verify(
                 sect.get(k).is_some_and(|s| s.0 <= addr)
             };
             let (old, new) = (xw[i], yw[i]);
-            if seal_fields
-                .iter()
-                .any(|(f, at)| *f == file && (*at..*at + 32).contains(&(fileoff as usize + i * 4)))
-            {
+            if seal_fields.iter().any(|(f, at)| *f == file && (*at..*at + 32).contains(&(fileoff as usize + i * 4))) {
                 *counts.entry("FIPS HMAC field words".into()).or_default() += 1;
                 continue;
             }
             // The cache header's codeSignatureSize changes with --page-shift.
-            if (i * 4 == HEADER_SIGNATURE_SIZE || i * 4 == HEADER_SIGNATURE_SIZE + 4)
-                && fileoff == 0
-            {
-                *counts
-                    .entry("header words: codeSignatureSize".into())
-                    .or_default() += 1;
+            if (i * 4 == HEADER_SIGNATURE_SIZE || i * 4 == HEADER_SIGNATURE_SIZE + 4) && fileoff == 0 {
+                *counts.entry("header words: codeSignatureSize".into()).or_default() += 1;
                 continue;
             }
             if reserved.iter().any(|r| r.0 <= addr && addr < r.1) {
-                let _ = writeln!(
-                    problems,
-                    "{addr:#x}: cache header or table changed: {old:#x} -> {new:#x}"
-                );
+                let _ = writeln!(problems, "{addr:#x}: cache header or table changed: {old:#x} -> {new:#x}");
                 continue;
             }
             if !in_section {
@@ -2522,30 +2193,24 @@ pub fn verify(
                     // Stub islands have no sections: their stubs get the one-word rules.
                     match a64::one_word(old, &rules) {
                         Some(Ok((n, w))) if w == new => {
-                            *counts
-                                .entry(format!("one-word {n} (stub island)"))
-                                .or_default() += 1;
+                            *counts.entry(format!("one-word {n} (stub island)")).or_default() += 1;
                         }
                         _ => {
-                            let _ = writeln!(problems, "{addr:#x}: outside sections, old word {old:#x} is not zero and has no rule");
+                            let _ = writeln!(
+                                problems,
+                                "{addr:#x}: outside sections, old word {old:#x} is not zero and has no rule"
+                            );
                         }
                     }
                     continue;
                 }
                 new_code.push(new);
-                *counts
-                    .entry("new code words in free space".into())
-                    .or_default() += 1;
+                *counts.entry("new code words in free space".into()).or_default() += 1;
                 continue;
             }
             // objc_bucket_race(): cbz x17 in the same function (at most 2 KiB away), then nop.
-            if old == a64::OBJC_EOR_SEL
-                && new & 0xff00_001f == 0xb400_0011
-                && ((new >> 5) & 0x7_ffff) < 0x200
-            {
-                *counts
-                    .entry("objc cache bucket: cbz x17, miss".into())
-                    .or_default() += 1;
+            if old == a64::OBJC_EOR_SEL && new & 0xff00_001f == 0xb400_0011 && ((new >> 5) & 0x7_ffff) < 0x200 {
+                *counts.entry("objc cache bucket: cbz x17, miss".into()).or_default() += 1;
                 continue;
             }
             if old == a64::OBJC_EOR_CLS && new == a64::NOP {
@@ -2578,21 +2243,13 @@ pub fn verify(
                         let _ = writeln!(problems, "{addr:#x}: refused form was rewritten");
                     }
                     targets.push((addr, t));
-                    *counts
-                        .entry(format!("{kind} -> {}", if is_bl { "bl" } else { "b" }))
-                        .or_default() += 1;
+                    *counts.entry(format!("{kind} -> {}", if is_bl { "bl" } else { "b" })).or_default() += 1;
                 } else {
-                    let _ = writeln!(
-                        problems,
-                        "{addr:#x}: {kind} {old:#x} -> {new:#x} is no branch"
-                    );
+                    let _ = writeln!(problems, "{addr:#x}: {kind} {old:#x} -> {new:#x} is no branch");
                 }
                 continue;
             }
-            let _ = writeln!(
-                problems,
-                "{addr:#x}: {old:#x} -> {new:#x}: change with no rule"
-            );
+            let _ = writeln!(problems, "{addr:#x}: {old:#x} -> {new:#x}: change with no rule");
         }
         // Branch targets: each lands on a stub or a trampoline head in the new copy
         for (site, t) in &targets {
@@ -2602,10 +2259,7 @@ pub fn verify(
             };
             let w = u32::from_le_bytes(w.try_into().unwrap());
             if w != 0xf817_0ffe && w != enc::sub_sp(a64::TRAMP_FRAME) {
-                let _ = writeln!(
-                    problems,
-                    "{site:#x}: target {t:#x} word {w:#x} is no stub or trampoline head"
-                );
+                let _ = writeln!(problems, "{site:#x}: target {t:#x} word {w:#x} is no stub or trampoline head");
             }
         }
     }
@@ -2617,38 +2271,19 @@ pub fn verify(
     let d = census::llvm_all(&new_code, census::BASE, &tmp, false)?;
     let bad = new_code.iter().zip(&d).filter(|(_, v)| v.is_none()).count();
     let _ = fs::remove_dir_all(&tmp);
-    let _ = writeln!(
-        problems,
-        "{}",
-        if bad == 0 {
-            ""
-        } else {
-            "new code has words cortex-a73 cannot decode"
-        }
-    );
-    counts.insert(
-        "new code: unique words / invalid on cortex-a73".into(),
-        new_code.len() as u64,
-    );
+    let _ = writeln!(problems, "{}", if bad == 0 { "" } else { "new code has words cortex-a73 cannot decode" });
+    counts.insert("new code: unique words / invalid on cortex-a73".into(), new_code.len() as u64);
     counts.insert("new code: invalid on cortex-a73".into(), bad as u64);
     // Slide chains
     let (mut same, mut auth_left) = (0u64, 0u64);
     for (fa, fb) in a.files.iter().zip(&b.files) {
-        for (m, n) in fa
-            .slid
-            .iter()
-            .zip(&fb.slid)
-            .filter(|(m, _)| m.slide_size != 0)
-        {
+        for (m, n) in fa.slid.iter().zip(&fb.slid).filter(|(m, _)| m.slide_size != 0) {
             let mut orig_entries = Vec::new();
             dsc::walk_slide_v5(fa, m, |at, e| orig_entries.push((at, e)))?;
             let mut k = 0usize;
             dsc::walk_slide_v5(fb, n, |at, e| {
                 if let Some((oa, oe)) = orig_entries.get(k) {
-                    if *oa != at
-                        || oe.runtime_offset() != e.runtime_offset()
-                        || oe.next() != e.next()
-                    {
+                    if *oa != at || oe.runtime_offset() != e.runtime_offset() || oe.next() != e.next() {
                         let _ = writeln!(problems, "slide chain differs at {at:#x}");
                     } else {
                         same += 1;
@@ -2660,11 +2295,7 @@ pub fn verify(
                 k += 1;
             })?;
             if k != orig_entries.len() {
-                let _ = writeln!(
-                    problems,
-                    "slide chain length differs: {k} != {}",
-                    orig_entries.len()
-                );
+                let _ = writeln!(problems, "slide chain length differs: {k} != {}", orig_entries.len());
             }
         }
     }
@@ -2687,8 +2318,7 @@ pub fn verify(
             let bad: u64 = (0..slots)
                 .into_par_iter()
                 .map(|i| {
-                    let mut h =
-                        hash_page(ht, &d[(i * page).min(limit)..((i + 1) * page).min(limit)]);
+                    let mut h = hash_page(ht, &d[(i * page).min(limit)..((i + 1) * page).min(limit)]);
                     h.truncate(hs);
                     (h[..] != d[cd + hash_offset + hs * i..cd + hash_offset + hs * (i + 1)]) as u64
                 })
@@ -2706,33 +2336,17 @@ pub fn verify(
         let _ = writeln!(problems, "{auth_left} auth rebases left");
     }
     let failed = preflight_cache(&b, &mut problems);
-    counts.insert(
-        "dyld preflight: files that pass".into(),
-        (b.files.len() - failed) as u64,
-    );
+    counts.insert("dyld preflight: files that pass".into(), (b.files.len() - failed) as u64);
     counts.insert("dyld preflight: files that fail".into(), failed as u64);
     if let Some(mo) = macho_orig {
         verify_machos(mo, &lowered.join("macho"), &mut counts, &mut problems)?;
     }
-    let problems: String = problems
-        .lines()
-        .filter(|l| !l.is_empty())
-        .take(50)
-        .map(|l| format!("{l}\n"))
-        .collect();
+    let problems: String = problems.lines().filter(|l| !l.is_empty()).take(50).map(|l| format!("{l}\n")).collect();
     let mut out = String::from("# a64-verify\n\n| Check | Count |\n|---|---:|\n");
     for (k, v) in &counts {
         let _ = writeln!(out, "| {k} | {v} |");
     }
-    let _ = writeln!(
-        out,
-        "\nProblems: {}\n{problems}",
-        if problems.is_empty() {
-            "none"
-        } else {
-            "see below"
-        }
-    );
+    let _ = writeln!(out, "\nProblems: {}\n{problems}", if problems.is_empty() { "none" } else { "see below" });
     fs::write(lowered.join("verify-report.md"), &out)?;
     print!("{out}");
     if !problems.is_empty() {
@@ -2749,12 +2363,7 @@ const VM_PROT_ZF: u32 = 0x10;
 /// What dyld (`preflightCacheFile`) and the kernel's `F_ADDFILESIGS_RETURN` and map path check on one cache file.
 /// `None` if it passes. dyld keeps the reason for the main file only: a subcache that fails here otherwise gives
 /// `dyld cache '(null)' not loaded: (null)`.
-fn preflight_file(
-    d: &[u8],
-    f: &dsc::CacheFile,
-    is_main: bool,
-    platform: u32,
-) -> Result<Option<String>> {
+fn preflight_file(d: &[u8], f: &dsc::CacheFile, is_main: bool, platform: u32) -> Result<Option<String>> {
     let fail = |m: String| Ok(Some(m));
     let len = d.len() as u64;
     if len < 0x4000 {
@@ -2769,10 +2378,7 @@ fn preflight_file(
         && dsc::u32_at(d, 0xd8)? != platform
         && (dsc::u32_at(d, 0x170)? == 0 || dsc::u32_at(d, 0x170)? != platform)
     {
-        return fail(format!(
-            "shared cache file is for a different platform: {}",
-            dsc::u32_at(d, 0xd8)?
-        ));
+        return fail(format!("shared cache file is for a different platform: {}", dsc::u32_at(d, 0xd8)?));
     }
     if d[0xdd] & 2 != 0 {
         return fail("shared cache file is for a simulator".into());
@@ -2792,16 +2398,10 @@ fn preflight_file(
         ));
     }
     if count >= 2 && last.maxprot != 1 {
-        return fail(format!(
-            "shared cache linkedit permissions are invalid: {}",
-            last.maxprot
-        ));
+        return fail(format!("shared cache linkedit permissions are invalid: {}", last.maxprot));
     }
     if (first.maxprot | if count >= 2 { 4 } else { 0 }) != 5 {
-        return fail(format!(
-            "shared cache text permissions are invalid: {}",
-            first.maxprot
-        ));
+        return fail(format!("shared cache text permissions are invalid: {}", first.maxprot));
     }
     let mut file_end = 0;
     for w in f.mappings.windows(2) {
@@ -2810,13 +2410,8 @@ fn preflight_file(
             return fail("shared cache mappings overlap".into());
         }
     }
-    let Some(cd) = code_directories(d, f.sig_offset as usize)?
-        .first()
-        .map(|c| c.0)
-    else {
-        return fail(
-            "code signature registration for shared cache failed: no CodeDirectory".into(),
-        );
+    let Some(cd) = code_directories(d, f.sig_offset as usize)?.first().map(|c| c.0) else {
+        return fail("code signature registration for shared cache failed: no CodeDirectory".into());
     };
     if f.sig_size > CS_MAX_BLOB_SIZE {
         return fail(format!(
@@ -2824,17 +2419,11 @@ fn preflight_file(
             f.sig_size
         ));
     }
-    let (code_limit, hash_size, hash_type, shift) =
-        (be32(d, cd + 32)? as u64, d[cd + 36], d[cd + 37], d[cd + 39]);
+    let (code_limit, hash_size, hash_type, shift) = (be32(d, cd + 32)? as u64, d[cd + 36], d[cd + 37], d[cd + 39]);
     if shift != 12 && shift != 14 {
-        return fail(format!(
-            "code signature registration for shared cache failed: page shift {shift}"
-        ));
+        return fail(format!("code signature registration for shared cache failed: page shift {shift}"));
     }
-    if !matches!(
-        (hash_type, hash_size),
-        (1, 20) | (2, 32) | (3, 20) | (4, 48)
-    ) {
+    if !matches!((hash_type, hash_size), (1, 20) | (2, 32) | (3, 20) | (4, 48)) {
         return fail(format!("code signature registration for shared cache failed: hash {hash_type} size {hash_size}"));
     }
     let page = 1u64 << shift;
@@ -2844,22 +2433,15 @@ fn preflight_file(
     }
     for m in &f.mappings {
         if m.initprot & VM_PROT_ZF == 0 && m.fileoff + m.size > signed_end {
-            return fail(format!(
-                "mapping at file offset {:#x}, {:#x} bytes, is not code-signed",
-                m.fileoff, m.size
-            ));
+            return fail(format!("mapping at file offset {:#x}, {:#x} bytes, is not code-signed", m.fileoff, m.size));
         }
     }
     let (sub_off, sub_count) = (dsc::u32_at(d, 0x188)? as u64, dsc::u32_at(d, 0x18c)?);
     if sub_count > 0x7f {
-        return fail(format!(
-            "shared cache file subcache count exceeds limit: {sub_count:#x}"
-        ));
+        return fail(format!("shared cache file subcache count exceeds limit: {sub_count:#x}"));
     }
     if !is_main && sub_count != 0 {
-        return fail(format!(
-            "no shared cache subcache indices: count {sub_count}"
-        ));
+        return fail(format!("no shared cache subcache indices: count {sub_count}"));
     }
     if map_off >= 0x1c9 && sub_off + 0x1c00 > len {
         return fail(format!("shared cache file pread() failed, could not read subcache entries: offset {sub_off:#x}"));
@@ -2872,15 +2454,10 @@ fn preflight_file(
 
 /// Each file of a cache through `preflight_file`. Problem lines go to `problems`. Returns the count of files that fail.
 fn preflight_cache(cache: &Cache, problems: &mut String) -> usize {
-    let platform = cache
-        .files
-        .first()
-        .and_then(|f| dsc::u32_at(f.data(), 0xd8).ok())
-        .unwrap_or(0);
+    let platform = cache.files.first().and_then(|f| dsc::u32_at(f.data(), 0xd8).ok()).unwrap_or(0);
     let mut failed = 0;
     for (i, f) in cache.files.iter().enumerate() {
-        let r =
-            preflight_file(f.data(), f, i == 0, platform).unwrap_or_else(|e| Some(e.to_string()));
+        let r = preflight_file(f.data(), f, i == 0, platform).unwrap_or_else(|e| Some(e.to_string()));
         if let Some(m) = r {
             failed += 1;
             let _ = writeln!(problems, "{}: {m}", f.path.display());
@@ -2895,11 +2472,7 @@ pub fn preflight(main: &Path) -> Result<()> {
     let mut problems = String::new();
     let failed = preflight_cache(&cache, &mut problems);
     print!("{problems}");
-    println!(
-        "dyld preflight: {} of {} files pass",
-        cache.files.len() - failed,
-        cache.files.len()
-    );
+    println!("dyld preflight: {} of {} files pass", cache.files.len() - failed, cache.files.len());
     if failed != 0 {
         bail!("{failed} cache files fail");
     }
@@ -2954,10 +2527,7 @@ fn verify_machos(
                     .collect();
                 in_sections.sort();
                 let limit = m.code_signature.map(|c| c.0 as usize).unwrap_or(len);
-                let text = m
-                    .segment("__TEXT")
-                    .map(|t| (t.fileoff + t.filesize) as usize)
-                    .unwrap_or(0);
+                let text = m.segment("__TEXT").map(|t| (t.fileoff + t.filesize) as usize).unwrap_or(0);
                 let mut at = 0usize;
                 while at + 4 <= limit {
                     let (a, b) = (dsc::u32_at(sx, at)?, dsc::u32_at(sy, at)?);
@@ -2968,15 +2538,11 @@ fn verify_machos(
                                 if w == b {
                                     *r.c.entry(format!("mach-o one-word {n}")).or_default() += 1;
                                 } else {
-                                    let _ = writeln!(
-                                        r.p,
-                                        "{}+{at:#x}: {a:#x} -> {b:#x}, expected {w:#x}",
-                                        rel.display()
-                                    );
+                                    let _ =
+                                        writeln!(r.p, "{}+{at:#x}: {a:#x} -> {b:#x}, expected {w:#x}", rel.display());
                                 }
                             } else if (a64::lse_decode(a).is_some() || a64::fp16_lowerable(a))
-                                && (b & 0xfc00_0000 == 0x1400_0000
-                                    || b & 0xfc00_0000 == 0x9400_0000)
+                                && (b & 0xfc00_0000 == 0x1400_0000 || b & 0xfc00_0000 == 0x9400_0000)
                             {
                                 *r.c.entry(
                                     if a64::lse_decode(a).is_some() {
@@ -2988,21 +2554,13 @@ fn verify_machos(
                                 )
                                 .or_default() += 1;
                             } else {
-                                let _ = writeln!(
-                                    r.p,
-                                    "{}+{at:#x}: {a:#x} -> {b:#x}: no rule",
-                                    rel.display()
-                                );
+                                let _ = writeln!(r.p, "{}+{at:#x}: {a:#x} -> {b:#x}: no rule", rel.display());
                             }
                         } else if a == 0 && at < text {
                             r.new_code.push(b);
                             *r.c.entry("mach-o new code words".into()).or_default() += 1;
                         } else {
-                            let _ = writeln!(
-                                r.p,
-                                "{}+{at:#x}: {a:#x} -> {b:#x} outside code",
-                                rel.display()
-                            );
+                            let _ = writeln!(r.p, "{}+{at:#x}: {a:#x} -> {b:#x} outside code", rel.display());
                         }
                     }
                     at += 4;
@@ -3015,20 +2573,16 @@ fn verify_machos(
                         let (hs, ht, ps) = (sy[cd + 36] as usize, sy[cd + 37], sy[cd + 39]);
                         let page = 1usize << ps;
                         for i in 0..slots {
-                            let mut h =
-                                hash_page(ht, &sy[(i * page).min(lim)..((i + 1) * page).min(lim)]);
+                            let mut h = hash_page(ht, &sy[(i * page).min(lim)..((i + 1) * page).min(lim)]);
                             h.truncate(hs);
-                            let key = if h[..]
-                                == sy[cd + hash_offset + hs * i..cd + hash_offset + hs * (i + 1)]
-                            {
+                            let key = if h[..] == sy[cd + hash_offset + hs * i..cd + hash_offset + hs * (i + 1)] {
                                 "mach-o signature pages that match"
                             } else {
                                 "mach-o signature pages that do not match"
                             };
                             *r.c.entry(key.into()).or_default() += 1;
                         }
-                        *r.c.entry(format!("mach-o CodeDirectory page shift {ps}"))
-                            .or_default() += 1;
+                        *r.c.entry(format!("mach-o CodeDirectory page shift {ps}")).or_default() += 1;
                     }
                 }
             }
@@ -3052,17 +2606,9 @@ fn verify_machos(
     let _ = fs::remove_dir_all(&tmp);
     counts.insert("mach-o new code: invalid on cortex-a73".into(), bad as u64);
     if bad != 0 {
-        let _ = writeln!(
-            problems,
-            "mach-o new code has {bad} words cortex-a73 cannot decode"
-        );
+        let _ = writeln!(problems, "mach-o new code has {bad} words cortex-a73 cannot decode");
     }
-    if counts
-        .get("mach-o signature pages that do not match")
-        .copied()
-        .unwrap_or(0)
-        != 0
-    {
+    if counts.get("mach-o signature pages that do not match").copied().unwrap_or(0) != 0 {
         let _ = writeln!(problems, "mach-o signature pages do not match");
     }
     Ok(())
@@ -3155,22 +2701,9 @@ mod tests {
             0x4000,
             0,
             0x4000,
-            &[(
-                "__text",
-                0x1_0000_0000 + text_off as u64,
-                text_size as u64,
-                text_off as u32,
-            )],
+            &[("__text", 0x1_0000_0000 + text_off as u64, text_size as u64, text_off as u32)],
         );
-        seg(
-            &mut lc,
-            "__LINKEDIT",
-            0x1_0000_4000,
-            0x4000,
-            le_off as u64,
-            (linkedit.len() + sig_len) as u64,
-            &[],
-        );
+        seg(&mut lc, "__LINKEDIT", 0x1_0000_4000, 0x4000, le_off as u64, (linkedit.len() + sig_len) as u64, &[]);
         for (cmd, a, b) in [
             (dsc::LC_FUNCTION_STARTS, fs_off as u32, fs_size as u32),
             (dsc::LC_CODE_SIGNATURE, sig_off as u32, sig_len as u32),
@@ -3211,50 +2744,31 @@ mod tests {
     #[test]
     fn crypto_rfc_vectors() {
         // FIPS 180-4 SHA-1 test vectors
+        assert_eq!(hex(&sha1_digest(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(hex(&sha1_digest(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
         assert_eq!(
-            hex(&sha1_digest(b"")),
-            "da39a3ee5e6b4b0d3255bfef95601890afd80709"
-        );
-        assert_eq!(
-            hex(&sha1_digest(b"abc")),
-            "a9993e364706816aba3e25717850c26c9cd0d89d"
-        );
-        assert_eq!(
-            hex(&sha1_digest(
-                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
-            )),
+            hex(&sha1_digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
             "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
         );
         // RFC 4231 HMAC-SHA256 Test Case 2 (key = "Jefe", data = "what do ya want for nothing?")
         assert_eq!(
-            hex(&hmac_sha256_with_key(
-                b"Jefe",
-                b"what do ya want for nothing?"
-            )),
+            hex(&hmac_sha256_with_key(b"Jefe", b"what do ya want for nothing?")),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
         // RFC 4231 Test Case 6 (key > 64 bytes)
         assert_eq!(
-            hex(&hmac_sha256_with_key(
-                &[0xaa; 131],
-                b"Test Using Larger Than Block-Size Key - Hash Key First"
-            )),
+            hex(&hmac_sha256_with_key(&[0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First")),
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
     }
 
     #[test]
     fn plain_slide_keeps_offset_and_next() {
-        let e = dsc::SlideV5 {
-            raw: (1 << 63) | (0x7ff << 52) | (1 << 51) | (1 << 50) | (0xabcd << 34) | 0x1234_5678,
-        };
+        let e = dsc::SlideV5 { raw: (1 << 63) | (0x7ff << 52) | (1 << 51) | (1 << 50) | (0xabcd << 34) | 0x1234_5678 };
         assert!(e.auth());
         let p = dsc::SlideV5 { raw: e.as_plain() };
         assert!(!p.auth());
-        assert_eq!(
-            (p.runtime_offset(), p.next(), p.high8()),
-            (e.runtime_offset(), e.next(), 0)
-        );
+        assert_eq!((p.runtime_offset(), p.next(), p.high8()), (e.runtime_offset(), e.next(), 0));
     }
 
     #[test]
@@ -3264,21 +2778,15 @@ mod tests {
         let mut out = Vec::new();
         zero_slots(&b, 0x1000, &[(0x1000 + 512, 0x1000 + 1024)], &mut out);
         assert!(out.iter().all(|s| s.1 >= 64 && s.0 % 16 == 0));
-        assert!(out
-            .iter()
-            .all(|s| !(s.0 < 0x1000 + 1024 && s.0 + s.1 > 0x1000 + 512)));
-        assert!(out
-            .iter()
-            .all(|s| !(s.0 <= 0x1000 + 100 && s.0 + s.1 > 0x1000 + 100)));
+        assert!(out.iter().all(|s| !(s.0 < 0x1000 + 1024 && s.0 + s.1 > 0x1000 + 512)));
+        assert!(out.iter().all(|s| !(s.0 <= 0x1000 + 100 && s.0 + s.1 > 0x1000 + 100)));
     }
 
     /// One cache file: header, one r-x mapping, an ad-hoc signature at the end. `subs` subcache suffixes in the main file.
     fn synth_cache_file(address: u64, subs: &[&str]) -> Vec<u8> {
         const CODE: usize = 0x8000;
-        let put32 =
-            |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
-        let put64 =
-            |b: &mut Vec<u8>, at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        let put32 = |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 = |b: &mut Vec<u8>, at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
         let mut sig = Vec::new();
         for v in [CSMAGIC_EMBEDDED, 0x38, 1, 0, 0x14] {
             sig.extend_from_slice(&v.to_be_bytes());
@@ -3333,27 +2841,13 @@ mod tests {
         assert_eq!(preflight_cache(&cache, &mut problems), 0, "{problems}");
         // No image in the main file: all of its mapping stays. The subcache keeps only its header and tables.
         let r = cache.reserved_ranges().unwrap();
-        assert_eq!(
-            r,
-            vec![
-                (0x1_8000_0000, 0x1_8000_8000),
-                (0x1_8000_8000, 0x1_8000_8000 + 0x298)
-            ]
-        );
+        assert_eq!(r, vec![(0x1_8000_0000, 0x1_8000_8000), (0x1_8000_8000, 0x1_8000_8000 + 0x298)]);
         let mut taken = r.clone();
         taken.sort();
         let mut slots = Vec::new();
-        zero_slots(
-            cache.files[1].data().get(..0x8000).unwrap(),
-            0x1_8000_8000,
-            &taken,
-            &mut slots,
-        );
+        zero_slots(cache.files[1].data().get(..0x8000).unwrap(), 0x1_8000_8000, &taken, &mut slots);
         assert!(!slots.is_empty());
-        assert!(
-            slots.iter().all(|s| s.0 >= 0x1_8000_8000 + 0x298),
-            "{slots:x?}"
-        );
+        assert!(slots.iter().all(|s| s.0 >= 0x1_8000_8000 + 0x298), "{slots:x?}");
         drop(cache);
         // A stub landing on header offset 0x188: preflight catches it with the reason dyld drops for subcaches.
         bad[0x188..0x18c].copy_from_slice(&0xf849_07feu32.to_le_bytes());
@@ -3362,10 +2856,7 @@ mod tests {
         let cache = Cache::open(&main).unwrap();
         let mut problems = String::new();
         assert_eq!(preflight_cache(&cache, &mut problems), 1);
-        assert!(
-            problems.contains("subcache count exceeds limit"),
-            "{problems}"
-        );
+        assert!(problems.contains("subcache count exceeds limit"), "{problems}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3380,18 +2871,10 @@ mod tests {
             flags,
             reserved2: 0,
         };
-        let image = |sections| Macho {
-            sections,
-            ..Macho::default()
-        };
+        let image = |sections| Macho { sections, ..Macho::default() };
         // ANECompiler: two offsets in __init_offsets, type 0x16. Trampolines over them crash every daemon that loads it.
-        let ane = image(vec![
-            sect("__text", dsc::SECTION_INSTRUCTIONS, 0x143b4e4),
-            sect("__init_offsets", 0x16, 8),
-        ]);
-        assert!(dead_image_runs_code(&ane)
-            .unwrap()
-            .contains("__init_offsets"));
+        let ane = image(vec![sect("__text", dsc::SECTION_INSTRUCTIONS, 0x143b4e4), sect("__init_offsets", 0x16, 8)]);
+        assert!(dead_image_runs_code(&ane).unwrap().contains("__init_offsets"));
         assert!(dead_image_runs_code(&image(vec![sect("__mod_init_func", 0x09, 8)])).is_some());
         assert!(dead_image_runs_code(&image(vec![sect("__objc_nlclslist", 0, 8)])).is_some());
         // VisualGeneration: Swift and ObjC metadata, classes are lazy.
@@ -3406,55 +2889,28 @@ mod tests {
     #[test]
     fn plan_respects_reach() {
         // casal w0, w1, [x2], a dead-x30 site; slot too far away, then one in reach
-        let site = LseSite {
-            addr: 0x2_0000_0000,
-            word: 0x88e0_fc41,
-            lr_dead: true,
-        };
+        let site = LseSite { addr: 0x2_0000_0000, word: 0x88e0_fc41, lr_dead: true };
         let far = plan_lse(vec![site], vec![(0x3_0000_0000, 4096)]);
         assert_eq!((far.bl_sites, far.left_no_space), (0, 1));
         let near = plan_lse(vec![site], vec![(0x2_0100_0000, 4096)]);
-        assert_eq!(
-            (near.bl_sites, near.left_no_space, near.trampolines),
-            (1, 0, 1)
-        );
+        assert_eq!((near.bl_sites, near.left_no_space, near.trampolines), (1, 0, 1));
         let e = near.edits[0];
         assert_eq!(e.new & 0xfc00_0000, 0x9400_0000);
-        assert_eq!(
-            e.addr as i64 + ((((e.new & 0x3ff_ffff) as i64) << 38) >> 38) * 4,
-            0x2_0100_0000
-        );
+        assert_eq!(e.addr as i64 + ((((e.new & 0x3ff_ffff) as i64) << 38) >> 38) * 4, 0x2_0100_0000);
         // a site with live x30 gets a stub and a b
-        let live = plan_lse(
-            vec![LseSite {
-                lr_dead: false,
-                ..site
-            }],
-            vec![(0x2_0100_0000, 4096)],
-        );
-        assert_eq!(
-            (live.stub_sites, live.edits[0].new & 0xfc00_0000),
-            (1, 0x1400_0000)
-        );
-        assert!(
-            live.code.iter().any(|c| c.1 == 0xf817_0ffe),
-            "the stub is there"
-        );
+        let live = plan_lse(vec![LseSite { lr_dead: false, ..site }], vec![(0x2_0100_0000, 4096)]);
+        assert_eq!((live.stub_sites, live.edits[0].new & 0xfc00_0000), (1, 0x1400_0000));
+        assert!(live.code.iter().any(|c| c.1 == 0xf817_0ffe), "the stub is there");
     }
 
     /// Whole path on a synthetic file: needs `llvm-mc` on PATH.
     #[test]
     fn synthetic_macho_end_to_end() {
-        if std::process::Command::new("llvm-mc")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
+        if std::process::Command::new("llvm-mc").arg("--version").output().is_err() {
             eprintln!("skip: no llvm-mc");
             return;
         }
-        let tmp =
-            std::env::temp_dir().join(format!("oneios-a64-lower-test-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("oneios-a64-lower-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("in")).unwrap();
         let base = 0x1_0000_0400u64;
@@ -3477,20 +2933,9 @@ mod tests {
         let input = tmp.join("in/bin");
         fs::write(&input, &file).unwrap();
         let out = tmp.join("out");
-        run(
-            None,
-            std::slice::from_ref(&input),
-            &out,
-            "all",
-            0,
-            &[],
-            false,
-        )
-        .unwrap();
+        run(None, std::slice::from_ref(&input), &out, "all", 0, &[], false).unwrap();
         let got = fs::read(out.join("macho/bin")).unwrap();
-        let w = |i: usize| {
-            u32::from_le_bytes(got[0x400 + i * 4..0x400 + i * 4 + 4].try_into().unwrap())
-        };
+        let w = |i: usize| u32::from_le_bytes(got[0x400 + i * 4..0x400 + i * 4 + 4].try_into().unwrap());
         assert_eq!(w(0), 0xd503_237f);
         assert_eq!(w(2) & 0xfc00_0000, 0x9400_0000, "casal -> bl");
         assert_eq!(w(3), 0x88df_fc20, "ldapr -> ldar");
@@ -3499,21 +2944,11 @@ mod tests {
         assert_eq!(w(7) & 0xfc00_0000, 0x1400_0000, "live x30 -> b to the stub");
         assert_eq!(w(9), a64::NOP, "msr DIT -> NOP");
         assert_eq!(w(12), 0x88e0_fc41, "not proven: stays");
-        assert_eq!(
-            u32::from_le_bytes(got[8..12].try_into().unwrap()),
-            0,
-            "subtype ARM64_ALL"
-        );
+        assert_eq!(u32::from_le_bytes(got[8..12].try_into().unwrap()), 0, "subtype ARM64_ALL");
         // Independent check, and the same bytes on a second run
         let mut counts = BTreeMap::new();
         let mut problems = String::new();
-        verify_machos(
-            &tmp.join("in"),
-            &out.join("macho"),
-            &mut counts,
-            &mut problems,
-        )
-        .unwrap();
+        verify_machos(&tmp.join("in"), &out.join("macho"), &mut counts, &mut problems).unwrap();
         assert_eq!(problems, "", "{counts:?}");
         assert_eq!(counts.get("mach-o signature pages that do not match"), None);
         let out2 = tmp.join("out2");
@@ -3557,10 +2992,8 @@ mod tests {
         let sig_len = align(20 + cd_len, SIGNATURE_ALIGN);
         let mut buf = vec![0u8; sig_off + sig_len];
 
-        let put32 =
-            |b: &mut [u8], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
-        let put64 =
-            |b: &mut [u8], at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        let put32 = |b: &mut [u8], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 = |b: &mut [u8], at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
 
         // Pre-fill r-x region past header_end (0x2e0) with non-zero filler (0xcc), then zero out explicitly
         // requested slack pages so test placement is completely controlled.
@@ -3659,26 +3092,14 @@ mod tests {
             let fips_rel_off = 0x380usize;
             if img.with_fips_seal {
                 let mac = hmac_sha256(&buf[text_file_pos..text_file_pos + text_size]);
-                buf[img.img_off + fips_rel_off..img.img_off + fips_rel_off + 32]
-                    .copy_from_slice(&mac);
+                buf[img.img_off + fips_rel_off..img.img_off + fips_rel_off + 32].copy_from_slice(&mac);
             }
 
             // Mach-O 64-bit header & load commands at img.img_off
-            let mut sects: Vec<(&str, u64, u64, u32, u32)> = vec![(
-                "__text",
-                text_va,
-                text_size as u64,
-                img.text_rel_off as u32,
-                dsc::SECTION_INSTRUCTIONS,
-            )];
+            let mut sects: Vec<(&str, u64, u64, u32, u32)> =
+                vec![("__text", text_va, text_size as u64, img.text_rel_off as u32, dsc::SECTION_INSTRUCTIONS)];
             if img.with_fips_seal {
-                sects.push((
-                    "__fips_hmacs",
-                    img_va + fips_rel_off as u64,
-                    32,
-                    fips_rel_off as u32,
-                    0,
-                ));
+                sects.push(("__fips_hmacs", img_va + fips_rel_off as u64, 32, fips_rel_off as u32, 0));
             }
             let mut lc = Vec::new();
             // __TEXT segment
@@ -3687,12 +3108,7 @@ mod tests {
             let mut segname = [0u8; 16];
             segname[..6].copy_from_slice(b"__TEXT");
             lc.extend_from_slice(&segname);
-            for v in [
-                img_va,
-                img.text_seg_size as u64,
-                img.img_off as u64,
-                img.text_seg_size as u64,
-            ] {
+            for v in [img_va, img.text_seg_size as u64, img.img_off as u64, img.text_seg_size as u64] {
                 lc.extend_from_slice(&v.to_le_bytes());
             }
             for v in [5u32, 5, sects.len() as u32, 0] {
@@ -3715,12 +3131,7 @@ mod tests {
             let mut le_name = [0u8; 16];
             le_name[..10].copy_from_slice(b"__LINKEDIT");
             lc.extend_from_slice(&le_name);
-            for v in [
-                base_va + code_size as u64,
-                linkedit_size as u64,
-                code_size as u64,
-                linkedit_size as u64,
-            ] {
+            for v in [base_va + code_size as u64, linkedit_size as u64, code_size as u64, linkedit_size as u64] {
                 lc.extend_from_slice(&v.to_le_bytes());
             }
             for v in [1u32, 1, 0, 0] {
@@ -3792,11 +3203,7 @@ mod tests {
 
     #[test]
     fn runtime_table_synthetic_cache_matches_lower_exact_bytes() {
-        if std::process::Command::new("llvm-mc")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
+        if std::process::Command::new("llvm-mc").arg("--version").output().is_err() {
             eprintln!("skip: no llvm-mc");
             return;
         }
@@ -3862,8 +3269,7 @@ mod tests {
         run(Some(&cache_path), &[], &lower_out, "all", 0, &[], false).unwrap();
 
         let table_path = tmp.path().join("laurel.a64t");
-        let stats = run_runtime_table(Some(&cache_path), &[], &table_path, None, "all", &[], false)
-            .unwrap();
+        let stats = run_runtime_table(Some(&cache_path), &[], &table_path, None, "all", &[], false).unwrap();
 
         // Input cache file was never modified.
         assert_eq!(fs::read(&cache_path).unwrap(), cache_bytes);
@@ -3879,37 +3285,22 @@ mod tests {
         assert_eq!(stats.fips_pages_excluded, 0);
         assert_eq!(stats.header_pages_excluded, 0);
         assert_eq!(stats.skipped_hash_collisions, 0);
-        assert_eq!(
-            rt.hash_pages[0].page_flags & table::FLAG_UNIQUE_DSC_VA,
-            table::FLAG_UNIQUE_DSC_VA
-        );
+        assert_eq!(rt.hash_pages[0].page_flags & table::FLAG_UNIQUE_DSC_VA, table::FLAG_UNIQUE_DSC_VA);
         assert_eq!(rt.hash_pages[0].unslid_va, base_va + 0x5000);
 
         // Compare EVERY executable 4 KiB page against `a64 lower` byte-for-byte!
         let lowered_cache = fs::read(lower_out.join("dyld_shared_cache_arm64e")).unwrap();
         for page_off in (0..0x8000usize).step_by(4096) {
             let va = base_va + page_off as u64;
-            let got = apply_runtime_table_and_page_safe(
-                &rt,
-                &cache_bytes[page_off..page_off + 4096],
-                Some(va),
-            );
+            let got = apply_runtime_table_and_page_safe(&rt, &cache_bytes[page_off..page_off + 4096], Some(va));
             let want = &lowered_cache[page_off..page_off + 4096];
-            assert_eq!(
-                got.as_slice(),
-                want,
-                "page {va:#x} (fileoff {page_off:#x}) differs from a64 lower"
-            );
+            assert_eq!(got.as_slice(), want, "page {va:#x} (fileoff {page_off:#x}) differs from a64 lower");
         }
     }
 
     #[test]
     fn runtime_table_excludes_fips_text_and_macho_headers() {
-        if std::process::Command::new("llvm-mc")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
+        if std::process::Command::new("llvm-mc").arg("--version").output().is_err() {
             eprintln!("skip: no llvm-mc");
             return;
         }
@@ -3975,8 +3366,7 @@ mod tests {
         fs::write(&cache_path, &cache_bytes).unwrap();
 
         let table_path = tmp.path().join("excl.a64t");
-        let stats = run_runtime_table(Some(&cache_path), &[], &table_path, None, "all", &[], false)
-            .unwrap();
+        let stats = run_runtime_table(Some(&cache_path), &[], &table_path, None, "all", &[], false).unwrap();
         let rt = table::RuntimeTable::from_bytes(&fs::read(&table_path).unwrap()).unwrap();
 
         assert!(stats.fips_pages_excluded >= 1);
@@ -3986,10 +3376,7 @@ mod tests {
         for forbidden_va in [base_va + 0x4000, base_va + 0x8000, base_va + 0x9000] {
             let off = (forbidden_va - base_va) as usize;
             let sha: [u8; 32] = Sha256::digest(&cache_bytes[off..off + 4096]).into();
-            assert!(
-                rt.lookup_hash(&sha).is_none(),
-                "forbidden page {forbidden_va:#x} must not appear in hash_pages"
-            );
+            assert!(rt.lookup_hash(&sha).is_none(), "forbidden page {forbidden_va:#x} must not appear in hash_pages");
             assert!(
                 rt.lookup_zero(forbidden_va).is_none(),
                 "forbidden page {forbidden_va:#x} must not appear in zero_pages"
@@ -4003,21 +3390,12 @@ mod tests {
         // Verify Image 1 page 1 (0x5000) IS present with FLAG_UNIQUE_DSC_VA | FLAG_HAS_TRAMPOLINE,
         // and its LSE branch lands outside FIPS (0x8000..0xa000) and header (0x4000..0x5000).
         let p1_sha: [u8; 32] = Sha256::digest(&cache_bytes[0x5000..0x6000]).into();
-        let hp = rt
-            .lookup_hash(&p1_sha)
-            .expect("page 0x5000 must be patched");
+        let hp = rt.lookup_hash(&p1_sha).expect("page 0x5000 must be patched");
         assert_eq!(hp.unslid_va, base_va + 0x5000);
-        assert_eq!(
-            hp.page_flags,
-            table::FLAG_UNIQUE_DSC_VA | table::FLAG_HAS_TRAMPOLINE
-        );
+        assert_eq!(hp.page_flags, table::FLAG_UNIQUE_DSC_VA | table::FLAG_HAS_TRAMPOLINE);
         assert!(hp.edits.iter().any(|e| e.expected_old == 0xf820_2420));
         assert!(hp.edits.iter().any(|e| e.expected_old == 0xd503_30ff));
-        let bl = hp
-            .edits
-            .iter()
-            .find(|e| e.expected_old == 0x88e0_fc41)
-            .expect("casal must be lowered to bl");
+        let bl = hp.edits.iter().find(|e| e.expected_old == 0x88e0_fc41).expect("casal must be lowered to bl");
         assert_eq!(bl.new_word & 0xfc00_0000, 0x9400_0000);
         let imm = (((bl.new_word & 0x3ff_ffff) as i64) << 38) >> 38;
         let site_va = base_va + 0x5000 + u64::from(bl.word_idx) * 4;
@@ -4038,11 +3416,7 @@ mod tests {
     /// and load commands untouched, and no trampoline on that page.
     #[test]
     fn runtime_table_lowers_dsc_dylib_header_page_past_load_commands() {
-        if std::process::Command::new("llvm-mc")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
+        if std::process::Command::new("llvm-mc").arg("--version").output().is_err() {
             eprintln!("skip: no llvm-mc");
             return;
         }
@@ -4074,8 +3448,7 @@ mod tests {
         // Mark the image as a shared-cache dylib (`mach_header_64.flags |= MH_DYLIB_IN_CACHE`).
         let flags_at = 0x4000 + 24;
         let flags = u32::from_le_bytes(cache_bytes[flags_at..flags_at + 4].try_into().unwrap());
-        cache_bytes[flags_at..flags_at + 4]
-            .copy_from_slice(&(flags | table::MH_DYLIB_IN_CACHE).to_le_bytes());
+        cache_bytes[flags_at..flags_at + 4].copy_from_slice(&(flags | table::MH_DYLIB_IN_CACHE).to_le_bytes());
         let hdr_page = cache_bytes[0x4000..0x5000].to_vec();
         let min_word = table::dsc_dylib_header_end_word(&hdr_page).expect("DSC dylib header page");
         assert!(min_word <= 256, "load commands end at word {min_word}, past __text");
@@ -4083,21 +3456,15 @@ mod tests {
         let cache_path = tmp.path().join("dyld_shared_cache_arm64e");
         fs::write(&cache_path, &cache_bytes).unwrap();
         let table_path = tmp.path().join("dschdr.a64t");
-        let stats = run_runtime_table(Some(&cache_path), &[], &table_path, None, "all", &[], false)
-            .unwrap();
+        let stats = run_runtime_table(Some(&cache_path), &[], &table_path, None, "all", &[], false).unwrap();
         assert_eq!(stats.header_pages_excluded, 0);
         let rt = table::RuntimeTable::from_bytes(&fs::read(&table_path).unwrap()).unwrap();
 
         let sha: [u8; 32] = Sha256::digest(&hdr_page).into();
-        let hp = rt
-            .lookup_hash(&sha)
-            .expect("DSC dylib header page must be in the table");
+        let hp = rt.lookup_hash(&sha).expect("DSC dylib header page must be in the table");
         assert_eq!(hp.unslid_va, base_va + 0x4000);
         assert!(hp.edits.iter().all(|e| usize::from(e.word_idx) >= min_word));
-        assert!(hp
-            .edits
-            .iter()
-            .any(|e| e.word_idx == 258 && e.expected_old == 0xf820_2420));
+        assert!(hp.edits.iter().any(|e| e.word_idx == 258 && e.expected_old == 0xf820_2420));
         let bl = hp
             .edits
             .iter()
@@ -4119,11 +3486,7 @@ mod tests {
 
     #[test]
     fn runtime_table_dedup_and_collision_in_synthetic_cache() {
-        if std::process::Command::new("llvm-mc")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
+        if std::process::Command::new("llvm-mc").arg("--version").output().is_err() {
             eprintln!("skip: no llvm-mc");
             return;
         }
@@ -4222,8 +3585,7 @@ mod tests {
         fs::write(&cache_path, &cache_bytes).unwrap();
 
         let table_path = tmp.path().join("dedup.a64t");
-        let stats = run_runtime_table(Some(&cache_path), &[], &table_path, None, "all", &[], false)
-            .unwrap();
+        let stats = run_runtime_table(Some(&cache_path), &[], &table_path, None, "all", &[], false).unwrap();
         let rt = table::RuntimeTable::from_bytes(&fs::read(&table_path).unwrap()).unwrap();
 
         assert_eq!(stats.dedup_hash_pages, 1);
@@ -4234,9 +3596,7 @@ mod tests {
 
         // Merged duplicate page: present once, unslid_va == 0, FLAG_UNIQUE_DSC_VA cleared.
         let dup_sha: [u8; 32] = Sha256::digest(&cache_bytes[0x5000..0x6000]).into();
-        let dup_hp = rt
-            .lookup_hash(&dup_sha)
-            .expect("merged duplicate must exist");
+        let dup_hp = rt.lookup_hash(&dup_sha).expect("merged duplicate must exist");
         assert_eq!(dup_hp.unslid_va, 0);
         assert_eq!(dup_hp.page_flags & table::FLAG_UNIQUE_DSC_VA, 0);
 
@@ -4256,11 +3616,7 @@ mod tests {
 
     #[test]
     fn runtime_table_standalone_macho_header_exclusion_and_nonzero_slack() {
-        if std::process::Command::new("llvm-mc")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
+        if std::process::Command::new("llvm-mc").arg("--version").output().is_err() {
             eprintln!("skip: no llvm-mc");
             return;
         }
@@ -4278,16 +3634,8 @@ mod tests {
         let small_bin = tmp.path().join("small_bin");
         fs::write(&small_bin, synth_macho(&small_code, &[base])).unwrap();
         let small_tbl = tmp.path().join("small.a64t");
-        let small_stats = run_runtime_table(
-            None,
-            std::slice::from_ref(&small_bin),
-            &small_tbl,
-            None,
-            "all",
-            &[],
-            false,
-        )
-        .unwrap();
+        let small_stats =
+            run_runtime_table(None, std::slice::from_ref(&small_bin), &small_tbl, None, "all", &[], false).unwrap();
         assert_eq!(small_stats.header_pages_excluded, 1);
         assert_eq!(small_stats.hash_pages, 0);
         assert_eq!(small_stats.zero_pages, 0);
@@ -4332,12 +3680,7 @@ mod tests {
         let mut segname = [0u8; 16];
         segname[..6].copy_from_slice(b"__TEXT");
         lc.extend_from_slice(&segname);
-        for v in [
-            0x1_0000_0000u64,
-            text_seg_size as u64,
-            0,
-            text_seg_size as u64,
-        ] {
+        for v in [0x1_0000_0000u64, text_seg_size as u64, 0, text_seg_size as u64] {
             lc.extend_from_slice(&v.to_le_bytes());
         }
         for v in [5u32, 5, 1, 0] {
@@ -4358,12 +3701,7 @@ mod tests {
         let mut lename = [0u8; 16];
         lename[..10].copy_from_slice(b"__LINKEDIT");
         lc.extend_from_slice(&lename);
-        for v in [
-            0x1_0000_0000u64 + le_off as u64,
-            0x4000,
-            le_off as u64,
-            linkedit.len() as u64,
-        ] {
+        for v in [0x1_0000_0000u64 + le_off as u64, 0x4000, le_off as u64, linkedit.len() as u64] {
             lc.extend_from_slice(&v.to_le_bytes());
         }
         for v in [1u32, 1, 0, 0] {
@@ -4385,33 +3723,21 @@ mod tests {
         let large_bin = tmp.path().join("large_bin");
         fs::write(&large_bin, &f).unwrap();
         let large_tbl = tmp.path().join("large.a64t");
-        let stats = run_runtime_table(
-            None,
-            std::slice::from_ref(&large_bin),
-            &large_tbl,
-            None,
-            "all",
-            &[],
-            false,
-        )
-        .unwrap();
+        let stats =
+            run_runtime_table(None, std::slice::from_ref(&large_bin), &large_tbl, None, "all", &[], false).unwrap();
         let rt = table::RuntimeTable::from_bytes(&fs::read(&large_tbl).unwrap()).unwrap();
         assert_eq!(stats.hash_pages, 1);
         assert_eq!(stats.zero_pages, 0);
         assert_eq!(stats.filtered_page_safe_edits, 2);
 
         let p4_sha: [u8; 32] = Sha256::digest(&f[text_off..text_off + 4096]).into();
-        let hp = rt
-            .lookup_hash(&p4_sha)
-            .expect("page 0x4000 must be in table");
+        let hp = rt.lookup_hash(&p4_sha).expect("page 0x4000 must be in table");
         assert_eq!(hp.unslid_va, 0);
         assert_eq!(hp.page_flags & table::FLAG_UNIQUE_DSC_VA, 0);
         assert_ne!(hp.page_flags & table::FLAG_HAS_TRAMPOLINE, 0);
 
         let patched = apply_runtime_table_and_page_safe(&rt, &f[text_off..text_off + 4096], None);
-        let word = |idx: usize| -> u32 {
-            u32::from_le_bytes(patched[idx * 4..idx * 4 + 4].try_into().unwrap())
-        };
+        let word = |idx: usize| -> u32 { u32::from_le_bytes(patched[idx * 4..idx * 4 + 4].try_into().unwrap()) };
         assert_eq!(word(1) & 0xfc00_0000, 0x9400_0000, "casal -> bl");
         assert_eq!(word(2), 0xf940_0820, "ldraa -> ldr");
         assert_eq!(word(3), 0xd503_3fdf, "sb -> isb");

@@ -24,10 +24,7 @@ fn normal_token(token: &str, out: &mut String) {
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'0'
-            && bytes.get(i + 1) == Some(&b'x')
-            && bytes.get(i + 2).is_some_and(|c| c.is_ascii_hexdigit())
-        {
+        if b == b'0' && bytes.get(i + 1) == Some(&b'x') && bytes.get(i + 2).is_some_and(|c| c.is_ascii_hexdigit()) {
             i += 2;
             while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
                 i += 1;
@@ -93,9 +90,7 @@ pub fn kind(src: Src, text: &str, words: usize) -> String {
 fn kinds(log: &Log, words: usize) -> BTreeMap<String, (usize, usize)> {
     let mut out: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for r in &log.recs {
-        let e = out
-            .entry(kind(r.src, &r.text, words))
-            .or_insert((0, r.line));
+        let e = out.entry(kind(r.src, &r.text, words)).or_insert((0, r.line));
         e.0 += 1;
     }
     out
@@ -104,11 +99,10 @@ fn kinds(log: &Log, words: usize) -> BTreeMap<String, (usize, usize)> {
 /// The kernel's boot arguments of the first boot: name -> value (`placed: ... boot-args "..."`).
 fn boot_args(log: &Log) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    let line = log.recs.iter().find(|r| {
-        matches!(r.src, Src::Host(_))
-            && r.text.starts_with("placed: ")
-            && r.text.contains("boot-args \"")
-    });
+    let line = log
+        .recs
+        .iter()
+        .find(|r| matches!(r.src, Src::Host(_)) && r.text.starts_with("placed: ") && r.text.contains("boot-args \""));
     if let Some(r) = line {
         let args = r.text.split_once("boot-args \"").map_or("", |x| x.1);
         for arg in args.trim_end_matches('"').split_whitespace() {
@@ -123,23 +117,10 @@ pub fn report(a: &Log, b: &Log, words: usize, all: bool) -> String {
     let mut out = String::new();
     let ka = kinds(a, words);
     let kb = kinds(b, words);
-    let _ = writeln!(
-        out,
-        "A: {} ({} lines, {} records, {} kinds)",
-        a.path,
-        a.lines,
-        a.recs.len(),
-        ka.len()
-    );
-    let _ = writeln!(
-        out,
-        "B: {} ({} lines, {} records, {} kinds)",
-        b.path,
-        b.lines,
-        b.recs.len(),
-        kb.len()
-    );
-    let _ = writeln!(out, "a kind: the source and the first {words} words of a record, numbers and addresses taken out");
+    let _ = writeln!(out, "A: {} ({} lines, {} records, {} kinds)", a.path, a.lines, a.recs.len(), ka.len());
+    let _ = writeln!(out, "B: {} ({} lines, {} records, {} kinds)", b.path, b.lines, b.recs.len(), kb.len());
+    let _ =
+        writeln!(out, "a kind: the source and the first {words} words of a record, numbers and addresses taken out");
 
     let (args_a, args_b) = (boot_args(a), boot_args(b));
     let _ = writeln!(out, "\n== boot arguments");
@@ -147,11 +128,7 @@ pub fn report(a: &Log, b: &Log, words: usize, all: bool) -> String {
     for (name, value) in &args_a {
         match args_b.get(name) {
             None => {
-                let _ = writeln!(
-                    out,
-                    "  only in A: {name}{}{value}",
-                    if value.is_empty() { "" } else { "=" }
-                );
+                let _ = writeln!(out, "  only in A: {name}{}{value}", if value.is_empty() { "" } else { "=" });
                 any = true;
             }
             Some(other) if other != value => {
@@ -163,11 +140,7 @@ pub fn report(a: &Log, b: &Log, words: usize, all: bool) -> String {
     }
     for (name, value) in &args_b {
         if !args_a.contains_key(name) {
-            let _ = writeln!(
-                out,
-                "  only in B: {name}{}{value}",
-                if value.is_empty() { "" } else { "=" }
-            );
+            let _ = writeln!(out, "  only in B: {name}{}{value}", if value.is_empty() { "" } else { "=" });
             any = true;
         }
     }
@@ -179,10 +152,7 @@ pub fn report(a: &Log, b: &Log, words: usize, all: bool) -> String {
                 title: &str,
                 mine: &BTreeMap<String, (usize, usize)>,
                 other: &BTreeMap<String, (usize, usize)>| {
-        let mut rows: Vec<(&String, &(usize, usize))> = mine
-            .iter()
-            .filter(|(k, _)| !other.contains_key(*k))
-            .collect();
+        let mut rows: Vec<(&String, &(usize, usize))> = mine.iter().filter(|(k, _)| !other.contains_key(*k)).collect();
         rows.sort_by_key(|(k, v)| (v.1, k.as_str()));
         let _ = writeln!(out, "\n== only in {title} ({} kinds)", rows.len());
         if !rows.is_empty() {
@@ -203,25 +173,14 @@ pub fn report(a: &Log, b: &Log, words: usize, all: bool) -> String {
         .filter(|(_, va, vb)| va.0 != vb.0 && (all || va.0 >= 2 * vb.0 || vb.0 >= 2 * va.0))
         .collect();
     rows.sort_by_key(|(k, va, _)| (va.1, k.as_str()));
-    let rule = if all {
-        "the counts differ"
-    } else {
-        "one count is twice the other or more; --all shows every difference"
-    };
+    let rule =
+        if all { "the counts differ" } else { "one count is twice the other or more; --all shows every difference" };
     let _ = writeln!(out, "\n== in both ({rule}): {} kinds", rows.len());
     if !rows.is_empty() {
-        let _ = writeln!(
-            out,
-            "  {:>6}  {:>6}  {:>6}  {:>6}  kind",
-            "A", "B", "lineA", "lineB"
-        );
+        let _ = writeln!(out, "  {:>6}  {:>6}  {:>6}  {:>6}  kind", "A", "B", "lineA", "lineB");
     }
     for (k, va, vb) in rows {
-        let _ = writeln!(
-            out,
-            "  {:>6}  {:>6}  {:>6}  {:>6}  {k}",
-            va.0, vb.0, va.1, vb.1
-        );
+        let _ = writeln!(out, "  {:>6}  {:>6}  {:>6}  {:>6}  {k}", va.0, vb.0, va.1, vb.1);
     }
     out
 }

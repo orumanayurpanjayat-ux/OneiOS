@@ -125,7 +125,10 @@ fn strings(words: &[&str]) -> Vec<String> {
 
 /// Two parts of the build at the same time, each in a thread of the pool; the first one's error when both fail (a
 /// part that failed does not end the other: it runs to its end).
-fn both<A: Send, B: Send>(a: impl FnOnce() -> Result<A> + Send, b: impl FnOnce() -> Result<B> + Send) -> Result<(A, B)> {
+fn both<A: Send, B: Send>(
+    a: impl FnOnce() -> Result<A> + Send,
+    b: impl FnOnce() -> Result<B> + Send,
+) -> Result<(A, B)> {
     let (a, b) = rayon::join(a, b);
     Ok((a?, b?))
 }
@@ -145,9 +148,16 @@ fn step(name: &str, words: Vec<String>) -> Result<()> {
 }
 
 /// `--pin`'s value: the kernelcache SHA-256 the profile pins.
-fn pinned(profile: &str) -> Result<String> {
-    let table: toml::Table = std::fs::read_to_string(profile).with_context(|| profile.to_string())?.parse().with_context(|| profile.to_string())?;
-    let pin = table.get("kernel").and_then(|k| k.get("prelink")).and_then(|p| p.get("kernelcache_sha256")).and_then(|v| v.as_str());
+pub fn pinned(profile: &str) -> Result<String> {
+    let table: toml::Table = std::fs::read_to_string(profile)
+        .with_context(|| profile.to_string())?
+        .parse()
+        .with_context(|| profile.to_string())?;
+    let pin = table
+        .get("kernel")
+        .and_then(|k| k.get("prelink"))
+        .and_then(|p| p.get("kernelcache_sha256"))
+        .and_then(|v| v.as_str());
     Ok(pin.ok_or_else(|| anyhow!("{profile}: no [kernel.prelink] kernelcache_sha256"))?.to_string())
 }
 
@@ -169,7 +179,11 @@ pub fn build(args: &Args) -> Result<Built> {
     }
     let want = pinned(&args.profile)?;
     if sha(&args.kernelcache)? != want {
-        return Err(Refused::Mismatch(format!("{} is not the kernelcache the profile pins ({want})", args.kernelcache)).into());
+        return Err(Refused::Mismatch(format!(
+            "{} is not the kernelcache the profile pins ({want})",
+            args.kernelcache
+        ))
+        .into());
     }
     let out = PathBuf::from(&args.out);
     let work = out.join("work");
@@ -202,7 +216,14 @@ pub fn build(args: &Args) -> Result<Built> {
                 None => None,
             };
             job::step("merge-reviewed");
-            let mut line = vec!["--reviewed".to_string(), args.reviewed.clone(), "--native".into(), w("native.macho"), "--out".into(), reviewed.clone()];
+            let mut line = vec![
+                "--reviewed".to_string(),
+                args.reviewed.clone(),
+                "--native".into(),
+                w("native.macho"),
+                "--out".into(),
+                reviewed.clone(),
+            ];
             line.extend(args.more_reviewed.iter().cloned());
             step("merge-reviewed", line)?;
             Ok(reference)
@@ -213,7 +234,10 @@ pub fn build(args: &Args) -> Result<Built> {
             job::step("hosted");
             let hosted = w("kernelcache.hosted.macho");
             let _ = std::fs::remove_file(&hosted);
-            step("hosted", vec![cache.to_string(), hosted.clone(), w("hosted.json"), "--closure".into(), w("select.json")])?;
+            step(
+                "hosted",
+                vec![cache.to_string(), hosted.clone(), w("hosted.json"), "--closure".into(), w("select.json")],
+            )?;
             Ok(if Path::new(&hosted).is_file() { hosted } else { cache.to_string() })
         },
     )?;
@@ -222,10 +246,13 @@ pub fn build(args: &Args) -> Result<Built> {
     let tool = std::env::current_exe().context("this program's own path")?.to_string_lossy().into_owned();
     let signature = crate::matcher::matcher_signature(Path::new(x))?;
     let key = match &reference {
-        Some(reference) => format!("{} {} {} {} {signature}", sha(&input)?, sha(&w("native.macho"))?, sha(reference)?, sha(&tool)?),
+        Some(reference) => {
+            format!("{} {} {} {} {signature}", sha(&input)?, sha(&w("native.macho"))?, sha(reference)?, sha(&tool)?)
+        }
         None => format!("{} {}  {} {signature}", sha(&input)?, sha(&w("native.macho"))?, sha(&tool)?),
     };
-    let same = Path::new(&w("match.map.json")).is_file() && std::fs::read_to_string(w("match.key")).is_ok_and(|k| k.trim_end_matches('\n') == key);
+    let same = Path::new(&w("match.map.json")).is_file()
+        && std::fs::read_to_string(w("match.key")).is_ok_and(|k| k.trim_end_matches('\n') == key);
     if !same {
         let mut line = vec![input.clone(), w("native.macho"), "--out".into(), w("match.map.json")];
         if let Some(reference) = &reference {
@@ -238,7 +265,16 @@ pub fn build(args: &Args) -> Result<Built> {
     // 5. What the matcher left unpaired, by link order (the kernel's own, then the reference's); beside it the
     //    kernel's class objects and then the constructors and destructors; after both, the virtual methods.
     let common = |extra: &[&str]| -> Vec<String> {
-        let mut line = strings(&["--xnuprelink", x, "--kernelcache", &input, "--native", &w("native.macho"), "--map", &w("match.map.json")]);
+        let mut line = strings(&[
+            "--xnuprelink",
+            x,
+            "--kernelcache",
+            &input,
+            "--native",
+            &w("native.macho"),
+            "--map",
+            &w("match.map.json"),
+        ]);
         line.extend(strings(extra));
         line
     };
@@ -254,7 +290,20 @@ pub fn build(args: &Args) -> Result<Built> {
             let mut aligned = vec![w("aligned-native.json")];
             match &reference {
                 Some(reference) => {
-                    step("align", common(&["--reference", reference, "--position", "--also", &reviewed, "--also", &w("aligned-native.json"), "--out", &w("aligned-reference.json")]))?;
+                    step(
+                        "align",
+                        common(&[
+                            "--reference",
+                            reference,
+                            "--position",
+                            "--also",
+                            &reviewed,
+                            "--also",
+                            &w("aligned-native.json"),
+                            "--out",
+                            &w("aligned-reference.json"),
+                        ]),
+                    )?;
                     aligned.push(w("aligned-reference.json"));
                 }
                 None => {
@@ -267,7 +316,10 @@ pub fn build(args: &Args) -> Result<Built> {
             job::step("kclasses");
             step("kclasses", common(&["--reviewed", &reviewed, "--out", &w("kclasses.json")]))?;
             job::step("structors");
-            step("structors", common(&["--reviewed", &reviewed, "--classes", &w("kclasses.json"), "--out", &w("structors.json")]))
+            step(
+                "structors",
+                common(&["--reviewed", &reviewed, "--classes", &w("kclasses.json"), "--out", &w("structors.json")]),
+            )
         },
     )?;
     job::step("vtables");
@@ -279,11 +331,35 @@ pub fn build(args: &Args) -> Result<Built> {
     step("vtables", line)?;
     // 6. The collection: the emit step takes the first pair it is given for a function.
     job::step("emit");
-    let mut line = strings(&["--xnuprelink", x, "--kernelcache", &input, "--original-kernelcache", cache, "--native", &w("native.macho"), "--map", &w("match.map.json"), "--roots", &w("select.json"), "--reviewed", &reviewed]);
+    let mut line = strings(&[
+        "--xnuprelink",
+        x,
+        "--kernelcache",
+        &input,
+        "--original-kernelcache",
+        cache,
+        "--native",
+        &w("native.macho"),
+        "--map",
+        &w("match.map.json"),
+        "--roots",
+        &w("select.json"),
+        "--reviewed",
+        &reviewed,
+    ]);
     for file in [w("kclasses.json"), w("vtables.json"), w("structors.json")].iter().chain(&aligned) {
         line.extend(strings(&["--aligned", file]));
     }
-    line.extend(strings(&["--pairs", &args.pairs, "--stubs", &args.stubs, "--output", &w("kernel.kc"), "--report", &w("kernel.kc.prelink.json")]));
+    line.extend(strings(&[
+        "--pairs",
+        &args.pairs,
+        "--stubs",
+        &args.stubs,
+        "--output",
+        &w("kernel.kc"),
+        "--report",
+        &w("kernel.kc.prelink.json"),
+    ]));
     step("emit", line)?;
     // 6b. Every kext import of the collection, and every stub of the kernel: a failure stops the build before
     //     kernel.kc is put in place. Beside them 7. the record and 8. the collection's chunk hash list
@@ -295,11 +371,31 @@ pub fn build(args: &Args) -> Result<Built> {
                 || -> Result<()> {
                     job::step("audit");
                     job::check()?;
-                    let line = strings(&["audit", "--xnuprelink", x, "--kernelcache", cache, "--collection", &w("kernel.kc"), "--pairs", &args.pairs, "--stubs", &args.stubs, "--reviewed", &reviewed, "--report", &w("kernel.kc.binds.json")]);
+                    let line = strings(&[
+                        "audit",
+                        "--xnuprelink",
+                        x,
+                        "--kernelcache",
+                        cache,
+                        "--collection",
+                        &w("kernel.kc"),
+                        "--pairs",
+                        &args.pairs,
+                        "--stubs",
+                        &args.stubs,
+                        "--reviewed",
+                        &reviewed,
+                        "--report",
+                        &w("kernel.kc.binds.json"),
+                    ]);
                     match crate::parse(&line)? {
                         crate::Command::Audit(audit) => {
                             if crate::audit::run(audit).context("prelink audit")? {
-                                let list = if args.remove_work { "the lines before this name the first ones".to_string() } else { format!("{} lists every import", w("kernel.kc.binds.json")) };
+                                let list = if args.remove_work {
+                                    "the lines before this name the first ones".to_string()
+                                } else {
+                                    format!("{} lists every import", w("kernel.kc.binds.json"))
+                                };
                                 return Err(Refused::Audit(format!("the audit found an import off the known-good pairs or on the stub without a reason ({list}). kernel.kc was not put in place")).into());
                             }
                             Ok(())
@@ -324,9 +420,26 @@ pub fn build(args: &Args) -> Result<Built> {
                     let repo = match &args.repo {
                         Some(repo) => repo.clone(),
                         // kernel/prelink/reviewed-*.json: the checkout is the folder above kernel/
-                        None => Path::new(&args.reviewed).parent().and_then(Path::parent).and_then(Path::parent).map(|p| p.to_string_lossy().into_owned()).filter(|p| !p.is_empty()).unwrap_or_else(|| ".".into()),
+                        None => Path::new(&args.reviewed)
+                            .parent()
+                            .and_then(Path::parent)
+                            .and_then(Path::parent)
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .filter(|p| !p.is_empty())
+                            .unwrap_or_else(|| ".".into()),
                     };
-                    let mut line = strings(&["--work", &work.to_string_lossy(), "--kernel", &args.kernel, "--kernelcache", cache, "--reviewed", &reviewed, "--xnuprelink", x]);
+                    let mut line = strings(&[
+                        "--work",
+                        &work.to_string_lossy(),
+                        "--kernel",
+                        &args.kernel,
+                        "--kernelcache",
+                        cache,
+                        "--reviewed",
+                        &reviewed,
+                        "--xnuprelink",
+                        x,
+                    ]);
                     if let Some(reference) = &reference {
                         line.extend(strings(&["--reference", reference]));
                     }
@@ -334,7 +447,9 @@ pub fn build(args: &Args) -> Result<Built> {
                     if args.no_git {
                         line.push("--no-git".into());
                     }
-                    for (option, value) in [("--oneios-commit", &args.oneios_commit), ("--xnuprelink-commit", &args.xnuprelink_commit)] {
+                    for (option, value) in
+                        [("--oneios-commit", &args.oneios_commit), ("--xnuprelink-commit", &args.xnuprelink_commit)]
+                    {
                         if let Some(value) = value {
                             line.extend(strings(&[option, value]));
                         }
@@ -344,7 +459,8 @@ pub fn build(args: &Args) -> Result<Built> {
                 || -> Result<(u64, String)> {
                     job::step("hashes");
                     job::check()?;
-                    oneios_image::hashes_file(&w("kernel.kc"), &hashes.path().to_string_lossy(), 1 << 20).map_err(|e| anyhow!("{e}"))
+                    oneios_image::hashes_file(&w("kernel.kc"), &hashes.path().to_string_lossy(), 1 << 20)
+                        .map_err(|e| anyhow!("{e}"))
                 },
             )
         },
@@ -359,7 +475,8 @@ pub fn build(args: &Args) -> Result<Built> {
     let kc = out.join("kernel.kc");
     std::fs::rename(partial.path(), &kc).with_context(|| kc.display().to_string())?;
     partial.keep();
-    std::fs::rename(hashes.path(), out.join("kernel.kc.hashes")).with_context(|| out.join("kernel.kc.hashes").display().to_string())?;
+    std::fs::rename(hashes.path(), out.join("kernel.kc.hashes"))
+        .with_context(|| out.join("kernel.kc.hashes").display().to_string())?;
     hashes.keep();
     drop(work_guard);
     Ok(Built { kc: kc.to_string_lossy().into_owned(), bytes, sha256 })

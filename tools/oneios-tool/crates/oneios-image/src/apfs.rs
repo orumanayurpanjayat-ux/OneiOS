@@ -3,6 +3,7 @@
 //! Layouts: Apple's "Apple File System Reference". The checks and the messages are imagetool.py's.
 
 use crate::{crash, err, Fail};
+use oneios_common::bytes::{u16_le as u16_at, u32_le as u32_at, u64_le as u64_at};
 use oneios_common::json::Value;
 use oneios_common::Map;
 use rayon::prelude::*;
@@ -15,8 +16,8 @@ mod decmpfs;
 mod files;
 pub mod fuse;
 pub use check::{Checkpoint, Container, Opened, Pick};
-pub use files::{DirEnt, Stat, DT_DIR, DT_LNK, DT_REG};
 pub use decmpfs::describe as describe_compressed;
+pub use files::{DirEnt, Stat, StatDecmpfs, DT_DIR, DT_LNK, DT_REG};
 use std::sync::Arc;
 
 /// A read outside a block: Python's struct.error, which ends the tool with a traceback.
@@ -24,20 +25,17 @@ fn outside(path: &str) -> Fail {
     crash!("{path}: a field is outside its block (the image is damaged or not what this tool reads)")
 }
 
-fn u16_at(d: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(d.get(at..at.checked_add(2)?)?.try_into().ok()?))
-}
-fn u32_at(d: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(d.get(at..at.checked_add(4)?)?.try_into().ok()?))
-}
-fn u64_at(d: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(d.get(at..at.checked_add(8)?)?.try_into().ok()?))
-}
-
 /// `str(uuid.UUID(bytes=b)).upper()`.
 fn uuid_text(b: &[u8]) -> String {
     let h: Vec<String> = b.iter().map(|x| format!("{x:02X}")).collect();
-    format!("{}-{}-{}-{}-{}", h[0..4].concat(), h[4..6].concat(), h[6..8].concat(), h[8..10].concat(), h[10..16].concat())
+    format!(
+        "{}-{}-{}-{}-{}",
+        h[0..4].concat(),
+        h[4..6].concat(),
+        h[6..8].concat(),
+        h[8..10].concat(),
+        h[10..16].concat()
+    )
 }
 
 fn role_name(role: u16) -> String {
@@ -131,7 +129,11 @@ fn container_head(path: &str) -> Result<(u64, Vec<u8>), Fail> {
         }
         let Some(found) = base else {
             let tail = size.checked_sub(512).ok_or_else(|| crash!("{path}: too small to look for a UDIF trailer"))?;
-            let kind = if at(tail as u128, 4)? == b"koly" { "a UDIF disk image (convert it to raw first)" } else { "not APFS" };
+            let kind = if at(tail as u128, 4)? == b"koly" {
+                "a UDIF disk image (convert it to raw first)"
+            } else {
+                "not APFS"
+            };
             return Err(err!("{path}: no APFS container found: {kind}"));
         };
         head = at(found as u128, 4096)?;
@@ -380,9 +382,11 @@ impl ApfsTree {
         let info_at = tree.block.checked_sub(40).ok_or_else(bad)?;
         let hashed = u32_at(tree.read(root_block)?, info_at).ok_or_else(bad)? & 0x80 != 0;
         // A sealed volume keeps its extents in a tree of its own (apfs_fext_tree_oid).
-        let fext_root = if u64_at(sb, 56).ok_or_else(bad)? & 0x20 != 0 { u64_at(sb, 1032).ok_or_else(bad)? } else { 0 };
+        let fext_root =
+            if u64_at(sb, 56).ok_or_else(bad)? & 0x20 != 0 { u64_at(sb, 1032).ok_or_else(bad)? } else { 0 };
         let name = sb.get(704..960).ok_or_else(bad)?;
-        let name = String::from_utf8_lossy(&name[..name.iter().position(|b| *b == 0).unwrap_or(name.len())]).into_owned();
+        let name =
+            String::from_utf8_lossy(&name[..name.iter().position(|b| *b == 0).unwrap_or(name.len())]).into_owned();
         let role = role_name(u16_at(sb, 964).ok_or_else(bad)?);
         tree.vol_omap = vol_omap;
         tree.physical = physical;
@@ -431,26 +435,61 @@ impl ApfsTree {
         let bad = || self.bad();
         let (mut from, mut level) = (check::NOWHERE, None);
         for depth in 0..64 {
-            let n = self.node_at(paddr, check::Want { what: check::What::VolumeOmapNode, from, oid: Some(paddr), root: depth == 0, level })?;
-            let mut newest: Option<(u64, u64)> = None;
-            let mut child: Option<u64> = None;
-            for i in 0..n.nkeys {
-                let k = u16_at(n.data, n.toc + 4 * i).ok_or_else(bad)? as usize;
-                let v = u16_at(n.data, n.toc + 4 * i + 2).ok_or_else(bad)? as usize;
-                let key_oid = u64_at(n.data, n.keys + k).ok_or_else(bad)?;
-                let key_xid = u64_at(n.data, n.keys + k + 8).ok_or_else(bad)?;
-                let value = n.vals.checked_sub(v).ok_or_else(bad)?;
-                if n.level == 0 {
-                    if key_oid == oid && key_xid <= self.xid && newest.is_none_or(|(xid, _)| key_xid > xid) {
+            let n = self.node_at(
+                paddr,
+                check::Want { what: check::What::VolumeOmapNode, from, oid: Some(paddr), root: depth == 0, level },
+            )?;
+            let found = if n.level == 0 {
+                // Binary search for the first key with key_oid >= oid, then scan only matching keys.
+                let (mut lo, mut hi) = (0usize, n.nkeys);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let k = u16_at(n.data, n.toc + 4 * mid).ok_or_else(bad)? as usize;
+                    let key_oid = u64_at(n.data, n.keys + k).ok_or_else(bad)?;
+                    if key_oid < oid {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let mut newest: Option<(u64, u64)> = None;
+                for i in lo..n.nkeys {
+                    let k = u16_at(n.data, n.toc + 4 * i).ok_or_else(bad)? as usize;
+                    let key_oid = u64_at(n.data, n.keys + k).ok_or_else(bad)?;
+                    if key_oid != oid {
+                        break;
+                    }
+                    let key_xid = u64_at(n.data, n.keys + k + 8).ok_or_else(bad)?;
+                    if key_xid <= self.xid && newest.is_none_or(|(xid, _)| key_xid > xid) {
+                        let v = u16_at(n.data, n.toc + 4 * i + 2).ok_or_else(bad)? as usize;
+                        let value = n.vals.checked_sub(v).ok_or_else(bad)?;
                         // checked: a mapping marked deleted (omap_val_t's flags) says the object is gone
                         let gone = self.strict && u32_at(n.data, value).ok_or_else(bad)? & 1 != 0;
                         newest = Some((key_xid, if gone { 0 } else { u64_at(n.data, value + 8).ok_or_else(bad)? }));
                     }
-                } else if key_oid <= oid {
-                    child = Some(u64_at(n.data, value).ok_or_else(bad)?);
                 }
-            }
-            let found = if n.level == 0 { newest.map(|(_, paddr)| paddr).filter(|paddr| !self.strict || *paddr != 0) } else { child };
+                newest.map(|(_, paddr)| paddr).filter(|paddr| !self.strict || *paddr != 0)
+            } else {
+                // Binary search for the last key with key_oid <= oid.
+                let (mut lo, mut hi) = (0usize, n.nkeys);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let k = u16_at(n.data, n.toc + 4 * mid).ok_or_else(bad)? as usize;
+                    let key_oid = u64_at(n.data, n.keys + k).ok_or_else(bad)?;
+                    if key_oid <= oid {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo == 0 {
+                    None
+                } else {
+                    let v = u16_at(n.data, n.toc + 4 * (lo - 1) + 2).ok_or_else(bad)? as usize;
+                    let value = n.vals.checked_sub(v).ok_or_else(bad)?;
+                    Some(u64_at(n.data, value).ok_or_else(bad)?)
+                }
+            };
             let Some(found) = found else {
                 return Err(err!("{}: object {oid} is not in the object map", self.path));
             };
@@ -464,20 +503,23 @@ impl ApfsTree {
     }
 
     /// Calls `each(type, key, value)` for every file-system record of object oid, in key order.
-    fn records(
-        &self,
-        oid: u64,
-        paddr: u64,
-        depth: u32,
-        each: Each,
-    ) -> Result<(), Fail> {
+    fn records(&self, oid: u64, paddr: u64, depth: u32, each: Each) -> Result<(), Fail> {
         if depth > 64 {
             return Err(crash!("{}: the file-system tree is deeper than 64 levels", self.path));
         }
         let bad = || self.bad();
         // (a child was checked when its parent named it, below)
         let n = if depth == 0 {
-            self.node_at(paddr, check::Want { what: check::What::FsNode, from: check::NOWHERE, oid: Some(self.root_oid), root: true, level: None })?
+            self.node_at(
+                paddr,
+                check::Want {
+                    what: check::What::FsNode,
+                    from: check::NOWHERE,
+                    oid: Some(self.root_oid),
+                    root: true,
+                    level: None,
+                },
+            )?
         } else {
             self.node(paddr)?
         };
@@ -485,39 +527,76 @@ impl ApfsTree {
             return Err(err!("{}: a file-system tree node with fixed-size entries", self.path));
         }
         const MASK: u64 = (1 << 60) - 1;
-        let mut children: Vec<(u64, u64)> = Vec::new();
-        for i in 0..n.nkeys {
+        // Binary search for the first entry with key_oid >= oid directly over the node's TOC bytes.
+        let (mut lo, mut hi) = (0usize, n.nkeys);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = n.toc + 8 * mid;
+            let k_off = u16_at(n.data, at).ok_or_else(bad)? as usize;
+            let k_len = u16_at(n.data, at + 2).ok_or_else(bad)? as usize;
+            let k_start = (n.keys + k_off).min(n.data.len());
+            let key = &n.data[k_start..(k_start + k_len).min(n.data.len())];
+            let key_oid = u64_at(key, 0).ok_or_else(bad)? & MASK;
+            if key_oid < oid {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if n.level == 0 {
+            for i in lo..n.nkeys {
+                let at = n.toc + 8 * i;
+                let k_off = u16_at(n.data, at).ok_or_else(bad)? as usize;
+                let k_len = u16_at(n.data, at + 2).ok_or_else(bad)? as usize;
+                // Python slices: an end past the block is cut at the block's end.
+                let k_start = (n.keys + k_off).min(n.data.len());
+                let key = &n.data[k_start..(k_start + k_len).min(n.data.len())];
+                let hdr = u64_at(key, 0).ok_or_else(bad)?;
+                if hdr & MASK != oid {
+                    break;
+                }
+                let v_off = u16_at(n.data, at + 4).ok_or_else(bad)? as usize;
+                let v_len = u16_at(n.data, at + 6).ok_or_else(bad)? as usize;
+                let v_start = n.vals.checked_sub(v_off).ok_or_else(bad)?;
+                each(hdr >> 60, key, &n.data[v_start..(v_start + v_len).min(n.data.len())])?;
+            }
+            return Ok(());
+        }
+        // Internal node: records for `oid` can start in the child just before `lo` and continue across any
+        // subsequent children whose first key equals `oid`.
+        let start = lo.saturating_sub(1);
+        for i in start..n.nkeys {
             let at = n.toc + 8 * i;
             let k_off = u16_at(n.data, at).ok_or_else(bad)? as usize;
             let k_len = u16_at(n.data, at + 2).ok_or_else(bad)? as usize;
-            let v_off = u16_at(n.data, at + 4).ok_or_else(bad)? as usize;
-            let v_len = u16_at(n.data, at + 6).ok_or_else(bad)? as usize;
-            // Python slices: an end past the block is cut at the block's end.
             let k_start = (n.keys + k_off).min(n.data.len());
             let key = &n.data[k_start..(k_start + k_len).min(n.data.len())];
-            let hdr = u64_at(key, 0).ok_or_else(bad)?;
-            let v_start = n.vals.checked_sub(v_off).ok_or_else(bad)?;
-            if n.level == 0 {
-                if hdr & MASK == oid {
-                    each(hdr >> 60, key, &n.data[v_start..(v_start + v_len).min(n.data.len())])?;
-                }
-            } else {
-                // the child's object id (a hashed node's value has the child's hash after it)
-                children.push((hdr & MASK, u64_at(n.data, v_start).ok_or_else(bad)?));
-            }
-        }
-        for (i, (first, child)) in children.iter().enumerate() {
-            if *first > oid {
+            let first = u64_at(key, 0).ok_or_else(bad)? & MASK;
+            if first > oid {
                 break;
             }
-            if i + 1 < children.len() && children[i + 1].0 < oid {
-                continue;
-            }
-            let (at, child_oid) = self.fs_child(*child, paddr)?;
+            let v_off = u16_at(n.data, at + 4).ok_or_else(bad)? as usize;
+            let v_start = n.vals.checked_sub(v_off).ok_or_else(bad)?;
+            // the child's object id (a hashed node's value has the child's hash after it)
+            let child = u64_at(n.data, v_start).ok_or_else(bad)?;
+            let (at, child_oid) = self.fs_child(child, paddr)?;
             if self.strict {
-                self.node_at(at, check::Want { what: check::What::FsNode, from: paddr, oid: Some(child_oid), root: false, level: Some(n.level - 1) })?;
+                self.node_at(
+                    at,
+                    check::Want {
+                        what: check::What::FsNode,
+                        from: paddr,
+                        oid: Some(child_oid),
+                        root: false,
+                        level: Some(n.level - 1),
+                    },
+                )?;
             } else if u16_at(self.read(at)?, 34).ok_or_else(bad)? != n.level - 1 {
-                return Err(err!("{}: the file-system tree's node at block {at} is not on level {}", self.path, n.level - 1));
+                return Err(err!(
+                    "{}: the file-system tree's node at block {at} is not on level {}",
+                    self.path,
+                    n.level - 1
+                ));
             }
             self.records(oid, at, depth + 1, each)?;
         }
@@ -660,17 +739,27 @@ mod tests {
         assert_eq!((info.container_offset, info.block_size, info.block_count), (0, 4096, 64));
         assert_eq!(info.volumes.len(), 1);
         let v = &info.volumes[0];
-        assert_eq!((v.name.as_str(), v.uuid.as_str(), v.role.as_str(), v.case_sensitive, v.sealed), ("FakeOS", want.as_str(), "system", true, true));
+        assert_eq!(
+            (v.name.as_str(), v.uuid.as_str(), v.role.as_str(), v.case_sensitive, v.sealed),
+            ("FakeOS", want.as_str(), "system", true, true)
+        );
         let text = oneios_common::json::dumps(&info.to_value(), Some(2), false);
         assert!(text.starts_with("{\n  \"container_offset\": 0,\n  \"block_size\": 4096,\n  \"block_count\": 64,\n  \"container_uuid\": \""), "{text}");
-        assert!(text.ends_with("\"role\": \"system\",\n      \"case_sensitive\": true,\n      \"sealed\": true\n    }\n  ]\n}"), "{text}");
+        assert!(
+            text.ends_with(
+                "\"role\": \"system\",\n      \"case_sensitive\": true,\n      \"sealed\": true\n    }\n  ]\n}"
+            ),
+            "{text}"
+        );
 
         let mut junk = vec![0u8; 8192];
         junk.extend_from_slice(b"koly");
         junk.extend_from_slice(&[0u8; 508]);
         let junk = tmp.write("junk.img", &junk);
         match apfs_info(&junk) {
-            Err(Fail::Error(m)) => assert!(m.ends_with("no APFS container found: a UDIF disk image (convert it to raw first)"), "{m}"),
+            Err(Fail::Error(m)) => {
+                assert!(m.ends_with("no APFS container found: a UDIF disk image (convert it to raw first)"), "{m}")
+            }
             _ => panic!("junk was read as APFS"),
         }
         let zeros = tmp.write("zeros.img", &vec![0u8; 16384]);
@@ -759,13 +848,17 @@ mod tests {
         let mut data = good.clone();
         data[3 * 4096 + 0x88..3 * 4096 + 0x90].copy_from_slice(&7777u64.to_le_bytes());
         let path = tmp.write("no-root.img", &data);
-        assert!(matches!(ApfsTree::open(&path), Err(Fail::Error(m)) if m.ends_with("object 7777 is not in the object map")));
+        assert!(
+            matches!(ApfsTree::open(&path), Err(Fail::Error(m)) if m.ends_with("object 7777 is not in the object map"))
+        );
         // a leaf that claims to be an index node
         let mut data = good.clone();
         data[7 * 4096 + 34] = 3;
         let path = tmp.write("level.img", &data);
         let tree = ApfsTree::open(&path).unwrap();
-        assert!(matches!(tree.walk(""), Err(Fail::Error(m)) if m.ends_with("the file-system tree's node at block 7 is not on level 0")));
+        assert!(
+            matches!(tree.walk(""), Err(Fail::Error(m)) if m.ends_with("the file-system tree's node at block 7 is not on level 0"))
+        );
         // an image without a file-system tree at all
         let plain = tmp.path("plain.img");
         fake_apfs(&plain, "Plain", 1, 16, b"");

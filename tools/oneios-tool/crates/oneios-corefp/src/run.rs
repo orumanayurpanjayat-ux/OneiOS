@@ -32,7 +32,13 @@ fn host_tag() -> String {
         String::from("linux-x86_64")
     } else {
         match std::env::consts::OS {
-            "macos" => if std::env::consts::ARCH == "aarch64" { String::from("darwin-arm64") } else { String::from("darwin-x86_64") },
+            "macos" => {
+                if std::env::consts::ARCH == "aarch64" {
+                    String::from("darwin-arm64")
+                } else {
+                    String::from("darwin-x86_64")
+                }
+            }
             _ => String::from("linux-x86_64"),
         }
     }
@@ -61,7 +67,8 @@ fn find_ndk(explicit: Option<&Path>) -> Result<PathBuf> {
         if let Some(e) = std::env::var_os("ANDROID_NDK") {
             v.push(PathBuf::from(e));
         }
-        for base in ["/opt/android-sdk/ndk", "/home/akshay/Android/Sdk/ndk", "/Users/akshaycm/Library/Android/sdk/ndk"] {
+        for base in ["/opt/android-sdk/ndk", "/home/akshay/Android/Sdk/ndk", "/Users/akshaycm/Library/Android/sdk/ndk"]
+        {
             let b = Path::new(base);
             if !b.is_dir() {
                 continue;
@@ -105,11 +112,7 @@ fn build_stub(ndk: &Path, out: &Path) -> Result<PathBuf> {
         .output()
         .with_context(|| format!("run {}", clang.display()))?;
     if !cmd.status.success() {
-        bail!(
-            "building the bootstrap stub failed ({:?}):\n{}",
-            cmd.status,
-            String::from_utf8_lossy(&cmd.stderr)
-        );
+        bail!("building the bootstrap stub failed ({:?}):\n{}", cmd.status, String::from_utf8_lossy(&cmd.stderr));
     }
     Ok(bin)
 }
@@ -157,18 +160,11 @@ pub fn main(so: &Path, opts: &crate::RunOpts) -> i32 {
         }
     };
     /* the bootstrap decides what "works" means; this command only runs it */
-    let run = std::process::Command::new(&qemu)
-        .arg(&loader)
-        .arg(so)
-        .output();
+    let run = std::process::Command::new(&qemu).arg(&loader).arg(so).output();
     let cmd = match run {
         Ok(c) => c,
         Err(e) => {
-            eprintln!(
-                "oneios-tool corefp run: run {} {}: {e}",
-                qemu.display(),
-                loader.display()
-            );
+            eprintln!("oneios-tool corefp run: run {} {}: {e}", qemu.display(), loader.display());
             return 1;
         }
     };

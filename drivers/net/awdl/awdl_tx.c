@@ -182,3 +182,38 @@ size_t awdl_core_build_af(struct awdl_core *c, uint8_t subtype, uint64_t now, ui
 #endif
     return w.overflow ? 0 : w.at;
 }
+
+size_t switch_awdl_core_pack_fullmac(struct awdl_core *c, uint8_t *arpa_out, size_t arpa_cap, size_t *arpa_len,
+                                     uint8_t bloom_out[32], uint8_t *has_bloom, uint8_t *svcs_out, size_t svcs_cap,
+                                     uint16_t *sui_out)
+{
+    if (arpa_len)
+        *arpa_len = 0;
+    if (has_bloom)
+        *has_bloom = 0;
+    if (sui_out)
+        *sui_out = c ? c->service_update_indicator : 0;
+    if (!c)
+        return 0;
+#if ONEIOS_AWDL_IOS27
+    if (bloom_out && has_bloom) {
+        memcpy(bloom_out, c->switch_service_bloom, 32);
+        *has_bloom = 1;
+    }
+    if (arpa_out && arpa_cap && arpa_len) {
+        struct awdl_writer wa = {arpa_out, arpa_cap, 0, 0, 0};
+        switch_awdl_write_arpa(c, &wa);
+        if (!wa.overflow)
+            *arpa_len = wa.at;
+    }
+    if (svcs_out && svcs_cap)
+        return switch_awdl_pack_service_responses(c, svcs_out, svcs_cap);
+#else
+    (void)arpa_out;
+    (void)arpa_cap;
+    (void)bloom_out;
+    (void)svcs_out;
+    (void)svcs_cap;
+#endif
+    return 0;
+}

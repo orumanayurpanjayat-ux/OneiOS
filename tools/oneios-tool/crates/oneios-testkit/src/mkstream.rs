@@ -127,7 +127,11 @@ pub const USAGE: &str = "usage: oneios-tool debug mkstream runs|tail|zero|empty|
 
 pub fn run(args: &[String]) -> i32 {
     let stdout = io::stdout().lock();
-    let mut s = Stream { out: io::BufWriter::with_capacity(1 << 20, stdout), rng: PyRandom::new(0x0E105), zeros: vec![0; MIB as usize] };
+    let mut s = Stream {
+        out: io::BufWriter::with_capacity(1 << 20, stdout),
+        rng: PyRandom::new(0x0E105),
+        zeros: vec![0; MIB as usize],
+    };
     let number = |i: usize| args.get(i).and_then(|a| a.parse::<u64>().ok());
     let done = match (args.first().map(String::as_str), number(1), number(2)) {
         (Some("runs"), ..) => s.runs(),

@@ -56,7 +56,12 @@ fn layout(data: &[u8]) -> Result<(Vec<(usize, usize, String)>, Symtab)> {
                 }
             }
         } else if cmd == 0x2 {
-            symtab = Some((u32_at(data, offset + 8) as usize, u32_at(data, offset + 12) as usize, u32_at(data, offset + 16) as usize, u32_at(data, offset + 20) as usize));
+            symtab = Some((
+                u32_at(data, offset + 8) as usize,
+                u32_at(data, offset + 12) as usize,
+                u32_at(data, offset + 16) as usize,
+                u32_at(data, offset + 20) as usize,
+            ));
         }
         offset += size;
     }
@@ -136,7 +141,10 @@ pub fn run(path_a: &str, path_b: &str) -> Result<i32> {
         } else if stroff <= at && at < stroff + strsize {
             "string table".to_string()
         } else {
-            let mut place = places.iter().find(|(s, e, _)| *s <= at && at < *e).map_or("outside every section".to_string(), |p| p.2.clone());
+            let mut place = places
+                .iter()
+                .find(|(s, e, _)| *s <= at && at < *e)
+                .map_or("outside every section".to_string(), |p| p.2.clone());
             if !place.starts_with("header") {
                 let (start, end) = string_around(&a, at);
                 if end - start >= 16 {
@@ -159,14 +167,18 @@ pub fn run(path_a: &str, path_b: &str) -> Result<i32> {
     let other: Vec<&String> = found.keys().filter(|place| !KINDS.iter().any(|(_, test)| test(place))).collect();
     if !other.is_empty() {
         let list: Vec<String> = other.iter().map(|place| repr(place)).collect();
-        println!("{total} bytes differ; NOT only the build's time, the UUID, the objects' times and the seal: [{}]", list.join(", "));
+        println!(
+            "{total} bytes differ; NOT only the build's time, the UUID, the objects' times and the seal: [{}]",
+            list.join(", ")
+        );
         return Ok(1);
     }
     if total == 0 {
         println!("the same file");
         return Ok(0);
     }
-    let kinds: Vec<&str> = KINDS.iter().filter(|(_, test)| found.keys().any(|place| test(place))).map(|(kind, _)| *kind).collect();
+    let kinds: Vec<&str> =
+        KINDS.iter().filter(|(_, test)| found.keys().any(|place| test(place))).map(|(kind, _)| *kind).collect();
     println!("{total} bytes differ: {}; nothing else", kinds.join(", "));
     Ok(0)
 }

@@ -8,8 +8,8 @@
 
 use std::path::Path;
 
-use crate::deps;
 use crate::boot;
+use crate::deps;
 use crate::selectors;
 
 fn stub_text() -> String {
@@ -50,20 +50,45 @@ fn every_corefp_import_is_bindable() {
      * inputs/corefp/ (documented in the README); a name outside the table
      * would make corefp deps --check and corefp run refuse the object. */
     let surface: &[&str] = &[
-        "__errno", "__system_property_get", "arc4random", "clock_gettime",
-        "close", "dlopen", "dlsym", "flock", "free", "fstat", "gettimeofday",
-        "ioctl", "lstat", "malloc", "open", "pthread_create", "pthread_once",
-        "pthread_rwlock_destroy", "pthread_rwlock_init", "pthread_rwlock_rdlock",
-        "pthread_rwlock_unlock", "pthread_rwlock_wrlock", "pthread_self",
-        "read", "sleep", "socket", "umask", "unlink", "write",
-        "fopen", "fclose", "vsnprintf", "rename", "mktime", "dlclose",
+        "__errno",
+        "__system_property_get",
+        "arc4random",
+        "clock_gettime",
+        "close",
+        "dlopen",
+        "dlsym",
+        "flock",
+        "free",
+        "fstat",
+        "gettimeofday",
+        "ioctl",
+        "lstat",
+        "malloc",
+        "open",
+        "pthread_create",
+        "pthread_once",
+        "pthread_rwlock_destroy",
+        "pthread_rwlock_init",
+        "pthread_rwlock_rdlock",
+        "pthread_rwlock_unlock",
+        "pthread_rwlock_wrlock",
+        "pthread_self",
+        "read",
+        "sleep",
+        "socket",
+        "umask",
+        "unlink",
+        "write",
+        "fopen",
+        "fclose",
+        "vsnprintf",
+        "rename",
+        "mktime",
+        "dlclose",
         "pthread_kill",
     ];
     for name in surface {
-        assert!(
-            deps::bindable(name).is_some(),
-            "{name} is part of the documented surface but has no binding"
-        );
+        assert!(deps::bindable(name).is_some(), "{name} is part of the documented surface but has no binding");
     }
 }
 
@@ -139,18 +164,24 @@ fn fairplay_selector_map_is_documented() {
     assert_eq!(selectors::DEVICE_IDENTITY, 22);
     assert_eq!(selectors::HW_INFO, 23);
     assert_eq!(selectors::DEVICE_TYPE, 26);
-    assert_eq!(selectors::IMPLEMENTED, &[
-        (7, "keyseed"), (8, "verify identity"),
-        (21, "scoped identity sign"), (22, "device identity"),
-        (23, "hardware info"), (26, "device type"),
-    ]);
+    assert_eq!(
+        selectors::IMPLEMENTED,
+        &[
+            (7, "keyseed"),
+            (8, "verify identity"),
+            (21, "scoped identity sign"),
+            (22, "device identity"),
+            (23, "hardware info"),
+            (26, "device type"),
+        ]
+    );
     assert_eq!(selectors::name(0), Some("open/init handshake"));
     assert_eq!(selectors::name(5), Some("open/init handshake"));
-    assert_eq!(selectors::name(6), None);      /* retired provisional number */
+    assert_eq!(selectors::name(6), None); /* retired provisional number */
     assert_eq!(selectors::name(7), Some("keyseed"));
     assert_eq!(selectors::name(8), Some("verify identity"));
-    assert_eq!(selectors::name(9), None);      /* retired provisional number */
-    assert_eq!(selectors::name(10), None);     /* retired provisional number */
+    assert_eq!(selectors::name(9), None); /* retired provisional number */
+    assert_eq!(selectors::name(10), None); /* retired provisional number */
     assert_eq!(selectors::name(21), Some("scoped identity sign"));
     assert_eq!(selectors::name(22), Some("device identity"));
     assert_eq!(selectors::name(23), Some("hardware info"));

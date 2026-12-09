@@ -47,7 +47,14 @@ pub fn btn(p: &Pal, key: &str, label: impl Into<String>, variant: ButtonVariant,
 }
 
 /// [`btn`], disabled when `off`.
-pub fn btn_if(p: &Pal, key: &str, label: impl Into<String>, variant: ButtonVariant, glyph: Option<&'static Icon>, on: bool) -> El {
+pub fn btn_if(
+    p: &Pal,
+    key: &str,
+    label: impl Into<String>,
+    variant: ButtonVariant,
+    glyph: Option<&'static Icon>,
+    on: bool,
+) -> El {
     let mut b = button(label, variant).disabled(!on);
     if let Some(g) = glyph {
         b = b.icon(g);
@@ -94,7 +101,16 @@ pub fn status_dot(color: Color) -> El {
 pub fn keycaps(p: &Pal, caps: &[&str]) -> El {
     const LABEL: TextStyle = TextStyle::new(11.0, 530.0).lh(11.0).tracking(0.05).features("\"tnum\", \"lnum\"");
     caps.iter().fold(row().key("keys").gap(2.0).center_y(), |r, c| {
-        r.child(row().h(14.0).min_w(14.0).px(4.0).center().radius(2.0).fill(p.layer3).child(text(c.to_uppercase()).font(LABEL).color(p.muted)))
+        r.child(
+            row()
+                .h(14.0)
+                .min_w(14.0)
+                .px(4.0)
+                .center()
+                .radius(2.0)
+                .fill(p.layer3)
+                .child(text(c.to_uppercase()).font(LABEL).color(p.muted)),
+        )
     })
 }
 
@@ -133,7 +149,16 @@ pub fn action_row(p: &Pal, key: &str, glyph: &'static Icon, label: &str, keys: &
         .press(if pressed { Color::TRANSPARENT } else { p.pressed })
         .hover_motion(INSTANT, INSTANT)
         .child(icon(glyph, 16.0).color(ink).group_color(p.text))
-        .child(text(label.to_owned()).font(TextStyle::new(13.0, 440.0).lh(16.0)).color(ink).group_color(p.text).grow(1.0).shrink().min_w(0.0).truncate());
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(13.0, 440.0).lh(16.0))
+                .color(ink)
+                .group_color(p.text)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
     let r = if keys.is_empty() { r } else { r.child(keycaps(p, keys).group_opacity(0.0, 1.0)) };
     if pressed { r.fill(p.pressed) } else { r }
 }
@@ -301,7 +326,15 @@ pub fn tree_row(p: &Pal, key: &str, lead: El, name: &str, selected: bool) -> El 
         .hover(if selected { p.pressed } else { p.hover })
         .hover_motion(INSTANT, INSTANT)
         .child(el().size(16.0, 16.0).center().child(lead))
-        .child(text(name.to_owned()).font(UI).color(if selected { p.text } else { p.muted }).grow(1.0).shrink().min_w(0.0).truncate())
+        .child(
+            text(name.to_owned())
+                .font(UI)
+                .color(if selected { p.text } else { p.muted })
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
 }
 
 /// `home.rs` `list_row`: 40 tall, 12 in, 6 apart, 6 corners, the hover and pressed overlays.
@@ -361,7 +394,14 @@ pub fn empty_state(p: &Pal, key: &str, title: &str, desc: &str) -> El {
 
 /// `toast/view.rs` `card` in `frame`: `layer-01`, 8 corners, floating; 12 in, 12 apart; a 16 pt
 /// lead, a 13 / 20 at 530 title, a 13 / 20 muted description and a 20 pt close.
-pub fn toast(p: &Pal, key: &str, lead: Option<(&'static Icon, Color)>, title: &str, desc: Option<&str>, close: El) -> El {
+pub fn toast(
+    p: &Pal,
+    key: &str,
+    lead: Option<(&'static Icon, Color)>,
+    title: &str,
+    desc: Option<&str>,
+    close: El,
+) -> El {
     let lead = lead.map(|(g, c)| el().key("toast-icon").w(16.0).h(20.0).center().child(icon(g, 16.0).color(c)));
     let content = col()
         .key("toast-content")
@@ -399,9 +439,24 @@ pub fn toast_close(p: &Pal) -> El {
 
 /// `widgets.rs` `modal`: the scrim over the window and the dialog at `top` (or centred), on
 /// `layer-01` with 10 corners and `--v2-elevation-overlay`.
-pub fn modal<S: 'static>(key: &str, p: &Pal, width: f32, top: Option<f32>, dialog: El, dismiss: impl Fn(&mut S) + 'static) -> Vec<El> {
+pub fn modal<S: 'static>(
+    key: &str,
+    p: &Pal,
+    width: f32,
+    top: Option<f32>,
+    dialog: El,
+    dismiss: impl Fn(&mut S) + 'static,
+) -> Vec<El> {
     let scrim = el().key(format!("{key}-scrim")).absolute(0.0, 0.0).w_full().h_full().fill(p.scrim);
-    let card = col().key(format!("{key}-card")).w(width).radius(10.0).fill(p.layer1).elevate(p.overlay).clip_soft(0.0).on_press(|_: &mut S| {}).child(dialog);
+    let card = col()
+        .key(format!("{key}-card"))
+        .w(width)
+        .radius(10.0)
+        .fill(p.layer1)
+        .elevate(p.overlay)
+        .clip_soft(0.0)
+        .on_press(|_: &mut S| {})
+        .child(dialog);
     let mut layer = col().key(format!("{key}-modal")).absolute(0.0, 0.0).w_full().h_full().items_center();
     // A press outside the dialog dismisses it; the card swallows its own presses.
     layer = layer.on_press(dismiss);
@@ -468,14 +523,12 @@ pub fn mode_guidance(dev: &ConnectedDevice) -> (&'static str, &'static str) {
             "iOS is running (Treble Boot)",
             "Follow the live xnuhost.log, or pull it to analyze and copy a bug report.",
         ),
-        DevicePlatform::TrebleBoot => (
-            "Treble Boot GSI is up, xnuhost is not running",
-            "Pull the last xnuhost.log to see why it stopped.",
-        ),
-        DevicePlatform::SamsungOneOs if dev.xnuhost_running => (
-            "iOS is running beside One UI",
-            "Follow the live log, or Return to One UI when you are done.",
-        ),
+        DevicePlatform::TrebleBoot => {
+            ("Treble Boot GSI is up, xnuhost is not running", "Pull the last xnuhost.log to see why it stopped.")
+        }
+        DevicePlatform::SamsungOneOs if dev.xnuhost_running => {
+            ("iOS is running beside One UI", "Follow the live log, or Return to One UI when you are done.")
+        }
         DevicePlatform::SamsungOneOs => (
             "One UI is running, ready to switch",
             "Switch to iOS starts it beside Android. Return to One UI brings Android back.",
@@ -484,14 +537,12 @@ pub fn mode_guidance(dev: &ConnectedDevice) -> (&'static str, &'static str) {
             "Android is running (Treble / Android One)",
             "Probe the hardware first, then use the Treble hub to boot iOS.",
         ),
-        DevicePlatform::Fastboot => (
-            "Phone is in Fastboot (bootloader)",
-            "Use the Treble hub to flash or switch the slot _b GSI.",
-        ),
-        DevicePlatform::GenericAndroid => (
-            "Android phone connected",
-            "This phone is not recognized as a OneOS or Treble target yet.",
-        ),
+        DevicePlatform::Fastboot => {
+            ("Phone is in Fastboot (bootloader)", "Use the Treble hub to flash or switch the slot _b GSI.")
+        }
+        DevicePlatform::GenericAndroid => {
+            ("Android phone connected", "This phone is not recognized as a OneOS or Treble target yet.")
+        }
     }
 }
 

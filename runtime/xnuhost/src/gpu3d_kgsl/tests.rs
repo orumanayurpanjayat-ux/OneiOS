@@ -51,6 +51,7 @@ fn scenario(name: &str, body: fn()) {
             | "lowest_clears_vcpu_boost_and_queue_reuse"
             | "idle_releases_vcpu_boost"
             | "tiered_uclamp_and_l3_constraint"
+            | "l3_constraint_enodev_disables_once"
     );
     if !udmabuf && !policy {
         println!("drm2kgsl on a stand-in KGSL: {name}: skipped (no /dev/udmabuf here: the memory scenarios need it)");
@@ -1159,6 +1160,86 @@ fn tiered_uclamp_and_l3_constraint() {
                 s.l3_constraints
             );
         }
+
+        r.gpu.unref(2);
+        r.gpu.unref(1);
+        r.gpu.ctx_destroy(1);
+    });
+}
+
+/// Patch 0015 (issue #121): when `IOCTL_KGSL_SETPROPERTY(KGSL_PROP_L3_PWR_CONSTRAINT)` returns `ENODEV`
+/// (SM8750 / Adreno 830), `kgsl_set_l3_constraint` permanently disables L3 constraints after the first attempt
+/// without logging an error and never retries on subsequent submits.
+#[test]
+fn l3_constraint_enodev_disables_once() {
+    scenario("l3_constraint_enodev_disables_once", || {
+        let submit_direct = |c: &Context, queue: u32, res: u32, fence: u32| -> Result<(), i32> {
+            c.seqno.set(c.seqno.get() + 1);
+            let mut req = Req::new(7);
+            req.u32(0).u32(queue).u32(1).u32(1).u32(fence);
+            req.u32(1).u32(res).u64(0);
+            req.u32(1).u32(0).u32(0).u32(4).u32(0).u32(0).u64(0);
+            let len = req.0.len() as u32;
+            req.0[4..8].copy_from_slice(&len.to_le_bytes());
+            req.0[8..12].copy_from_slice(&c.seqno.get().to_le_bytes());
+            let words: Vec<u32> = req.0.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            drm2kgsl_sys::submit(c.id, &words).map_err(|e| -e.0)?;
+            if c.shmem_u32(0) != c.seqno.get() {
+                return Err(-libc::EIO);
+            }
+            Ok(())
+        };
+        let r = renderer(kgsl::A830);
+        {
+            let mut s = stand();
+            s.constraints.clear();
+            s.l3_constraints.clear();
+            s.l3_constraint_errno = libc::ENODEV;
+            s.l3_constraint_attempts = 0;
+        }
+        LAST_ERROR.lock().unwrap().clear();
+        let render = r.context_named(1, 1, "xnu:backboardd").unwrap();
+        let q = r.queue_new(&render, 0x8000_0000);
+        assert_ne!(q, 0);
+        assert_eq!(r.guest_buffer(&render, 2, 1, render.slice + (16 << 20), 0x4000, &pages(1 << 20, 0x4000)), Ok(()));
+
+        // First submit on Mid (tier 1): attempts L3 constraint once, gets ENODEV, disables silently.
+        drm2kgsl_sys::set_tier(1);
+        assert!(submit_direct(&render, q, 2, 1).is_ok());
+        assert_eq!(stand().l3_constraint_attempts, 1, "first submit must try L3_PWR_CONSTRAINT once");
+        assert!(stand().l3_constraints.is_empty());
+        assert!(
+            !LAST_ERROR.lock().unwrap().contains("L3_PWR_CONSTRAINT"),
+            "ENODEV must not log drm_err: {}",
+            LAST_ERROR.lock().unwrap()
+        );
+
+        // Subsequent submits across tier transitions must never retry L3_PWR_CONSTRAINT.
+        assert!(submit_direct(&render, q, 2, 2).is_ok());
+        drm2kgsl_sys::set_tier(2);
+        assert!(submit_direct(&render, q, 2, 3).is_ok());
+        drm2kgsl_sys::set_tier(0);
+        assert!(submit_direct(&render, q, 2, 4).is_ok());
+        drm2kgsl_sys::set_tier(1);
+        assert!(submit_direct(&render, q, 2, 5).is_ok());
+        {
+            let s = stand();
+            assert_eq!(
+                s.l3_constraint_attempts, 1,
+                "L3_PWR_CONSTRAINT must not be retried after ENODEV (got {} attempts)",
+                s.l3_constraint_attempts
+            );
+            assert!(
+                s.constraints.iter().any(|c| c.context == q && c.kind == 1 && c.level == 1),
+                "PWR_MAX constraint on tier 2 must still work normally: {:?}",
+                s.constraints
+            );
+        }
+        assert!(
+            !LAST_ERROR.lock().unwrap().contains("L3_PWR_CONSTRAINT"),
+            "subsequent submits must not log L3_PWR_CONSTRAINT error: {}",
+            LAST_ERROR.lock().unwrap()
+        );
 
         r.gpu.unref(2);
         r.gpu.unref(1);

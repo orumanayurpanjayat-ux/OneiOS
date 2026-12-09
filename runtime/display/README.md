@@ -1,5 +1,7 @@
 # The display helper
 
+See the [Galaxy S24 Ultra performance validation plan](../../docs/s24-ultra-performance-validation.md) for the SHM snapshot and release-fence candidate.
+
 Puts iOS's frames on the phone's panel during a OneiOS session. xnuhost keeps the guest's frame in a memfd and
 serves it on `session/display.sock` (`docs/booter.md` 2.8); One UI's surfaceflinger and composer keep running and
 hold the panel. `oneios-display` runs on One UI's side, as root, outside xnuhost's mount namespace: it takes the
@@ -17,20 +19,20 @@ from C on 2026-11-23 (every log line, default and protocol layout). **The Rust h
 phone result below is of the C helper.
 
 ```sh
-runtime/display/build-android.sh OUT   # OUT/bin/{oneios-display,displayctl,liboneios-display.so}, OUT/lib/oneios-display.dex
+oneios-tool build runtime display OUT # OUT/bin/{oneios-display,displayctl,liboneios-display.so}, OUT/lib/oneios-display.dex
 runtime/package/elf-check.sh OUT       # the .so: NEEDED libandroid, libnativewindow, libdl, libm, libc; 0 failures
 cd runtime && cargo test -p oneios-display   # host: the socket protocol, the fit, the damage rectangles, the copy,
                                              # displayctl, and the choice of the panel's native mode (TestModes.java)
 ```
 
-`runtime/build.sh STAGE` runs `build-android.sh` and strips the four files into the stage. Needs NDK 28.2, rustup's
+`oneios-tool build runtime STAGE` builds the same display artifacts and strips the three ELF files into the stage. Needs NDK 28.2, rustup's
 `aarch64-linux-android` target, a JDK (`javac`) and `d8` from the Android SDK's build-tools (`ANDROID_SDK_ROOT`,
 `ANDROID_HOME`, or the SDK the NDK is in). No `android.jar`: the Java source reaches the framework by reflection only.
-`build-android.sh` links the library with `cargo rustc --release --target aarch64-linux-android -p oneios-display
+The Rust builder links the library with `cargo rustc --release --target aarch64-linux-android -p oneios-display
 --lib --features jni --crate-type cdylib -- -C link-arg=-Wl,-z,defs -C link-arg=-Wl,-soname,liboneios-display.so`
 (`-z defs`: a symbol that none of its libraries has fails the link; the dataspace calls are libnativewindow's),
 builds the two programs with `+crt-static` in a target dir of their own (`$CARGO_TARGET_DIR-static`, default
-`runtime/target/display-static`), and the dex with javac and d8 (min API 30). `runtime/build.sh` then checks the
+`runtime/target/display-static` for a display-only build), and the dex with javac and d8 (min API 30). The builder then checks the
 library's NEEDED libraries and undefined symbols against the NDK's API 30 stubs (`runtime/package/elf-check.sh`;
 `docs/building.md` section 4).
 
@@ -87,15 +89,27 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
   one, and the native one, which is the largest the panel has at its highest refresh rate. With `--takeover` (a
   session: system_server is gone) the panel is asked for the native mode in **every** takeover: the display's
   desired mode specs are read, their default mode replaced and their refresh ranges opened to that mode's rate,
-  and written back (`SurfaceControl.setDesiredDisplayModeSpecs`). Asked even when the panel is already in that
+  and written back (`SurfaceControl.setDesiredDisplayModeSpecs`; where that signature is gone, Android 17 / One UI 9,
+  a static overload on `SurfaceControl` or `DisplayControl` taking the specs, the specs and `false`, or an array of
+  specs with their `displayToken` set: the SM-S938U's One UI 9.0, emiliauh/OneiOS `df01af70`, ported 2026-12-08; the
+  line then says `via CLASS.setDesiredDisplayModeSpecs(2 args, array)`; `tests/TestModes.java` host-tests the three,
+  not booted). Asked even when the panel is already in that
   mode, because One UI can leave it at its native resolution with the refresh ranges capped at 60 Hz (Motion
   smoothness: Standard), which neither the size nor the mode id shows (ported 2026-11-25 from
   orumanayurpanjayat-ux/OneiOS `84cb2ef`, CREDITS.md). The native mode is told by its id, not only its size
   (1440x3120 at 60 Hz is another mode than 1440x3120 at 120 Hz): when the active id or size differs (FHD+
   1080x2340 is One UI's default resolution setting) the helper waits up to a second (20 x 50 ms) for the mode to
-  become active; when it is already active it does not wait. Then the display's projection is set to the active
-  mode, unrotated, so the layer space is the panel's own pixels whatever rotation One UI left. If the mode is
-  refused the panel stays as it was, and the frame is scaled only when its size differs. The return restarts
+  become active; when it is already active it does not wait. On Samsung Android 17, a projected takeover that
+  changes display size also brackets the request with `startChangeResolution(true/false)`, stages the target
+  `setDisplaySize` and projection, then reapplies the dimensions actually reported by SurfaceFlinger. Missing
+  methods fall back to the existing path. This is the transaction-only subset of emiliauh/OneiOS `13a4d2fa`;
+  it does not use a raw Binder fallback or change any device defaults. Host-tested only in this tree.
+  The helper waits for the original target, not whichever mode happens to be largest in a transient list. It retries
+  temporary missing active IDs, then synchronizes both display size (where available) and projection to the actual
+  active mode. This also fixes a stale low-resolution layer grid if the panel was already in its native mode. If it
+  cannot read the panel dimensions, xnuhost probes DRM before using its per-device fallback, rather than accepting a
+  hard-coded QHD+ report. If a mode switch is refused, use the last valid active geometry. Explicit guest resolution
+  overrides still win. Direct DRM sessions still select the largest advertised built-in connector mode themselves. The return restarts
   surfaceflinger, which forgets both. The lines (`control/display.log`; `oneios-tool phone log --file display
   --grep 'panel modes|native mode'`): `panel modes: active WxH (mode id A, up to R Hz), native WxH at R Hz (mode
   id N)`, then one of `the panel is in its native mode WxH (mode id N), refresh ranges open to R Hz` (with `(it
@@ -220,9 +234,15 @@ so buffers the CPU cannot read lose nothing. Half-float frames keep the window p
 The choice: xnuhost's `display-present=ahb` (the default; docs/switches.md) sets bit 1 of the `options` message
 (`OPTION_PRESENT_AHB`), which comes right after the hello; the poster reads it before its first lock. In the helper's
 own environment `ONEIOS_DISPLAY_PRESENT=ahb|window` wins (a test by hand). Their child came from the Java half
-(`ASurfaceControl_fromJava`, Android 14); ours is made by the native half from the layer's window (API 29, their
-fallback) because the choice is known only after the hello, at the first post: so OneiOSDisplay.java is unchanged (its
-`finally` removes the layer, which takes the child with it).
+(`ASurfaceControl_fromJava`, Android 14); ours is made by the native half at the first post, because the choice is known
+only after the hello (OneiOSDisplay.java's `finally` removes the layer, which takes the child with it). First
+`ASurfaceControl_createFromWindow` on the layer's window (API 29, their fallback); when it gives none,
+`ASurfaceControl_create` under the layer's own SurfaceControl, which `nRun` now receives (`layer`) and the native half
+turns into the NDK's with `ASurfaceControl_fromJava`, looked up with `dlsym` (API 34; the runtime links against API 30
+stubs). `src/xhd/child.rs` chooses (tested in `cargo test -p oneios-display`), and the helper says which:
+`oneios-display: display-present=ahb: the child surface by ...`. Why: on an SM-S938B with Android 17
+(`S938BXXUDDZJB`, 2026-11-29/30) every session logged `display-present=ahb: no child surface of the layer
+(ASurfaceControl_createFromWindow gave none): the window path`.
 
 The fallback: whatever is missing (the option, an 8-bit frame, `AHardwareBuffer_isSupported`, the child, one of the
 three allocations; later a lock, a post, or an in-flight completion timeout past `IN_FLIGHT_WAIT`), the helper says why
@@ -273,7 +293,7 @@ flush (erased + drawn square together), not two per-rectangle flushes. `src/fram
 allocation-free frame-timing statistics module with a host unit test; helper-side log wiring is still open.
 
 ```sh
-runtime/display/build-android.sh out/display
+oneios-tool build runtime display out/display
 adb shell 'mkdir -p /data/local/tmp/oneios-display-test'
 adb push out/display/bin/oneios-display out/display/bin/liboneios-display.so \
          out/display/lib/oneios-display.dex out/display/bin/displayctl \

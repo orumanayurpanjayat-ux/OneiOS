@@ -37,9 +37,11 @@ use std::path::{Path, PathBuf};
 const BUILDER: &str = "oneios-kernel";
 /// Sources that may be linked into a local build but not into a release (their licence does not allow redistribution):
 /// the configuration key that builds one, the text the record lists, and its archive in UniXNU's work directory.
-const RESTRICTED: [(&str, &str, &str); 1] =
-    [("XNU_SOURCE_CORECRYPTO14", "corecrypto-2023 (github.com/ONLYA/corecrypto-2023: Apple corecrypto, Internal Use License)",
-      "tree/build/corecrypto-2023/libcorecrypto_kernel_noasm-namespaced.a")];
+const RESTRICTED: [(&str, &str, &str); 1] = [(
+    "XNU_SOURCE_CORECRYPTO14",
+    "corecrypto-2023 (github.com/ONLYA/corecrypto-2023: Apple corecrypto, Internal Use License)",
+    "tree/build/corecrypto-2023/libcorecrypto_kernel_noasm-namespaced.a",
+)];
 /// The steps that may change the linked kernel before it is shipped (kernel/build-hosted.sh), in the record's words.
 const POST_LINK: [&str; 2] = ["hosted-fixup", "seal"];
 
@@ -89,8 +91,13 @@ fn macho_facts(path: &Path) -> Result<Facts> {
         Err(_) => fail!("{}: not a 64-bit Mach-O", path.display()),
     };
     let broken = |e: object::Error| anyhow!("{}: {e}", path.display());
-    let mut facts = Facts { filetype: header.filetype(LE), cpusubtype: header.cpusubtype(LE) & 0xffffff, segments: Value::dict(), entry: Value::Null,
-                            chained_fixups: false };
+    let mut facts = Facts {
+        filetype: header.filetype(LE),
+        cpusubtype: header.cpusubtype(LE) & 0xffffff,
+        segments: Value::dict(),
+        entry: Value::Null,
+        chained_fixups: false,
+    };
     let mut commands = header.load_commands(LE, &*data, 0).map_err(broken)?;
     while let Some(command) = commands.next().map_err(broken)? {
         if let Some((segment, _)) = command.segment_64().map_err(broken)? {
@@ -102,9 +109,14 @@ fn macho_facts(path: &Path) -> Result<Facts> {
         } else if command.cmd() == LC_UNIXTHREAD {
             // flavor, count, then ARM_THREAD_STATE64 (x0-x28, fp, lr, sp, pc)
             let raw = command.raw_data();
-            let word = |at: usize, size: usize| raw.get(at..at + size).ok_or_else(|| anyhow!("{}: a short LC_UNIXTHREAD", path.display()));
+            let word = |at: usize, size: usize| {
+                raw.get(at..at + size).ok_or_else(|| anyhow!("{}: a short LC_UNIXTHREAD", path.display()))
+            };
             if u32::from_le_bytes(word(8, 4)?.try_into().expect("4 bytes")) == 6 {
-                facts.entry = Value::str(format!("{:#x}", u64::from_le_bytes(word(16 + 32 * 8, 8)?.try_into().expect("8 bytes"))));
+                facts.entry = Value::str(format!(
+                    "{:#x}",
+                    u64::from_le_bytes(word(16 + 32 * 8, 8)?.try_into().expect("8 bytes"))
+                ));
             }
         } else if command.cmd() == LC_DYLD_CHAINED_FIXUPS {
             facts.chained_fixups = true;
@@ -118,7 +130,12 @@ fn macho_facts(path: &Path) -> Result<Facts> {
 /// has a local `_d` and corecrypto's ed25519 a global one, the same name and not the same code.
 fn symbol_names(data: &[u8], what: &str) -> Result<std::collections::HashSet<String>> {
     let object = crate::macho_object::Object::parse(data, &format!("{what}: not an arm64 Mach-O"))?;
-    Ok(object.symbols.into_iter().filter(|sym| sym.kind & 0xe0 == 0 && sym.kind & 0x11 != 0 && !sym.name.is_empty()).map(|sym| sym.name).collect())
+    Ok(object
+        .symbols
+        .into_iter()
+        .filter(|sym| sym.kind & 0xe0 == 0 && sym.kind & 0x11 != 0 && !sym.name.is_empty())
+        .map(|sym| sym.name)
+        .collect())
 }
 
 /// The global symbols an archive's members define (`llvm-nm -g --defined-only`): in a section or absolute.
@@ -133,18 +150,43 @@ fn archive_definitions(path: &Path) -> Result<std::collections::BTreeSet<String>
         if name.starts_with("__.SYMDEF") || name == "/" || name == "//" {
             continue;
         }
-        let object = crate::macho_object::Object::parse(bytes, &format!("{}({name}): not an arm64 Mach-O object", path.display()))?;
+        let object = crate::macho_object::Object::parse(
+            bytes,
+            &format!("{}({name}): not an arm64 Mach-O object", path.display()),
+        )?;
         // N_EXT, and N_SECT (0xe) or N_ABS (0x2); not a stab
-        names.extend(object.symbols.into_iter().filter(|sym| sym.kind & 0xe0 == 0 && sym.kind & 1 == 1 && matches!(sym.kind & 0xe, 0xe | 0x2))
-            .map(|sym| sym.name));
+        names.extend(
+            object
+                .symbols
+                .into_iter()
+                .filter(|sym| sym.kind & 0xe0 == 0 && sym.kind & 1 == 1 && matches!(sym.kind & 0xe, 0xe | 0x2))
+                .map(|sym| sym.name),
+        );
     }
     Ok(names)
+}
+
+/// The number of source-corecrypto archive definitions still present in an original-corecrypto kernel. `None`
+/// means the archive is absent; the full record then correctly refuses to call the kernel releasable.
+pub fn original_corecrypto_symbols(work: &Path, kernel: &Path) -> Result<Option<usize>> {
+    let archive = work.join(RESTRICTED[0].2);
+    if !archive.is_file() {
+        return Ok(None);
+    }
+    let defined = archive_definitions(&archive)?;
+    let kernel = gen::read_bytes(kernel)?;
+    let names = symbol_names(&kernel, "the original-corecrypto kernel")?;
+    Ok(Some(defined.iter().filter(|name| names.contains(*name)).count()))
 }
 
 /// What the kernel takes of each restricted source its configuration builds: (the record's "linked", the texts of
 /// the ones that are restricted). `work` is UniXNU's work directory (None: no archive can be read, so every source
 /// the configuration builds is restricted).
-fn restricted_sources(kernel: &[u8], config: &IndexMap<String, String>, work: Option<&Path>) -> Result<(Value, Vec<&'static str>)> {
+fn restricted_sources(
+    kernel: &[u8],
+    config: &IndexMap<String, String>,
+    work: Option<&Path>,
+) -> Result<(Value, Vec<&'static str>)> {
     let mut linked = Value::dict();
     let mut restricted = Vec::new();
     let mut kernel_names = None;
@@ -189,7 +231,10 @@ fn parse_config(text: &str) -> IndexMap<String, String> {
         let line = line.trim();
         if !line.is_empty() && !line.starts_with('#') {
             if let Some((key, value)) = line.split_once('=') {
-                result.insert(key.strip_prefix("CONFIG_").unwrap_or(key).to_string(), value.trim_matches('"').to_string());
+                result.insert(
+                    key.strip_prefix("CONFIG_").unwrap_or(key).to_string(),
+                    value.trim_matches('"').to_string(),
+                );
             }
         }
     }
@@ -306,17 +351,28 @@ fn make_record(build: &Build) -> Result<Value> {
         // kernelcache_kexts_added is not False, or not prelink_skipped
         let skipped = native.get("prelink_skipped").is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)));
         if native.get("kernelcache_kexts_added") != Some(&Value::Bool(false)) || !skipped {
-            fail!("{}: UniXNU's record says it was prelinked; the record is only written for the native kernel", kernel.display());
+            fail!(
+                "{}: UniXNU's record says it was prelinked; the record is only written for the native kernel",
+                kernel.display()
+            );
         }
     }
     let mut patches = Vec::new();
     for patch in gen::key_list(build.inputs, "patches")? {
-        patches.push(patch_entry(relative_patch(root, Path::new(gen::key_str(patch, "path")?)), gen::key(patch, "sha256")?.clone()));
+        patches.push(patch_entry(
+            relative_patch(root, Path::new(gen::key_str(patch, "path")?)),
+            gen::key(patch, "sha256")?.clone(),
+        ));
     }
     let unixnu_commit = git_head(build.unixnu);
-    let mut unixnu_files: Vec<PathBuf> = std::fs::read_dir(root.join("kernel/patches/unixnu")).map(|entries| {
-        entries.filter_map(|entry| entry.ok().map(|e| e.path())).filter(|path| path.extension().is_some_and(|e| e == "patch")).collect()
-    }).unwrap_or_default();
+    let mut unixnu_files: Vec<PathBuf> = std::fs::read_dir(root.join("kernel/patches/unixnu"))
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok().map(|e| e.path()))
+                .filter(|path| path.extension().is_some_and(|e| e == "patch"))
+                .collect()
+        })
+        .unwrap_or_default();
     unixnu_files.sort();
     let mut unixnu_patches = Vec::new();
     for path in &unixnu_files {
@@ -326,8 +382,19 @@ fn make_record(build: &Build) -> Result<Value> {
     let (linked, restricted) = restricted_sources(&gen::read_bytes(kernel)?, config, build.work)?;
     let xnu_commit = gen::key(build.inputs, "commit")?;
     let post_link = build.post_link.unwrap_or(&[]);
-    let id = build_id(xnu_version, build.profile, &Inputs { xnu_commit, patches: &patches, config, unixnu_commit: &unixnu_commit,
-                                                              unixnu_patches: &unixnu_patches, board_sources: build.board_sources, post_link });
+    let id = build_id(
+        xnu_version,
+        build.profile,
+        &Inputs {
+            xnu_commit,
+            patches: &patches,
+            config,
+            unixnu_commit: &unixnu_commit,
+            unixnu_patches: &unixnu_patches,
+            board_sources: build.board_sources,
+            post_link,
+        },
+    );
 
     let mut macho = Value::dict();
     macho.set("filetype", "MH_EXECUTE");
@@ -337,13 +404,22 @@ fn make_record(build: &Build) -> Result<Value> {
     let mut sources = Value::dict();
     sources.set("unixnu", unixnu_commit.clone());
     sources.set("unixnu_droidvm", git_head(&root.join("external/UniXNU-droidvm")));
-    sources.set("xnu_linux_toolchain", if build.host == "linux" { git_head(&root.join("external/xnu-linux-toolchain")) } else { Value::Null });
+    sources.set(
+        "xnu_linux_toolchain",
+        if build.host == "linux" { git_head(&root.join("external/xnu-linux-toolchain")) } else { Value::Null },
+    );
     sources.set("oneios", git_head(root));
     let mut host = Value::dict();
     host.set("os", build.host);
     host.set("compiler", tool_version(&["clang", "--version"]));
-    host.set("linker", if build.host == "linux" { tool_version(&[&gen::s(&root.join("out/toolchain/cctools/bin/ld")), "-v"]) }
-                       else { tool_version(&["ld", "-v"]) });
+    host.set(
+        "linker",
+        if build.host == "linux" {
+            tool_version(&[&gen::s(&root.join("out/toolchain/cctools/bin/ld")), "-v"])
+        } else {
+            tool_version(&["ld", "-v"])
+        },
+    );
 
     let mut record = Value::dict();
     record.set("builder", BUILDER);
@@ -380,10 +456,16 @@ fn make_record(build: &Build) -> Result<Value> {
 
 /// The board's archives (`oneios-tool kernel gen board`): every source that was compiled into them.
 fn board_sources(work: &Path) -> Result<Vec<Value>> {
-    let mut listings: Vec<PathBuf> = std::fs::read_dir(work.join("tree/build")).map(|entries| {
-        entries.filter_map(|entry| entry.ok().map(|e| e.path())).filter(|path| gen::name(path).starts_with("oneios-"))
-            .map(|path| path.join("objects.json")).filter(|path| path.exists()).collect()
-    }).unwrap_or_default();
+    let mut listings: Vec<PathBuf> = std::fs::read_dir(work.join("tree/build"))
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok().map(|e| e.path()))
+                .filter(|path| gen::name(path).starts_with("oneios-"))
+                .map(|path| path.join("objects.json"))
+                .filter(|path| path.exists())
+                .collect()
+        })
+        .unwrap_or_default();
     listings.sort();
     let mut sources = Vec::new();
     for listing in listings {
@@ -421,24 +503,40 @@ pub fn finish(root: &Path, host: &str, work: &Path, config_name: &str, place: Pl
     let native = if native_path.is_file() { Some(gen::read_json(&native_path)?) } else { None };
     let board = board_sources(work)?;
     let profile = work.parent().map(gen::name).unwrap_or_default();
-    let record = make_record(&Build { root, kernel: &kernel, inputs: &inputs, config: &config, profile: &profile, host, config_name,
-                                      unixnu: &root.join("external/Droid-VM-UniXNU"), native_record: native.as_ref(), board_sources: &board,
-                                      work: Some(work), post_link })?;
+    let record = make_record(&Build {
+        root,
+        kernel: &kernel,
+        inputs: &inputs,
+        config: &config,
+        profile: &profile,
+        host,
+        config_name,
+        unixnu: &root.join("external/Droid-VM-UniXNU"),
+        native_record: native.as_ref(),
+        board_sources: &board,
+        work: Some(work),
+        post_link,
+    })?;
     let id = gen::key_str(&record, "build_id")?;
     let patches = gen::key_list(&record, "patches")?;
-    let series: String = patches.iter().map(|p| Ok(format!("{}  {}\n", gen::key_str(p, "sha256")?, gen::key_str(p, "path")?))).collect::<Result<_>>()?;
+    let series: String = patches
+        .iter()
+        .map(|p| Ok(format!("{}  {}\n", gen::key_str(p, "sha256")?, gen::key_str(p, "path")?)))
+        .collect::<Result<_>>()?;
     let shipped = match place {
         Place::Out(out) => {
             let target = out.join("builds").join(id);
             gen::mkdirs(&target)?;
-            std::fs::write(target.join("xnu.macho"), gen::read_bytes(&kernel)?).with_context(|| format!("{}", target.display()))?;
+            std::fs::write(target.join("xnu.macho"), gen::read_bytes(&kernel)?)
+                .with_context(|| format!("{}", target.display()))?;
             gen::write_json(&target.join("xnu.macho.build.json"), &record, 2)?;
             gen::write_text(&target.join("series.txt"), &series)?;
             let current = out.join("current");
             if current.is_symlink() || current.exists() {
                 std::fs::remove_file(&current).with_context(|| format!("{}", current.display()))?;
             }
-            std::os::unix::fs::symlink(Path::new("builds").join(id), &current).with_context(|| format!("{}", current.display()))?;
+            std::os::unix::fs::symlink(Path::new("builds").join(id), &current)
+                .with_context(|| format!("{}", current.display()))?;
             target.join("xnu.macho")
         }
         Place::Hosted { .. } => {
@@ -451,16 +549,33 @@ pub fn finish(root: &Path, host: &str, work: &Path, config_name: &str, place: Pl
     };
     let macho = gen::key(&record, "macho")?;
     println!("kernel: {}", shipped.display());
-    println!("kernel: build id {id}, {}, {} bytes, sha256 {}", gen::key_str(&record, "arch")?, gen::key_int(&record, "bytes")?,
-             gen::key_str(&record, "sha256")?);
+    println!(
+        "kernel: build id {id}, {}, {} bytes, sha256 {}",
+        gen::key_str(&record, "arch")?,
+        gen::key_int(&record, "bytes")?,
+        gen::key_str(&record, "sha256")?
+    );
     println!("kernel: {} board sources linked (drivers/, cpufreq)", board.len());
-    let text_at = macho.get("segments").and_then(|s| s.get("__TEXT")).and_then(|t| t.get("vmaddr")).and_then(Value::as_str).unwrap_or("None");
-    println!("kernel: entry {}, __TEXT at {text_at}, {} patches", macho.get("entry").and_then(Value::as_str).unwrap_or("None"), patches.len());
-    let restricted: Vec<&str> = gen::key_list(&record, "restricted_sources")?.iter().filter_map(Value::as_str).collect();
+    let text_at = macho
+        .get("segments")
+        .and_then(|s| s.get("__TEXT"))
+        .and_then(|t| t.get("vmaddr"))
+        .and_then(Value::as_str)
+        .unwrap_or("None");
+    println!(
+        "kernel: entry {}, __TEXT at {text_at}, {} patches",
+        macho.get("entry").and_then(Value::as_str).unwrap_or("None"),
+        patches.len()
+    );
+    let restricted: Vec<&str> =
+        gen::key_list(&record, "restricted_sources")?.iter().filter_map(Value::as_str).collect();
     if let Some(entries) = record.get("linked").and_then(Value::as_dict) {
         for (key, entry) in entries {
-            match (entry.get("in_kernel").and_then(Value::as_int), entry.get("archive_symbols").and_then(Value::as_int)) {
-                (Some(held), Some(all)) => println!("kernel: {key}: {held} of the archive's {all} symbols in the kernel"),
+            match (entry.get("in_kernel").and_then(Value::as_int), entry.get("archive_symbols").and_then(Value::as_int))
+            {
+                (Some(held), Some(all)) => {
+                    println!("kernel: {key}: {held} of the archive's {all} symbols in the kernel")
+                }
                 _ => println!("kernel: {key}: the archive is not in the work tree: counted as linked"),
             }
         }
@@ -564,20 +679,47 @@ pub fn self_test(directory: &Path) -> Result<()> {
     let mut inputs = Value::dict();
     inputs.set("commit", "c".repeat(40));
     inputs.set("patches", list([patch_entry(gen::s(&patch), Value::str(gen::sha256(&patch)?))]));
-    let config = |pairs: &[(&str, &str)]| -> IndexMap<String, String> { pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+    let config = |pairs: &[(&str, &str)]| -> IndexMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    };
     let record = |kernel: &Path, config: &IndexMap<String, String>, host: &str, name: &str| {
-        make_record(&Build { root: directory, kernel, inputs: &inputs, config, profile: "ios-test", host, config_name: name, unixnu: directory,
-                             native_record: None, board_sources: &[], work: None, post_link: None })
+        make_record(&Build {
+            root: directory,
+            kernel,
+            inputs: &inputs,
+            config,
+            profile: "ios-test",
+            host,
+            config_name: name,
+            unixnu: directory,
+            native_record: None,
+            board_sources: &[],
+            work: None,
+            post_link: None,
+        })
     };
     let one = record(&kernel, &config(&[("XNU_ARMCPU", "y")]), "linux", "t_defconfig")?;
     let macho = gen::key(&one, "macho")?;
-    check(gen::key_str(&one, "arch")? == "arm64e" && gen::key_str(macho, "entry")? == "0xfffffff007008000", "the architecture and the entry")?;
-    check(macho.get("segments").and_then(|s| s.get("__TEXT")).and_then(|t| t.get("vmaddr")).and_then(Value::as_str) == Some("0xfffffff007004000"),
-          "__TEXT's address")?;
-    check(one.get("releasable") == Some(&Value::Bool(true)) && gen::key_str(&one, "build_id")?.starts_with("xnu-12377.121.6-ios-test-"),
-          "a releasable build and its id")?;
-    let two = record(&kernel, &config(&[("XNU_ARMCPU", "y"), ("XNU_SOURCE_CORECRYPTO14", "y")]), "linux", "t_defconfig")?;
-    check(two.get("releasable") == Some(&Value::Bool(false)) && two.get("build_id") != one.get("build_id"), "a restricted source")?;
+    check(
+        gen::key_str(&one, "arch")? == "arm64e" && gen::key_str(macho, "entry")? == "0xfffffff007008000",
+        "the architecture and the entry",
+    )?;
+    check(
+        macho.get("segments").and_then(|s| s.get("__TEXT")).and_then(|t| t.get("vmaddr")).and_then(Value::as_str)
+            == Some("0xfffffff007004000"),
+        "__TEXT's address",
+    )?;
+    check(
+        one.get("releasable") == Some(&Value::Bool(true))
+            && gen::key_str(&one, "build_id")?.starts_with("xnu-12377.121.6-ios-test-"),
+        "a releasable build and its id",
+    )?;
+    let two =
+        record(&kernel, &config(&[("XNU_ARMCPU", "y"), ("XNU_SOURCE_CORECRYPTO14", "y")]), "linux", "t_defconfig")?;
+    check(
+        two.get("releasable") == Some(&Value::Bool(false)) && two.get("build_id") != one.get("build_id"),
+        "a restricted source",
+    )?;
     let again = record(&kernel, &config(&[("XNU_ARMCPU", "y")]), "macos", "t_defconfig")?;
     check(again.get("build_id") == one.get("build_id"), "the build id must not depend on the host")?;
     let fileset = directory.join("f");
@@ -596,9 +738,20 @@ pub fn self_test(directory: &Path) -> Result<()> {
     std::fs::write(&archive, fake_archive(&["_ccsha256_di", "_cc_clear"]))?;
     let crypto = config(&[("XNU_ARMCPU", "y"), ("XNU_SOURCE_CORECRYPTO14", "y")]);
     let hosted = |kernel: &Path, work: Option<&Path>, steps: Option<&[String]>| {
-        make_record(&Build { root: directory, kernel, inputs: &inputs, config: &crypto, profile: "ios-test", host: "linux",
-                             config_name: "oneios_hosted_defconfig", unixnu: directory, native_record: None, board_sources: &[], work,
-                             post_link: steps })
+        make_record(&Build {
+            root: directory,
+            kernel,
+            inputs: &inputs,
+            config: &crypto,
+            profile: "ios-test",
+            host: "linux",
+            config_name: "oneios_hosted_defconfig",
+            unixnu: directory,
+            native_record: None,
+            board_sources: &[],
+            work,
+            post_link: steps,
+        })
     };
     let original = directory.join("original");
     std::fs::write(&original, fake_kernel_with(&["_kernel_bootstrap", "_corecrypto_kext_start_not_here"]))?;
@@ -610,26 +763,61 @@ pub fn self_test(directory: &Path) -> Result<()> {
     std::fs::write(&linked, fake_kernel_with(&["_kernel_bootstrap", "_cc_clear"]))?;
     let steps = ["hosted-fixup".to_string()];
     let free = hosted(&original, Some(&work), Some(&steps))?;
-    let entry = free.get("linked").and_then(|l| l.get("XNU_SOURCE_CORECRYPTO14")).ok_or_else(|| anyhow!("build-record: self-test: no \"linked\""))?;
-    check(free.get("releasable") == Some(&Value::Bool(true)) && gen::key_list(&free, "restricted_sources")?.is_empty(),
-          "a kernel that takes nothing of the restricted archive is releasable")?;
-    check(entry.get("in_kernel").and_then(Value::as_int) == Some(0) && entry.get("archive_symbols").and_then(Value::as_int) == Some(2)
-          && entry.get("checked") == Some(&Value::Bool(true)), "the archive's symbols were counted")?;
-    check(free.get("hosted") == Some(&Value::Bool(true)) && gen::key_list(&free, "post_link")?.len() == 1, "the hosted kernel's post-link steps")?;
+    let entry = free
+        .get("linked")
+        .and_then(|l| l.get("XNU_SOURCE_CORECRYPTO14"))
+        .ok_or_else(|| anyhow!("build-record: self-test: no \"linked\""))?;
+    check(
+        free.get("releasable") == Some(&Value::Bool(true)) && gen::key_list(&free, "restricted_sources")?.is_empty(),
+        "a kernel that takes nothing of the restricted archive is releasable",
+    )?;
+    check(
+        entry.get("in_kernel").and_then(Value::as_int) == Some(0)
+            && entry.get("archive_symbols").and_then(Value::as_int) == Some(2)
+            && entry.get("checked") == Some(&Value::Bool(true)),
+        "the archive's symbols were counted",
+    )?;
+    check(
+        free.get("hosted") == Some(&Value::Bool(true)) && gen::key_list(&free, "post_link")?.len() == 1,
+        "the hosted kernel's post-link steps",
+    )?;
     let held = hosted(&linked, Some(&work), Some(&steps))?;
-    check(held.get("releasable") == Some(&Value::Bool(false))
-          && held.get("linked").and_then(|l| l.get("XNU_SOURCE_CORECRYPTO14")).and_then(|e| e.get("in_kernel")).and_then(Value::as_int) == Some(1),
-          "a kernel that holds a symbol of the restricted archive")?;
-    check(hosted(&local, Some(&work), Some(&steps))?.get("releasable") == Some(&Value::Bool(true)), "a static of the kernel's own with an archive symbol's name")?;
-    check(hosted(&original, None, Some(&steps))?.get("releasable") == Some(&Value::Bool(false)), "no archive to count from must not be releasable")?;
+    check(
+        held.get("releasable") == Some(&Value::Bool(false))
+            && held
+                .get("linked")
+                .and_then(|l| l.get("XNU_SOURCE_CORECRYPTO14"))
+                .and_then(|e| e.get("in_kernel"))
+                .and_then(Value::as_int)
+                == Some(1),
+        "a kernel that holds a symbol of the restricted archive",
+    )?;
+    check(
+        hosted(&local, Some(&work), Some(&steps))?.get("releasable") == Some(&Value::Bool(true)),
+        "a static of the kernel's own with an archive symbol's name",
+    )?;
+    check(
+        hosted(&original, None, Some(&steps))?.get("releasable") == Some(&Value::Bool(false)),
+        "no archive to count from must not be releasable",
+    )?;
     std::fs::write(&archive, fake_archive(&[]))?;
-    check(hosted(&original, Some(&work), Some(&steps))?.get("releasable") == Some(&Value::Bool(false)), "an archive that defines nothing proves nothing")?;
+    check(
+        hosted(&original, Some(&work), Some(&steps))?.get("releasable") == Some(&Value::Bool(false)),
+        "an archive that defines nothing proves nothing",
+    )?;
     std::fs::write(&archive, fake_archive(&["_ccsha256_di", "_cc_clear"]))?;
     let two_steps = ["hosted-fixup".to_string(), "seal".to_string()];
-    check(hosted(&original, Some(&work), Some(&two_steps))?.get("build_id") != free.get("build_id"), "the post-link steps name the build")?;
+    check(
+        hosted(&original, Some(&work), Some(&two_steps))?.get("build_id") != free.get("build_id"),
+        "the post-link steps name the build",
+    )?;
     let vm = hosted(&original, Some(&work), None)?;
-    check(vm.get("hosted").is_none() && vm.get("post_link").is_none() && vm.get("build_id") == hosted(&original, Some(&work), Some(&[]))?.get("build_id"),
-          "no post-link steps: the VM kernel's id and fields")?;
+    check(
+        vm.get("hosted").is_none()
+            && vm.get("post_link").is_none()
+            && vm.get("build_id") == hosted(&original, Some(&work), Some(&[]))?.get("build_id"),
+        "no post-link steps: the VM kernel's id and fields",
+    )?;
     Ok(())
 }
 
@@ -653,8 +841,16 @@ pub fn main(args: Args) -> Result<i32> {
             let root = gen::resolve(&args.repo.clone().unwrap_or_else(|| PathBuf::from(".")));
             let work = gen::pypath(&gen::s(work));
             match (out, &args.kernel) {
-                (Some(out), _) if args.post_link.is_empty() => finish(&root, host, &work, config, Place::Out(&gen::pypath(&gen::s(out))))?,
-                (None, Some(kernel)) => finish(&root, host, &work, config, Place::Hosted { kernel: &gen::pypath(&gen::s(kernel)), post_link: &args.post_link })?,
+                (Some(out), _) if args.post_link.is_empty() => {
+                    finish(&root, host, &work, config, Place::Out(&gen::pypath(&gen::s(out))))?
+                }
+                (None, Some(kernel)) => finish(
+                    &root,
+                    host,
+                    &work,
+                    config,
+                    Place::Hosted { kernel: &gen::pypath(&gen::s(kernel)), post_link: &args.post_link },
+                )?,
                 _ => {
                     eprintln!("oneios-tool kernel build-record: error: --post-link goes with --kernel");
                     return Ok(2);

@@ -419,6 +419,8 @@ int a80211_awdl_request(struct a80211_awdl *f, int set, int32_t type, int32_t *v
             const uint32_t unique_bytes =
                 t.unique_id_length < sizeof t.unique_id ? t.unique_id_length : sizeof t.unique_id - 1;
             t.unique_id[unique_bytes] = 0;
+            const int is_peer =
+                (t.address[0] | t.address[1] | t.address[2] | t.address[3] | t.address[4] | t.address[5]) != 0;
             if (t.active) {
 #if ONEIOS_AWDL_IOS27
                 const int start = switch_awdl_request_activity(f, now);
@@ -426,12 +428,23 @@ int a80211_awdl_request(struct a80211_awdl *f, int set, int32_t type, int32_t *v
                     return start;
 #endif
                 f->traffic_registrations++;
-                if (f->traffic_registrations == 1)
-                    switch_awdl_core_set_traffic(f->core, 1, now);
+                // Wildcard registrations (e.g. catspolicy on 00:00:00:00:00:00) keep AWDL active
+                // without escalating off-channel airtime to the peer-traffic slot mask.
+                if (is_peer) {
+                    f->peer_traffic_registrations++;
+                    if (f->peer_traffic_registrations == 1)
+                        switch_awdl_core_set_traffic(f->core, 1, now);
+                }
             } else if (f->traffic_registrations) {
                 f->traffic_registrations--;
-                if (!f->traffic_registrations)
+                if (is_peer && f->peer_traffic_registrations) {
+                    f->peer_traffic_registrations--;
+                    if (!f->peer_traffic_registrations)
+                        switch_awdl_core_set_traffic(f->core, 0, now);
+                } else if (!f->traffic_registrations && f->peer_traffic_registrations) {
+                    f->peer_traffic_registrations = 0;
                     switch_awdl_core_set_traffic(f->core, 0, now);
+                }
 #if ONEIOS_AWDL_IOS27
                 switch_awdl_stop_if_idle(f, now);
 #endif
@@ -451,6 +464,7 @@ int a80211_awdl_request(struct a80211_awdl *f, int set, int32_t type, int32_t *v
 #endif
         case A80211_IOC_AWDL_CTL:
         case A80211_IOC_AWDL_ADVERTISERS:
+        case A80211_IOC_COMPANION_SKYWALK_IF_CREATE:
         case A80211_IOC_AWDL_UMI_TX_PEER:
         case A80211_IOC_GATEWAY_ADDRESS:
         case A80211_IOC_UNICAST_INFRA_PEER_ADDRESS:

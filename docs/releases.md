@@ -1,6 +1,6 @@
 # Releases
 
-Owner: release-kernel. Scripts: `runtime/package.sh`, `runtime/package/`, `.github/workflows/release.yml`,
+Owner: release-kernel. Builder: `oneios-tool build package` (`build_package.rs`). Support: `runtime/package/`, `.github/workflows/release.yml`,
 `.github/scripts/`, `kernel/publish.sh`.
 
 ## What a release is
@@ -36,16 +36,19 @@ window) around a ustar archive of regular files, `runtime.json` first, no top fo
 | In the package | What |
 |---|---|
 | `runtime.json` | manifest, below |
-| `bin/xnuhost`, other `bin/*` | the booter and its helpers, arm64 Android, built from the Rust workspace `runtime/Cargo.toml` by `runtime/build.sh` (cargo, linked by NDK 28.2.13676358's clang; [runtime/RUST.md](../runtime/RUST.md)). Without that script: a placeholder (`runtime/package/placeholder-xnuhost.rs`, built by rustc alone, 1104 bytes; the C one was 968) that prints `xnuhost: not built yet ...` and exits 2. Optional `bin/oneios-gunyah` (static, built when `runtime/gunyah/Cargo.toml` is present or required with `runtime/package.sh --with-gunyah`, [gunyah.md](gunyah.md)) is included when staged and recorded as `"gunyah_runner": "bin/oneios-gunyah"` in `runtime.json` (omitted when absent) |
+| `bin/xnuhost`, other `bin/*` | the booter and its helpers, arm64 Android, built from the Rust workspace `runtime/Cargo.toml` by `oneios-tool build runtime` (cargo, linked by NDK 28.2.13676358's clang; [runtime/RUST.md](../runtime/RUST.md)). Without a runtime workspace: a placeholder (`runtime/package/placeholder-xnuhost.rs`, built by rustc alone, 1104 bytes; the C one was 968) that prints `xnuhost: not built yet ...` and exits 2. Optional `bin/oneios-gunyah` (static, built when `runtime/gunyah/Cargo.toml` is present or required with `oneios-tool build package --with-gunyah`, [gunyah.md](gunyah.md)) is included when staged and recorded as `"gunyah_runner": "bin/oneios-gunyah"` in `runtime.json` (omitted when absent) |
 | `bin/gpuctl`, `bin/bridgectl`, `bin/wifictl`, `bin/brightctl`, `bin/batteryctl`, `bin/thermalctl`, `bin/sensorctl`, `bin/displayctl, `bin/camctl`, `bin/encctl` | the phone checks, each a tool of its own that runs as root with One UI up (`docs/gpu.md`, `runtime/bridges/README.md`, `runtime/bridges/brightness/README.md`, `runtime/bridges/battery/README.md`, `runtime/bridges/thermal/README.md`, `runtime/bridges/sensors/README.md`, `runtime/display/README.md`, `runtime/bridges/camera/README.md`, `runtime/bridges/encoder/README.md`). The fork's **Hardware checks** screen runs them from the staged runtime (`oneios_root.sh check <id>`, the fork's `docs/oneios.md`) |
-| `bin/oneios-tool` | the Rust tools (`tools/oneios-tool`) for `aarch64-linux-android`, linked for API 30 by the NDK's clang and stripped (`runtime/package.sh` step 1b, [building.md](building.md) section 4). The OneOS app runs it as root from the staged runtime, one `oneios-tool serve` per flow (`oneios_root.sh tool`, [../oneos/interface.md](../oneos/interface.md) section 9) |
-| `lib/profiles/*.toml` | this repository's IPSW profiles (`profiles/`: the members' names, sizes and hashes, no Apple file), and its host records (`profiles/host-*.toml`: what is known of each host phone, read by no code; the S24 Ultra's names every model number, the SM-S928W too), for the phone's `oneios-tool serve` `fetch`: the OneOS app's Make iOS image fetches the IPSW's members with `$STAGE/runtime/lib/profiles/ios-27.0.1-iPhone18-2.toml`, and on a Galaxy A56 with `ios-16.5-a56.toml` (iOS 16.5 20F66, Apple's pins since 2026-11-23; docs/a56.md; `runtime/package/test.sh` checks it is packed) (a package path has no comma; `runtime/package.sh` step 1c) |
-| `lib/switches.json` | (since 2026-11-25) xnuhost's switch catalog, `oneios-tool switches --json` of the tree the package is made from (`runtime/package.sh` step 1d; the list is `runtime/switches`, from which xnuhost's `switches:` line is made): every switch of [switches.md](switches.md) with its rule, default, off value, group, title, help and phone state, and every other key of xnuhost.conf with its rule. The OneOS app's Switches screen reads it with `bin/oneios-tool switches --json --runtime DIR` and changes the image's `overlay/userland/xnuhost.conf` with `bin/oneios-tool conf` ([tools/oneios-tool/README.md](../tools/oneios-tool/README.md) "switches and conf"); `runtime/package/test.sh` checks it is packed, version 1, and reads back as the tree's catalog. About 38 KB |
-| `scripts/*` | `runtime/scripts/*`, when there are any |
+| `bin/oneios-tool` | the Rust tools (`tools/oneios-tool`) for `aarch64-linux-android`, linked for API 30 by the NDK's clang and stripped (`oneios-tool build package` step 1b, [building.md](building.md) section 4). The OneOS app runs it as root from the staged runtime, one `oneios-tool serve` per flow (`oneios_root.sh tool`, [../oneos/interface.md](../oneos/interface.md) section 9) |
+| `lib/profiles/*.toml` | this repository's IPSW profiles (`profiles/`: the members' names, sizes and hashes, no Apple file), and its host records (`profiles/host-*.toml`: what is known of each host phone, read by no code; the S24 Ultra's names every model number, the SM-S928W too), for the phone's `oneios-tool serve` `fetch`: the OneOS app's Make iOS image fetches the IPSW's members with `$STAGE/runtime/lib/profiles/ios-27.0.1-iPhone18-2.toml`, and on a Galaxy A56 with `ios-16.5-a56.toml` (iOS 16.5 20F66, Apple's pins since 2026-11-23; docs/a56.md; `runtime/package/test.sh` checks it is packed) (a package path has no comma; `oneios-tool build package` step 1c) |
+| `lib/switches.json` | (since 2026-11-25) xnuhost's switch catalog, `oneios-tool switches --json` of the tree the package is made from (`oneios-tool build package` step 1d; the list is `runtime/switches`, from which xnuhost's `switches:` line is made): every switch of [switches.md](switches.md) with its rule, default, off value, group, title, help and phone state, and every other key of xnuhost.conf with its rule. The OneOS app's Switches screen reads it with `bin/oneios-tool switches --json --runtime DIR` and changes the image's `overlay/userland/xnuhost.conf` with `bin/oneios-tool conf` ([tools/oneios-tool/README.md](../tools/oneios-tool/README.md) "switches and conf"); `runtime/package/test.sh` checks it is packed, version 1, and reads back as the tree's catalog. About 38 KB |
+| `lib/devices.json` | (since 2026-12-03, enriched 2026-12-07) host-phone manifest (`oneios-tool devices --json`): per-device models, SoCs, platforms, `takeover`, `tested`, user-facing `note`, supported `images`, and top-level `images` catalog (`24A446`, `24B156`, `20F66`). Also committed at the repo root (`devices.json`) for offline/pre-stage fetch |
+| `lib/checks.json` | (since 2026-12-07) hardware-check catalog (`oneios-tool checks --json`), paired with `oneios-tool checks classify <id> --exit N\|--timeout S --kv` invoked by `oneios_root.sh check` so tool-specific stdout parsing stays in OneiOS |
+| `lib/kb/<build>/*` | (since 2026-12-07) prelink pairing files (`kb.json`, `profile.toml`, `reviewed.json`, `pairs.json`, `stubs.json`, `lead.json`, `user.json`, `match/fixtures/*`) for each supported Apple build (`24A446`, `24B156`), indexed in `runtime.json` under `"kbs"`. Replaces the ~42k lines previously bundled inside the OneOS APK (`assets/kb*`) so runtime updates carry their own pairing updates |
+| `scripts/*` | `runtime/scripts/*` (`scripts/oneios_switch.sh` and `scripts/oneios_return.sh`, mode `0755`), installed atomically into `$STAGE/` by `oneios_root.sh` on runtime staging/switch |
 | `kernel/xnu.macho`, `kernel/xnu.macho.build.json` | the XNU that `kernel/` builds from Apple's open source, and its build record. Only when a kernel was built |
-| `kernel/gpuaddon`, `kernel/<build>/gpuaddon` and their `.cdhashes` | (since 2026-11-28, issue #86; `runtime/package.sh` `METAL_BOOT_ADDON=1`, which `scripts/release/release.sh` sets) each Metal plug-in of `lib/guest/` plus `camera/H9ISP.mediacapture` as a boot addon (`oneios-tool ios addon --metal ... --camera ...`, NGPUADD2, about 9.7 MB) with its CDHash list: xnuhost hands the one for the image set's build to the kernel when the set has no `kernel.kc.gpuaddon`, so a runtime update replaces both the Metal plug-in and the capture plug-in an older image was seeded with ([gpu.md](gpu.md), "A runtime update brings its plug-in"; hosted `0090`) |
-| `lib/guest/NativeAdrenoMetal.bundle/*`, `lib/guest/NativeAdrenoMetal.build.json`, `lib/guest/camera/H9ISP.mediacapture`, `lib/guest/NOTICE` | the guest's own iOS plug-ins (since 2026-11-24, when `runtime/package.sh` is given `METAL_DIR` and `CAMERA_DIR`; `scripts/release/release.sh` builds them from HEAD): the Metal plug-in as `userland/metal/build.sh` leaves it, with its build record (target, CDHashes, the sources' pins), and the capture plug-in. Our builds from source, linked against stubs of the SDK, signed ad hoc; no Apple code (the check below). The phone's Make iOS image seeds them into the image it makes when the bundle's `oneios-target` is that image's ([image-format.md](image-format.md), "The Metal plug-in of an image made on the phone"). `lib/guest/NOTICE`: the licences of the sources (metal2vulkan GPL-2.0-or-later or LGPL-3.0-or-later, Mesa MIT and the rest of its LICENSING.md, NativeMetal, NativeAdreno, AdrenoPM4 MIT, Droid-VM-UniXNU, NativeMobileDisplay BSD-2-Clause-Patent; their texts from `external/`) and where their source is (URL and commit). About 36 MB unpacked |
-| `lib/guest/OneiOSRadeonMetal.bundle/*`, `lib/guest/OneiOSRadeonGL.bundle/*` and their `.build.json` | the Galaxy A56's GPU plug-ins for iOS 16.5 (since 2026-11-25, when `runtime/package.sh` is given `METAL_AMD_DIR`, step 3c; `scripts/release/release.sh` builds them from HEAD, or `--metal-amd-dir DIR`, or leaves them out with `--no-metal-amd`): the Metal layer of Jesvi-iOS on Mesa radeonsi and the OpenGL ES layer (iOSPlus10's NegroniGL), each with its build record (`oneios-tool ios bundle-record`: target `iPhone10,3 20F66`, the CDHash of each Mach-O, the sources' pins). Beside the Adreno plug-in, never instead of it; checked by the same rule (our own ad hoc signed iOS code only, each file the CDHash its record lists). `lib/guest/NOTICE` adds Mesa's, Jesvi-iOS's (MIT), iOSPlus10's NegroniGL (MIT) and libdrm 2.4.133's (MIT) notices and sources. On the phone, Update the kernel (and Make iOS image) puts them into an iOS 16.5 set as `kernel.kc.gpuaddon` with their CDHashes in its `owner-trust.json` ([a56-gpu.md](a56-gpu.md) 6). About 37 MB unpacked |
+| `kernel/gpuaddon`, `kernel/<build>/gpuaddon` and their `.cdhashes` | (since 2026-11-28, issue #86; `METAL_BOOT_ADDON=1` given to `oneios-tool build package`, which `scripts/release/release.sh` sets) each Metal plug-in of `lib/guest/` plus `camera/H9ISP.mediacapture` plus the 3 in-tree `BSD-2-Clause-Patent` compatibility shims (`addons/liboneios-appleid.dylib`, `addons/liboneios-activation.dylib`, `addons/liboneios-location.dylib`, built via `oneios-tool build guest compat` and signed with `oneios-tool ios sign`) as a boot addon (`oneios-tool ios addon --metal ... --camera ... --compat ...`, NGPUADD2, about 9.7 MB) with its `.cdhashes` list (including all 3 compat shim CDHashes): xnuhost hands the one for the image set's build to the kernel when the set has no `kernel.kc.gpuaddon` and trusts all listed CDHashes automatically, so a runtime update replaces the Metal plug-in, capture plug-in, and compatibility shims atomically ([gpu.md](gpu.md), "A runtime update brings its plug-in"; hosted `0031`, `0090`) |
+| `lib/guest/NativeAdrenoMetal.bundle/*`, `lib/guest/NativeAdrenoMetal.build.json`, `lib/guest/camera/H9ISP.mediacapture`, `lib/guest/NOTICE` | the guest's own iOS plug-ins (since 2026-11-24, when `oneios-tool build package` is given `METAL_DIR` and `CAMERA_DIR`; `scripts/release/release.sh` builds them from HEAD): the Metal plug-in as `userland/metal/build.sh` leaves it, with its build record (target, CDHashes, the sources' pins), and the capture plug-in. Our builds from source, linked against stubs of the SDK, signed ad hoc; no Apple code (the check below). The phone's Make iOS image seeds them into the image it makes when the bundle's `oneios-target` is that image's ([image-format.md](image-format.md), "The Metal plug-in of an image made on the phone"). `lib/guest/NOTICE`: the licences of the sources (metal2vulkan GPL-2.0-or-later or LGPL-3.0-or-later, Mesa MIT and the rest of its LICENSING.md, NativeMetal, NativeAdreno, AdrenoPM4 MIT, Droid-VM-UniXNU, NativeMobileDisplay BSD-2-Clause-Patent; their texts from `external/`) and where their source is (URL and commit). About 36 MB unpacked |
+| `lib/guest/OneiOSRadeonMetal.bundle/*`, `lib/guest/OneiOSRadeonGL.bundle/*` and their `.build.json` | the Galaxy A56's GPU plug-ins for iOS 16.5 (since 2026-11-25, when `oneios-tool build package` is given `METAL_AMD_DIR`, step 3c; `scripts/release/release.sh` builds them from HEAD, or `--metal-amd-dir DIR`, or leaves them out with `--no-metal-amd`): the Metal layer of Jesvi-iOS on Mesa radeonsi and the OpenGL ES layer (iOSPlus10's NegroniGL), each with its build record (`oneios-tool ios bundle-record`: target `iPhone10,3 20F66`, the CDHash of each Mach-O, the sources' pins). Beside the Adreno plug-in, never instead of it; checked by the same rule (our own ad hoc signed iOS code only, each file the CDHash its record lists). `lib/guest/NOTICE` adds Mesa's, Jesvi-iOS's (MIT), iOSPlus10's NegroniGL (MIT) and libdrm 2.4.133's (MIT) notices and sources. On the phone, Update the kernel (and Make iOS image) puts them into an iOS 16.5 set as `kernel.kc.gpuaddon` with their CDHashes in its `owner-trust.json` ([a56-gpu.md](a56-gpu.md) 6). About 37 MB unpacked |
 | `NOTICE`, `LICENSE` | licences; with a kernel, the APSL notice (`kernel/NOTICE.kernel`) |
 
 ## What is never in a release
@@ -115,7 +118,7 @@ by the APK's `scripts.sha256` (the largest `guest_manager.apk`, 45,548,812 bytes
 ## What a release must be able to load
 
 A package with a library or a dynamic helper that Android's linker would refuse is refused too (exit code 3, no
-package). `runtime/package.sh` runs `runtime/package/elf-check.sh` on the stage, after `runtime/build.sh` (which runs
+package). `oneios-tool build package` runs `runtime/package/elf-check.sh` on the stage, after `oneios-tool build runtime` (which runs
 it on its own stage, and fails when the check does) and before the manifest: every NEEDED library of every dynamic arm64 ELF file
 (`bin/liboneios-display.so`, `bin/oneios-audio`, `bin/oneios-camera`, `bin/camctl`) must be one of the NDK's API 30
 stubs or a library in the package, and every undefined symbol must be defined by one of the file's NEEDED libraries
@@ -149,7 +152,7 @@ cannot see is in [building.md](building.md) section 4.
 }
 ```
 
-The first seven keys and `files` are the fork's format 1. When optional `bin/oneios-gunyah` is staged (`runtime/package.sh --with-gunyah`, [gunyah.md](gunyah.md)), `"gunyah_runner": "bin/oneios-gunyah"` is also emitted right after `"xnuhost"` (omitted completely when absent so existing manifests stay backward-compatible). Added by this repository: `git` (the commit the
+The first seven keys and `files` are the fork's format 1. When optional `bin/oneios-gunyah` is staged (`oneios-tool build package --with-gunyah`, [gunyah.md](gunyah.md)), `"gunyah_runner": "bin/oneios-gunyah"` is also emitted right after `"xnuhost"` (omitted completely when absent so existing manifests stay backward-compatible). Added by this repository: `git` (the commit the
 package was built from; `dirty` when `runtime/` or `kernel/` had uncommitted changes), `min_oneos_fork`
 (`runtime/package/min-oneos-fork`: the lowest version of the fork that can run this package; the oneos agent
 raises it when the session ABI or the package layout changes), `placeholder` (true while `bin/xnuhost` is the
@@ -165,7 +168,7 @@ first, each the `kernel` object plus `build` (`[{"path": "kernel/xnu.macho", ...
 "kernel/24B156/xnu.macho", ..., "record": "kernel/24B156/xnu.macho.build.json", "build": "24B156"}]`; `[]` without a
 kernel); `metals` and `cameras` list every plug-in target, the default's first (`lib/guest/24B156/NativeAdrenoMetal.bundle`,
 `lib/guest/24B156/camera`; each `cameras` entry with the `target` of its bundle). `kernel`, `metal` and `camera` stay the
-default's (24A446), so an app or tool before them reads the package as before. `runtime/package.sh` takes the others
+default's (24A446), so an app or tool before them reads the package as before. `oneios-tool build package` takes the others
 from `KERNEL_MORE_DIRS` and `METAL_MORE_DIRS` (its header); `scripts/release/release.sh` passes them (below).
 
 ## Versions
@@ -185,21 +188,28 @@ from `KERNEL_MORE_DIRS` and `METAL_MORE_DIRS` (its header); `scripts/release/rel
 - The kernel has its own identity, the **build id** `xnu-<xnu version>-<profile>-<first 12 hex of the series hash>`
   (`oneios-tool kernel build-record`). The same sources, patches and configuration give the same id on any machine.
 
+For the OneOS APK, the archive-name check permits the hash-pinned `oneos_devpics.tar` PNG and WebP
+illustrations asset at its content-addressed path. Package-set hash checks and content checks
+still apply.
+
 ## Building a package on a Mac
 
-`runtime/package.sh` runs on a Linux x86_64 PC (as CI does) and on a Mac. On a Mac it takes the NDK from
+`oneios-tool build package VERSION` runs on a Linux x86_64 PC (as CI does) and on a Mac.
+Component selection is explicit: `runtime [--with-gunyah] STAGE`, `phone-tool VERSION STAGE`, or `catalogs STAGE` builds just that input; `all VERSION` (or only `VERSION`) assembles the complete package.
+Independent runtime and phone-tool builds share the available CPUs with bounded job counts.
+The phone-tool build uses the NDK's `llvm-ar` for its native Android dependencies.
+On a Mac it takes the NDK from
 `$HOME/Library/Android/sdk/ndk/28.2.13676358` (the revision is checked as on Linux) and builds with its
-`darwin-x86_64` tools (`runtime/build.sh` and cargo's linker `runtime/ndk-cc` choose them by `uname -s`). macOS's `tar` is bsdtar, so the archive is written by
-`oneios-tool package archive` (then `pack.py archive`): the same ustar layout, owner 0:0, time `SOURCE_DATE_EPOCH`; for the same files its
-bytes equal GNU tar 1.35's (checked 2026-11-12). The `.sha256` is `sha256sum`'s, or `shasum -a 256`'s where there is
-no `sha256sum`: the same line. The Apple-file checks are the same `package check`; `runtime/package/test.sh` passed
-on the Mac with `pack.py` (19 tests; with the Rust command it passes on Linux, 19 tests with the same output: **not run on
-the Mac since**, where `package.sh` now needs Rust for `oneios-tool`). The phone binaries built on the Mac had the same SHA-256 before and after the port's source
+`darwin-x86_64` tools (the Rust builders select the host toolchain; cargo's linker `runtime/ndk-cc` retains its host fallback). The archive is always written by
+the Rust `oneios-tool package archive` implementation (formerly `pack.py archive`): the same ustar layout, owner 0:0, time `SOURCE_DATE_EPOCH`; for the same files its
+bytes equal GNU tar 1.35's (checked 2026-11-12). Each `.sha256` keeps the standard two-space `<hash>  <file name>` line.
+The Apple-file checks are the same `package check` code. The earlier 19-test suite passed on the Mac with `pack.py` and on Linux with the first Rust command.
+The current assembler suite passed **39/39 on Linux**, including a repeated-build byte comparison and every optional input above; it has **not been run on a Mac** and did not use a phone. The phone binaries built on the Mac had the same SHA-256 before and after the port's source
 changes; they were not compared with a Linux build of the same commit.
 
 ```sh
 runtime/host-tests.sh                                  # every runtime host test (in Apple's container on a Mac)
-runtime/package.sh 0.1.7-dev                           # -> out/release/oneios-runtime-0.1.7-dev-arm64.tar.zst
+oneios-tool build package 0.1.7-dev                  # -> out/release/oneios-runtime-0.1.7-dev-arm64.tar.zst
 ```
 
 ## How the OneOS fork consumes it
@@ -210,7 +220,7 @@ runtime/package.sh 0.1.7-dev                           # -> out/release/oneios-r
 3. Stages it as `/data/local/tmp/oneios/runtime/` and starts `runtime.json`'s `xnuhost` with the command line of
    `oneos/interface.md` section 4. With the placeholder the start ends at once with exit code 2 and the fork returns
    to One UI: that is the download-and-verify test.
-4. "I have the file" in the app takes the same `.tar.zst` from storage (a build before a release: `runtime/package.sh
+4. "I have the file" in the app takes the same `.tar.zst` from storage (a build before a release: `oneios-tool build package
    0.1.0-dev`, then `adb push`).
 
 ## CI and releases
@@ -220,28 +230,34 @@ manual-only `.github/workflows/metal-plugin.yml` builds the Metal plug-in for a 
 "build and release" are:
 
 ```
-plan ──┬── runtime    ubuntu-24.04   the runtime package and its checks
-       ├── apk        ubuntu-24.04   the OneOS app (submodule app/) and its checks
-       ├── apk-macos  xcode-27       ./gradlew test of the same app on a Mac
-       └───────────── release        needs runtime and apk; a tag or a dispatch only
+plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check (~20s)
+       ├── host-tests   ubuntu-24.04   elf-check-test.sh + kernel/runtime/drivers/userland */tests/host.sh
+       ├── runtime      ubuntu-24.04   runtime/package/test.sh, oneios-tool build package, drm2kgsl/elf/members/phone-tool checks
+       ├── apk          ubuntu-24.04   the OneOS app (submodule app/) and its checks (skipped unless app/ changed or release)
+       ├── apk-macos    xcode-27       ./gradlew test of the same app on a Mac (skipped unless app/ changed or release)
+       └─────────────── release        needs checks, host-tests, runtime and apk; a tag or a dispatch only
 ```
 
-`runtime`, `apk` and `apk-macos` start together after `plan`. The runtime job does not build or download the optional
-guest plug-ins.
+`checks`, `host-tests`, `runtime`, `apk`, and `apk-macos` start in parallel after `plan` (subject to path filtering).
+The runtime job does not build or download the optional guest plug-ins.
 
 | Trigger | Builds | Releases |
 |---|---|---|
-| a pull request, a push to `main` | runtime, apk, apk-macos; a change of only the `app/` pointer (with `docs/` or top-level `*.md`) skips runtime | nothing (the runtime package and APK are Actions artifacts) |
-| a tag `vN.N.N` or `vN.N.N-suffix` on `main` | all three build jobs | the runtime and the APK on the release of the tag |
-| a dispatch on `main` (Actions, "build and release", Run workflow; inputs `version` and `both` / `runtime only` / `apk only`) | runtime and/or apk as selected; apk-macos with apk | the release `v<version>`, its tag made at the dispatched commit when missing |
+| a pull request, a push to `main` | `checks` always; `host-tests` + `runtime` when non-app/non-doc paths change; `apk` + `apk-macos` only when `app/` (or APK CI scripts) change; docs-only changes run `checks` only | nothing (the runtime package and APK are Actions artifacts) |
+| a tag `vN.N.N` or `vN.N.N-suffix` on `main` | all build jobs (skipped if `release.sh` already published that tag) | the runtime and the APK on the release of the tag |
+| a dispatch on `main` (Actions, "build and release", Run workflow; inputs `version` and `both` / `runtime only` / `apk only`) | `checks` plus runtime (`host-tests` + `runtime`) and/or `apk` (+ `apk-macos`) as selected | the release `v<version>`, its tag made at the dispatched commit when missing |
 | a dispatch of `metal-plugin` (Actions; input `target`, default `iPhone18,2 24A446`) | the selected Metal plug-in on `xcode-27` | no release; a separate Actions artifact |
 
-- **plan**: whether the run releases, the version (`0.0.0-ci` when not), what it builds. For a pull request or a push to
-  a branch whose only changes are the `app/` submodule pointer, `docs/` and top-level `*.md`, it sets `runtime=false`
-  (the runtime job never checks out `app/`); tags, dispatches and any other changed path keep the runtime job. A release's version must be
-  `N.N.N[-suffix]` and its commit on `main`. A tag whose release exists already (published from a build machine by
-  `scripts/release/release.sh`, "Releasing from a build machine" below) does not release again: its run builds and
-  tests only.
+- **plan**: decides whether the run releases, the version (`0.0.0-ci` when not), what it builds, and `refs_key` (the
+  pinned `virglrenderer` + `XnuPrelink` commits for reference caching). For a pull request or a branch push, it
+  path-filters both directions: docs-only (`docs/` and top-level `*.md`) skips both runtime and APK; runtime/kernel/tools
+  changes skip `apk` and `apk-macos`; `app/`-only changes skip `host-tests` and `runtime`. A release's version must be
+  `N.N.N[-suffix]` and its commit on `main`. A tag whose GitHub release already exists (published from a build machine by
+  `scripts/release/release.sh`, "Releasing from a build machine" below) skips the redundant duplicate tag build.
+- **checks**: lightweight ~20s gate on every run: `app/` must be an empty submodule folder; no firmware and no Python in
+  git (`check-tracked-files.sh`); key runtime, kernel, Metal, and release invariants (`.github/scripts/check-invariants.sh`);
+  `bash -n` and `shellcheck -S error`; and `cargo fmt --all --check` across `runtime`, `tools/oneios-tool`,
+  `tools/oneios-gui`, and `tools/sapd`.
 - **metal-plugin**: manual-only Xcode 27 build on `xcode-27`. It fetches the pinned public sources, builds
   `NativeAdrenoMetal.bundle` and its `.gpuaddon` sidecar for the selected target, and uploads the bundle, build record,
   check report and build log as a separate artifact. It has no guest image-set input, so it accepts the absence of the
@@ -249,30 +265,24 @@ guest plug-ins.
   The target must have a checked-in hooks file before any toolchain fetch; a successful run verifies the target marker,
   arm64e binaries, Mach-O check, build record and sidecar, and uploads a SHA-256 manifest. Missing build outputs fail the
   job. It does not publish a release or feed the runtime job.
-- **runtime**: what `ci.yml` and the old `release.yml` did, on every build. `app/` must be an empty submodule
-  folder (this job never checks the fork out); no firmware and no Python in git (`check-tracked-files.sh`: a
-  tracked `*.py`, or an executable with a python shebang, fails it since 2026-11-21); key runtime, kernel, Metal, and
-  release invariants (`.github/scripts/check-invariants.sh`); `bash -n`, `shellcheck -S error` (including
-  `scripts/release/*.sh`); NDK 28.2.13676358, Rust and
-  **oneios-tool** (`.github/scripts/setup-build.sh`: a current stable Rust with `rustfmt` and `clippy`, the targets
-  `aarch64-linux-android` (the runtime and oneios-tool for the phone) and `aarch64-unknown-none` (the task stub and
-  the test kernel), `qemu-user` (the test kernel's boots), `cargo build --release --manifest-path
-  tools/oneios-tool/Cargo.toml`, a few minutes; `runtime/target` is cached with the toolchain, keyed on both
-  `Cargo.lock` files); Droid-VM's virglrenderer (below); the host tests
-  (`runtime/package/elf-check-test.sh`: the link rule of shared objects and the NEEDED and symbol check, above;
-  `runtime/package/test.sh`; `kernel/tests/host.sh`, which runs `kernel series-check` and `kernel build-record
-  --self-test`; every executable `*/tests/host.sh` of another area, among them `runtime/tests/host.sh`: the Rust
-  workspace's `cargo test`, `cargo fmt --check`, `cargo clippy -D warnings` and `runtime/xnuhost/check-arm64.sh smoke
-  check`); the pinned kernel when
-  `kernel/release-kernel.txt` names one (fetched from `akshaynexus/OneiOS`, where `kernel/publish.sh` publishes it);
-  `runtime/package.sh <version>` (the Apple-file refusal and elf-check of the stage, plus `bin/oneios-tool` built for
-  the phone; optional plug-ins are included only when their directories are supplied); the drm2kgsl check and
-  `runtime/package/elf-check.sh` on
-  the unpacked archive; the members check (above); `.github/scripts/check-phone-tool.sh <version>` ("oneios-tool for
-  the phone", below). Artifact `oneios-runtime`: the `.tar.zst`, its `.sha256`, `.runtime.json`, and
-  `oneios-tool-<version>-android-arm64` with its `.sha256`. Its limit is 45 min (the tool's Android build comes on
-  top of the host one).
-- **apk**: what the fork's `.github/workflows/oneios-apk.yml` does, from OneiOS. `git submodule update --init
+- **host-tests** and **runtime**: run in parallel whenever non-app/non-doc paths change (or on a runtime release). Both
+  cache the pinned NDK (`28.2.13676358`), `~/.rustup`, Cargo workspaces via `Swatinem/rust-cache`, and the pinned
+  `external/virglrenderer` + `external/XnuPrelink` checkouts (`scripts/setup/get-references.sh virglrenderer XnuPrelink`),
+  and compile with `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_RELEASE_DEBUG=0`, and `-p oneios-tool` in
+  `.github/scripts/setup-build.sh`. **host-tests** (`SETUP_QEMU=1`) runs `runtime/package/elf-check-test.sh`,
+  `kernel/tests/host.sh`, and every executable `*/tests/host.sh` (`runtime/tests/host.sh`, `drivers/*/tests/host.sh`,
+  `userland/*/tests/host.sh`). **runtime** (`SETUP_QEMU=0`) runs `runtime/package/test.sh`, fetches the kernel
+  archives from every pin in `kernel/release-kernel.txt` plus the SHA-256-pinned guest plug-ins defined in
+  `.github/release-guest-pin.txt`, builds the archive via `oneios-tool build package <version>`, verifies `drm2kgsl`,
+  `runtime/package/elf-check.sh`, archive members, and `.github/scripts/check-phone-tool.sh <version>`, and uploads the
+  `oneios-runtime` artifact (`.tar.zst`, `.sha256`, `.runtime.json`, `oneios-tool-<version>-android-arm64`).
+  Both the runtime job and publish job reject missing kernels, Adreno/camera bundles, GPU addons, and A56 Metal/GL.
+  A new release is uploaded as a draft, then published after remote asset digests have been checked.
+  Dispatch with `publish=false` to verify a versioned build without creating a tag or release.
+  If `docs/changelogs/v<VERSION>.md` exists, its contents are used in the release notes.
+- **apk** and **apk-macos**: run only when `app/` (or APK CI scripts) change or on a release. Both cache Android SDK
+  platform 37 / build-tools 37.0.0 and pass `--parallel --build-cache` plus `maxParallelForks` (via
+  `.github/scripts/gradle-test-events.gradle`) so JUnit test classes run across all runner cores. `git submodule update --init
   --remote app` (the head of the branch `.gitmodules` names, `oneios`; the commit recorded in OneiOS is printed beside
   it); the token for tribalfs' packages (below); JDK 21 (Temurin); Gradle (`setup-gradle`, its open-source `basic`
   cache); Android SDK platform 37 and build-tools 37.0.0; the debug key of the secret `ONEIOS_DEBUG_KEYSTORE_B64`
@@ -403,7 +413,7 @@ take a default only from a folder of one file: every Make iOS image was refused 
 profile since `62a2383`, so an APK with it works with the v0.1.16 runtime as it is; the tool after v0.1.16 also
 chooses it itself (the staged kernel's iOS for iPhone18,2; `tools/oneios-tool/README.md` `make-image`). The same
 screen showed "oneios-tool 0.1.0 · 8 threads": `hello`'s `tool` was the crate's version in every release up to
-v0.1.16. runtime/package.sh now builds the phone's tool with `ONEIOS_VERSION=VERSION`, and its hello says the
+v0.1.16. `oneios-tool build package` now builds the phone's tool with `ONEIOS_VERSION=VERSION`, and its hello says the
 release's version.
 
 The kernel is not built in CI. A build machine builds it (`kernel/README.md`), and:
@@ -425,7 +435,7 @@ The kernel is not built in CI. A build machine builds it (`kernel/README.md`), a
 3. The runtime job (of every build, not only a release) downloads that archive (from the release of that tag in the
    repository the workflow runs in; a fork whose CI keeps our `kernel/release-kernel.txt` and has no such release takes it
    from akshaynexus/OneiOS, where `kernel/publish.sh` uploads it: since 2026-11-25, ported from
-   orumanayurpanjayat-ux/OneiOS `79cf4fb`/`d5018d0`, CREDITS.md; not yet run in a fork's CI), checks the SHA-256, and `runtime/package.sh` checks the build record
+   orumanayurpanjayat-ux/OneiOS `79cf4fb`/`d5018d0`, CREDITS.md; not yet run in a fork's CI), checks the SHA-256, and `oneios-tool build package` checks the build record
    again before the kernel goes into the package as `kernel/xnu.macho` and `kernel/xnu.macho.build.json`;
    `runtime.json`'s `"kernel"` is then `{"path": "kernel/xnu.macho", "build_id", "sha256", "xnu", "profile",
    "record": "kernel/xnu.macho.build.json"}`, taken from the record.
@@ -437,7 +447,7 @@ the OneOS app's update pulls the runtime package, pairs its `kernel/xnu.macho` w
 kernelcache (`oneios-tool serve prelink`) and boots the `kernel.kc` it made. The default hosted kernel
 (`ONEIOS_CRYPTO=source`) links UniXNU's source corecrypto (corecrypto-2023, Apple's Internal Use License): its
 record lists it in `restricted_sources`, says `"releasable": false`, and both `kernel/publish.sh` and
-`runtime/package.sh` refuse it. The steps for a release kernel:
+`oneios-tool build package` refuses it. The steps for a release kernel:
 
 ```sh
 scripts/bg.sh kernel-release env HOSTED_OUT=release ONEIOS_CRYPTO=original kernel/build-hosted.sh
@@ -466,7 +476,7 @@ The first release candidate (2026-11-21, not uploaded; the lead publishes it aft
 `326e2144d512d78990d6c0cd0e2c7ffdf2696b0fdb03cb05827a2be59b5a040c`, 166 patches, `"releasable": true`; archive
 `out/kernel/publish/xnu-12377.121.6-ios-27.0.1-24A446-703a6b34e73f.tar.zst`, line
 `kernel-xnu-12377.121.6-ios-27.0.1-24A446-703a6b34e73f 4cf558f572443d2f6e9f14d629ab4705fa596ec52b595861735a46b1fa61d980`.
-CI's step was replayed with it (the archive unpacked, `REQUIRE_KERNEL=1 KERNEL_DIR=... runtime/package.sh
+CI's step was replayed with it (the archive unpacked, `REQUIRE_KERNEL=1 KERNEL_DIR=... oneios-tool build package
 0.0.0-kcheck`): `runtime.json`'s `"kernel"` names that build id and SHA-256. An earlier build of the same day
 (`...-5f699bc0f23e`) is not a candidate: it has the old hosted 0068 and dies at launchd. What was proven for it: kernel/README.md "Releases and licences".
 
@@ -604,6 +614,52 @@ SHA-256 `07d667cf74a0825fc6845c534df8e49ae800e25f3a2c8af7bc3d743521485650`,
 SHA-256 `e8a8b434eb08a6ac83bb6e4594102a57667ffc016c803c02c98ba4a89b27d8cf` (downloaded back: the SHA-256, GitHub's digest and
 `xnu.macho` agree; both releasable). The app's pairing files do not change (`app kb --check`). **Not booted.**
 
+The **release kernels of main `82e1d4bc`** (2026-12-07; **uploaded and pinned** from the build laptop; both lines of
+`kernel/release-kernel.txt` replaced): replaces the Dec 1 `v0.1.55` kernels (`f0de0d88fa28` / `7a5d4b40cdfd`, which
+stopped at patch `0115` and still advertised `{0xff0c, 3}` Wake Gesture in `DroidVMMotionHid.inc`, causing a
+`CMWakeGestureManager` 3× `SIGABRT` → `launchd` `initproc exited` crash loop once `v0.1.58` turned on `product-id=auto`).
+Brings hosted patches `0116`–`0126` (including `0119` `backboardd` shader-graph hotfix, `0118` FairPlayIOKit, `0121`/`0124`
+sapd/oslog, `0117` malloc-reclaim, `0126` reusable-keep) and `6cc8538f` (strips `{0xff0c, 3}` and registers exact SPU
+`IOHIDEventDriver` personalities). Built with `oneios-tool build kernel --profile 24A446|24B156 --out rel-20261207 --crypto original`
+(210 patches, 0 source corecrypto symbols, releasable; 0 hits of `06 0c ff 09 03 a1 01 c0` in both `xnu.macho` and `kernel.kc`):
+- `24A446`: [`kernel-xnu-12377.121.6-ios-27.0.1-24A446-f3dd0cfa15c2`](https://github.com/akshaynexus/OneiOS/releases/tag/kernel-xnu-12377.121.6-ios-27.0.1-24A446-f3dd0cfa15c2),
+  `xnu.macho` `2a276d2e…` (25,058,200 B), collection `89ea762a…` (`audit: 2707 paired, 82 on the stub, 9 data unpaired; 0 failures`,
+  `stubs: 666 good, 0 bad`), archive 6,567,017 B, SHA-256 `5e298633ca40103ac10c8e34dea2303b2f2a25a7c06c5a7d50b55c508bf1f1b3` (GitHub digest verified). **Host-tested / prelink-audited only.**
+- `24B156`: [`kernel-xnu-12377.121.6-ios-27.2.1-24B156-099ef5dbcf66`](https://github.com/akshaynexus/OneiOS/releases/tag/kernel-xnu-12377.121.6-ios-27.2.1-24B156-099ef5dbcf66),
+  `xnu.macho` `7fce3162…` (25,058,200 B), collection `5fc978bd…` (`audit: 2708 paired, 82 on the stub, 8 data unpaired; 0 failures`,
+  `stubs: 666 good, 0 bad`), archive 6,565,714 B, SHA-256 `b0d9861ec9eedd1de0e9585b463b1dfb280d272a513ee11ec2be70b0034c0607` (GitHub digest verified). Same kernel series & `6cc8538f` fix phone-booted on S24 Ultra in Boot 15k/15l (source-crypto); original-crypto build **host-tested / prelink-audited only**. Note: `app`'s `kb-24B156` assets still predate `afa7da0b` (IOSurface metaClass pairing) until the next `OneOS` app update.
+
+The **release kernels of main `402ce695`** (2026-12-07; **uploaded and pinned** from the build laptop for `v0.1.62`; both
+lines of `kernel/release-kernel.txt` replaced): brings PRs #135/#136/#137 (AWDL fixes, Apple ID/activation/location
+shims, AKS selectors, `0127` Data VFS protection, `0128`), concurrent Control Center torch in `drivers/camera/`
+(`oneios_camera_session_torch` + non-locking selector 0 `INFO` and standalone `ONEIOS_CAMERA_TORCH`), Wonder 1.6+
+`OneiOSAwdl` updates (silent `EOPNOTSUPP` for companion Skywalk ioctl 293), and opt-in
+`0129-container-map-and-dataprotect.patch` (`oneios-container-fix=0` by default). Built with
+`oneios-tool build kernel --profile 24A446|24B156 --out rel-20261207-v0162 --crypto original` (213 patches, 0 source
+corecrypto symbols, releasable):
+- `24A446`: [`kernel-xnu-12377.121.6-ios-27.0.1-24A446-c8f4f683cafd`](https://github.com/akshaynexus/OneiOS/releases/tag/kernel-xnu-12377.121.6-ios-27.0.1-24A446-c8f4f683cafd),
+  `xnu.macho` `73c204c6…` (25,074,520 B), collection `852e0ce0…` (`audit: 2709 paired, 82 on the stub, 7 data unpaired; 0 failures`,
+  `stubs: 666 good, 0 bad`), archive SHA-256 `d2ebf742830f598a3e006ff30612d7fb7442a97bf0c172cbe1435f59e9dddee4`. **Host-tested / prelink-audited only (not phone-booted).**
+- `24B156`: [`kernel-xnu-12377.121.6-ios-27.2.1-24B156-21578d7331e6`](https://github.com/akshaynexus/OneiOS/releases/tag/kernel-xnu-12377.121.6-ios-27.2.1-24B156-21578d7331e6),
+  `xnu.macho` `aa78f3b7…` (25,074,520 B), collection `e682d86c…` (`audit: 2708 paired, 82 on the stub, 8 data unpaired; 0 failures`,
+  `stubs: 666 good, 0 bad`), archive SHA-256 `d0c4de18fcd3564c1f23363c779cfc4cdcb661970d0605ca054eadcf0f44f8ae`. **Host-tested / prelink-audited only (not phone-booted).**
+
+The **release kernels of main `4a395318`** (2026-12-08; **uploaded and pinned** from the build laptop for `v0.1.66`;
+both lines of `kernel/release-kernel.txt` replaced): bring hosted patch `0130` (a 4096-byte boot-args line and the
+exported `_oneios_boot_line_length`, [PR #144](https://github.com/akshaynexus/OneiOS/pull/144),
+[`e3978fb6`](https://github.com/akshaynexus/OneiOS/commit/e3978fb6)), which gives the S25 Ultra's row room for
+`com.apple.biomed` and `com.apple.modelcatalogd`. Built with `oneios-tool build kernel --profile 24A446|24B156 --out
+rel-20261208-v0166 --crypto original` (releasable; `_oneios_boot_line_length` in both `xnu.macho` and `kernel.kc`):
+- `24A446`: [`kernel-xnu-12377.121.6-ios-27.0.1-24A446-ecf0102bbee5`](https://github.com/akshaynexus/OneiOS/releases/tag/kernel-xnu-12377.121.6-ios-27.0.1-24A446-ecf0102bbee5),
+  `xnu.macho` `fae648fa…` (25,074,600 B), collection `ac8cae88…` (`audit: 2709 paired, 82 on the stub, 7 data unpaired; 0 failures`,
+  `stubs: 666 good, 0 bad`), archive 6,577,068 B, SHA-256 `6f844f171d3105f1a1a8970fef6fa0acd715af4f9ce30c65f458e590f76a4178` (GitHub digest verified).
+- `24B156`: [`kernel-xnu-12377.121.6-ios-27.2.1-24B156-7822f14e94f2`](https://github.com/akshaynexus/OneiOS/releases/tag/kernel-xnu-12377.121.6-ios-27.2.1-24B156-7822f14e94f2),
+  `xnu.macho` `1332fe7b…` (25,074,600 B), collection `f4bbfcac…` (`audit: 2708 paired, 82 on the stub, 8 data unpaired; 0 failures`,
+  `stubs: 666 good, 0 bad`), archive 6,575,246 B, SHA-256 `f53a07346d34fd8ec820238593074531d15bfaadbaeb7b723b395ff854a48b3b` (GitHub digest verified).
+**Host-tested / prelink-audited only (not phone-booted).** A runtime from before v0.1.66 writes the 1024-byte
+boot_args to this kernel, which now reads `bootFlags`/`memSizeActual` at 0x1070/0x1078: the app's Update the kernel builds `kernel.kc`
+from the runtime package's own `kernel/xnu.macho`, so only a hand-staged `kernel.kc` could pair it with an older runtime.
+
 ## Released
 
 | Tag | Date | Commit | What |
@@ -650,6 +706,13 @@ SHA-256 `e8a8b434eb08a6ac83bb6e4594102a57667ffc016c803c02c98ba4a89b27d8cf` (down
 
 
 | [`v0.1.56`](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.56) | 2026-12-03 | `fa5851b1` | Published from the build laptop by `scripts/release/release.sh 0.1.56 --skip-tests --metal-rt` (exit 0; the runtime and apk lanes ok, the tests lane skipped as asked; the auto-changelog's `PREV_TAG` fix in `fa5851b1` — the notes' "last tag" is the newest `v*` tag on origin, not the fork tags `v1.0.0`/`v0.1.65` that `git fetch <fork>` pulls in, which made the first publish attempt's 197 KB body over GitHub's limit). **S24 Ultra batch-11/12 fixes** (the changelog in the release notes marks each item phone-booted vs host-tested): 120 Hz dual-SSPP/atomic KMS (`ff463128`, `1b794740`, `6ff8d7e8`), the 3-tier One UI GPU/CPU clock ladder (drm2kgsl 0015), Turnip 64 B descriptor alignment, 0 RP splits and the `WAIT_FOR_IDLE` revert (`805cfe7e`), rt patches 0030–0032, AWDL/AirDrop NAT+TSF and Wonder 1.6 MCC, the dyld `__DATA_CONST` unnest fix, Camera `err=-12783` fix, Safari low-latency decode and the AirPlay streaming encoder, and the return path's quiesce (`f850c2e1`). Two unrunnable `180aad25` pieces (the A750 SYSMEM mesa pair and the unbuilt `parse_full` idle-cap) were reverted with a TODO to re-land (docs/TODO.md) — the runtime keeps the 40-patch mesa set of Batch 9. Kernels the same as v0.1.55 (`f0de0d88fa28`, `7a5d4b40cdfd`). Metal plug-in metal2vulkan-rt, CDHashes `["648c3e2bee57b7ab544e15e86ae475de246e0b9f","f1b03b3319af4495b412ab4675ca1ecd0994ba83"]`, capture `809e72c1…`; A56 plug-ins `["04ee8c70…","2935e98f…","bb98aca8…"]`. Runtime `oneios-runtime-0.1.56-arm64.tar.zst`, 63,300,303 bytes (66 members), SHA-256 `8e446e0cdd467aac7f82f2b85fbdbc816ab6037f31a58a57f4663941474cd906`; `oneios-tool-0.1.56-android-arm64`, 19,942,232 bytes. App `OneOS-oneios-0.5.104-debug.apk` (versionName 0.5.104, versionCode 233, fork `oneios` head [`078f582`](https://github.com/akshaynexus/OneOS/commit/078f582fe000e0bcfe0b72c5406ddea3d68a0248), SHA-256 `226186d5316acb4700420f5a0d890e5fad1c8c06dbfc377f8c7abe16d3d7c418`). **Not booted on a phone as a release yet** (parts phone-booted in the S24 Ultra batches, the newest host-tested only) |
+| [`v0.1.62`](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.62) | 2026-12-07 | `54394e91` | Published from the build laptop by `scripts/release/release.sh 0.1.62` (exit 0; all three lanes — `runtime`, `apk`, and `tests` — passed; first attempt failed `tests` only on a Clippy `octal_escapes` lint in `onecamera` tests, fixed in `54394e91`). **S25 Ultra (SM8750 / Android 17) fixes, 4-layer flashlight/Control Center hang fix, new hosted kernels with PRs #135–#137, and paired OneOS 0.5.143 APK**: `drm2kgsl` 0015 `ENODEV` disable for Adreno 830 `L3_PWR_CONSTRAINT` storm (#121), Android 17 `OneiOSDisplay.java` `DisplayControl` fallback (#119/#121), `oneios-fault-around=8` for `galaxy-s25-ultra` only (S24 Ultra untouched), 4-layer camera/flashlight stuck-ON & `lifecycle_lock` deadlock fix (`drivers/camera`, `userland/camera` capture plug-in `1656a254…`, `oneios-camera` physical sub-cameras + sysfs failsafe, `oneios_return.sh` torch sweep), Android 17 audio/BT/Wonder 1.6+ AWDL backports (`emiliauh/OneiOS`), opt-in `0129` container fix (`oneios-container-fix=0`), PRs #135–#137 + `01d2e69d` (Apple ID/activation/location shims, production-fuse DT, AKS selectors, `0127` Data VFS protection), and runtime-bundled `lib/kb/` + `scripts/oneios_{switch,return}.sh`. **Kernels** `xnu-12377.121.6-ios-27.0.1-24A446-c8f4f683cafd` and `xnu-12377.121.6-ios-27.2.1-24B156-21578d7331e6` (`639739d1`, 213 patches, 0 source corecrypto symbols, `666/666` stubs good, 0 prelink audit failures). Runtime `oneios-runtime-0.1.62-arm64.tar.zst`, 64,480,649 bytes (91 members, `metal2vulkan-rt` + A56 GPU plug-ins), SHA-256 `664d6551c9edf67f9259747c241cb97abc29afa58c68240a368dc30e32e92697`; `oneios-tool-0.1.62-android-arm64`, 22,038,376 bytes, SHA-256 `32e649418c773cb3d57a0a8cceb7f01a9ce20a65e8937e4052c7b6a95cb03521`. App `OneOS-oneios-0.5.143-debug.apk` (versionName 0.5.143, versionCode 272, fork `oneios` [`56b15873`](https://github.com/akshaynexus/OneOS/commit/56b15873bf58d317677e292f4db76f86069ecbd2), merged upstream OneOS `0.5.62`, signer `8b3be966…`), 86,397,899 bytes, SHA-256 `9dc7d72d004bd7e9c7f78ba76abf7edec5df59d6793dcc8d05f4067c2424d6bb`. **Host-tested and prelink-audited only (not yet phone-booted)** |
+| [`v0.1.63`](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.63) | 2026-12-07 | `0f1341a9` | Published from the build laptop by `scripts/release/release.sh 0.1.63` (exit 0 on the first run; all three lanes — `runtime`, `apk`, and `tests` — passed; plug-ins reused from `out/release-cache`). **Galaxy S26 defaults + automatic Treble haptics default for unsupported phones (`0f1341a9`)**: `galaxy-s26` (`m1q` / SM8850) defaults `width=1179`, `height=2556`, `scale=3`, `hz=120`, `artwork-subtype=2556`, `corner-radius=39`, `session-mode=takeover`, `display-ack=send`, `cpu-pin=1`, `brightness-hold-off=1`, `memory-class=auto`, `ram-session-reserve=2048M`, `task-trim-idle=20`, `hw-backend-haptics=treble`, `wifi-cell-if-no-wifi=1`, `cell-iradio=1` (with those 6 keys newly wired into `xnuhost`'s device-default layer); verified native `sec_vibrator_inputff` rows (`galaxy-s24-ultra`, `galaxy-s25-ultra`, `galaxy-s25`, `galaxy-s26-ultra`) stay unchanged on evdev while unverified rows (`galaxy-s26-exynos`, `galaxy-s25-plus`, `galaxy-s23`) and all unknown Android phones (`facts.props == true`, `host-device != none`) default haptics to `hw-backend-haptics=treble` + `hw-backend-fallback=1` in both `xnuhost` and `bridgectl` unless `hw-backend` / `hw-backend-haptics` is set explicitly. Same pinned `v0.1.62` hosted kernels (`c8f4f683cafd`, `21578d7331e6`) and app `OneOS-oneios-0.5.143-debug.apk` (versionCode 272, fork [`56b15873`](https://github.com/akshaynexus/OneOS/commit/56b15873bf58d317677e292f4db76f86069ecbd2), SHA-256 `9dc7d72d004bd7e9c7f78ba76abf7edec5df59d6793dcc8d05f4067c2424d6bb`). Runtime `oneios-runtime-0.1.63-arm64.tar.zst`, 64,507,129 bytes, SHA-256 `c31fd06b86b54ce1800ad5d5fe1c8837d55c3749eebb0d7c55261c735b6c69c6`; `oneios-tool-0.1.63-android-arm64`, 22,043,080 bytes, SHA-256 `2fe5b11688ca28dcec1381ba6c0cf9880fad43d49540cdccacb2b5fe6b5d101f`. **Host-tested only (not yet phone-booted)** |
+| [`v0.1.64`](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.64) | 2026-12-07 | `f4103ee8` | Published from the build laptop by `scripts/release/release.sh 0.1.64 --skip-tests` (exit 0; `runtime` and `apk` lanes passed; plug-ins reused from `out/release-cache`; targeted unit tests and invariants run before commit). **Fix `Setup.app` `"Unable to Activate"` regression (#109) + default all supported iOS 27 devices to latest iOS 27.2.1 (`24B156`)** ([`f4103ee8`](https://github.com/akshaynexus/OneiOS/commit/f4103ee886115049ae1b433bfb5a06190af6a25d), fork [`f1c0f7e7`](https://github.com/akshaynexus/OneOS/commit/f1c0f7e7529663bb9776e6c61b98b13832922f67)): reverted `identity-production-fuses` default back to `0` (`false`, opt-in) in `xnuhost`, `xnuloader`, and `oneios-switches` so `mobileactivationd` natively hactivates without requiring `liboneios-activation.dylib` in the release `gpuaddon` (no kernel rebuild needed); updated OneOS `OneiosImageChoice`, `devices.rs`/`devices.json` (and non-S24U device notes), and `oneios-serve` `stage_profile()` to recommend and default to iOS `27.2.1` (`24B156`) across all supported iOS 27 devices (Galaxy A56 stays on iOS `16.5` `20F66`). Same pinned `v0.1.62` hosted kernels (`c8f4f683cafd`, `21578d7331e6`). Runtime `oneios-runtime-0.1.64-arm64.tar.zst`, 64,499,690 bytes, SHA-256 `5505718abc7c3364e599723a1e5069261d7b9c2c089c71ba651508390e58fcca`; `oneios-tool-0.1.64-android-arm64`, 22,043,816 bytes, SHA-256 `2e0e0428077036320e31299b0ed93428982319deefce96ee6397246fa46d8775`; app `OneOS-oneios-0.5.144-debug.apk` (versionName 0.5.144, versionCode 273, fork [`f1c0f7e7`](https://github.com/akshaynexus/OneOS/commit/f1c0f7e7529663bb9776e6c61b98b13832922f67), signer `8b3be966…`), 86,397,843 bytes, SHA-256 `80f2f93a41c10026937914a4ae741c4875c14f3607d570397885aa4a8cf08beb`. **Host-tested only (not yet phone-booted)** |
+| [`v0.1.65`](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.65) | 2026-12-08 | `791aab2e` | Published from the build laptop by `scripts/release/release.sh 0.1.65 --runtime-only` (`runtime` and `tests` lanes passed; the script's last tag check stopped on a stale local `v0.1.65` tag (`f2d6bf5f`) after publishing; the assets' digests and the remote tag at `791aab2e` were checked by hand). **S25 Ultra heat ([#121](https://github.com/akshaynexus/OneiOS/issues/121), [PR #142](https://github.com/akshaynexus/OneiOS/pull/142))**: the `galaxy-s25-ultra` row's `width=880 height=1912 scale=2 hz=60` (DriftCore647), `gpu-level=deadline`, `ONEIOS_THERMAL_SKIN=39,42,44,46,47`, `thermal-cap-uclamp-max=320` ([`b8ba067e`](https://github.com/akshaynexus/OneiOS/commit/b8ba067e7a34337906ff7f0273c4047ca157e7cf)); new `clocks-top=hardware\|oneui` (the S25 Ultra: `oneui`, the switch keeps One UI's CPU caps) and `BKNoWatchdogs` in mobile's `.GlobalPreferences` against the poster scene-create kill loop ([`c1f26051`](https://github.com/akshaynexus/OneiOS/commit/c1f26051204537c2531049367ea3022fdefed0fb)). S24 Ultra defaults unchanged; same kernels as `v0.1.62`. No APK (OneOS `0.5.144` from `v0.1.64` stays current). Runtime `oneios-runtime-0.1.65-arm64.tar.zst`, 64,486,374 bytes, SHA-256 `c07e64ac4f5f71c76a17f5058c3476d3f809fbf0bc34159fb053751a98bb4f8e`; `oneios-tool-0.1.65-android-arm64`, 22,044,200 bytes, SHA-256 `5d7084fe347ac9a73c97380a8fd92a42a4c65361dd097d90f3b944a9c6b134f8`. **Host-tested only (not yet phone-booted)** |
+| [`v0.1.66`](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.66) | 2026-12-08 | `4d28a913` | Published from the build laptop by `scripts/release/release.sh 0.1.66 --runtime-only` (exit 0; `runtime` and `tests` lanes passed). **New kernels** (both lines of `kernel/release-kernel.txt`, built from main `4a395318`: `24A446` [`ecf0102bbee5`](https://github.com/akshaynexus/OneiOS/releases/tag/kernel-xnu-12377.121.6-ios-27.0.1-24A446-ecf0102bbee5), `24B156` [`7822f14e94f2`](https://github.com/akshaynexus/OneiOS/releases/tag/kernel-xnu-12377.121.6-ios-27.2.1-24B156-7822f14e94f2); audits 0 failures, stubs 666 good / 0 bad) with hosted **`0130`, a 4096-byte boot-args line** (4x Apple's 1024; xnuhost finds `_oneios_boot_line_length` in the collection and keeps the 1024-byte layout for an older kernel), and on the **S25 Ultra `com.apple.biomed` and `com.apple.modelcatalogd` off** ([PR #144](https://github.com/akshaynexus/OneiOS/pull/144), [`e3978fb6`](https://github.com/akshaynexus/OneiOS/commit/e3978fb6c72774ae84921ba7ff4887f473a0eaa8), pin [`4d28a913`](https://github.com/akshaynexus/OneiOS/commit/4d28a91373a43d3ff96e3711978658f40a6ed356)). The S24 Ultra row is unchanged; its line stays under 1024 bytes. No APK (OneOS `0.5.144` stays current); the phone's Update the kernel is needed for the new kernel. Runtime `oneios-runtime-0.1.66-arm64.tar.zst`, 64,480,954 bytes, SHA-256 `80672d477d1768557eb0b3a4b7f448664f92cf2a263c569d075fa0a8edd95444`; `oneios-tool-0.1.66-android-arm64`, 22,044,200 bytes, SHA-256 `aa58b12660357e44fb02b1352af456877e2f5cdfc77d1f369b47a14dd44ba5d0` (GitHub digests checked). **Host-tested / prelink-audited only (not phone-booted)** |
+| [`v0.1.67`](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.67) | 2026-12-08 | `64a58970` | Published from the build laptop by `scripts/release/release.sh 0.1.67 --runtime-only` (exit 0; `runtime` and `tests` lanes passed; plug-ins reused from `out/release-cache`). **S25 Ultra `@3x` status-bar scaling fix, Display resolution/Hz Switches UI pickers, One UI flashlight fix, and hosted-mode switch fix**: replaced `galaxy-s25-ultra`'s `880x1912 @2x` mismatch (which paired `@2x` scale against `@3x` subtype `2868`) with `1179x2556 @3x`, `artwork-subtype=2556`, `corner-radius=19`, `hz=60` and added `display-resolution=auto\|balanced\|native` and `display-hz=auto\|60\|120` directly in **OneOS → Switches → Display** ([`64a58970`](https://github.com/akshaynexus/OneiOS/commit/64a589702e2b0e4a3666f922395794de8f1df274), [#121](https://github.com/akshaynexus/OneiOS/issues/121), [#119](https://github.com/akshaynexus/OneiOS/issues/119)); preserved One UI's flash LED brightness across return so One UI flashlight keeps working (`oneios_switch.sh`, `oneios_return.sh`, `backend_hal.rs`) and passed `--set session-mode=hosted` from `oneios_switch.sh` when the takeover toggle is off so hosted-mode switches no longer fail with `exit 2` ([PR #145](https://github.com/akshaynexus/OneiOS/pull/145), [`334e4625`](https://github.com/akshaynexus/OneiOS/commit/334e46253b8b5cc7942ac1e34f2dd2b2ca16031c), [#134](https://github.com/akshaynexus/OneiOS/issues/134)). S24 Ultra defaults unchanged; same `v0.1.66` hosted `0130` kernels (`ecf0102bbee5`, `7822f14e94f2`) and OneOS `0.5.144` APK (renders the new Switches UI entries dynamically). Runtime `oneios-runtime-0.1.67-arm64.tar.zst`, 64,497,028 bytes (91 members), SHA-256 `fd552cc90318a16feb35b57a6a6a59363721cdde6e4b855d7188825ae42d207e`; `oneios-tool-0.1.67-android-arm64`, 22,044,776 bytes, SHA-256 `d34547d054a3bd3580e6914a10561ed7e4fd27f2b8aa74245461dc2b7d4dd081`. **Host-tested only (not yet phone-booted)** |
+| [`v0.1.68`](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.68) | 2026-12-08 | `1507a7f9` | Published from the build laptop by `scripts/release/release.sh 0.1.68 --runtime-only` (exit 0; `runtime` and `tests` lanes passed; plug-ins reused from `out/release-cache`). **Galaxy S26 (SM-S942U1 / `m1q` SM8850) 120 Hz thermal & daemon defaults + `boot-args-add` 4096-byte cap fix** ([`1507a7f9`](https://github.com/akshaynexus/OneiOS/commit/1507a7f9367fb837c9aa274ac22307eb1d6de169)): updated `galaxy-s26` to `gpu-level=deadline`, `gpu-anim-hold-ms=400`, `cpu-ui-hold-ms=100`, `thermal-cap-uclamp-max=320`, `thermal-cap-dwell-ms=60000`, `oneios-fault-around=8`, and 19 vetted `oneios-disable-jobs-add` daemon labels while keeping `clocks-top=hardware` (settings verified by SM-S942U1 `v0.1.66` telemetry dropping 120 Hz battery temp 51.0 °C → 43.5 °C at 2.3–5.1 ms GPU frame times, 0 dropped frames); raised `boot-args-add` max length from 512 → 4096 bytes across `xnuhost`, `oneios-switches`, and `oneios-conf` to match hosted `0130`. Also includes repo-wide Rust formatting + `rustfmt.toml` ([`82b38923`](https://github.com/akshaynexus/OneiOS/commit/82b38923144e7b9431e5668cab3472ba135f1a7c)) and CI `XnuPrelink` fix + parallelization ([`3a7a7e90`](https://github.com/akshaynexus/OneiOS/commit/3a7a7e90aa7d08c14deb60831704d2e5ebf74065)). S24 Ultra, S25 Ultra, and all other device defaults unchanged; same `v0.1.66` hosted `0130` kernels (`ecf0102bbee5`, `7822f14e94f2`) and OneOS `0.5.144` APK. Runtime `oneios-runtime-0.1.68-arm64.tar.zst`, 64,491,713 bytes (91 members), SHA-256 `b7e1cae302c2e68ba5eb1a00fa7f03f811caea3ff2ecf637958a9ca319eeb867`; `oneios-tool-0.1.68-android-arm64`, 22,044,776 bytes, SHA-256 `6bb264882b37ec358d76ec7107afeb92e94aa48b61bd23183ea39a96eb6bd0fc`. **Host-tested here (S26 settings phone-verified by community reporter on SM-S942U1 `v0.1.66`; this tarball not yet phone-booted)** |
 
 
 Every release **through v0.1.49** above holds the runtime package only (the old `release.yml`); the fork's APK was
@@ -665,7 +728,7 @@ Checked after the workflow ran: the asset's SHA-256 against its `.sha256`, `runt
 git pull --rebase origin main
 runtime/package/elf-check-test.sh && runtime/package/test.sh && kernel/tests/host.sh   # the tests CI runs
 runtime/host-tests.sh                                  # the runtime's other host tests (Apple's container on a Mac)
-runtime/package.sh 0.1.0                               # optional: look at out/release/*.runtime.json
+oneios-tool build package 0.1.0                               # optional: look at out/release/*.runtime.json
 git tag -a v0.1.0 -m "OneiOS runtime 0.1.0" && git push origin v0.1.0
 # or, without a tag of your own: Actions, "build and release", Run workflow on main, with the version and what to build
 gh workflow run release.yml --ref main -f version=0.1.0 -f build=both      # "runtime only", "apk only"
@@ -683,7 +746,7 @@ fork may have downloaded it (the workflow refuses to: an asset with other bytes 
 runners. It runs three lanes in parallel, each with its log in `out/release-local/VERSION/logs/`:
 - **runtime**: the Metal plug-in and the capture plug-in built from HEAD (`userland/metal/build.sh` with
   `METAL_OUT=out/release-local/VERSION/guest`, its work in `out/metal`; `userland/camera/build.sh`), then
-  `runtime/package.sh` with them (`METAL_DIR`, `CAMERA_DIR`, `REQUIRE_METAL=1`) and the kernel pinned in
+  `oneios-tool build package` with them (`METAL_DIR`, `CAMERA_DIR`, `REQUIRE_METAL=1`) and the kernel pinned in
   `kernel/release-kernel.txt` (downloaded and checked as CI does, cached in `out/release-local/kernel/`), then CI's
   package checks (drm2kgsl, `elf-check.sh`, the members, `check-phone-tool.sh`) and the bundle in runtime.json
   (its target and CDHashes are in `runtime.json`);
@@ -724,7 +787,11 @@ Options:
   them, and the notes say that an image made on the phone with it composites on the CPU. The Metal build needs the
   iOS cross toolchain and the guest's stubs ([building.md](building.md) section 9: `scripts/setup/ios-toolchain.sh`
   says "ok"); on the build laptop it took 7 minutes on 2026-11-24 with `out/metal` from an earlier build. A runtime
-  that CI builds (`release.yml`) has no `METAL_DIR`, so no Metal plug-in: publish runtimes from the build machine.
+  that CI builds (`release.yml`) carries only the guest files and GPU sidecars from the maintainer-built,
+  checksum-pinned source release. It preserves their build records and notices and records the seed tag and commit
+  in release notes. It does not rebuild guest binaries: after building guest changes on the build machine, point
+  `.github/release-guest-pin.txt` to that release's tag, runtime archive SHA-256, and manifest commit in that order.
+  Until then, do not list source-only guest changes as shipped in the Actions build.
 - The Galaxy A56's GPU plug-ins (since 2026-11-25; [a56-gpu.md](a56-gpu.md) 6) go beside the Adreno one: built from HEAD
   in the runtime lane (`userland/metal-amd/build.sh all` and `air/build.sh plugin` with `METAL_AMD_OUT=OUT/guest-a56`: Mesa
   radeonsi, the Metal and the OpenGL ES layers; about 10 minutes and 1.5 GB the first time; it needs `out/ios16-tbd`,
@@ -740,7 +807,10 @@ The script refuses:
 - a tag or release that already exists;
 - publishing a legacy `624bab3` Metal plug-in (via `--metal-legacy` or a `--metal-dir` whose `NativeAdrenoMetal.runtime`
   is `624bab3`) unless `ONEIOS_ALLOW_LEGACY_METAL=1` is explicitly set (prevents silent downgrades from
-  `metal2vulkan-rt`, as happened in v0.1.37).
+  `metal2vulkan-rt`, as happened in v0.1.37);
+- stale `app/app-android/app/src/full/assets/kb/` or `kb-24B156/` prelink pairing files relative to `kernel/prelink/`
+  (`.github/scripts/check-invariants.sh` M-2, added 2026-12-07 after issue #134; refresh with `oneios-tool app kb 24A446`
+  / `oneios-tool app kb 24B156`).
 
 Notes on the build:
 - Unlike CI, the APK is built from the commit checked out in `app/`, not from the head of `oneios`. `git -C app

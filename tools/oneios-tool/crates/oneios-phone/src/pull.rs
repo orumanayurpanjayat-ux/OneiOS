@@ -68,7 +68,15 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { chunk: None, retries: 5, backoff: 2, stall: 120, verify: Verify::Chunk, restart: false, ioslog: false }
+        Options {
+            chunk: None,
+            retries: 5,
+            backoff: 2,
+            stall: 120,
+            verify: Verify::Chunk,
+            restart: false,
+            ioslog: false,
+        }
     }
 }
 
@@ -128,7 +136,9 @@ fn parse(text: &str) -> Result<Option<(Head, Vec<Chunk>)>> {
     let mut lines = whole.lines();
     match lines.next() {
         None => return Ok(None),
-        Some(first) if first != HEAD => bail!("its first line is \"{}\", not \"{HEAD}\"", first.chars().take(60).collect::<String>()),
+        Some(first) if first != HEAD => {
+            bail!("its first line is \"{}\", not \"{HEAD}\"", first.chars().take(60).collect::<String>())
+        }
         Some(_) => {}
     }
     let mut field = |name: &str| -> Result<Option<String>> {
@@ -159,7 +169,9 @@ fn parse(text: &str) -> Result<Option<(Head, Vec<Chunk>)>> {
         let index = |word: &str| word.parse::<usize>().ok().filter(|i| *i < n);
         match words[..] {
             ["copied", i, len, sha, data, wire] => {
-                let (Some(i), Ok(len), Ok(data), Ok(wire)) = (index(i), len.parse::<u64>(), data.parse::<u64>(), wire.parse::<u64>()) else {
+                let (Some(i), Ok(len), Ok(data), Ok(wire)) =
+                    (index(i), len.parse::<u64>(), data.parse::<u64>(), wire.parse::<u64>())
+                else {
                     bail!("the line \"{line}\" is not a chunk of this copy")
                 };
                 if len != head.range(i).1 || !is_sha256(sha) || data > len {
@@ -187,7 +199,10 @@ struct Progress {
 impl Progress {
     /// One event: the line is on the disk before the run goes on (a line per chunk: 128 for the 32 GiB store).
     fn line(&mut self, line: String) -> Result<()> {
-        self.file.write_all(format!("{line}\n").as_bytes()).and_then(|_| self.file.sync_data()).context("writing the progress file")
+        self.file
+            .write_all(format!("{line}\n").as_bytes())
+            .and_then(|_| self.file.sync_data())
+            .context("writing the progress file")
     }
     fn copied(&mut self, i: usize, c: &Copied) -> Result<()> {
         self.line(format!("copied {i} {} {} {} {}", c.len, c.sha, c.data, c.wire))?;
@@ -252,7 +267,10 @@ impl Read for Wire {
                 return Err(io::Error::other("stopped"));
             }
             if self.stall > 0 && self.last.elapsed() >= Duration::from_secs(self.stall) {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("the stream gave nothing for {} s and was ended (--stall)", self.stall)));
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("the stream gave nothing for {} s and was ended (--stall)", self.stall),
+                ));
             }
             let mut pipe = libc::pollfd { fd: self.from.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: poll reads and writes the one pollfd it is given.
@@ -349,7 +367,12 @@ impl Job<'_> {
     fn stream<T>(&self, cmd: &str, read: impl FnOnce(&mut Wire) -> Result<T>) -> Result<(T, u64)> {
         let mut child = self.adb.exec_out(cmd)?;
         let seen = Rc::new(Cell::new(0));
-        let mut wire = Wire { from: child.stdout.take().expect("piped"), seen: seen.clone(), last: Instant::now(), stall: self.o.stall };
+        let mut wire = Wire {
+            from: child.stdout.take().expect("piped"),
+            seen: seen.clone(),
+            last: Instant::now(),
+            stall: self.o.stall,
+        };
         let result = read(&mut wire);
         drop(wire);
         if result.is_err() {
@@ -437,7 +460,11 @@ impl Job<'_> {
         })?;
         self.last_line = last;
         if longer || written.size != len {
-            bail!("the stream gave {}{} bytes, the range has {len}", if longer { "more than " } else { "" }, written.size);
+            bail!(
+                "the stream gave {}{} bytes, the range has {len}",
+                if longer { "more than " } else { "" },
+                written.size
+            );
         }
         self.file.sync_data().with_context(|| format!("writing {} out", self.part))?;
         let sha = self.local_sum(at, len)?;
@@ -547,7 +574,12 @@ impl Job<'_> {
                 }
             }
             if failed >= self.o.retries {
-                bail!("{} (offset {at}) failed {} time(s), the last time: {error:#}. {}", self.name(i), failed + 1, self.how_to_go_on(i));
+                bail!(
+                    "{} (offset {at}) failed {} time(s), the last time: {error:#}. {}",
+                    self.name(i),
+                    failed + 1,
+                    self.how_to_go_on(i)
+                );
             }
             failed += 1;
             self.run.retries += 1;
@@ -630,12 +662,16 @@ pub fn pull_data(adb: &Adb, out: &str, o: &Options) -> Result<()> {
     } else if fs::metadata(&part).is_ok() {
         match fs::read(&list) {
             Ok(bytes) => {
-                earlier = parse(&String::from_utf8_lossy(&bytes)).with_context(|| format!("{list} is not a progress file this tool can go on from (--restart begins again)"))?;
+                earlier = parse(&String::from_utf8_lossy(&bytes)).with_context(|| {
+                    format!("{list} is not a progress file this tool can go on from (--restart begins again)")
+                })?;
                 if earlier.is_none() {
                     eprintln!("{list} has no whole head: nothing was copied yet, beginning again");
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => eprintln!("{part} has no progress file ({list}): beginning again"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                eprintln!("{part} has no progress file ({list}): beginning again")
+            }
             Err(e) => return Err(e).with_context(|| list.clone()),
         }
     }
@@ -648,7 +684,10 @@ pub fn pull_data(adb: &Adb, out: &str, o: &Options) -> Result<()> {
             );
         }
         if o.chunk.is_some_and(|mib| mib * MIB != head.chunk) {
-            bail!("{part} was begun with --chunk {}: go on with that (leave --chunk out), or begin again with --restart", head.chunk / MIB);
+            bail!(
+                "{part} was begun with --chunk {}: go on with that (leave --chunk out), or begin again with --restart",
+                head.chunk / MIB
+            );
         }
         let have = fs::metadata(&part).with_context(|| part.clone())?.len();
         if have != size {
@@ -664,14 +703,24 @@ pub fn pull_data(adb: &Adb, out: &str, o: &Options) -> Result<()> {
             (head, chunks)
         }
     };
-    let progress_file = File::options().read(true).append(true).create(true).open(&list).with_context(|| list.clone())?;
+    let progress_file =
+        File::options().read(true).append(true).create(true).open(&list).with_context(|| list.clone())?;
     lock(&progress_file, &list)?;
     let file = if fresh {
         // the length from the start: every range that is never written is a hole
-        let file = File::options().read(true).write(true).create(true).truncate(true).open(&part).with_context(|| part.clone())?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&part)
+            .with_context(|| part.clone())?;
         file.set_len(size).with_context(|| part.clone())?;
         progress_file.set_len(0).with_context(|| list.clone())?;
-        (&progress_file).write_all(head.text().as_bytes()).and_then(|_| progress_file.sync_data()).with_context(|| list.clone())?;
+        (&progress_file)
+            .write_all(head.text().as_bytes())
+            .and_then(|_| progress_file.sync_data())
+            .with_context(|| list.clone())?;
         file
     } else {
         // a line that was being written when the run before was killed goes
@@ -710,7 +759,10 @@ pub fn pull_data(adb: &Adb, out: &str, o: &Options) -> Result<()> {
         let next = (0..n).find(|i| !job.progress.done(*i));
         eprintln!(
             "going on with {part}: {copied_before} of {n} chunks are copied, {done_before} of them verified; {}",
-            next.map_or("nothing is left to copy".to_string(), |i| format!("the first that is not done is {}", job.name(i)))
+            next.map_or("nothing is left to copy".to_string(), |i| format!(
+                "the first that is not done is {}",
+                job.name(i)
+            ))
         );
     }
 
@@ -742,7 +794,8 @@ pub fn pull_data(adb: &Adb, out: &str, o: &Options) -> Result<()> {
     if after != (size, mtime) {
         return Err(job.changed(after));
     }
-    let total: u64 = job.progress.chunks.iter().filter(|c| c.verified).filter_map(|c| c.copied.as_ref()).map(|c| c.len).sum();
+    let total: u64 =
+        job.progress.chunks.iter().filter(|c| c.verified).filter_map(|c| c.copied.as_ref()).map(|c| c.len).sum();
     let have = job.file.metadata().with_context(|| part.clone())?.len();
     if total != size || have != size {
         bail!("the verified chunks hold {total} bytes and {part} has {have}, the phone's data.img has {size}; {part} is what came");
@@ -774,7 +827,10 @@ pub fn pull_data(adb: &Adb, out: &str, o: &Options) -> Result<()> {
                 bail!("ioslog {step} ended with status {status}");
             }
         }
-        ioslog_health(out, Path::new(out).parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+        ioslog_health(
+            out,
+            Path::new(out).parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new(".")),
+        )?;
     }
     Ok(())
 }
@@ -805,7 +861,12 @@ mod tests {
 
     fn head() -> Head {
         // three chunks of 2 MiB and one of 1 MiB and 5 bytes
-        Head { image: "/data/local/tmp/oneios/data/data.img".into(), size: 7 * MIB + 5, mtime: 1763000000, chunk: 2 * MIB }
+        Head {
+            image: "/data/local/tmp/oneios/data/data.img".into(),
+            size: 7 * MIB + 5,
+            mtime: 1763000000,
+            chunk: 2 * MIB,
+        }
     }
 
     #[test]
@@ -814,7 +875,10 @@ mod tests {
         assert_eq!(h.chunks(), 4);
         assert_eq!((h.range(0), h.range(3)), ((0, 2 * MIB), (6 * MIB, MIB + 5)));
         assert_eq!((0..h.chunks()).map(|i| h.range(i).1).sum::<u64>(), h.size);
-        assert_eq!(range_reader(&h, 3), "/data/adb/ksu/bin/busybox dd if=/data/local/tmp/oneios/data/data.img bs=1M skip=6 count=2 2>/dev/null");
+        assert_eq!(
+            range_reader(&h, 3),
+            "/data/adb/ksu/bin/busybox dd if=/data/local/tmp/oneios/data/data.img bs=1M skip=6 count=2 2>/dev/null"
+        );
         assert_eq!(Head { size: 4 * MIB, ..head() }.chunks(), 2);
         assert_eq!(Head { size: 0, ..head() }.chunks(), 0);
     }
@@ -826,7 +890,10 @@ mod tests {
         assert_eq!(parse(&text).unwrap(), Some((h.clone(), vec![Chunk::default(); 4])));
         text += &format!("copied 0 {} {A} 4096 900\nverified 0 {A}\ncopied 3 {} {B} 0 0\n", 2 * MIB, MIB + 5);
         let (_, chunks) = parse(&text).unwrap().unwrap();
-        assert_eq!(chunks[0], Chunk { copied: Some(Copied { len: 2 * MIB, sha: A.into(), data: 4096, wire: 900 }), verified: true });
+        assert_eq!(
+            chunks[0],
+            Chunk { copied: Some(Copied { len: 2 * MIB, sha: A.into(), data: 4096, wire: 900 }), verified: true }
+        );
         assert_eq!((chunks[1].clone(), chunks[3].verified), (Chunk::default(), false));
         // a line cut off by a kill does not count, whatever it would have said
         let cut = format!("{text}verified 3 {B}");

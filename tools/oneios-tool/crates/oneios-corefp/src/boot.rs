@@ -129,9 +129,13 @@ fn fairplay_selectors(text: &str) -> Vec<FairplaySelector> {
         let number: u32 = rest[..num_bytes].parse().unwrap_or(0);
         // ... from NAME: 0xRESULT
         let from = rest[num_bytes..].find(" from ").map(|i| i + num_bytes + 6).unwrap_or(rest.len());
-        let end = rest[from..].find(':').map(|i| from + i).unwrap_or_else(|| rest[from..].find(' ').map(|i| from + i).unwrap_or(rest.len()));
+        let end = rest[from..]
+            .find(':')
+            .map(|i| from + i)
+            .unwrap_or_else(|| rest[from..].find(' ').map(|i| from + i).unwrap_or(rest.len()));
         let process = rest[from..end].trim().to_string();
-        let result = rest[end..].trim().trim_start_matches(':').trim().split_whitespace().next().unwrap_or("").to_string();
+        let result =
+            rest[end..].trim().trim_start_matches(':').trim().split_whitespace().next().unwrap_or("").to_string();
         out.push(FairplaySelector { number, process, result, known: selectors::name(number) });
     }
     out
@@ -147,11 +151,7 @@ pub fn scan(text: &str) -> Report {
         let mut first: Vec<String> = Vec::new();
         for line in text.lines() {
             let l = line.to_lowercase();
-            let hit = if r.all {
-                lower.iter().all(|n| l.contains(n))
-            } else {
-                lower.iter().any(|n| l.contains(n))
-            };
+            let hit = if r.all { lower.iter().all(|n| l.contains(n)) } else { lower.iter().any(|n| l.contains(n)) };
             if hit {
                 count += 1;
                 if first.len() < 3 {
@@ -187,8 +187,13 @@ pub fn main(log: &Path) -> i32 {
             if !rep.selectors.is_empty() {
                 println!("  FairPlayIOKit bridge selectors logged (oneios-fairplay: selector N from NAME: 0x...):");
                 for s in &rep.selectors {
-                    println!("    sel {} from {}: {} {}", s.number, s.process, s.result,
-                             s.known.map(|k| format!("({k})")).unwrap_or_else(|| "(not answered by this service)".into()));
+                    println!(
+                        "    sel {} from {}: {} {}",
+                        s.number,
+                        s.process,
+                        s.result,
+                        s.known.map(|k| format!("({k})")).unwrap_or_else(|| "(not answered by this service)".into())
+                    );
                 }
             }
             if !any && rep.selectors.is_empty() {

@@ -104,7 +104,14 @@ fn reference(symbolizer: &str, reference: &str, addrs: &[u64]) -> Result<Vec<Vec
         return Ok(Vec::new());
     }
     let input: String = addrs.iter().map(|a| format!("{a:#x}\n")).collect();
-    let out = piped(Command::new(symbolizer).arg(format!("--obj={reference}")).args(["--inlining", "--no-demangle", "--output-style=JSON"]), &input)?;
+    let out = piped(
+        Command::new(symbolizer).arg(format!("--obj={reference}")).args([
+            "--inlining",
+            "--no-demangle",
+            "--output-style=JSON",
+        ]),
+        &input,
+    )?;
     if !out.status.success() {
         bail!("{symbolizer}: {}", out.status);
     }
@@ -114,7 +121,11 @@ fn reference(symbolizer: &str, reference: &str, addrs: &[u64]) -> Result<Vec<Vec
         let mut frames = Vec::new();
         for symbol in list(&entry, "Symbol").iter().rev() {
             let name = text(symbol, "FunctionName");
-            frames.push((if name == "??" { String::new() } else { name.to_string() }, text(symbol, "FileName").to_string(), number(symbol.get("Line"))));
+            frames.push((
+                if name == "??" { String::new() } else { name.to_string() },
+                text(symbol, "FileName").to_string(),
+                number(symbol.get("Line")),
+            ));
         }
         rows.push(frames);
     }
@@ -126,7 +137,12 @@ fn reference(symbolizer: &str, reference: &str, addrs: &[u64]) -> Result<Vec<Vec
 
 /// Run a command with `input` on its stdin; its stdout and stderr are kept.
 fn piped(command: &mut Command, input: &str) -> Result<std::process::Output> {
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().with_context(|| format!("{command:?}"))?;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("{command:?}"))?;
     let mut stdin = child.stdin.take().unwrap();
     let text = input.to_string();
     // Written from a thread: the command answers while it reads, and both pipes are small.
@@ -208,7 +224,11 @@ impl Compare<'_> {
                 return Some(format!("frame {depth}: function {name} | reference {rname}"));
             }
             if base(file) != base(rfile) || line != rline {
-                return Some(format!("frame {depth} ({name}): {}:{line} | reference {}:{rline}", base(file), base(rfile)));
+                return Some(format!(
+                    "frame {depth} ({name}): {}:{line} | reference {}:{rline}",
+                    base(file),
+                    base(rfile)
+                ));
             }
         }
         None
@@ -227,7 +247,14 @@ fn show(named: &Value) -> String {
     let frames: Vec<String> = list(named, "frames")
         .iter()
         .enumerate()
-        .map(|(i, f)| format!("{}{}:{}", if i > 0 { format!("{} ", text(f, "function")) } else { String::new() }, base(text(f, "file")), number(f.get("line"))))
+        .map(|(i, f)| {
+            format!(
+                "{}{}:{}",
+                if i > 0 { format!("{} ", text(f, "function")) } else { String::new() },
+                base(text(f, "file")),
+                number(f.get("line"))
+            )
+        })
         .collect();
     if !frames.is_empty() {
         out += &format!("  ({})", frames.join(" > "));
@@ -252,7 +279,12 @@ impl Tool<'_> {
             None => command.stdin(Stdio::null()).output().with_context(|| self.bin.to_string())?,
         };
         if !done.status.success() {
-            bail!("oneios-tool sym kernel {}: status {}\n{}", args.join(" "), done.status.code().unwrap_or(-1), String::from_utf8_lossy(&done.stderr));
+            bail!(
+                "oneios-tool sym kernel {}: status {}\n{}",
+                args.join(" "),
+                done.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&done.stderr)
+            );
         }
         serde_json::from_slice(&done.stdout).context("the tool's JSON")
     }
@@ -332,7 +364,8 @@ fn log_addresses(args: &Args, panics: &[Value], compare: &mut Compare, failures:
             println!("  tool warning (panic at line {}): {}", shown(block, "line"), warning.as_str().unwrap_or(""));
         }
         let entries = list(block, "frames");
-        let known: Vec<usize> = (0..entries.len()).filter(|&i| !text(&entries[i], "kernel_address").is_empty()).collect();
+        let known: Vec<usize> =
+            (0..entries.len()).filter(|&i| !text(&entries[i], "kernel_address").is_empty()).collect();
         let addrs = known.iter().map(|&i| hex(text(&entries[i], "kernel_address"))).collect::<Result<Vec<u64>>>()?;
         let answers = reference(&args.symbolizer, &args.reference, &addrs)?;
         let by_entry: HashMap<usize, &Vec<Frame>> = known.iter().copied().zip(&answers).collect();
@@ -343,13 +376,23 @@ fn log_addresses(args: &Args, panics: &[Value], compare: &mut Compare, failures:
                 } else {
                     format!("{} {}+{}", shown(e, "member"), shown(e, "segment"), shown(e, "segment_offset"))
                 };
-                println!("  --    {:<6} {}  not compared (not in the kernel): {place}", text(e, "kind"), text(e, "address"));
+                println!(
+                    "  --    {:<6} {}  not compared (not in the kernel): {place}",
+                    text(e, "kind"),
+                    text(e, "address")
+                );
                 continue;
             };
             let why = compare.differ(e, answer);
             *failures += why.is_some() as u64;
             let tail = why.as_ref().map_or(String::new(), |w| format!("   <- {w}"));
-            println!("  {}  {:<6} {}  {}{tail}", if why.is_some() { "DIFF" } else { "same" }, text(e, "kind"), text(e, "address"), show(e));
+            println!(
+                "  {}  {:<6} {}  {}{tail}",
+                if why.is_some() { "DIFF" } else { "same" },
+                text(e, "kind"),
+                text(e, "address"),
+                show(e)
+            );
             let raw = raw_symbol(e);
             if !raw.is_empty() && !named_functions.contains(&raw) {
                 named_functions.push(raw);
@@ -364,7 +407,11 @@ fn running_addresses(panics: &[Value], failures: &mut u64) -> Result<()> {
     println!("2. running addresses: collection address + slide = the log's address");
     for block in panics {
         let frames = list(block, "frames");
-        let twin_of = |kc_address: &str| frames.iter().rfind(|e| text(e, "kind") == "frame" && !text(e, "kc_address").is_empty() && text(e, "kc_address") == kc_address);
+        let twin_of = |kc_address: &str| {
+            frames.iter().rfind(|e| {
+                text(e, "kind") == "frame" && !text(e, "kc_address").is_empty() && text(e, "kc_address") == kc_address
+            })
+        };
         for e in frames {
             let kind = text(e, "kind");
             if text(e, "space") != "running" {
@@ -378,7 +425,9 @@ fn running_addresses(panics: &[Value], failures: &mut u64) -> Result<()> {
             let back = hex(text(e, "kc_address"))?.wrapping_add(slide);
             let ok = back == hex(text(e, "address"))?;
             *failures += !ok as u64;
-            let also = twin_of(text(e, "kc_address")).map_or(String::new(), |t| format!("; the same place as frame {} ({})", text(t, "address"), shown(t, "symbol")));
+            let also = twin_of(text(e, "kc_address")).map_or(String::new(), |t| {
+                format!("; the same place as frame {} ({})", text(t, "address"), shown(t, "symbol"))
+            });
             println!(
                 "  {}  {kind:<6} {} - {slide:#x} = {}  {}+{}{also}",
                 if ok { "same" } else { "FAIL" },
@@ -414,7 +463,14 @@ fn expected(expect_path: Option<&str>, panics: &[Value], failures: &mut u64) -> 
         let tail = if ok {
             String::new()
         } else {
-            format!("   <- tool: {}", e.map_or("not in the tool's output".to_string(), |e| format!("{} {}", shown(e, "kernel_address"), shown(e, "symbol"))))
+            format!(
+                "   <- tool: {}",
+                e.map_or("not in the tool's output".to_string(), |e| format!(
+                    "{} {}",
+                    shown(e, "kernel_address"),
+                    shown(e, "symbol")
+                ))
+            )
         };
         println!("  {}  {kind:<6} {shown_addr}  {kernel_addr} {name}{tail}", if ok { "same" } else { "FAIL" });
     }
@@ -448,14 +504,22 @@ fn collection_addresses(tool: &Tool, maps: &Maps, named_functions: &[String], fa
 }
 
 /// 5. whole functions, and a sample of the kernel's code.
-fn sweep(args: &Args, tool: &Tool, maps: &Maps, named_functions: &[String], compare: &mut Compare, failures: &mut u64) -> Result<()> {
+fn sweep(
+    args: &Args,
+    tool: &Tool,
+    maps: &Maps,
+    named_functions: &[String],
+    compare: &mut Compare,
+    failures: &mut u64,
+) -> Result<()> {
     let mut starts: Vec<u64> = maps.table.values().copied().collect();
     starts.sort_unstable();
     starts.dedup();
     let mut sweep: Vec<u64> = Vec::new();
     for raw in named_functions {
         let Some(&start) = maps.table.get(raw) else { continue };
-        let seg = maps.segs.iter().find(|s| s.holds(start)).with_context(|| format!("{raw} is outside every segment"))?;
+        let seg =
+            maps.segs.iter().find(|s| s.holds(start)).with_context(|| format!("{raw} is outside every segment"))?;
         let top = seg.vmaddr + seg.vmsize;
         let end = starts.get(starts.partition_point(|&s| s <= start)).map_or(top, |&s| s.min(top));
         sweep.extend((start..end).step_by(4));
@@ -530,7 +594,13 @@ fn alone(args: &Args, tool: &Tool, maps: &Maps, panics: &[Value], failures: &mut
             same += ok as u64;
             *failures += !ok as u64;
             if !ok {
-                println!("  FAIL  {:<6} {}  {a}+{} | alone: {b}+{}", text(full, "kind"), text(full, "address"), shown(full, "offset"), shown(lone, "offset"));
+                println!(
+                    "  FAIL  {:<6} {}  {a}+{} | alone: {b}+{}",
+                    text(full, "kind"),
+                    text(full, "address"),
+                    shown(full, "offset"),
+                    shown(lone, "offset")
+                );
             }
         }
         println!("  {same} address(es) of the panic at line {}: the same function + offset", shown(full_block, "line"));

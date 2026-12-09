@@ -23,7 +23,6 @@ mod ndk {
     const FORMAT_PCM_I16: i32 = 1;
     const USAGE_MEDIA: i32 = 1;
     const CONTENT_TYPE_MUSIC: i32 = 2;
-    const INPUT_PRESET_VOICE_RECOGNITION: i32 = 6;
 
     #[link(name = "aaudio")]
     extern "C" {
@@ -126,7 +125,15 @@ mod ndk {
     fn volume() -> Volume {
         static V: OnceLock<Volume> = OnceLock::new();
         *V.get_or_init(|| {
-            let f = |name: &CStr| symbol(c"libaudioclient.so", name) as usize;
+            // Android 17+ moves AudioSystem volume exports from libaudioclient.so to libaudiobase.so (its DT_NEEDED).
+            let f = |name: &CStr| {
+                let p = symbol(c"libaudioclient.so", name) as usize;
+                if p != 0 {
+                    p
+                } else {
+                    symbol(c"libaudiobase.so", name) as usize
+                }
+            };
             Volume {
                 get: f(
                     c"_ZN7android11AudioSystem27getVolumeIndexForAttributesERK18audio_attributes_tRi15audio_devices_t",
@@ -238,7 +245,7 @@ mod ndk {
                     AAudioStreamBuilder_setUsage(b, USAGE_MEDIA);
                     AAudioStreamBuilder_setContentType(b, CONTENT_TYPE_MUSIC);
                 } else {
-                    AAudioStreamBuilder_setInputPreset(b, INPUT_PRESET_VOICE_RECOGNITION);
+                    AAudioStreamBuilder_setInputPreset(b, r.input_preset);
                 }
                 let mut s = std::ptr::null_mut();
                 let rc = AAudioStreamBuilder_openStream(b, &mut s);

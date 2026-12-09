@@ -27,6 +27,8 @@ usage: oneios-tool sym [--slide HEX] [--stdin | -] [--dsc DIR] [--index DIR] [--
        oneios-tool sym refs [--slide HEX] ADDR...
        oneios-tool sym cstr [--slide HEX] TEXT...
        oneios-tool sym ptrs [--slide HEX] ADDR...
+       oneios-tool sym imm [--slide HEX] [--image NAME] VALUE...
+       oneios-tool sym stub [--slide HEX] SELECTOR...
 
 Name user addresses of a boot log (the kernel's sheng-exc / sheng-ubt / oneios-ubt lines) in the image set's dyld
 shared cache: image + nearest symbol (local symbols from the .symbols file, else the image's own symbol table) for
@@ -56,6 +58,11 @@ ONEIOS_DSC_DIR the index built last is used.
   ptrs ADDR     every 8-byte word of the cache that points at ADDR (its low 36 bits): a selector's references
                 (__objc_selrefs), a class's, a string's; needs the cache
   cstr TEXT     every address where TEXT stands as a whole C string (a selector name, a class name); needs the cache
+  imm VALUE     every movz/movn (mov wN|xN, #VALUE) in the cache that puts VALUE in a register: an assert's line
+                number, an error code (VALUE is decimal, or hex with 0x; negative too); --image NAME scans only the
+                images whose file name is NAME (repeat it for more); needs the cache
+  stub SEL      every objc_msgSend$SEL stub (iOS 27 keeps them past the images, where callers and refs do not
+                look): give one to `callers` for every send of SEL; `dis` names a stub it reaches; needs the cache
 
 Kernel addresses (a panic's caller, pc, lr and frame lines) are `oneios-tool sym kernel`'s: its own --help.";
 
@@ -100,13 +107,19 @@ pub fn open_index(loc: &Locate, err: &mut dyn Write) -> Result<Index> {
             Ok(name) => name,
             Err(e) => {
                 let index = open_latest(&parent).map_err(|_| e)?;
-                let _ = writeln!(err, "oneios-tool sym: {} cannot be read: using the index built last, of cache {}", dsc.display(), index::uuid_hex(&index.uuid));
+                let _ = writeln!(
+                    err,
+                    "oneios-tool sym: {} cannot be read: using the index built last, of cache {}",
+                    dsc.display(),
+                    index::uuid_hex(&index.uuid)
+                );
                 return Ok(index);
             }
         };
         let dir = parent.join(&uuid);
         if !Index::is_current(&dir) {
-            let _ = writeln!(err, "oneios-tool sym: no index of cache {uuid} in {}: building it (once)", parent.display());
+            let _ =
+                writeln!(err, "oneios-tool sym: no index of cache {uuid} in {}: building it (once)", parent.display());
             let report = build_index(dsc, &parent)?;
             let _ = writeln!(err, "oneios-tool sym: index built in {:.1} s", report.seconds);
         }
@@ -194,6 +207,7 @@ struct Options {
     mode: Mode,
     names: Vec<String>,
     addrs: Vec<i128>,
+    images: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -205,6 +219,8 @@ enum Mode {
     Refs,
     Cstr,
     Ptrs,
+    Imm,
+    Stub,
 }
 
 /// `oneios-tool sym`'s command line (clap). `index` as the first word builds the index; `-` reads the addresses
@@ -229,6 +245,9 @@ pub struct Cli {
     /// `index`: build it again even when it is current
     #[arg(long)]
     force: bool,
+    /// `imm`: scan only the images whose file name is NAME (repeat it for more)
+    #[arg(long, value_name = "NAME")]
+    image: Vec<String>,
     /// Addresses (hex), `-` for standard input, or `index` first to build the index
     #[arg(value_name = "ADDR", allow_hyphen_values = true)]
     words: Vec<String>,
@@ -242,7 +261,17 @@ struct Standalone {
 }
 
 fn options(cli: Cli, loc: &mut Locate) -> Result<Options> {
-    let mut o = Options { slide: None, stdin: cli.stdin, no_index: cli.no_index, force: cli.force, build: false, mode: Mode::Name, names: Vec::new(), addrs: Vec::new() };
+    let mut o = Options {
+        slide: None,
+        stdin: cli.stdin,
+        no_index: cli.no_index,
+        force: cli.force,
+        build: false,
+        mode: Mode::Name,
+        names: Vec::new(),
+        addrs: Vec::new(),
+        images: cli.image.clone(),
+    };
     let address = |text: &str| parse_hex(text).ok_or_else(|| anyhow!("invalid hex address: {text:?}"));
     if let Some(slide) = &cli.slide {
         o.slide = Some(address(slide)?);
@@ -266,6 +295,9 @@ fn options(cli: Cli, loc: &mut Locate) -> Result<Options> {
             "refs" if i == 0 => o.mode = Mode::Refs,
             "cstr" if i == 0 => o.mode = Mode::Cstr,
             "ptrs" if i == 0 => o.mode = Mode::Ptrs,
+            "imm" if i == 0 => o.mode = Mode::Imm,
+            "stub" if i == 0 => o.mode = Mode::Stub,
+            "--image" => o.images.push(value()?.to_string()),
             "-" | "--stdin" => o.stdin = true,
             "--no-index" => o.no_index = true,
             "--force" => o.force = true,
@@ -273,7 +305,8 @@ fn options(cli: Cli, loc: &mut Locate) -> Result<Options> {
             "--dsc" => loc.dsc = Some(PathBuf::from(value()?)),
             "--index" => loc.index_parent = Some(PathBuf::from(value()?)),
             other if other.starts_with("--") => bail!("unknown option {other}"),
-            other if o.mode == Mode::Find || o.mode == Mode::Cstr => o.names.push(other.to_string()),
+            other if matches!(o.mode, Mode::Find | Mode::Cstr | Mode::Stub) => o.names.push(other.to_string()),
+            other if o.mode == Mode::Imm => o.addrs.push(imm_value(other)?),
             other => o.addrs.push(address(other)?),
         }
     }
@@ -295,7 +328,9 @@ pub fn run_with(args: &[String], loc: Locate, input: &mut dyn Read, out: &mut dy
         let _ = writeln!(out, "{USAGE}");
         return 0;
     }
-    let cli = match <Standalone as clap::Parser>::try_parse_from(std::iter::once("sym".to_string()).chain(args.iter().cloned())) {
+    let cli = match <Standalone as clap::Parser>::try_parse_from(
+        std::iter::once("sym".to_string()).chain(args.iter().cloned()),
+    ) {
         Ok(parsed) => parsed.cli,
         Err(e) => {
             let _ = writeln!(err, "oneios-tool sym: {}", e.to_string().trim_end());
@@ -339,6 +374,12 @@ fn run_inner(cli: Cli, mut loc: Locate, input: &mut dyn Read, out: &mut dyn Writ
     }
     if o.mode == Mode::Dis {
         return dis_command(&o, &loc, out, err);
+    }
+    if o.mode == Mode::Imm {
+        return imm_command(&o, &loc, out, err);
+    }
+    if o.mode == Mode::Stub {
+        return stub_command(&o, &loc, out, err);
     }
     if matches!(o.mode, Mode::Refs | Mode::Cstr | Mode::Ptrs) {
         return read_command(&o, &loc, out, err);
@@ -404,7 +445,9 @@ fn run_inner(cli: Cli, mut loc: Locate, input: &mut dyn Read, out: &mut dyn Writ
         let name = u64::try_from(u).ok().and_then(|u| index.name(u));
         match name {
             None => writeln!(out, "{}  (not in a cache image; unslid {})", hex(a), hex(u))?,
-            Some(Name { image, symbol: Some((symbol, offset)) }) => writeln!(out, "{}  {image}  {symbol} + {offset:#x}", hex(a))?,
+            Some(Name { image, symbol: Some((symbol, offset)) }) => {
+                writeln!(out, "{}  {image}  {symbol} + {offset:#x}", hex(a))?
+            }
             Some(Name { image, symbol: None }) => writeln!(out, "{}  {image}  ?", hex(a))?,
         }
     }
@@ -434,9 +477,7 @@ fn direct_scores(cache: &Cache, inside: &[u64]) -> Vec<u32> {
             let slide = k * index::SLIDE_STEP;
             inside
                 .iter()
-                .filter(|&&a| {
-                    a.checked_sub(slide + 4).and_then(|va| cache.word(va)).is_some_and(cache::is_call)
-                })
+                .filter(|&&a| a.checked_sub(slide + 4).and_then(|va| cache.word(va)).is_some_and(cache::is_call))
                 .count() as u32
         })
         .collect()
@@ -499,7 +540,11 @@ fn build_command(o: &Options, loc: &Locate, out: &mut dyn Write) -> Result<i32> 
     writeln!(out, "index: {} built in {:.1} s", report.dir.display(), report.seconds)?;
     let index = Index::open(&report.dir)?;
     describe(out, &index)?;
-    writeln!(out, "  symbols: {} read from the cache, {} kept (one per address an image's __TEXT can get)", report.symbols_read, report.symbols_kept)?;
+    writeln!(
+        out,
+        "  symbols: {} read from the cache, {} kept (one per address an image's __TEXT can get)",
+        report.symbols_read, report.symbols_kept
+    )?;
     let [ranges, scan, write] = report.stages;
     writeln!(out, "  time: load commands {ranges:.1} s; call bitmap and symbols {scan:.1} s; writing {write:.1} s")?;
     if report.missing > 0 {
@@ -556,11 +601,117 @@ fn find_command(o: &Options, loc: &Locate, out: &mut dyn Write, err: &mut dyn Wr
     Ok(status)
 }
 
+/// `sym imm`'s VALUE: decimal (an assert's line number reads as the source has it), or hex with 0x; negative too
+/// (`-1` is movn's all ones). Kept as its 64-bit two's complement.
+fn imm_value(text: &str) -> Result<i128> {
+    let t = text.trim();
+    let (negative, digits) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, t),
+    };
+    let magnitude = if digits.starts_with("0x") || digits.starts_with("0X") {
+        parse_hex(digits).filter(|v| *v >= 0)
+    } else {
+        digits.parse::<u64>().ok().map(i128::from)
+    }
+    .filter(|v| *v <= i128::from(u64::MAX))
+    .ok_or_else(|| anyhow!("imm: invalid value {text:?} (decimal, or hex with 0x)"))?;
+    let value = if negative { (magnitude as u64).wrapping_neg() } else { magnitude as u64 };
+    Ok(i128::from(value))
+}
+
+/// `sym imm VALUE...`: every movz/movn of the cache's images (or of the --image ones) that puts VALUE in a register,
+/// one line each: the site and its name, the instruction. A value nothing loads is said.
+fn imm_command(o: &Options, loc: &Locate, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
+    let Some(dsc) = &loc.dsc else {
+        bail!(
+            "imm: set ONEIOS_DSC_DIR (or --dsc DIR) to the folder that holds {}: the cache is read",
+            cache::MAIN_NAME
+        );
+    };
+    if o.addrs.is_empty() {
+        bail!("imm: give the value(s) looked for");
+    }
+    let index = open_index(loc, err)?;
+    let cache = Cache::open(dsc)?;
+    if cache.uuid != index.uuid {
+        bail!("{}: not the cache of the index {}", cache.dir.display(), index.dir.display());
+    }
+    let only: Option<std::collections::HashSet<u32>> = if o.images.is_empty() {
+        None
+    } else {
+        let file = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+        let set: std::collections::HashSet<u32> = (0..cache.images.len())
+            .filter(|&i| o.images.contains(&file(&cache.images[i].1)))
+            .map(|i| i as u32)
+            .collect();
+        for name in &o.images {
+            if !cache.images.iter().any(|(_, p)| &file(p) == name) {
+                bail!("imm: no image of the cache is named {name:?} (its file name: CMCapture, libobjc.A.dylib)");
+            }
+        }
+        Some(set)
+    };
+    let values: Vec<u64> = o.addrs.iter().map(|&v| v as u64).collect();
+    let found = cache.imms(&values, only.as_ref())?;
+    let slide = o.slide.unwrap_or(0);
+    let mut status = 0;
+    for &v in &values {
+        if !found.iter().any(|f| f.3 == v || (!f.2 && f.3 == v & 0xffff_ffff)) {
+            writeln!(out, "{}: no movz or movn loads it", hex(i128::from(v)))?;
+            status = 1;
+        }
+    }
+    for (site, reg, wide, value) in found {
+        let named = match index.name(site) {
+            Some(Name { image, symbol: Some((symbol, offset)) }) => format!("{image}  {symbol} + {offset:#x}"),
+            Some(Name { image, symbol: None }) => format!("{image}  ?"),
+            None => "(not in a cache image)".to_string(),
+        };
+        let r = if wide { 'x' } else { 'w' };
+        writeln!(out, "{}  {named}  mov {r}{reg}, #{value:#x} ({value})", hex(site as i128 + slide))?;
+    }
+    Ok(status)
+}
+
+/// `sym stub SELECTOR...`: every objc_msgSend$SELECTOR stub, one line each. A selector with none is said.
+fn stub_command(o: &Options, loc: &Locate, out: &mut dyn Write, _err: &mut dyn Write) -> Result<i32> {
+    let Some(dsc) = &loc.dsc else {
+        bail!(
+            "stub: set ONEIOS_DSC_DIR (or --dsc DIR) to the folder that holds {}: the cache is read",
+            cache::MAIN_NAME
+        );
+    };
+    if o.names.is_empty() {
+        bail!("stub: give the selector(s)");
+    }
+    let cache = Cache::open(dsc)?;
+    let slide = o.slide.unwrap_or(0);
+    let texts: Vec<(String, Vec<u64>)> = o.names.iter().map(|n| (n.clone(), cache.cstr(n.as_bytes()))).collect();
+    let all: Vec<u64> = texts.iter().flat_map(|(_, a)| a.iter().copied()).collect();
+    let found = cache.objc_stubs(&all);
+    let mut status = 0;
+    for (name, addrs) in &texts {
+        let mine: Vec<u64> = found.iter().filter(|(_, s)| addrs.contains(s)).map(|(v, _)| *v).collect();
+        if mine.is_empty() {
+            writeln!(out, "{name}: no objc_msgSend$ stub sends it")?;
+            status = 1;
+        }
+        for v in mine {
+            writeln!(out, "{}  objc_msgSend${name}", hex(v as i128 + slide))?;
+        }
+    }
+    Ok(status)
+}
+
 /// `sym callers ADDR...`: every b and bl of the cache's images whose target is ADDR, one line each: the site and its
 /// name, the target, the kind. Addresses are slid by --slide (given and printed), else unslid.
 fn callers_command(o: &Options, loc: &Locate, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
     let Some(dsc) = &loc.dsc else {
-        bail!("callers: set ONEIOS_DSC_DIR (or --dsc DIR) to the folder that holds {}: the cache is read", cache::MAIN_NAME);
+        bail!(
+            "callers: set ONEIOS_DSC_DIR (or --dsc DIR) to the folder that holds {}: the cache is read",
+            cache::MAIN_NAME
+        );
     };
     if o.addrs.is_empty() {
         bail!("callers: give the address(es) called");
@@ -600,7 +751,10 @@ fn callers_command(o: &Options, loc: &Locate, out: &mut dyn Write, err: &mut dyn
 /// by --slide (given and printed), else unslid.
 fn dis_command(o: &Options, loc: &Locate, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
     let Some(dsc) = &loc.dsc else {
-        bail!("dis: set ONEIOS_DSC_DIR (or --dsc DIR) to the folder that holds {}: the cache is read", cache::MAIN_NAME);
+        bail!(
+            "dis: set ONEIOS_DSC_DIR (or --dsc DIR) to the folder that holds {}: the cache is read",
+            cache::MAIN_NAME
+        );
     };
     let (start, count) = match o.addrs.as_slice() {
         [start] => (*start, 0x40),
@@ -617,7 +771,8 @@ fn dis_command(o: &Options, loc: &Locate, out: &mut dyn Write, err: &mut dyn Wri
     let name = |a: u64| match index.name(a) {
         Some(Name { image, symbol: Some((symbol, 0)) }) => Some(format!("{image} {symbol}")),
         Some(Name { image, symbol: Some((symbol, offset)) }) => Some(format!("{image} {symbol} + {offset:#x}")),
-        _ => None,
+        Some(Name { symbol: None, .. }) => None,
+        None => cache.objc_stub_selector(a),
     };
     // An address an adrp + add/load/store makes that is not code: the C string there, else the string or symbol the
     // pointer word there points at (a selector reference, a CFString's text, a class).
@@ -651,7 +806,8 @@ fn find_in_cache(o: &Options, loc: &Locate, slide: i128, out: &mut dyn Write) ->
         bail!("find --no-index: set ONEIOS_DSC_DIR (or --dsc DIR) to the folder that holds {}", cache::MAIN_NAME);
     };
     let cache = Cache::open(dsc)?;
-    let present: Vec<usize> = (0..cache.images.len()).filter(|&i| cache.read(cache.images[i].0, 32).is_some_and(|h| h.len() == 32)).collect();
+    let present: Vec<usize> =
+        (0..cache.images.len()).filter(|&i| cache.read(cache.images[i].0, 32).is_some_and(|h| h.len() == 32)).collect();
     let found: Vec<Vec<(u64, usize, String)>> = present
         .par_iter()
         .map(|&i| -> Result<Vec<(u64, usize, String)>> {
@@ -687,7 +843,10 @@ fn read_command(o: &Options, loc: &Locate, out: &mut dyn Write, err: &mut dyn Wr
         _ => "cstr",
     };
     let Some(dsc) = &loc.dsc else {
-        bail!("{word}: set ONEIOS_DSC_DIR (or --dsc DIR) to the folder that holds {}: the cache is read", cache::MAIN_NAME);
+        bail!(
+            "{word}: set ONEIOS_DSC_DIR (or --dsc DIR) to the folder that holds {}: the cache is read",
+            cache::MAIN_NAME
+        );
     };
     let index = open_index(loc, err)?;
     let cache = Cache::open(dsc)?;
@@ -747,7 +906,14 @@ fn read_command(o: &Options, loc: &Locate, out: &mut dyn Write, err: &mut dyn Wr
                 }
             }
             for (adrp, at, target) in found {
-                writeln!(out, "{}  {}  -> {} (adrp at {})", hex(at as i128 + slide), named(at), hex(target as i128 + slide), hex(adrp as i128 + slide))?;
+                writeln!(
+                    out,
+                    "{}  {}  -> {} (adrp at {})",
+                    hex(at as i128 + slide),
+                    named(at),
+                    hex(target as i128 + slide),
+                    hex(adrp as i128 + slide)
+                )?;
             }
             Ok(0)
         }

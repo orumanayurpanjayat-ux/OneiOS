@@ -2,7 +2,7 @@
 //! APFS image without mounting it. Only in this tool (imagetool.py has no such command).
 
 use crate::apfs::fuse::{self, Backend, Mount};
-use crate::apfs::{ApfsTree, Container, Pick, DT_DIR, DT_LNK, DT_REG};
+use crate::apfs::{ApfsTree, Container, Pick, Stat, DT_DIR, DT_LNK, DT_REG};
 use crate::{crash, err, say, Fail};
 use oneios_common::job;
 use std::path::Path;
@@ -32,7 +32,11 @@ pub fn open(image: &str, volume: Option<&str>, pick: Pick) -> Result<ApfsTree, F
 /// it (place 0 when our reader cannot say).
 fn mount(image: &str, volume: Option<&str>) -> Result<Mount, Fail> {
     let index = match volume {
-        None => [Pick::Block0, Pick::Newest].into_iter().find_map(|pick| Container::open(image, pick).and_then(|c| c.volumes()).ok()).and_then(|v| v.first().copied()).unwrap_or(0),
+        None => [Pick::Block0, Pick::Newest]
+            .into_iter()
+            .find_map(|pick| Container::open(image, pick).and_then(|c| c.volumes()).ok())
+            .and_then(|v| v.first().copied())
+            .unwrap_or(0),
         Some(v) => match v.parse::<usize>() {
             Ok(index) => index,
             // a name: its number, which our reader can say when it reads the container
@@ -40,7 +44,9 @@ fn mount(image: &str, volume: Option<&str>) -> Result<Mount, Fail> {
                 .into_iter()
                 .find_map(|pick| Container::open(image, pick).and_then(|mut c| c.volume_named(Some(v))).ok())
                 .map(|(index, _)| index)
-                .ok_or_else(|| err!("--apfs fuse: no volume named {v} that our reader can look up; give the volume's number"))?,
+                .ok_or_else(|| {
+                    err!("--apfs fuse: no volume named {v} that our reader can look up; give the volume's number")
+                })?,
         },
     };
     Mount::new(image, index)
@@ -48,9 +54,21 @@ fn mount(image: &str, volume: Option<&str>) -> Result<Mount, Fail> {
 
 /// Our reader, apfs-fuse, or ours first and apfs-fuse when ours refuses (`--apfs auto`): what `own` gives, else
 /// what `fuse` gives on the mounted volume's root.
-fn with_backend<T>(image: &str, volume: Option<&str>, backend: Backend, own: impl FnOnce() -> Result<T, Fail>, fuse: impl FnOnce(&Path) -> Result<T, Fail>) -> Result<T, Fail> {
+fn with_backend<T>(
+    image: &str,
+    volume: Option<&str>,
+    backend: Backend,
+    own: impl FnOnce() -> Result<T, Fail>,
+    fuse: impl FnOnce(&Path) -> Result<T, Fail>,
+) -> Result<T, Fail> {
     // ONEIOS_APFS_TEST_REFUSE: for the tests of the fallback, our reader refuses as it would an image it cannot read
-    let own = || if std::env::var_os("ONEIOS_APFS_TEST_REFUSE").is_some() { Err(err!("{image}: refused for a test (ONEIOS_APFS_TEST_REFUSE)")) } else { own() };
+    let own = || {
+        if std::env::var_os("ONEIOS_APFS_TEST_REFUSE").is_some() {
+            Err(err!("{image}: refused for a test (ONEIOS_APFS_TEST_REFUSE)"))
+        } else {
+            own()
+        }
+    };
     match backend {
         Backend::Own => own(),
         Backend::Fuse => fuse(&mount(image, volume)?.root()),
@@ -81,14 +99,26 @@ pub fn ls(image: &str, path: &str, volume: Option<&str>, pick: Pick, backend: Ba
     let mounted = |root: &Path| -> Result<String, Fail> {
         use std::os::unix::fs::MetadataExt;
         let dir = root.join(path.trim_matches('/'));
-        let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(&dir).map_err(|_| err!("{image}: no /{path} in the volume"))?.flatten().map(|e| e.file_name()).collect();
+        let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(&dir)
+            .map_err(|_| err!("{image}: no /{path} in the volume"))?
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
         names.sort();
         let mut text = String::new();
         for name in names {
-            let st = std::fs::symlink_metadata(dir.join(&name)).map_err(|e| err!("{}: {e}", dir.join(&name).display()))?;
+            let st =
+                std::fs::symlink_metadata(dir.join(&name)).map_err(|e| err!("{}: {e}", dir.join(&name).display()))?;
             // a folder's size is the readers' own business (ours: 0, apfs-fuse: a count): 0 for both
             let size = if st.is_dir() { 0 } else { st.size() };
-            text.push_str(&format!("{:06o} {:>5} {:>5} {:>12} {}\n", st.mode(), st.uid(), st.gid(), size, name.to_string_lossy()));
+            text.push_str(&format!(
+                "{:06o} {:>5} {:>5} {:>12} {}\n",
+                st.mode(),
+                st.uid(),
+                st.gid(),
+                size,
+                name.to_string_lossy()
+            ));
         }
         Ok(text)
     };
@@ -119,7 +149,7 @@ fn copy_one(tree: &ApfsTree, id: u64, kind: u16, dst: &Path, done: &mut Copied) 
         }
         DT_REG => {
             let st = tree.stat(id)?;
-            let data = match tree.read_file(id) {
+            let data = match tree.read_file_with_stat(&st) {
                 Ok(data) => data,
                 // a compressed file this reader cannot decode (LZBITMAP) is said, counted and left out
                 Err(e) if ApfsTree::is_compressed(&st) => {
@@ -138,7 +168,9 @@ fn copy_one(tree: &ApfsTree, id: u64, kind: u16, dst: &Path, done: &mut Copied) 
         }
         DT_LNK => {
             if let Some(target) = tree.xattr(id, "com.apple.fs.symlink")? {
-                let target = String::from_utf8_lossy(&target[..target.iter().position(|b| *b == 0).unwrap_or(target.len())]).into_owned();
+                let target =
+                    String::from_utf8_lossy(&target[..target.iter().position(|b| *b == 0).unwrap_or(target.len())])
+                        .into_owned();
                 let _ = std::fs::remove_file(dst);
                 std::os::unix::fs::symlink(target, dst).map_err(bad)?;
             }
@@ -155,6 +187,8 @@ struct Item {
     dst: std::path::PathBuf,
     /// A file's size (a compressed file's: its plain size).
     size: u64,
+    /// The file's `Stat`, collected during `scan` so `copy_tree` never re-stats.
+    stat: Option<Stat>,
 }
 
 /// The entries below `id`, in `copy_one`'s order: a folder, then what it holds, entry by entry. The folders are
@@ -168,13 +202,19 @@ fn scan(tree: &ApfsTree, id: u64, kind: u16, dst: &Path) -> Result<Vec<Item>, Fa
             if let Some(e) = entries.iter().find(|e| e.name.contains('/') || e.name == "." || e.name == "..") {
                 return Err(err!("a name in the volume's records is not a file name: {:?}", e.name));
             }
-            let below: Vec<Vec<Item>> = entries.par_iter().map(|e| scan(tree, e.id, e.kind, &dst.join(&e.name))).collect::<Result<_, Fail>>()?;
-            let mut out = vec![Item { id, kind, dst: dst.to_path_buf(), size: 0 }];
+            let below: Vec<Vec<Item>> = entries
+                .par_iter()
+                .map(|e| scan(tree, e.id, e.kind, &dst.join(&e.name)))
+                .collect::<Result<_, Fail>>()?;
+            let mut out = vec![Item { id, kind, dst: dst.to_path_buf(), size: 0, stat: None }];
             out.extend(below.into_iter().flatten());
             Ok(out)
         }
-        DT_REG => Ok(vec![Item { id, kind, dst: dst.to_path_buf(), size: tree.stat(id)?.size }]),
-        DT_LNK => Ok(vec![Item { id, kind, dst: dst.to_path_buf(), size: 0 }]),
+        DT_REG => {
+            let st = tree.stat(id)?;
+            Ok(vec![Item { id, kind, dst: dst.to_path_buf(), size: st.size, stat: Some(st) }])
+        }
+        DT_LNK => Ok(vec![Item { id, kind, dst: dst.to_path_buf(), size: 0, stat: None }]),
         _ => Ok(Vec::new()),
     }
 }
@@ -247,48 +287,47 @@ fn copy_tree(tree: &ApfsTree, id: u64, kind: u16, dst: &Path, done: &mut Copied)
     let (bytes, compressed) = (AtomicU64::new(0), AtomicU64::new(0));
     // (index in copy_one's order, the message) of each compressed file that could not be decoded
     let skipped = std::sync::Mutex::new(Vec::<(usize, String)>::new());
-    let result: Result<(), (usize, Fail)> = items
-        .par_iter()
-        .enumerate()
-        .filter(|(_, item)| item.kind == DT_REG)
-        .try_for_each(|(at, item)| -> Result<(), (usize, Fail)> {
-            if failed.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            let one = || -> Result<(), Fail> {
-                job_check()?;
-                let st = tree.stat(item.id)?;
-                let held = budget.take(st.size);
-                let read = tree.read_file(item.id);
-                let written = match read {
-                    Ok(data) => {
-                        if ApfsTree::is_compressed(&st) {
-                            compressed.fetch_add(1, Ordering::Relaxed);
+    let result: Result<(), (usize, Fail)> =
+        items.par_iter().enumerate().filter(|(_, item)| item.kind == DT_REG).try_for_each(
+            |(at, item)| -> Result<(), (usize, Fail)> {
+                if failed.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let one = || -> Result<(), Fail> {
+                    job_check()?;
+                    let st = item.stat.as_ref().expect("regular file scanned with stat");
+                    let held = budget.take(st.size);
+                    let read = tree.read_file_with_stat(st);
+                    let written = match read {
+                        Ok(data) => {
+                            if ApfsTree::is_compressed(st) {
+                                compressed.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let n = data.len() as u64;
+                            std::fs::write(&item.dst, &data).map(|()| n).map_err(|e| bad(&item.dst, e))
                         }
-                        let n = data.len() as u64;
-                        std::fs::write(&item.dst, &data).map(|()| n).map_err(|e| bad(&item.dst, e))
-                    }
-                    // a compressed file this reader cannot decode is said, counted and left out
-                    Err(e) if ApfsTree::is_compressed(&st) => {
-                        skipped.lock().unwrap().push((at, format!("{}: {e}", item.dst.display())));
-                        budget.give(held);
-                        progress.add(item.size);
-                        progress.item();
-                        return Ok(());
-                    }
-                    Err(e) => Err(e),
+                        // a compressed file this reader cannot decode is said, counted and left out
+                        Err(e) if ApfsTree::is_compressed(st) => {
+                            skipped.lock().unwrap().push((at, format!("{}: {e}", item.dst.display())));
+                            budget.give(held);
+                            progress.add(item.size);
+                            progress.item();
+                            return Ok(());
+                        }
+                        Err(e) => Err(e),
+                    };
+                    budget.give(held);
+                    bytes.fetch_add(written?, Ordering::Relaxed);
+                    progress.add(item.size);
+                    progress.item();
+                    Ok(())
                 };
-                budget.give(held);
-                bytes.fetch_add(written?, Ordering::Relaxed);
-                progress.add(item.size);
-                progress.item();
-                Ok(())
-            };
-            one().map_err(|e| {
-                failed.store(true, Ordering::Relaxed);
-                (at, e)
-            })
-        });
+                one().map_err(|e| {
+                    failed.store(true, Ordering::Relaxed);
+                    (at, e)
+                })
+            },
+        );
     job::end();
     laps.lap("apfs-copy files");
     let mut skipped = skipped.into_inner().unwrap();
@@ -300,7 +339,9 @@ fn copy_tree(tree: &ApfsTree, id: u64, kind: u16, dst: &Path, done: &mut Copied)
     for item in items.iter().filter(|i| i.kind == DT_LNK) {
         job_check()?;
         if let Some(target) = tree.xattr(item.id, "com.apple.fs.symlink")? {
-            let target = String::from_utf8_lossy(&target[..target.iter().position(|b| *b == 0).unwrap_or(target.len())]).into_owned();
+            let target =
+                String::from_utf8_lossy(&target[..target.iter().position(|b| *b == 0).unwrap_or(target.len())])
+                    .into_owned();
             let _ = std::fs::remove_file(&item.dst);
             std::os::unix::fs::symlink(target, &item.dst).map_err(|e| bad(&item.dst, e))?;
         }
@@ -331,7 +372,11 @@ fn copy_mounted(src: &Path, dst: &Path, done: &mut Copied) -> Result<(), Fail> {
     let kind = std::fs::symlink_metadata(src).map_err(|e| err!("{}: {e}", src.display()))?.file_type();
     if kind.is_dir() {
         std::fs::create_dir_all(dst).map_err(bad)?;
-        let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(src).map_err(|e| err!("{}: {e}", src.display()))?.flatten().map(|e| e.file_name()).collect();
+        let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(src)
+            .map_err(|e| err!("{}: {e}", src.display()))?
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
         names.sort();
         for name in names {
             copy_mounted(&src.join(&name), &dst.join(&name), done)?;
@@ -354,7 +399,9 @@ fn copy_own(image: &str, src: &str, dst: &str, volume: Option<&str>, pick: Pick)
         0o040000 => DT_DIR,
         0o100000 => DT_REG,
         0o120000 => DT_LNK,
-        other => return Err(err!("{image}: /{} is not a file, a folder or a link (mode {other:o})", src.trim_matches('/'))),
+        other => {
+            return Err(err!("{image}: /{} is not a file, a folder or a link (mode {other:o})", src.trim_matches('/')))
+        }
     };
     let mut done = Copied { files: 0, bytes: 0, compressed: 0, skipped: 0 };
     copy_tree(&tree, id, kind, Path::new(dst), &mut done)?;
@@ -368,7 +415,12 @@ pub fn copy_to(image: &str, src: &str, dst: &str, volume: Option<&str>, pick: Pi
 }
 
 /// `image apfs-ls` for `serve`: (mode, uid, gid, size, name) of each entry, by name.
-pub fn list(image: &str, path: &str, volume: Option<&str>, pick: Pick) -> Result<Vec<(u16, u32, u32, u64, String)>, Fail> {
+pub fn list(
+    image: &str,
+    path: &str,
+    volume: Option<&str>,
+    pick: Pick,
+) -> Result<Vec<(u16, u32, u32, u64, String)>, Fail> {
     let tree = open(image, volume, pick)?;
     let dir = tree.find(path)?.ok_or_else(|| err!("{image}: no /{} in the volume", path.trim_matches('/')))?;
     let mut entries = tree.list(dir)?;
@@ -394,7 +446,11 @@ pub fn copy(image: &str, src: &str, dst: &str, volume: Option<&str>, pick: Pick,
         Ok(done)
     };
     let done = with_backend(image, volume, backend, own, mounted)?;
-    let was = if done.compressed == 0 { String::new() } else { format!(" ({} of them were kept compressed)", done.compressed) };
+    let was = if done.compressed == 0 {
+        String::new()
+    } else {
+        format!(" ({} of them were kept compressed)", done.compressed)
+    };
     let more = if done.skipped == 0 { String::new() } else { format!(", skipped {} compressed files", done.skipped) };
     say(&format!("copied {} files, {} bytes{was}{more}", done.files, done.bytes))
 }
@@ -436,7 +492,14 @@ fn regular_files(tree: &ApfsTree, id: u64, kind: u16, path: &str) -> Result<Vec<
             let entries = tree.list(id)?;
             let below: Vec<Vec<(String, u64)>> = entries
                 .par_iter()
-                .map(|e| regular_files(tree, e.id, e.kind, &if path.is_empty() { e.name.clone() } else { format!("{path}/{}", e.name) }))
+                .map(|e| {
+                    regular_files(
+                        tree,
+                        e.id,
+                        e.kind,
+                        &if path.is_empty() { e.name.clone() } else { format!("{path}/{}", e.name) },
+                    )
+                })
                 .collect::<Result<_, Fail>>()?;
             Ok(below.into_iter().flatten().collect())
         }
@@ -447,7 +510,13 @@ fn regular_files(tree: &ApfsTree, id: u64, kind: u16, path: &str) -> Result<Vec<
 
 /// `image apfs-check`: every compressed file below `path` read as iOS reads it (`ApfsTree::compressed_problem`), in
 /// every thread of the pool. A volume our reader cannot read is the `Err`; a file iOS could not read is in `bad`.
-pub fn check_compressed(image: &str, path: &str, volume: Option<&str>, pick: Pick, verbose: bool) -> Result<CompressedCheck, Fail> {
+pub fn check_compressed(
+    image: &str,
+    path: &str,
+    volume: Option<&str>,
+    pick: Pick,
+    verbose: bool,
+) -> Result<CompressedCheck, Fail> {
     check_tree(&open(image, volume, pick)?, image, path, verbose)
 }
 
@@ -463,14 +532,15 @@ pub fn check_tree(tree: &ApfsTree, image: &str, path: &str, verbose: bool) -> Re
         .par_iter()
         .map(|(p, id)| -> Result<Option<(String, String)>, Fail> {
             job_check()?;
-            if !ApfsTree::is_compressed(&tree.stat(*id)?) {
+            let info = tree.stat_and_decmpfs(*id)?;
+            if !ApfsTree::is_compressed(&info.stat) {
                 return Ok(None);
             }
             compressed.fetch_add(1, Ordering::Relaxed);
             if verbose {
-                eprintln!("/{p}: {}", tree.compressed_layout(*id)?.unwrap_or_default());
+                eprintln!("/{p}: {}", ApfsTree::compressed_layout_of(&info).unwrap_or_default());
             }
-            Ok(tree.compressed_problem(*id)?.map(|why| (p.clone(), why)))
+            Ok(ApfsTree::compressed_problem_of(&info).map(|why| (p.clone(), why)))
         })
         .collect::<Result<Vec<_>, Fail>>()?
         .into_iter()

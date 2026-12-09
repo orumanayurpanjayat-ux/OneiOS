@@ -67,7 +67,8 @@ pub fn partitions(data: &[u8], path: &str) -> Result<Vec<Partition>, Fail> {
     let koly = &data[data.len() - 512..];
     let bad = |what: &str| err!("{path}: the UDIF trailer's {what} is outside the file");
     let fork_at = be64(koly, 0x18).ok_or_else(|| bad("data fork"))?;
-    let (xml_at, xml_len) = (be64(koly, 0xd8).ok_or_else(|| bad("plist"))?, be64(koly, 0xe0).ok_or_else(|| bad("plist"))?);
+    let (xml_at, xml_len) =
+        (be64(koly, 0xd8).ok_or_else(|| bad("plist"))?, be64(koly, 0xe0).ok_or_else(|| bad("plist"))?);
     let end = data.len() as u64 - 512;
     if xml_at.checked_add(xml_len).is_none_or(|e| e > end) || xml_len == 0 {
         return Err(bad("property list"));
@@ -93,7 +94,9 @@ pub fn partitions(data: &[u8], path: &str) -> Result<Vec<Partition>, Fail> {
         let first_sector = be64(mish, 8).ok_or_else(short)?;
         let sectors = be64(mish, 16).ok_or_else(short)?;
         let data_at = be64(mish, 24).ok_or_else(short)?;
-        let crc32 = (be32(mish, 64).ok_or_else(short)? == 2 && be32(mish, 68).ok_or_else(short)? == 32).then(|| be32(mish, 72)).flatten();
+        let crc32 = (be32(mish, 64).ok_or_else(short)? == 2 && be32(mish, 68).ok_or_else(short)? == 32)
+            .then(|| be32(mish, 72))
+            .flatten();
         let count = be32(mish, 200).ok_or_else(short)? as usize;
         let mut chunks = Vec::with_capacity(count);
         for i in 0..count {
@@ -113,7 +116,11 @@ pub fn partitions(data: &[u8], path: &str) -> Result<Vec<Partition>, Fail> {
                 other => return Err(err!("{path}: blkx {name:?}: chunk {i} has type {other:#x} (ADC, bzip2, LZMA or unknown), which this tool does not decode")),
             }
             if chunk.sector.checked_add(chunk.sectors).is_none_or(|e| e > sectors) {
-                return Err(err!("{path}: blkx {name:?}: chunk {i} (sectors {} + {}) is past the partition's {sectors}", chunk.sector, chunk.sectors));
+                return Err(err!(
+                    "{path}: blkx {name:?}: chunk {i} (sectors {} + {}) is past the partition's {sectors}",
+                    chunk.sector,
+                    chunk.sectors
+                ));
             }
             if chunk.kind != 0 && chunk.kind != 2 && chunk.at.checked_add(chunk.len).is_none_or(|e| e > end) {
                 return Err(err!("{path}: blkx {name:?}: chunk {i}'s data is outside the file"));
@@ -134,7 +141,10 @@ fn chunk_bytes(data: &[u8], c: &Chunk) -> Result<Option<Vec<u8>>, String> {
         1 => src().to_vec(),
         0x8000_0005 => {
             let mut out = Vec::with_capacity(want);
-            flate2::read::ZlibDecoder::new(src()).take(want as u64 + 1).read_to_end(&mut out).map_err(|e| format!("zlib: {e}"))?;
+            flate2::read::ZlibDecoder::new(src())
+                .take(want as u64 + 1)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("zlib: {e}"))?;
             out
         }
         _ => {
@@ -167,7 +177,11 @@ pub fn to_raw(input: &str, out: &str, sha256: Option<&str>) -> Result<Raw, Fail>
     let apfs: Vec<&Partition> = parts.iter().filter(|p| p.name.contains("Apple_APFS")).collect();
     let [part] = apfs.as_slice() else {
         let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
-        return Err(err!("{input}: {} Apple_APFS partitions, one was expected (partitions: {})", apfs.len(), names.join(", ")));
+        return Err(err!(
+            "{input}: {} Apple_APFS partitions, one was expected (partitions: {})",
+            apfs.len(),
+            names.join(", ")
+        ));
     };
     let bytes = part.sectors * SECTOR;
     let part_path = format!("{out}.part");
@@ -192,7 +206,12 @@ pub fn to_raw(input: &str, out: &str, sha256: Option<&str>) -> Result<Raw, Fail>
         let mut buf = vec![0u8; 8 << 20];
         let mut head = Vec::new();
         // the byte ranges the table's CRC-32 covers: every chunk but the ignored ones (type 2), in the partition's order
-        let mut counted: Vec<(u64, u64)> = part.chunks.iter().filter(|c| c.kind != 2).map(|c| (c.sector * SECTOR, (c.sector + c.sectors) * SECTOR)).collect();
+        let mut counted: Vec<(u64, u64)> = part
+            .chunks
+            .iter()
+            .filter(|c| c.kind != 2)
+            .map(|c| (c.sector * SECTOR, (c.sector + c.sectors) * SECTOR))
+            .collect();
         counted.sort_unstable();
         let (mut pos, mut next) = (0u64, 0usize);
         loop {
@@ -227,7 +246,10 @@ pub fn to_raw(input: &str, out: &str, sha256: Option<&str>) -> Result<Raw, Fail>
         }
         let crc = crc.finalize();
         if let Some(want) = part.crc32.filter(|w| *w != crc) {
-            return Err(err!("{input}: {}: CRC-32 {crc:08x} of the plain bytes, the image's table says {want:08x}", part.name));
+            return Err(err!(
+                "{input}: {}: CRC-32 {crc:08x} of the plain bytes, the image's table says {want:08x}",
+                part.name
+            ));
         }
         let digest = format!("{:x}", sha.finalize());
         if let Some(want) = sha256.filter(|w| !w.eq_ignore_ascii_case(&digest)) {
@@ -350,12 +372,18 @@ mod tests {
         let out = tmp.path("os.raw");
         let sha = oneios_common::sha256_hex(&plain);
         let raw = to_raw(&img, &out, Some(&sha)).unwrap();
-        assert_eq!((raw.bytes, raw.sha256.as_str(), raw.partition.as_str()), (plain.len() as u64, sha.as_str(), "Apple_APFS : 4"));
+        assert_eq!(
+            (raw.bytes, raw.sha256.as_str(), raw.partition.as_str()),
+            (plain.len() as u64, sha.as_str(), "Apple_APFS : 4")
+        );
         assert!(std::fs::read(&out).unwrap() == plain);
         assert!(!std::path::Path::new(&format!("{out}.part")).exists());
         let parts = partitions(&std::fs::read(&img).unwrap(), &img).unwrap();
         let kinds: Vec<u32> = parts[1].chunks.iter().map(|c| c.kind).collect();
-        assert!(kinds.contains(&1) && kinds.contains(&2) && kinds.contains(&0x8000_0005) && kinds.contains(&0x8000_0007), "{kinds:x?}");
+        assert!(
+            kinds.contains(&1) && kinds.contains(&2) && kinds.contains(&0x8000_0005) && kinds.contains(&0x8000_0007),
+            "{kinds:x?}"
+        );
     }
 
     #[test]

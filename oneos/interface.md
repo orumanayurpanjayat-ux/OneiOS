@@ -161,8 +161,9 @@ SELinux stays as One UI had it, usually Enforcing), detached, in a **new mount n
     --runtime /data/runtime --image /data/image --data /data/data --session /data/session
 ```
 
-  In the opt-in Android takeover (section 4a) the switch adds `--set session-mode=takeover` at the end; the default
-  session's command line is the one above.
+  The switch adds the session mode at the end: `--set session-mode=takeover` in the Android takeover (section 4a),
+  `--set session-mode=hosted` otherwise (since 2026-12-08: a host row whose default is `takeover` made a hosted
+  switch's xnuhost take the display SurfaceFlinger still held, issue #134).
   The same values are in the environment: `ONEIOS_SESSION_ABI`, `ONEIOS_MODE`, `ONEIOS_RUNTIME`,
   `ONEIOS_IMAGE`, `ONEIOS_DATA`, `ONEIOS_SESSION`, and `TMPDIR=/data/session/tmp`.
   The binary named by `runtime.json`'s `xnuhost` is what runs (the path above is the usual one).
@@ -185,7 +186,10 @@ What is running around it: One UI's kernel, init, vendor HALs, **surfaceflinger 
 radio. The switch holds the kernel wakelock `oneios_session` for the whole session (One UI's power manager is
 gone), and feeds Samsung's software watchdog. It saves One UI's clock caps (each cpufreq policy's
 `scaling_min_freq`/`scaling_max_freq`, `/sys/kernel/gpu/gpu_max_clock`, KGSL's `max_gpuclk`) and, once system_server
-is gone, writes the hardware's range; the return writes One UI's values back before zygote (`docs/hardware.md` 7d).
+is gone, writes the hardware's range (with `clocks-top=oneui` from `xnuhost --host-info`, the S25 Ultra's row since
+2026-12-08: the CPU ceilings `scaling_max_freq` and `cpufreq_max_limit` stay at One UI's values, never under 60 % of
+the top; the floors and the GPU are lifted as before); the return writes One UI's values back before zygote
+(`docs/hardware.md` 7d).
 **Asked of the fork, not done yet (fix-ram-hugepages, 2026-11-15):** the same for
 `/sys/kernel/mm/transparent_hugepage/shmem_enabled`: save it, write `advise` (Linux's default is `never`; GKI 6.1 has
 `CONFIG_TRANSPARENT_HUGEPAGE=y` and `..._MADVISE=y`), and write the saved value back at the return before zygote.
@@ -422,7 +426,18 @@ What the fork does (`oneios_switch.sh`, `oneios_return.sh`):
 3. **At the return** the watcher ends in step 1 (`control/usb-watch.off`, then its pid; it also ends on the state
    `returning`), and in step 4, before One UI's zygote starts, `sys.usb.config` (with its triggers), adbd and the UDC
    file go back to the record where they differ (`return.log`: `usb: before the restore: ...`, `usb: after the
-   restore: ...`). Logged only; never a reason for the failsafe.
+   restore: ...`). Logged only; never a reason for the failsafe. **adb over USB is not back with it**: One UI's own
+   framework sets the gadget up again when it starts (at UsbDeviceManager's start without adb, at boot completed with
+   it), around the session's old adbd, which from then on serves nothing while every property looks right
+   (S24 Ultra, 2026-12-04: no USB transport in `adb devices` until USB debugging was toggled). So last in the return,
+   after user 0 is unlocked and One UI's framework is up, adb is re-armed by init's own triggers, as a USB-debugging
+   toggle does: `sys.usb.config none`, then One UI's config again (init stops adbd, starts it and binds the gadget).
+   Only with adb in that config and the cable in. `return.log`: `usb: before the re-arm: ...`, `usb: re-arm (boot
+   completed yes): sys.usb.config none, then ...`, `usb: after the re-arm: ...`, each with what the gadget really is
+   (the config's function links, `ffs.adb` among them or not, the configuration string, adbd's pid). The fork's
+   `docs/oneios.md`, "USB and adb during a session", has the evidence. Not run on a phone yet: the proof lines of the
+   next return are `usb: after the re-arm: ... links '... f3=ffs.adb ...' (ffs.adb yes) ... adbd running pid <a new pid>`
+   and the USB serial in `adb devices` with no toggle.
 
 Only properties and named files: the UDC by the name in `sys.usb.controller`, never a listing of `/sys/class/udc`,
 the gadget or `/sys/class/power_supply`. Nothing persist is written, nothing under `/sys/power`, no reboot, no input

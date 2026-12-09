@@ -83,6 +83,12 @@ The Galaxy S25 Ultra fork (branch `s25-ultra-sm8750`). Author: **YumikoHayamato*
 
 ## Other ports' code taken file by file
 
+### The Apple ID sign-in and App Store hooks (port/redfin-appleid-store, 2026-12-09; host-tested, not booted)
+
+| Source | Authors, licence | What was taken | Here |
+|---|---|---|---|
+| [DenialOfGravity/ios-redfin](https://github.com/DenialOfGravity/ios-redfin) `main` `phone/store/sapd/libmescal.m` (1617 lines) | dipa-studio (Copyright (c) 2026), MIT | the SSV FairPlay SAP signing answered by a local sapd, one consistent iTunes 12.6.5 User-Agent across MZAuth/pd.itunes/entitlements/buyProduct, the storefront `,32`→`,29` normalization on ACAccount and `*.itunes.apple.com` response headers, the APSR reverse-push disable, and the STDRDL/STDQ `volumeStoreDownloadProduct` download path (5002 retry, one-tap STDQ auto-download, the HTTP-Range+zlib `MinimumOSVersion` probe and the bounded exponential+binary `softwareVersionExternalIdentifiers` search) | `tools/sapd/compat/OneiOSAppleID.mm` (signing, User-Agent, storefront and reverse-push on by default for the store role; the download path behind `ONEIOS_STORE_DOWNLOAD=1` until phone-proven), the pure-C decisions in `OneiOSCompatLogic.h`, tests in `tools/sapd/compat/tests/test_compat_logic.c` |
+
 ### The sensors and auto-brightness (fix/sensors-als, 2026-11-25; host-tested and built, not booted)
 
 | Source | Authors, licence | What was taken | Here |

@@ -50,6 +50,7 @@ int      oneios_camera_session_open(void);
 void     oneios_camera_session_close(void);
 int      oneios_camera_session_read(oneios_camera_copy_fn copy, void *ctx, size_t room, bool nowait, size_t *given);
 int      oneios_camera_session_command(const struct oneios_camera_command *command);
+int      oneios_camera_session_torch(uint32_t role, uint32_t level_milli);
 uint32_t oneios_camera_session_cameras(struct oc_camera *cameras, uint32_t max);
 /* AppleH9CamIn: the IOKit service CMCapture's probe matches (OneiOSCameraService.cpp). */
 void     oneios_camera_service_start(uint32_t cameras);
@@ -103,6 +104,9 @@ oca_command(struct oca_state *s, const struct oneios_camera_command *c)
 		}
 		return 0;
 	case ONEIOS_CAMERA_TORCH:
+		if (c->a > ONEIOS_CAMERA_TELE5) {
+			return 19;              /* ENODEV */
+		}
 		if (c->b > 1000) {
 			return 22;              /* EINVAL */
 		}
@@ -116,6 +120,19 @@ static inline void
 oca_request(const struct oca_state *s, struct oc_request *r)
 {
 	*r = (struct oc_request){ .code = OC_CMD_START, .role = s->sensor, .width = s->width, .height = s->height, .fps = s->fps };
+}
+
+/* Torch command to the host: role 0 selects the active non-front sensor, else OC_ROLE_NONE (host default rear). */
+static inline void
+oca_torch_request(const struct oca_state *s, const struct oneios_camera_command *c, struct oc_request *r)
+{
+	uint32_t role = c->a;
+
+	if (role == 0 && s != NULL && s->sensor >= ONEIOS_CAMERA_WIDE && s->sensor <= ONEIOS_CAMERA_TELE5 &&
+	    s->sensor != ONEIOS_CAMERA_FRONT) {
+		role = s->sensor;
+	}
+	*r = (struct oc_request){ .code = OC_CMD_TORCH, .role = role, .width = c->b };
 }
 
 /* Whether a frame from the host may be handed to a reader: its sizes agree and fit the buffer. */

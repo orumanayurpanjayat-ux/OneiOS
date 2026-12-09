@@ -30,9 +30,7 @@ impl Notes {
     pub fn lines(&self) -> Vec<String> {
         let mut out = Vec::new();
         for (kind, (n, line)) in &self.unparsed {
-            out.push(format!(
-                "unparsed: {n} `{kind}` line(s), the first at line {line}"
-            ));
+            out.push(format!("unparsed: {n} `{kind}` line(s), the first at line {line}"));
         }
         for (kind, (n, line)) in &self.cut {
             out.push(format!("cut: {n} `{kind}` line(s) lost their end (another record was written into them), the first at line {line}; their missing fields are `-`"));
@@ -46,15 +44,11 @@ fn head(r: &Rec) -> Vec<Cell> {
 }
 
 fn guest<'a>(r: &'a Rec, tag: &str) -> Option<&'a str> {
-    (r.src == Src::Guest)
-        .then(|| r.text.strip_prefix(tag))
-        .flatten()
+    (r.src == Src::Guest).then(|| r.text.strip_prefix(tag)).flatten()
 }
 
 fn host<'a>(r: &'a Rec, tag: &str) -> Option<&'a str> {
-    matches!(r.src, Src::Host(_))
-        .then(|| r.text.strip_prefix(tag))
-        .flatten()
+    matches!(r.src, Src::Host(_)).then(|| r.text.strip_prefix(tag)).flatten()
 }
 
 /// `N s: ` or `N.N s: ` at the start: the period.
@@ -168,18 +162,9 @@ pub fn gpu(log: &Log) -> (Vec<Table>, Vec<String>) {
             notes.seen("oneios-gpu-memory", r);
             let mut row = head(r);
             row.push(Cell::Int(blobs as i64));
-            for label in [
-                "closed ",
-                "(deferred ",
-                "waiting ",
-                "live ",
-                "own ",
-                "(",
-                "wired ",
-                "(",
-                "contexts ",
-                "clients ",
-            ] {
+            for label in
+                ["closed ", "(deferred ", "waiting ", "live ", "own ", "(", "wired ", "(", "contexts ", "clients "]
+            {
                 row.push(Cell::int(s.num(label)));
             }
             memory.push(row);
@@ -248,10 +233,7 @@ fn cpu_entries(text: &str) -> Vec<(String, i64, i64)> {
             continue;
         };
         let pid = part[open + 1..open + close].parse::<i64>();
-        let pct = part[open + close + 1..]
-            .trim()
-            .trim_end_matches('%')
-            .parse::<i64>();
+        let pct = part[open + close + 1..].trim().trim_end_matches('%').parse::<i64>();
         if let (Ok(pid), Ok(pct)) = (pid, pct) {
             out.push((part[..open].to_string(), pid, pct));
         }
@@ -261,10 +243,8 @@ fn cpu_entries(text: &str) -> Vec<(String, i64, i64)> {
 
 pub fn cpu(log: &Log) -> (Vec<Table>, Vec<String>) {
     let mut notes = Notes::default();
-    let mut report = Table::new(
-        "guest CPU (oneios-cpu: percent of one CPU per period)",
-        &["time", "line", "s", "all%", "top"],
-    );
+    let mut report =
+        Table::new("guest CPU (oneios-cpu: percent of one CPU per period)", &["time", "line", "s", "all%", "top"]);
     let mut totals: BTreeMap<(String, i64), (i64, i64, i64)> = BTreeMap::new();
     let mut reports = 0i64;
     for r in &log.recs {
@@ -279,16 +259,9 @@ pub fn cpu(log: &Log) -> (Vec<Table>, Vec<String>) {
         notes.seen("oneios-cpu", r);
         let entries = cpu_entries(s.rest().trim_start_matches(':').trim());
         let all = Scan::new(text).num("(all ");
-        let top: Vec<String> = entries
-            .iter()
-            .map(|(name, pid, pct)| format!("{name}[{pid}] {pct}%"))
-            .collect();
+        let top: Vec<String> = entries.iter().map(|(name, pid, pct)| format!("{name}[{pid}] {pct}%")).collect();
         let mut row = head(r);
-        row.extend([
-            Cell::Int(p as i64),
-            Cell::int(all),
-            Cell::text(top.join(", ")),
-        ]);
+        row.extend([Cell::Int(p as i64), Cell::int(all), Cell::text(top.join(", "))]);
         report.push(row);
         reports += 1;
         for (name, pid, pct) in entries {
@@ -300,15 +273,7 @@ pub fn cpu(log: &Log) -> (Vec<Table>, Vec<String>) {
     }
     let mut summary = Table::new(
         "guest CPU by process (a process is listed in a report when it is among the top ones)",
-        &[
-            "process",
-            "pid",
-            "reports",
-            "sum%",
-            "mean%_listed",
-            "mean%_all_reports",
-            "max%",
-        ],
+        &["process", "pid", "reports", "sum%", "mean%_listed", "mean%_all_reports", "max%"],
     );
     let mut rows: Vec<_> = totals.into_iter().collect();
     rows.sort_by(|a, b| b.1 .1.cmp(&a.1 .1).then_with(|| a.0.cmp(&b.0)));
@@ -337,17 +302,7 @@ fn host_cpu(log: &Log, notes: &mut Notes) -> (Table, Table) {
     );
     let mut clocks = Table::new(
         "host clocks (thermal: N s clocks; per cpufreq policy)",
-        &[
-            "time",
-            "line",
-            "policy",
-            "cpus",
-            "busy%",
-            "mean_mhz",
-            "top_mhz",
-            "at_top%",
-            "under_half%",
-        ],
+        &["time", "line", "policy", "cpus", "busy%", "mean_mhz", "top_mhz", "at_top%", "under_half%"],
     );
     for r in &log.recs {
         if let Some(text) = host(r, "perf: qos: ") {
@@ -390,10 +345,7 @@ fn host_cpu(log: &Log, notes: &mut Notes) -> (Table, Table) {
                 let Some(policy) = s.num("policy") else {
                     continue;
                 };
-                let cpus = part
-                    .split_once('(')
-                    .and_then(|x| x.1.split_once(')'))
-                    .map_or("", |x| x.0);
+                let cpus = part.split_once('(').and_then(|x| x.1.split_once(')')).map_or("", |x| x.0);
                 let mut row = head(r);
                 row.extend([Cell::Int(policy as i64), Cell::text(cpus)]);
                 for label in ["busy ", "mean ", "of ", "at the top ", "under half "] {
@@ -442,15 +394,7 @@ pub fn display(log: &Log) -> (Vec<Table>, Vec<String>) {
     );
     let mut flushes = Table::new(
         "host display (xnuhost display: N s; copy us)",
-        &[
-            "time",
-            "line",
-            "s",
-            "flushes",
-            "copy_mean",
-            "copy_max",
-            "MiB",
-        ],
+        &["time", "line", "s", "flushes", "copy_mean", "copy_max", "MiB"],
     );
     let mut swaps = Table::new(
         "guest swaps (oneios-display-report: W records; t is the guest's clock; each record once)",
@@ -468,9 +412,8 @@ pub fn display(log: &Log) -> (Vec<Table>, Vec<String>) {
         }
         if let Some(text) = guest(r, "oneios-display-report: ") {
             let time = r.time.unwrap_or(0.0);
-            let block_line = text.starts_with("prepare ")
-                || text.starts_with("clients ")
-                || text.starts_with("swapstat ");
+            let block_line =
+                text.starts_with("prepare ") || text.starts_with("clients ") || text.starts_with("swapstat ");
             if block_line {
                 notes.seen("oneios-display-report", r);
                 if !matches!(open, Some((_, t)) if (t - time).abs() < 0.5) {
@@ -642,23 +585,11 @@ pub fn perf(log: &Log) -> (Vec<Table>, Vec<String>) {
     );
     let mut lat = Table::new(
         "host latencies (xnuhost perf rows; us)",
-        &[
-            "time", "line", "what", "n", "mean", "p50", "p90", "p99", "max",
-        ],
+        &["time", "line", "what", "n", "mean", "p50", "p90", "p99", "max"],
     );
     let mut cpus = Table::new(
         "host vCPUs (xnuhost perf: cpuN; percent)",
-        &[
-            "time",
-            "line",
-            "cpu",
-            "core%",
-            "kernel%",
-            "ios_thread%",
-            "idle%",
-            "traps_per_s",
-            "host_wait%",
-        ],
+        &["time", "line", "cpu", "core%", "kernel%", "ios_thread%", "idle%", "traps_per_s", "host_wait%"],
     );
     for r in &log.recs {
         if let Some(text) = guest(r, "oneios-perf: ") {
@@ -673,13 +604,7 @@ pub fn perf(log: &Log) -> (Vec<Table>, Vec<String>) {
                 notes.seen("oneios-perf: pmap", r);
                 let mut row = head(r);
                 row.push(Cell::Int(maps as i64));
-                for label in [
-                    "unmaps ",
-                    "kernel maps ",
-                    "unmaps ",
-                    "TLB lock taken ",
-                    ", ",
-                ] {
+                for label in ["unmaps ", "kernel maps ", "unmaps ", "TLB lock taken ", ", "] {
                     row.push(Cell::int(s.num(label)));
                 }
                 row.push(Cell::int(s.num("waited (")));
@@ -691,11 +616,7 @@ pub fn perf(log: &Log) -> (Vec<Table>, Vec<String>) {
                 pmap.push(row);
             } else if body.starts_with("bsd (") || body.starts_with("mach traps:") {
                 notes.seen("oneios-perf: calls", r);
-                let kind = if body.starts_with("bsd") {
-                    "bsd"
-                } else {
-                    "mach"
-                };
+                let kind = if body.starts_with("bsd") { "bsd" } else { "mach" };
                 let list = body.split_once(": ").map_or("", |x| x.1);
                 let words: Vec<&str> = list.split_whitespace().collect();
                 let mut any = false;
@@ -703,20 +624,13 @@ pub fn perf(log: &Log) -> (Vec<Table>, Vec<String>) {
                     let [number, count, mean] = triple else {
                         continue;
                     };
-                    let (Ok(number), Ok(count), Some(Ok(mean))) = (
-                        number.parse::<i64>(),
-                        count.parse::<i64>(),
-                        mean.strip_prefix('x').map(|m| m.parse::<i64>()),
-                    ) else {
+                    let (Ok(number), Ok(count), Some(Ok(mean))) =
+                        (number.parse::<i64>(), count.parse::<i64>(), mean.strip_prefix('x').map(|m| m.parse::<i64>()))
+                    else {
                         continue;
                     };
                     let mut row = head(r);
-                    row.extend([
-                        Cell::text(kind),
-                        Cell::Int(number),
-                        Cell::Int(count),
-                        Cell::Int(mean),
-                    ]);
+                    row.extend([Cell::text(kind), Cell::Int(number), Cell::Int(count), Cell::Int(mean)]);
                     calls.push(row);
                     any = true;
                 }
@@ -784,9 +698,7 @@ pub fn perf(log: &Log) -> (Vec<Table>, Vec<String>) {
                     Cell::Float(v, _) => Cell::Int(v as i64),
                     other => other,
                 });
-                for (label, decimals) in
-                    [("mean", 2), ("p50", 2), ("p90", 2), ("p99", 2), ("max", 1)]
-                {
+                for (label, decimals) in [("mean", 2), ("p50", 2), ("p90", 2), ("p99", 2), ("max", 1)] {
                     row.push(field(label, decimals));
                 }
                 lat.push(row);
@@ -844,14 +756,8 @@ const PEN_STOPS: [(bool, &str); 5] = [
     (true, "pen: none found: "),
     (true, "pen: pen=off"),
     (true, "pen: events dropped by the kernel"),
-    (
-        false,
-        "oneios-hid: pen: oneios-pen=1, but xnuhost gave no pen device",
-    ),
-    (
-        false,
-        "oneios-hid: pen: xnuhost has a pen device; not published",
-    ),
+    (false, "oneios-hid: pen: oneios-pen=1, but xnuhost gave no pen device"),
+    (false, "oneios-hid: pen: xnuhost has a pen device; not published"),
 ];
 
 /// `log pen`: the S Pen's path, stage by stage (the first line of each and how many there are), each time in range
@@ -862,10 +768,7 @@ pub fn pen(log: &Log) -> (Vec<Table>, Vec<String>) {
         "pen stages (docs/hardware.md 7f; the first line of each)",
         &["stage", "side", "count", "time", "line", "text"],
     );
-    let mut stops = Table::new(
-        "pen stops (lines that end the path early)",
-        &["time", "line", "side", "text"],
-    );
+    let mut stops = Table::new("pen stops (lines that end the path early)", &["time", "line", "side", "text"]);
     let mut ranges = Table::new(
         "host pen in range (xnuhost pen: in range: one row per time the pen came near and left)",
         &[
@@ -892,17 +795,7 @@ pub fn pen(log: &Log) -> (Vec<Table>, Vec<String>) {
     );
     let mut counts = Table::new(
         "guest pen counts (oneios-hid: pen: since the boot)",
-        &[
-            "time",
-            "line",
-            "pen_frames",
-            "hid_reports",
-            "sent",
-            "as_pencil",
-            "layout_unknown",
-            "queued",
-            "dropped",
-        ],
+        &["time", "line", "pen_frames", "hid_reports", "sent", "as_pencil", "layout_unknown", "queued", "dropped"],
     );
     let mut seen: Vec<(usize, Option<&Rec>)> = vec![(0, None); PEN_STAGES.len()];
     let pending_queue = |counts: &mut Table, r: &Rec, text: &str| {
@@ -941,8 +834,7 @@ pub fn pen(log: &Log) -> (Vec<Table>, Vec<String>) {
                 is_host && text.starts_with(needle)
             } else {
                 !is_host
-                    && (text.starts_with(needle)
-                        || (text.starts_with("oneios-hid: pen: ") && text.contains(needle)))
+                    && (text.starts_with(needle) || (text.starts_with("oneios-hid: pen: ") && text.contains(needle)))
             };
             // The transport's line names the pen's kind: `..., pen`.
             if hit && !(*name == "transport" && !text.ends_with(", pen")) {
@@ -953,10 +845,7 @@ pub fn pen(log: &Log) -> (Vec<Table>, Vec<String>) {
         for (host_side, needle) in PEN_STOPS {
             if host_side == is_host && text.starts_with(needle) {
                 let mut row = head(r);
-                row.extend([
-                    Cell::text(if is_host { "host" } else { "guest" }),
-                    Cell::text(text),
-                ]);
+                row.extend([Cell::text(if is_host { "host" } else { "guest" }), Cell::text(text)]);
                 stops.push(row);
             }
         }
@@ -1041,12 +930,7 @@ pub fn pen(log: &Log) -> (Vec<Table>, Vec<String>) {
     // The stylus wrapper (staged/hid_pen.rs orient()): it goes on at the pen device's first report, so the publish
     // line's `edge wrapper N` (a global counter, printed before any report) says nothing about it. Its proof is the
     // frames line: stylus events given the pencil's angles. Sent but none given: the wrapper is not on the pen's driver.
-    if let Some(row) = counts
-        .rows
-        .iter()
-        .rev()
-        .find(|r| matches!(r[4], Cell::Int(n) if n > 0))
-    {
+    if let Some(row) = counts.rows.iter().rev().find(|r| matches!(r[4], Cell::Int(n) if n > 0)) {
         match (&row[5], &row[6]) {
             (Cell::Int(0), Cell::Int(unknown)) => lines.push(format!(
                 "wrapper: the pen's reports were sent but no stylus event was given the pencil's angles ({unknown} of a layout not known): the wrapper is not on the pen's event driver, or the event data is not the layout orient() knows (line {})",
@@ -1097,12 +981,7 @@ fn zone_of(text: &str) -> String {
         }
     }
     match (open, close) {
-        (Some(i), Some(j)) if j > i => text[i + 1..j]
-            .split(',')
-            .last()
-            .unwrap_or_default()
-            .trim()
-            .to_owned(),
+        (Some(i), Some(j)) if j > i => text[i + 1..j].split(',').last().unwrap_or_default().trim().to_owned(),
         _ => String::new(),
     }
 }
@@ -1127,27 +1006,19 @@ fn load_row(text: &str, r: &Rec) -> Option<Vec<Cell>> {
     row.push(Cell::float(s.num("%; battery "), 1));
     // the battery's state word ("Full", "Charging", ...) and its mA, then the case and the SoC
     let rest = s.rest();
-    let (state, ma) = rest
-        .strip_prefix(" C, ")
-        .map_or((String::new(), None), |tail| {
-            let end = tail.find(' ').unwrap_or(tail.len());
-            let ma = tail[end + 1..]
-                .strip_prefix("+")
-                .unwrap_or(&tail[end + 1..]);
-            let ma = ma.split(' ').next().and_then(|t| t.parse::<f64>().ok());
-            (tail[..end].to_owned(), ma)
-        });
+    let (state, ma) = rest.strip_prefix(" C, ").map_or((String::new(), None), |tail| {
+        let end = tail.find(' ').unwrap_or(tail.len());
+        let ma = tail[end + 1..].strip_prefix("+").unwrap_or(&tail[end + 1..]);
+        let ma = ma.split(' ').next().and_then(|t| t.parse::<f64>().ok());
+        (tail[..end].to_owned(), ma)
+    });
     let case = Scan::new(rest).num("case ");
     let soc = Scan::new(rest).num(", SoC ");
     row.push(Cell::text(state));
     row.push(Cell::float(ma, 0));
     row.push(Cell::float(case, 1));
     row.push(Cell::float(soc, 1));
-    row.push(Cell::text(if soc.is_some() {
-        zone_of(rest)
-    } else {
-        String::new()
-    }));
+    row.push(Cell::text(if soc.is_some() { zone_of(rest) } else { String::new() }));
     Some(row)
 }
 
@@ -1158,17 +1029,7 @@ pub fn thermal(log: &Log) -> (Vec<Table>, Vec<String>) {
     let mut notes = Notes::default();
     let mut levels = Table::new(
         "thermal level changes (xnuhost thermal: <level> (was <was>; by ...))",
-        &[
-            "time",
-            "line",
-            "level",
-            "was",
-            "by",
-            "case_C",
-            "soc_C",
-            "soc_zone",
-            "battery_C",
-        ],
+        &["time", "line", "level", "was", "by", "case_C", "soc_C", "soc_zone", "battery_C"],
     );
     let mut caps = Table::new(
         "host cap steps (thermal: step N (<level>): P vCPUs on host CPUs <mask>)",
@@ -1220,11 +1081,7 @@ pub fn thermal(log: &Log) -> (Vec<Table>, Vec<String>) {
         } else if let Some(rest) = text.strip_prefix("step ") {
             notes.seen("thermal step", r);
             let step = Scan::new(rest).num("");
-            let level = rest
-                .split_once('(')
-                .and_then(|(_, a)| a.split_once(')'))
-                .map_or("", |(l, _)| l)
-                .to_owned();
+            let level = rest.split_once('(').and_then(|(_, a)| a.split_once(')')).map_or("", |(l, _)| l).to_owned();
             let mask = rest
                 .split("host CPUs ")
                 .nth(1)
@@ -1248,11 +1105,7 @@ pub fn thermal(log: &Log) -> (Vec<Table>, Vec<String>) {
             for part in text.split("policy").skip(1) {
                 let mut p = Scan::new(part);
                 let policy = p.num("");
-                let cpus = p
-                    .rest()
-                    .split_once(')')
-                    .map_or("", |(b, _)| b.trim().trim_start_matches('('))
-                    .to_owned();
+                let cpus = p.rest().split_once(')').map_or("", |(b, _)| b.trim().trim_start_matches('(')).to_owned();
                 clocks.push(vec![
                     Cell::float(r.time, 3),
                     Cell::Int(r.line as i64),
@@ -1279,9 +1132,7 @@ pub fn thermal(log: &Log) -> (Vec<Table>, Vec<String>) {
         })
         .collect();
     let mut last = None::<(f64, String)>;
-    let close = |last: &mut Option<(f64, String)>,
-                 t: f64,
-                 spans: &mut BTreeMap<String, (usize, f64, f64)>| {
+    let close = |last: &mut Option<(f64, String)>, t: f64, spans: &mut BTreeMap<String, (usize, f64, f64)>| {
         if let Some((t0, l0)) = last.take() {
             let e = spans.entry(l0).or_insert((0, 0.0, 0.0));
             e.0 += 1;

@@ -76,7 +76,8 @@ pub fn run(args: Args) -> Result<()> {
     let native_raw = oneios_common::Map::open(&args.native)?;
     let native_image = Image::new(&native_raw, 0)?;
     let native = name_counts(&native_image)?;
-    let exec_ranges: Vec<(u64, u64)> = kernel.segments.iter().filter(|s| s.name == "__TEXT_EXEC").map(|s| (s.va, s.va + s.size)).collect();
+    let exec_ranges: Vec<(u64, u64)> =
+        kernel.segments.iter().filter(|s| s.name == "__TEXT_EXEC").map(|s| (s.va, s.va + s.size)).collect();
     let in_exec = |a: u64| exec_ranges.iter().any(|(b, e)| *b <= a && a < *e);
     let words_of = |blob: &[u8]| -> Vec<u32> { (0..blob.len() / 4).map(|i| u32_at(blob, i * 4)).collect() };
     let mut constructors: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
@@ -92,7 +93,9 @@ pub fn run(args: Args) -> Result<()> {
         if !words.iter().take(3).any(|w| *w == 0x5280_0028) || !words.iter().take(4).any(|w| *w == 0xb900_0808) {
             continue;
         }
-        if let Some(r) = scan(blob, start).refs.iter().find(|r| r.kind == RefKind::Add && vtables.contains_key(&r.target)) {
+        if let Some(r) =
+            scan(blob, start).refs.iter().find(|r| r.kind == RefKind::Add && vtables.contains_key(&r.target))
+        {
             constructors.entry(r.target).or_default().push((start, starts[i + 1]));
         }
     }
@@ -124,21 +127,45 @@ pub fn run(args: Args) -> Result<()> {
         } else {
             continue;
         };
-        add(&mut pairs, &mut paired, found[0].0, format!("__ZN{cls}C2EPK11OSMetaClass"), name, "first function that stores the vtable");
+        add(
+            &mut pairs,
+            &mut paired,
+            found[0].0,
+            format!("__ZN{cls}C2EPK11OSMetaClass"),
+            name,
+            "first function that stores the vtable",
+        );
         if found.len() == 2 {
-            add(&mut pairs, &mut paired, found[1].0, format!("__ZN{cls}C2Ev"), name, "second function that stores the vtable");
+            add(
+                &mut pairs,
+                &mut paired,
+                found[1].0,
+                format!("__ZN{cls}C2Ev"),
+                name,
+                "second function that stores the vtable",
+            );
         }
         let after = found[found.len() - 1].1;
         let Some(trivial) = kernel.read(after, 16) else { continue };
         if words_of(trivial)[1..] == [0x9280_0008, 0xf900_0008, 0xd65f_03c0] {
-            add(&mut pairs, &mut paired, after, format!("__ZN{cls}D2Ev"), name, "the trivial destructor that follows the constructors");
+            add(
+                &mut pairs,
+                &mut paired,
+                after,
+                format!("__ZN{cls}D2Ev"),
+                name,
+                "the trivial destructor that follows the constructors",
+            );
         }
     }
     let constructed = pairs_len(&pairs);
     // Factories: allocate from X::gMetaClass, then the object's virtual initWithFoo at some slot.
-    let mut metaclasses: HashMap<u64, String> = records::named(&pairing, "data")?.into_iter().filter(|(_, n)| n.ends_with("10gMetaClassE")).collect();
+    let mut metaclasses: HashMap<u64, String> =
+        records::named(&pairing, "data")?.into_iter().filter(|(_, n)| n.ends_with("10gMetaClassE")).collect();
     if let Some(path) = &args.classes {
-        metaclasses.extend(records::pairs(&json::load(path)?, "data")?.into_iter().filter(|(_, n)| n.ends_with("10gMetaClassE")));
+        metaclasses.extend(
+            records::pairs(&json::load(path)?, "data")?.into_iter().filter(|(_, n)| n.ends_with("10gMetaClassE")),
+        );
     }
     let (native_symbols, native_fixups) = (native_image.symbols()?, native_image.fixups()?);
     let mut address_of: HashMap<&str, u64> = HashMap::new();
@@ -158,7 +185,12 @@ pub fn run(args: Args) -> Result<()> {
             continue;
         }
         let blob = kernel.read_of(start, size)?;
-        let named: Vec<&String> = scan(&blob[..64], start).refs.iter().filter(|r| r.kind == RefKind::Add).filter_map(|r| metaclasses.get(&r.target)).collect();
+        let named: Vec<&String> = scan(&blob[..64], start)
+            .refs
+            .iter()
+            .filter(|r| r.kind == RefKind::Add)
+            .filter_map(|r| metaclasses.get(&r.target))
+            .collect();
         if named.len() != 1 {
             continue;
         }
@@ -182,7 +214,10 @@ pub fn run(args: Args) -> Result<()> {
             let prefix = format!("__ZN{cls}");
             let rest = slice(init, prefix.len(), init.len());
             let digits: String = slice(rest, 0, 3).chars().filter(char::is_ascii_digit).collect();
-            if !init.starts_with(&prefix) || digits.is_empty() || !slice(rest, digits.len(), rest.len()).starts_with("initWith") {
+            if !init.starts_with(&prefix)
+                || digits.is_empty()
+                || !slice(rest, digits.len(), rest.len()).starts_with("initWith")
+            {
                 continue;
             }
             let length: usize = digits.parse()?;
@@ -192,7 +227,11 @@ pub fn run(args: Args) -> Result<()> {
             }
             let method = format!("{}{}", method[..1].to_lowercase(), &method[1..]);
             let factory = format!("{prefix}{}{method}{}", method.len(), slice(rest, digits.len() + length, rest.len()));
-            candidates.entry(factory).or_default().push((start, named[0].clone(), format!("allocates, then the virtual {init} at vtable +{}", offsets[1])));
+            candidates.entry(factory).or_default().push((
+                start,
+                named[0].clone(),
+                format!("allocates, then the virtual {init} at vtable +{}", offsets[1]),
+            ));
         }
     }
     for (factory, found) in &candidates {
@@ -204,12 +243,17 @@ pub fn run(args: Args) -> Result<()> {
     let factories = pairs_len(&pairs) - constructed;
     // VNOP wrappers: an unpaired function whose only named data is one operation descriptor, in kpi_vfs.c's range.
     let is_desc = |n: &String| n.starts_with("_vnop_") && n.ends_with("_desc");
-    let mut descriptors: HashMap<u64, String> = records::named(&pairing, "data")?.into_iter().filter(|(_, n)| is_desc(n)).collect();
+    let mut descriptors: HashMap<u64, String> =
+        records::named(&pairing, "data")?.into_iter().filter(|(_, n)| is_desc(n)).collect();
     descriptors.extend(records::pairs(&reviewed, "data")?.into_iter().filter(|(_, n)| is_desc(n)));
-    let wrappers_paired: Vec<(u64, String)> = records::named(&pairing, "functions")?.into_iter().filter(|(_, n)| n.starts_with("_VNOP_")).collect();
+    let wrappers_paired: Vec<(u64, String)> =
+        records::named(&pairing, "functions")?.into_iter().filter(|(_, n)| n.starts_with("_VNOP_")).collect();
     let mut wrapper_names: HashSet<String> = wrappers_paired.iter().map(|w| w.1.clone()).collect();
     wrapper_names.extend(records::pairs(&reviewed, "functions")?.into_iter().map(|p| p.1));
-    let (low, high) = (wrappers_paired.iter().map(|w| w.0).min().unwrap_or(0), wrappers_paired.iter().map(|w| w.0).max().unwrap_or(0));
+    let (low, high) = (
+        wrappers_paired.iter().map(|w| w.0).min().unwrap_or(0),
+        wrappers_paired.iter().map(|w| w.0).max().unwrap_or(0),
+    );
     let mut wrappers: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for i in 0..starts.len().saturating_sub(1) {
         let start = starts[i];
@@ -220,7 +264,11 @@ pub fn run(args: Args) -> Result<()> {
         if !(40..=1200).contains(&size) {
             continue;
         }
-        let named: BTreeSet<&String> = scan(kernel.read_of(start, size.min(160))?, start).refs.iter().filter_map(|r| descriptors.get(&r.target)).collect();
+        let named: BTreeSet<&String> = scan(kernel.read_of(start, size.min(160))?, start)
+            .refs
+            .iter()
+            .filter_map(|r| descriptors.get(&r.target))
+            .collect();
         if named.len() == 1 {
             wrappers.entry((*named.iter().next().unwrap()).clone()).or_default().push(start);
         }
@@ -228,7 +276,14 @@ pub fn run(args: Args) -> Result<()> {
     for (descriptor, found) in &wrappers {
         let name = format!("_VNOP_{}", descriptor["_vnop_".len()..descriptor.len() - "_desc".len()].to_uppercase());
         if found.len() == 1 && !wrapper_names.contains(&name) {
-            add(&mut pairs, &mut paired, found[0], name, descriptor, "the one unpaired function in kpi_vfs.c's range that passes this operation descriptor");
+            add(
+                &mut pairs,
+                &mut paired,
+                found[0],
+                name,
+                descriptor,
+                "the one unpaired function in kpi_vfs.c's range that passes this operation descriptor",
+            );
         }
     }
     let vnops = pairs_len(&pairs) - constructed - factories;

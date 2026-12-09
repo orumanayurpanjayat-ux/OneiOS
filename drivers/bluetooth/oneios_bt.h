@@ -103,9 +103,11 @@ struct obt_shim {
 	bool vsc_empty;
 	bool dup_bypass;
 	bool awdl_active;                       /* test/override: LE scan coex shaping active (or oneios_awdl_active()) */
+	uint32_t infra_freq_mhz;                /* test/override: Wi-Fi infra freq in MHz (or oneios_awdl_infra_freq()) */
 };
 extern bool obt_vsc_empty;                      /* oneios_bt.c: the mode of every new client's shim */
 int oneios_awdl_active(void);                   /* weak default 0; overridden by OneiOSAwdl.cpp while Wonder runs */
+uint32_t oneios_awdl_infra_freq(void);          /* weak default 0; overridden by OneiOSAwdl.cpp from en0 OW_STATE */
 unsigned obt_local_answer(struct obt_shim *s, const uint8_t *cmd, size_t n, uint8_t ev[OBT_LOCAL_EVENT_MAX]);
 unsigned obt_fix_event(struct obt_shim *s, uint8_t *e, size_t n);     /* bit 0 mask seen, bit 1 status rewritten */
 int obt_fix_command(const struct obt_shim *s, uint8_t *c, size_t n);  /* 1 if changed */

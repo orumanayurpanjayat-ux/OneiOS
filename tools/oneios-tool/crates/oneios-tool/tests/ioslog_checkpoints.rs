@@ -23,13 +23,19 @@ use std::process::Command;
 use store::{Layout, Store};
 
 fn tool() -> PathBuf {
-    std::env::var_os("ONEIOS_TOOL").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_oneios-tool")))
+    std::env::var_os("ONEIOS_TOOL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_oneios-tool")))
 }
 
 /// `oneios-tool ioslog ARGS`: (exit status, stdout, stderr).
 fn ioslog(args: &[&str]) -> (i32, String, String) {
     let out = Command::new(tool()).arg("ioslog").args(args).output().unwrap();
-    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
 }
 
 /// Every file below a folder: path -> contents.
@@ -40,7 +46,10 @@ fn files(root: &Path) -> BTreeMap<String, Vec<u8>> {
             if path.is_dir() {
                 walk(root, &path, out);
             } else {
-                out.insert(path.strip_prefix(root).unwrap().to_str().unwrap().to_string(), std::fs::read(&path).unwrap());
+                out.insert(
+                    path.strip_prefix(root).unwrap().to_str().unwrap().to_string(),
+                    std::fs::read(&path).unwrap(),
+                );
             }
         }
     }
@@ -80,7 +89,10 @@ fn states(dir: &Path) -> (PathBuf, PathBuf, bool) {
         Some(archive) => {
             // as the phone's Data volume has it: /private/var is the volume's root (tests/ioslog/compare.sh step 3)
             let mut persist: Vec<String> = Vec::new();
-            for e in std::fs::read_dir(archive).unwrap_or_else(|e| panic!("ONEIOS_TEST_LOGARCHIVE {}: {e}", archive.display())).flatten() {
+            for e in std::fs::read_dir(archive)
+                .unwrap_or_else(|e| panic!("ONEIOS_TEST_LOGARCHIVE {}: {e}", archive.display()))
+                .flatten()
+            {
                 let name = e.file_name().to_str().unwrap().to_string();
                 let to = match name.as_str() {
                     "Persist" | "Special" | "Signpost" | "HighVolume" | "timesync" => format!("db/diagnostics/{name}"),
@@ -88,7 +100,11 @@ fn states(dir: &Path) -> (PathBuf, PathBuf, bool) {
                     _ => format!("db/uuidtext/{name}"),
                 };
                 if name == "Persist" {
-                    persist = std::fs::read_dir(e.path()).unwrap().flatten().map(|f| f.file_name().to_str().unwrap().to_string()).collect();
+                    persist = std::fs::read_dir(e.path())
+                        .unwrap()
+                        .flatten()
+                        .map(|f| f.file_name().to_str().unwrap().to_string())
+                        .collect();
                 }
                 for root in [&older, &newer] {
                     if e.path().is_dir() {
@@ -109,7 +125,11 @@ fn states(dir: &Path) -> (PathBuf, PathBuf, bool) {
         None => {
             for (root, grown) in [(&older, false), (&newer, true)] {
                 store::put(root, "db/diagnostics/Persist/0000000000000001.tracev3", &header(7, 1));
-                store::put(root, "db/diagnostics/Special/0000000000000002.tracev3", &[header(5, 9), store::pattern(if grown { 150_000 } else { 60_000 }, 2)].concat());
+                store::put(
+                    root,
+                    "db/diagnostics/Special/0000000000000002.tracev3",
+                    &[header(5, 9), store::pattern(if grown { 150_000 } else { 60_000 }, 2)].concat(),
+                );
                 store::put(root, "db/diagnostics/timesync/0000000000000001.timesync", b"");
                 store::put(root, "db/uuidtext/AB/CDEF0123456789ABCDEF0123456789", b"uuidtext");
                 store::put(root, "db/uuidtext/dsc/0123456789ABCDEF0123456789ABCDEF", b"dsc");
@@ -175,9 +195,21 @@ fn the_log_of_the_newest_checkpoint_that_passes() {
     assert!(want_old != want_new && want_old.saved != want_new.saved, "the two states hold the same log");
     assert_eq!(want_new.boots.0, 0, "ioslog boots of the newer state's folder");
     if real {
-        assert!(want_old.csv != want_new.csv && want_old.csv.len() > 10_000, "the older state's CSV has {} bytes", want_old.csv.len());
-        assert_eq!((want_old.boots.0, want_old.checks.0, want_new.checks.0), (0, 0, 0), "boots and checks of the folders");
-        eprintln!("a real log: CSV of {} bytes (older state) and {} bytes (newer state)", want_old.csv.len(), want_new.csv.len());
+        assert!(
+            want_old.csv != want_new.csv && want_old.csv.len() > 10_000,
+            "the older state's CSV has {} bytes",
+            want_old.csv.len()
+        );
+        assert_eq!(
+            (want_old.boots.0, want_old.checks.0, want_new.checks.0),
+            (0, 0, 0),
+            "boots and checks of the folders"
+        );
+        eprintln!(
+            "a real log: CSV of {} bytes (older state) and {} bytes (newer state)",
+            want_old.csv.len(),
+            want_new.csv.len()
+        );
     }
 
     type Damage = fn(&mut Store, &Layout, &Layout);
@@ -217,8 +249,19 @@ fn the_log_of_the_newest_checkpoint_that_passes() {
         let image = s.write(&dir.join(format!("case-{n}.img")));
         let (got, said) = log_of(&image, &format!("{image} (volume 2, Data)"), options, &dir);
         let want = if *is_older { &want_old } else { &want_new };
-        assert!(got.saved == want.saved, "{case}: `save` wrote other files than the {} state has ({} and {})", if *is_older { "older" } else { "newer" }, got.saved.len(), want.saved.len());
-        assert!(got.csv == want.csv, "{case}: the CSV of `show` differs ({} and {} bytes)", got.csv.len(), want.csv.len());
+        assert!(
+            got.saved == want.saved,
+            "{case}: `save` wrote other files than the {} state has ({} and {})",
+            if *is_older { "older" } else { "newer" },
+            got.saved.len(),
+            want.saved.len()
+        );
+        assert!(
+            got.csv == want.csv,
+            "{case}: the CSV of `show` differs ({} and {} bytes)",
+            got.csv.len(),
+            want.csv.len()
+        );
         assert_eq!(got.boots, want.boots, "{case}: boots\n{said}");
         assert_eq!(got.checks, want.checks, "{case}: checks\n{said}");
         for part in *says {
@@ -240,7 +283,12 @@ fn the_log_of_the_newest_checkpoint_that_passes() {
         let (status, out, said) = ioslog(&[command, &image, "--apfs", "own"]);
         assert_eq!((status, out.as_str()), (1, ""), "{command}: {said}");
         assert!(said.starts_with(&format!("ioslog: {image}: none of the 3 container superblocks can be read:\n  xid 6 at block 4: refused the container superblock at block 4 (0x4)")), "{said}");
-        assert!(said.contains("\n  xid 5 at block 2: refused the container's object map at block ") && said.contains("\n  xid 5 at block 0: refused the container's object map at block ") && !said.contains("short read"), "{said}");
+        assert!(
+            said.contains("\n  xid 5 at block 2: refused the container's object map at block ")
+                && said.contains("\n  xid 5 at block 0: refused the container's object map at block ")
+                && !said.contains("short read"),
+            "{said}"
+        );
     }
     // the Data volume passes at no checkpoint, the others do: the error names the volume
     let mut s = good.clone();
@@ -249,14 +297,22 @@ fn the_log_of_the_newest_checkpoint_that_passes() {
     let image = s.write(&dir.join("case-volume.img"));
     let (status, _, said) = ioslog(&["boots", &image, "--apfs", "own"]);
     assert_eq!(status, 1, "{said}");
-    assert!(said.contains("no volume with a unified log:") && said.contains("volume 2 cannot be read at any of the 2 checkpoints:") && said.matches("refused the node of the file-system tree at block ").count() == 2, "{said}");
+    assert!(
+        said.contains("no volume with a unified log:")
+            && said.contains("volume 2 cannot be read at any of the 2 checkpoints:")
+            && said.matches("refused the node of the file-system tree at block ").count() == 2,
+        "{said}"
+    );
     assert!(said.contains("volume 0 (Preboot): no log folders") && !said.contains("short read"), "{said}");
 
     if std::env::var_os("ONEIOS_TEST_FUSE").is_some() {
         // apfs-fuse reads the newest checkpoint: the good store must be the newer state for it too
         let image = good.write(&dir.join("good.img"));
         let (got, said) = log_of(&image, &format!("{image} (volume 2, through apfs-fuse)"), &["--apfs", "fuse"], &dir);
-        assert!(got.saved == want_new.saved && got.csv == want_new.csv, "apfs-fuse reads another log from the good store: {said}");
+        assert!(
+            got.saved == want_new.saved && got.csv == want_new.csv,
+            "apfs-fuse reads another log from the good store: {said}"
+        );
         eprintln!("apfs-fuse reads the good store as its newer state ({} files)", got.saved.len());
     }
     if keep.is_none() {

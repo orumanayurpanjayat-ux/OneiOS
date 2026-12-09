@@ -117,7 +117,12 @@ pub struct Locate {
 impl Locate {
     pub fn from_env() -> Locate {
         let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-        Locate { kc: var("ONEIOS_KC"), kernel: var("ONEIOS_KERNEL"), index_parent: var("ONEIOS_KSYM_INDEX"), ..Locate::default() }
+        Locate {
+            kc: var("ONEIOS_KC"),
+            kernel: var("ONEIOS_KERNEL"),
+            index_parent: var("ONEIOS_KSYM_INDEX"),
+            ..Locate::default()
+        }
     }
 
     /// The OneiOS checkouts to look in: the one above the tool or the current folder, and for a git worktree
@@ -193,9 +198,15 @@ fn file_id(path: &Path, parent: &Path, rehash: bool) -> Result<FileId> {
     let meta = std::fs::metadata(path).with_context(|| format!("{}", path.display()))?;
     let full = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let key = full.display().to_string();
-    let stamp = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    let stamp = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
     let cache_path = parent.join("hashes.json");
-    let mut cache: BTreeMap<String, (u64, u64, String)> = std::fs::read_to_string(&cache_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut cache: BTreeMap<String, (u64, u64, String)> =
+        std::fs::read_to_string(&cache_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     if !rehash {
         if let Some((bytes, time, sha256)) = cache.get(&key) {
             if *bytes == meta.len() && *time == stamp && stamp != 0 {
@@ -228,7 +239,12 @@ fn record_of(kc: &Path) -> Option<Record> {
     let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
     let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
     let kernel = &value["inputs"]["kernel"];
-    Some(Record { path, kc_sha256: text(&value["sha256"]), kernel_path: text(&kernel["path"]), kernel_sha256: text(&kernel["sha256"]) })
+    Some(Record {
+        path,
+        kc_sha256: text(&value["sha256"]),
+        kernel_path: text(&kernel["path"]),
+        kernel_sha256: text(&kernel["sha256"]),
+    })
 }
 
 /// The files in use and their index.
@@ -248,7 +264,9 @@ pub fn open(loc: &Locate, err: &mut dyn Write) -> Result<Session> {
     let (kc_path, kc_how) = match &loc.kc {
         Some(path) => (path.clone(), "given"),
         None => (
-            newest("kernel.kc", |_| true).ok_or_else(|| anyhow!("no kernel collection: give --kc PATH/kernel.kc (none under out/kernel/*/ of this checkout)"))?,
+            newest("kernel.kc", |_| true).ok_or_else(|| {
+                anyhow!("no kernel collection: give --kc PATH/kernel.kc (none under out/kernel/*/ of this checkout)")
+            })?,
             "the newest under out/kernel",
         ),
     };
@@ -256,7 +274,11 @@ pub fn open(loc: &Locate, err: &mut dyn Write) -> Result<Session> {
     let record = record_of(&kc_path).filter(|r| {
         let ours = r.kc_sha256 == kc.sha256;
         if !ours {
-            warnings.push(format!("{} is the record of another kernel.kc ({}): it says nothing about this one", r.path.display(), short(&r.kc_sha256)));
+            warnings.push(format!(
+                "{} is the record of another kernel.kc ({}): it says nothing about this one",
+                r.path.display(),
+                short(&r.kc_sha256)
+            ));
         }
         ours
     });
@@ -273,7 +295,9 @@ pub fn open(loc: &Locate, err: &mut dyn Write) -> Result<Session> {
             let mut candidates = vec![named];
             candidates.extend(kernel_candidates());
             for candidate in candidates {
-                if candidate.is_file() && file_id(&candidate, &parent, loc.rehash).is_ok_and(|id| id.sha256 == record.kernel_sha256) {
+                if candidate.is_file()
+                    && file_id(&candidate, &parent, loc.rehash).is_ok_and(|id| id.sha256 == record.kernel_sha256)
+                {
                     kernel_how = "the one the collection's prelink record names".into();
                     pick = Some(candidate);
                     break;
@@ -299,7 +323,8 @@ pub fn open(loc: &Locate, err: &mut dyn Write) -> Result<Session> {
         wanted = Index::open(&dir).map(|index| index.meta.dwarf.kind != "dsym").unwrap_or(true);
     }
     if wanted {
-        let _ = writeln!(err, "oneios-tool sym kernel: no index of this pair in {}: building it (once)", parent.display());
+        let _ =
+            writeln!(err, "oneios-tool sym kernel: no index of this pair in {}: building it (once)", parent.display());
         let seconds = build(&dir, &kc_path, &kc, kernel_path.as_deref().zip(kernel.as_ref()), loc)?;
         let _ = writeln!(err, "oneios-tool sym kernel: index built in {seconds:.1} s");
         built = Some(seconds);
@@ -312,7 +337,11 @@ pub fn open(loc: &Locate, err: &mut dyn Write) -> Result<Session> {
         "kc      {}  sha256 {}  ({kc_how}; {}, link base {:#x})",
         kc.path,
         kc.sha256,
-        if meta.fileset { format!("{} members", meta.members.len()) } else { "not a collection: a plain Mach-O".to_string() },
+        if meta.fileset {
+            format!("{} members", meta.members.len())
+        } else {
+            "not a collection: a plain Mach-O".to_string()
+        },
         meta.link_base
     ));
     match &kernel {
@@ -352,7 +381,10 @@ pub fn open(loc: &Locate, err: &mut dyn Write) -> Result<Session> {
         }
         if meta.own_symbols != 0 {
             if meta.own_agree == meta.own_symbols {
-                notes.push(format!("pair    {} symbols the collection keeps for the kernel are all where this kernel's symbols land", meta.own_symbols));
+                notes.push(format!(
+                    "pair    {} symbols the collection keeps for the kernel are all where this kernel's symbols land",
+                    meta.own_symbols
+                ));
             } else {
                 warnings.push(format!(
                     "only {} of the {} symbols the collection keeps for the kernel are where this kernel's symbols land: the two files do not belong together",
@@ -379,7 +411,8 @@ fn build(dir: &Path, kc_path: &Path, kc: &FileId, kernel: Option<(&Path, &FileId
     let start = std::time::Instant::now();
     let kc_map = oneios_common::Map::open(kc_path)?;
     let kc_image = fileset::parse(&kc_map, true).with_context(|| format!("{}", kc_path.display()))?;
-    let jobs = loc.jobs.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)).clamp(1, 64);
+    let jobs =
+        loc.jobs.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)).clamp(1, 64);
     let mut kernel_image = None;
     let mut lines = dwarf::Lines::default();
     if let Some((path, _)) = kernel {
@@ -507,7 +540,8 @@ pub fn name(index: &Index, kind: Kind, addr: u64, line: Option<usize>, reading: 
         match index.to_kc(addr) {
             Some(kc_addr) => Some(kc_addr),
             None => {
-                named.note = Some("not in a segment of the unprelinked kernel that the collection's kernel has".to_string());
+                named.note =
+                    Some("not in a segment of the unprelinked kernel that the collection's kernel has".to_string());
                 None
             }
         }
@@ -536,7 +570,12 @@ pub fn name(index: &Index, kind: Kind, addr: u64, line: Option<usize>, reading: 
     if kind.is_return() && reading.call_sites && named.member.is_some() {
         // A return address is the instruction after the call. The call's own line can be another one, and a
         // call that never returns can be the last instruction of its function.
-        let mut call = Named { kind: "call".into(), address: hex(kc_addr.wrapping_sub(4)), space: "collection".into(), ..Named::default() };
+        let mut call = Named {
+            kind: "call".into(),
+            address: hex(kc_addr.wrapping_sub(4)),
+            space: "collection".into(),
+            ..Named::default()
+        };
         fill(&mut call, index, kc_addr.wrapping_sub(4));
         let same_function = call.symbol == named.symbol && call.member == named.member;
         if !same_function || call.frames != named.frames {
@@ -574,12 +613,17 @@ pub fn name_block(index: &Index, block: &Block, log: Option<&str>, slide: Option
     let computed = block.ram_base.zip(block.link_base).map(|(ram, base)| fileset::slide_of(ram, base));
     if let (Some(printed), Some(computed)) = (block.slide, computed) {
         if printed != computed {
-            warnings.push(format!("the log's slide {printed:#x} is not RAM - link base = {computed:#x}: the printed one is used"));
+            warnings.push(format!(
+                "the log's slide {printed:#x} is not RAM - link base = {computed:#x}: the printed one is used"
+            ));
         }
     }
     if let Some(base) = block.link_base {
         if base != meta.link_base {
-            warnings.push(format!("the log's kernel has link base {base:#x}, this collection {:#x}: not the collection that ran", meta.link_base));
+            warnings.push(format!(
+                "the log's kernel has link base {base:#x}, this collection {:#x}: not the collection that ran",
+                meta.link_base
+            ));
         }
     }
     let used = block.slide.or(computed).or(slide);
@@ -587,9 +631,11 @@ pub fn name_block(index: &Index, block: &Block, log: Option<&str>, slide: Option
         warnings.push("the log has no `memory: ... (slide 0x...)` line before this panic: addresses of the running kernel are not named (give --slide)".to_string());
     }
     let reading = Reading { slide: used, xnu: false, call_sites };
-    let mut frames: Vec<Named> = block.entries.iter().map(|e| name(index, e.kind, e.addr, Some(e.line), reading)).collect();
+    let mut frames: Vec<Named> =
+        block.entries.iter().map(|e| name(index, e.kind, e.addr, Some(e.line), reading)).collect();
     // A frame line that is the fault's pc itself (a fault's first one) is not a return address: no call before it.
-    let pcs: Vec<String> = frames.iter().filter(|f| f.kind == Kind::Pc.label()).filter_map(|f| f.kc_address.clone()).collect();
+    let pcs: Vec<String> =
+        frames.iter().filter(|f| f.kind == Kind::Pc.label()).filter_map(|f| f.kc_address.clone()).collect();
     for frame in frames.iter_mut().filter(|f| f.kind == Kind::Frame.label()) {
         if frame.kc_address.as_ref().is_some_and(|kc| pcs.contains(kc)) {
             frame.call_site = None;
@@ -683,7 +729,9 @@ pub fn render_block(block: &NamedBlock, full_paths: bool, out: &mut String) {
         block.text
     ));
     if let (Some(slide), Some(ram), Some(base)) = (&block.slide, &block.ram_base, &block.link_base) {
-        out.push_str(&format!("  running address = collection address + slide {slide} (RAM {ram} - link base {base})\n"));
+        out.push_str(&format!(
+            "  running address = collection address + slide {slide} (RAM {ram} - link base {base})\n"
+        ));
     } else if let Some(slide) = &block.slide {
         out.push_str(&format!("  running address = collection address + slide {slide}\n"));
     }
@@ -788,7 +836,9 @@ fn describe(session: &Session, out: &mut String) {
 
 /// Run `oneios-tool sym kernel ARGS...`; `args` are the arguments after `kernel`. Returns the exit status.
 pub fn run(args: &[String]) -> i32 {
-    let cli = match <Cli as clap::Parser>::try_parse_from(std::iter::once("oneios-tool sym kernel".to_string()).chain(args.iter().cloned())) {
+    let cli = match <Cli as clap::Parser>::try_parse_from(
+        std::iter::once("oneios-tool sym kernel".to_string()).chain(args.iter().cloned()),
+    ) {
         Ok(cli) => cli,
         Err(e) => {
             let _ = e.print();
@@ -833,7 +883,11 @@ pub fn run_cli(cli: Cli, mut loc: Locate, input: &mut dyn Read, err: &mut dyn Wr
         "json" => true,
         other => bail!("-f {other}: text or json"),
     };
-    let slide = cli.slide.as_deref().map(|s| parse_hex(s).ok_or_else(|| anyhow!("--slide {s}: not a hex number"))).transpose()?;
+    let slide = cli
+        .slide
+        .as_deref()
+        .map(|s| parse_hex(s).ok_or_else(|| anyhow!("--slide {s}: not a hex number")))
+        .transpose()?;
 
     let build_only = cli.words.first().is_some_and(|w| w == "index");
     loc.force = cli.force && build_only;
@@ -907,7 +961,8 @@ pub fn run_cli(cli: Cli, mut loc: Locate, input: &mut dyn Read, err: &mut dyn Wr
             });
         }
         for (addr, _, _) in found {
-            let mut named = name(index, Kind::Given, addr, None, Reading { slide: hand_slide, xnu: false, call_sites: false });
+            let mut named =
+                name(index, Kind::Given, addr, None, Reading { slide: hand_slide, xnu: false, call_sites: false });
             named.kind = "symbol".into();
             addresses.push(named);
         }
@@ -947,7 +1002,10 @@ pub fn run_cli(cli: Cli, mut loc: Locate, input: &mut dyn Read, err: &mut dyn Wr
             render_named(named, false, cli.full_paths, &mut line);
             // Addresses given by hand: say where the place is in the other files too.
             if let (Some(kernel), Some(first)) = (&named.kernel_address, line.find('\n')) {
-                let running = hand_slide.zip(named.kc_address.as_deref().and_then(parse_hex)).map(|(s, kc)| format!(", running {:#x}", kc.wrapping_add(s))).unwrap_or_default();
+                let running = hand_slide
+                    .zip(named.kc_address.as_deref().and_then(parse_hex))
+                    .map(|(s, kc)| format!(", running {:#x}", kc.wrapping_add(s)))
+                    .unwrap_or_default();
                 line.insert_str(first, &format!("  [xnu.macho {kernel}{running}]"));
             }
             out.push_str(&line);

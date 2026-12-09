@@ -117,7 +117,9 @@ pub fn main(command: Command) -> i32 {
         },
         Command::Mkapk { out, cert, text } => mkapk::run(&out, &cert, text.as_deref()),
         Command::Mktar { format, out } => mktar::run(&format, &out),
-        Command::IoslogFilters { tool, source, reference, work } => ioslog_filters::run(&tool, &source, &reference, &work),
+        Command::IoslogFilters { tool, source, reference, work } => {
+            ioslog_filters::run(&tool, &source, &reference, &work)
+        }
         Command::SymMakeLog { args } => sym_log::make_log(&args),
         Command::SymCases { work, logs } => sym_log::cases(&work, &logs),
         Command::Holes { file, map } => holes::run(&file, map),

@@ -8,23 +8,31 @@
 use crate::adb::{last_lines, plain, Adb, STAGE};
 use crate::phone::{installed_app, APP_ID};
 use anyhow::{anyhow, bail, Context, Result};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// What a folder must hold to be the fork's checkout, whatever its name: the app's build file (the version is
-/// read from it) and the fork's own switch script (upstream OneOS has no `oneios_switch.sh`).
-const MARKS: [&str; 2] = ["app-android/app/build.gradle.kts", "switcher/assets/oneios_switch.sh"];
+/// read from it) and the fork's own OneiOS root script (upstream OneOS has no `oneios_root.sh`).
+const MARKS: [&str; 2] = ["app-android/app/build.gradle.kts", "app-android/app/src/full/assets/root/oneios_root.sh"];
 /// What fills an `app/` that a clone without `--recurse-submodules`, or a new worktree, left empty.
 pub const SUBMODULE: &str = "git submodule update --init --remote app";
 const APK: &str = "app-android/app/build/outputs/apk/full/debug/app-full-debug.apk";
-/// The fork's three scripts and where each goes in the stage.
-const SCRIPTS: [(&str, &str); 3] = [
-    ("switcher/assets/oneios_switch.sh", "oneios_switch.sh"),
-    ("switcher/assets/oneios_return.sh", "oneios_return.sh"),
-    ("app-android/app/src/full/assets/root/oneios_root.sh", "bin/oneios_root.sh"),
-];
+const ROOT_SCRIPT_REL: &str = "app-android/app/src/full/assets/root/oneios_root.sh";
+
+/// Where `stage-scripts` reads each of the three scripts: `oneios_switch.sh` and `oneios_return.sh` come from
+/// OneiOS's `runtime/scripts/` (falling back to `<fork>/switcher/assets/` for older checkouts), while
+/// `oneios_root.sh` stays in the fork's `app-android/app/src/full/assets/root/oneios_root.sh`.
+fn stage_script_sources(repo: Option<&Path>, fork: &Path) -> Vec<(PathBuf, &'static str)> {
+    let mut out = Vec::with_capacity(3);
+    for name in ["oneios_switch.sh", "oneios_return.sh"] {
+        let from_repo = repo.map(|r| r.join("runtime/scripts").join(name)).filter(|p| p.is_file());
+        let path = from_repo.unwrap_or_else(|| fork.join("switcher/assets").join(name));
+        out.push((path, name));
+    }
+    out.push((fork.join(ROOT_SCRIPT_REL), "bin/oneios_root.sh"));
+    out
+}
 
 pub struct Fork {
     pub dir: PathBuf,
@@ -82,7 +90,13 @@ impl Places {
             .filter(|o| o.status.success())
             .and_then(|o| Path::new(String::from_utf8_lossy(&o.stdout).trim()).parent().map(Path::to_path_buf))
             .filter(|p| p.is_dir());
-        Ok(Places { option: option.map(str::to_string), env: std::env::var("ONEOS_DIR").ok().filter(|d| !d.is_empty()), here, root, main })
+        Ok(Places {
+            option: option.map(str::to_string),
+            env: std::env::var("ONEOS_DIR").ok().filter(|d| !d.is_empty()),
+            here,
+            root,
+            main,
+        })
     }
 }
 
@@ -115,7 +129,11 @@ pub fn look(p: &Places) -> Result<(Fork, Vec<String>)> {
     if let Some(dir) = &p.env {
         let fork = named(dir, "ONEOS_DIR")?;
         // the environment is easy to forget: say so when it takes the place of the submodule
-        let notes = app.iter().filter(|a| folder(a) == Folder::Checkout && !same(a, &fork.dir)).map(|a| format!("ONEOS_DIR is set, so {} is not used", a.display())).collect();
+        let notes = app
+            .iter()
+            .filter(|a| folder(a) == Folder::Checkout && !same(a, &fork.dir))
+            .map(|a| format!("ONEOS_DIR is set, so {} is not used", a.display()))
+            .collect();
         return Ok((fork, notes));
     }
     if folder(&p.here) == Folder::Checkout {
@@ -139,16 +157,30 @@ pub fn look(p: &Places) -> Result<(Fork, Vec<String>)> {
         let submodule = dir.file_name().is_some_and(|n| n == "app");
         let at = dir.parent().unwrap_or(Path::new(".")).display().to_string();
         match folder(&dir) {
-            Folder::Checkout => return Ok((Fork { dir, how }, passed.into_iter().filter(|p| p.1).map(|p| p.0).collect())),
+            Folder::Checkout => {
+                return Ok((Fork { dir, how }, passed.into_iter().filter(|p| p.1).map(|p| p.0).collect()))
+            }
             Folder::NotThere => passed.push((format!("{} is not there", dir.display()), false)),
-            Folder::Empty if submodule => passed.push((format!("{} is empty: the app submodule is not initialised (in {at}: {SUBMODULE})", dir.display()), true)),
+            Folder::Empty if submodule => passed.push((
+                format!("{} is empty: the app submodule is not initialised (in {at}: {SUBMODULE})", dir.display()),
+                true,
+            )),
             Folder::Empty => passed.push((format!("{} is empty", dir.display()), true)),
-            Folder::Lacks(mark) if submodule => passed.push((format!("{} is not the fork's checkout (no {mark}; in {at}: {SUBMODULE})", dir.display()), true)),
-            Folder::Lacks(mark) => passed.push((format!("{} is not the fork's checkout (no {mark})", dir.display()), true)),
+            Folder::Lacks(mark) if submodule => passed.push((
+                format!("{} is not the fork's checkout (no {mark}; in {at}: {SUBMODULE})", dir.display()),
+                true,
+            )),
+            Folder::Lacks(mark) => {
+                passed.push((format!("{} is not the fork's checkout (no {mark})", dir.display()), true))
+            }
         }
     }
     if passed.is_empty() {
-        passed.push(("the current folder is not inside a OneiOS checkout (or ONEIOS_ROOT=), so there is no app/ to look in".to_string(), false));
+        passed.push((
+            "the current folder is not inside a OneiOS checkout (or ONEIOS_ROOT=), so there is no app/ to look in"
+                .to_string(),
+            false,
+        ));
     }
     bail!(
         "no OneOS checkout (a folder with {} and {}): {}. Name one with --oneos DIR or ONEOS_DIR, or get the submodule (in the OneiOS checkout: {SUBMODULE})",
@@ -184,19 +216,31 @@ pub fn source_version(fork: &Fork) -> Result<Version> {
     let path = fork.dir.join("app-android/app/build.gradle.kts");
     let text = fs::read_to_string(&path).with_context(|| path.display().to_string())?;
     let quoted = |key: &str| -> Option<String> {
-        text.lines().find_map(|l| l.trim().strip_prefix(key)?.trim().strip_prefix("= \"")?.strip_suffix('"').map(str::to_string))
+        text.lines().find_map(|l| {
+            l.trim().strip_prefix(key)?.trim().strip_prefix("= \"")?.strip_suffix('"').map(str::to_string)
+        })
     };
     // Since the fork's 0.5.14 (2026-11-15) both are counted from git, as Gradle does it: `versionCode = 143 +
     // commitsSinceBase`, `versionName = "0.5." + (14 + commitsSinceBase)`, commitsSinceBase = `git rev-list --count
     // <versionBase>..HEAD` (0 when git cannot tell, as the script's catch does). Literal values still read as before.
     let commits = || -> u64 {
         text.lines()
-            .find_map(|l| l.trim().strip_prefix("val versionBase")?.trim().strip_prefix("= \"")?.split('"').next().map(str::to_string))
+            .find_map(|l| {
+                l.trim()
+                    .strip_prefix("val versionBase")?
+                    .trim()
+                    .strip_prefix("= \"")?
+                    .split('"')
+                    .next()
+                    .map(str::to_string)
+            })
             .and_then(|base| git(fork, &["rev-list", "--count", &format!("{base}..HEAD")]))
             .and_then(|n| n.trim().parse().ok())
             .unwrap_or(0)
     };
-    let value = |key: &str| text.lines().find_map(|l| l.trim().strip_prefix(key)?.trim().strip_prefix('=').map(|v| v.trim().to_string()));
+    let value = |key: &str| {
+        text.lines().find_map(|l| l.trim().strip_prefix(key)?.trim().strip_prefix('=').map(|v| v.trim().to_string()))
+    };
     let code = value("versionCode").and_then(|v| match v.split_once('+') {
         Some((n, rest)) if rest.trim() == "commitsSinceBase" => n.trim().parse::<u64>().ok().map(|n| n + commits()),
         _ => v.parse().ok(),
@@ -204,7 +248,8 @@ pub fn source_version(fork: &Fork) -> Result<Version> {
     let counted_name = value("versionName").and_then(|v| {
         let (prefix, rest) = v.strip_prefix('"')?.split_once("\" + (")?;
         let (n, tail) = rest.split_once('+')?;
-        (tail.trim() == "commitsSinceBase)").then(|| n.trim().parse::<u64>().ok().map(|n| format!("{prefix}{}", n + commits())))?
+        (tail.trim() == "commitsSinceBase)")
+            .then(|| n.trim().parse::<u64>().ok().map(|n| format!("{prefix}{}", n + commits())))?
     });
     let series = fs::read_to_string(fork.dir.join("app-android/gradle.properties"))
         .ok()
@@ -212,7 +257,9 @@ pub fn source_version(fork: &Fork) -> Result<Version> {
         .filter(|v| !v.is_empty());
     Ok(Version {
         id: quoted("applicationId").ok_or_else(|| anyhow!("{}: no applicationId", path.display()))?,
-        name: counted_name.or_else(|| quoted("versionName")).ok_or_else(|| anyhow!("{}: no versionName", path.display()))?,
+        name: counted_name
+            .or_else(|| quoted("versionName"))
+            .ok_or_else(|| anyhow!("{}: no versionName", path.display()))?,
         code: code.ok_or_else(|| anyhow!("{}: no versionCode", path.display()))?,
         series,
     })
@@ -230,7 +277,9 @@ pub fn apk_certs(path: &Path) -> Result<Vec<String>> {
     let bytes = fs::read(path).with_context(|| path.display().to_string())?;
     let zip = apk_info_zip::ZipEntry::new(bytes).map_err(|e| anyhow!("{}: not an APK: {e}", path.display()))?;
     let mut found: Vec<(u8, Vec<String>)> = Vec::new();
-    let mut take = |rank: u8, certs: &[apk_info_zip::CertificateInfo]| found.push((rank, certs.iter().map(|c| c.sha256_fingerprint.to_lowercase().replace(':', "")).collect()));
+    let mut take = |rank: u8, certs: &[apk_info_zip::CertificateInfo]| {
+        found.push((rank, certs.iter().map(|c| c.sha256_fingerprint.to_lowercase().replace(':', "")).collect()))
+    };
     for s in zip.get_signatures_other().map_err(|e| anyhow!("{}: its signing block: {e}", path.display()))? {
         match &s {
             S::V32(c) => take(5, c),
@@ -244,7 +293,11 @@ pub fn apk_certs(path: &Path) -> Result<Vec<String>> {
         take(1, &c);
     }
     found.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut certs = found.into_iter().map(|(_, certs)| certs).find(|c| !c.is_empty()).ok_or_else(|| anyhow!("{}: no signing certificate found", path.display()))?;
+    let mut certs = found
+        .into_iter()
+        .map(|(_, certs)| certs)
+        .find(|c| !c.is_empty())
+        .ok_or_else(|| anyhow!("{}: no signing certificate found", path.display()))?;
     certs.sort();
     certs.dedup();
     Ok(certs)
@@ -254,7 +307,11 @@ pub fn apk_certs(path: &Path) -> Result<Vec<String>> {
 pub fn installed_certs(adb: &Adb, id: &str) -> Result<Vec<String>> {
     plain(id, "the application id")?;
     let r = adb.shell(&format!("pm path {id}"))?;
-    let path = r.out.lines().find_map(|l| l.trim().strip_prefix("package:")).ok_or_else(|| anyhow!("pm path {id} names no APK: {}", last_lines(&r.out, 1)))?;
+    let path = r
+        .out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("package:"))
+        .ok_or_else(|| anyhow!("pm path {id} names no APK: {}", last_lines(&r.out, 1)))?;
     if !path.ends_with(".apk") || !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-/~=".contains(&b)) {
         bail!("pm path {id} gave a path this tool does not read: {path}");
     }
@@ -263,14 +320,14 @@ pub fn installed_certs(adb: &Adb, id: &str) -> Result<Vec<String>> {
     let mut file = fs::File::create(&local).with_context(|| local.display().to_string())?;
     std::io::copy(child.stdout.as_mut().expect("piped"), &mut file).context("copying the installed APK")?;
     let status = child.wait()?;
-    let certs = if status.success() { apk_certs(&local) } else { Err(anyhow!("adb exec-out cat {path} ended with {status}")) };
+    let certs =
+        if status.success() { apk_certs(&local) } else { Err(anyhow!("adb exec-out cat {path} ended with {status}")) };
     let _ = fs::remove_file(&local);
     certs
 }
 
 fn file_facts(path: &Path) -> Result<(u64, String)> {
-    let bytes = fs::read(path).with_context(|| path.display().to_string())?;
-    Ok((bytes.len() as u64, oneios_common::hex(&Sha256::digest(&bytes))))
+    oneios_common::sha256_file(path)
 }
 
 // ---------------------------------------------------------------- version
@@ -301,7 +358,11 @@ pub fn version(fork: &Fork, serial: Option<&str>, no_phone: bool) -> Result<()> 
         Ok(adb) => match installed_app(&adb, &v.id)? {
             None => println!("installed: {} is not installed on {}", v.id, adb.serial),
             Some((code, name)) => {
-                println!("installed: {name} (versionCode {code}) on {}{}", adb.serial, if code == v.code { "" } else { ": not the source's versionCode" });
+                println!(
+                    "installed: {name} (versionCode {code}) on {}{}",
+                    adb.serial,
+                    if code == v.code { "" } else { ": not the source's versionCode" }
+                );
                 match installed_certs(&adb, &v.id) {
                     Ok(certs) => println!("installed certificate sha256: {}", certs.join(", ")),
                     Err(e) => println!("installed certificate: not read ({e:#})"),
@@ -336,7 +397,11 @@ pub fn build(fork: &Fork, no_test: bool) -> Result<()> {
         tasks.remove(0);
     }
     println!("cd {} && ./gradlew {}", dir.display(), tasks.join(" "));
-    let status = Command::new("./gradlew").args(&tasks).current_dir(&dir).status().with_context(|| format!("cannot start {}/gradlew", dir.display()))?;
+    let status = Command::new("./gradlew")
+        .args(&tasks)
+        .current_dir(&dir)
+        .status()
+        .with_context(|| format!("cannot start {}/gradlew", dir.display()))?;
     if !status.success() {
         bail!("gradlew ended with {status} (prerequisites: oneios-tool app doctor)");
     }
@@ -391,14 +456,26 @@ pub fn doctor(fork: &Fork) -> Result<()> {
     let gradlew = fork.dir.join("app-android/gradlew");
     c.line(gradlew.is_file(), true, "gradlew", &gradlew.display().to_string());
     // JDK 21: JAVA_HOME's, else the one on PATH
-    let java = std::env::var("JAVA_HOME").ok().filter(|h| !h.is_empty()).map(|h| Path::new(&h).join("bin/java")).unwrap_or_else(|| PathBuf::from("java"));
+    let java = std::env::var("JAVA_HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(|h| Path::new(&h).join("bin/java"))
+        .unwrap_or_else(|| PathBuf::from("java"));
     match java_major(&java) {
         Some((21, v)) => c.line(true, true, "JDK 21", &format!("{} is {v}", java.display())),
-        Some((_, v)) => c.line(false, true, "JDK 21", &format!("{} is {v}; the build's toolchain is 21 (set JAVA_HOME to a JDK 21)", java.display())),
-        None => c.line(false, true, "JDK 21", &format!("{} does not run (install a JDK 21, set JAVA_HOME)", java.display())),
+        Some((_, v)) => c.line(
+            false,
+            true,
+            "JDK 21",
+            &format!("{} is {v}; the build's toolchain is 21 (set JAVA_HOME to a JDK 21)", java.display()),
+        ),
+        None => {
+            c.line(false, true, "JDK 21", &format!("{} does not run (install a JDK 21, set JAVA_HOME)", java.display()))
+        }
     }
     // the Android SDK with platform 37
-    let local = fs::read_to_string(fork.dir.join("app-android/local.properties")).ok().and_then(|t| property(&t, "sdk.dir"));
+    let local =
+        fs::read_to_string(fork.dir.join("app-android/local.properties")).ok().and_then(|t| property(&t, "sdk.dir"));
     let sdks: Vec<(String, &str)> = [
         (std::env::var("ANDROID_HOME").ok(), "ANDROID_HOME"),
         (std::env::var("ANDROID_SDK_ROOT").ok(), "ANDROID_SDK_ROOT"),
@@ -434,20 +511,38 @@ pub fn doctor(fork: &Fork) -> Result<()> {
         None => (std::env::var("GH_PACKAGES_TOKEN").unwrap_or_default(), "GH_PACKAGES_TOKEN"),
     };
     let hint = format!("ghUsername and ghAccessToken in {} (or GH_PACKAGES_USER and GH_PACKAGES_TOKEN): a classic token with read:packages", file.display());
-    c.line(!user.is_empty(), true, "GitHub Packages user", &if user.is_empty() { hint.clone() } else { format!("set ({user_from})") });
+    c.line(
+        !user.is_empty(),
+        true,
+        "GitHub Packages user",
+        &if user.is_empty() { hint.clone() } else { format!("set ({user_from})") },
+    );
     if token.is_empty() {
         c.line(false, true, "GitHub Packages token", &hint);
     } else if token.starts_with("github_pat_") {
         c.line(false, true, "GitHub Packages token", &format!("set ({token_from}), but it is a fine-grained token, which cannot read GitHub Packages: make a classic one with read:packages"));
     } else {
         let kind = if token.starts_with("ghp_") { "a classic token" } else { "not a kind this tool knows" };
-        c.line(true, true, "GitHub Packages token", &format!("set ({token_from}; {kind}, {} characters; its scopes are not checked here: it needs read:packages)", token.len()));
+        c.line(
+            true,
+            true,
+            "GitHub Packages token",
+            &format!(
+                "set ({token_from}; {kind}, {} characters; its scopes are not checked here: it needs read:packages)",
+                token.len()
+            ),
+        );
     }
     // for install and install --release
     for (program, env, what) in [("adb", "ADB", "app install, phone"), ("gh", "GH", "app install --release")] {
         let name = std::env::var(env).ok().filter(|p| !p.is_empty()).unwrap_or_else(|| program.to_string());
         let runs = Command::new(&name).arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
-        c.line(runs, false, program, &if runs { format!("{name} runs") } else { format!("{name} does not run (needed for: {what})") });
+        c.line(
+            runs,
+            false,
+            program,
+            &if runs { format!("{name} runs") } else { format!("{name} does not run (needed for: {what})") },
+        );
     }
     if c.failed > 0 {
         bail!("{} of the build's prerequisites are missing", c.failed);
@@ -468,7 +563,19 @@ fn download_release(version: &str, repo: &str, into: &Path) -> Result<PathBuf> {
     let tag = format!("oneios-{version}");
     println!("gh release download {tag} --repo {repo} ({name})");
     let status = Command::new(&gh)
-        .args(["release", "download", &tag, "--repo", repo, "--pattern", &name, "--pattern", &format!("{name}.sha256"), "--clobber", "--dir"])
+        .args([
+            "release",
+            "download",
+            &tag,
+            "--repo",
+            repo,
+            "--pattern",
+            &name,
+            "--pattern",
+            &format!("{name}.sha256"),
+            "--clobber",
+            "--dir",
+        ])
         .arg(into)
         .status()
         .with_context(|| format!("cannot start {gh} (GitHub's CLI; or GH=)"))?;
@@ -478,14 +585,27 @@ fn download_release(version: &str, repo: &str, into: &Path) -> Result<PathBuf> {
     let apk = into.join(&name);
     let (_, sha) = file_facts(&apk)?;
     match fs::read_to_string(into.join(format!("{name}.sha256"))) {
-        Ok(line) if line.split_whitespace().next() == Some(sha.as_str()) => println!("sha256 as the release's .sha256: {sha}"),
-        Ok(line) => bail!("{}: sha256 {sha}, the release's .sha256 says {}", apk.display(), line.split_whitespace().next().unwrap_or("nothing")),
+        Ok(line) if line.split_whitespace().next() == Some(sha.as_str()) => {
+            println!("sha256 as the release's .sha256: {sha}")
+        }
+        Ok(line) => bail!(
+            "{}: sha256 {sha}, the release's .sha256 says {}",
+            apk.display(),
+            line.split_whitespace().next().unwrap_or("nothing")
+        ),
         Err(_) => println!("sha256: {sha} (the release has no .sha256 to check it against)"),
     }
     Ok(apk)
 }
 
-pub fn install(fork: Option<&Fork>, serial: Option<&str>, apk: Option<&str>, release: Option<&str>, repo: &str, downloads: &Path) -> Result<()> {
+pub fn install(
+    fork: Option<&Fork>,
+    serial: Option<&str>,
+    apk: Option<&str>,
+    release: Option<&str>,
+    repo: &str,
+    downloads: &Path,
+) -> Result<()> {
     let apk = match (apk, release) {
         (Some(_), Some(_)) => bail!("an APK path or --release VERSION, not both"),
         (Some(path), None) => PathBuf::from(path),
@@ -531,13 +651,14 @@ pub fn install(fork: Option<&Fork>, serial: Option<&str>, apk: Option<&str>, rel
 
 // ---------------------------------------------------------------- stage-scripts
 
-/// Copy the fork's oneios_switch.sh, oneios_return.sh and oneios_root.sh into the stage (for sessions started
-/// without the app), with each one's SHA-256 before and after.
+/// Copy `oneios_switch.sh`, `oneios_return.sh` (from OneiOS's `runtime/scripts/`, falling back to
+/// `<fork>/switcher/assets/`) and the fork's `oneios_root.sh` into the stage (for sessions started without the
+/// app), with each one's SHA-256 before and after.
 pub fn stage_scripts(fork: &Fork, serial: Option<&str>) -> Result<()> {
     say_fork(fork);
+    let repo = crate::cycle::repo_root().ok();
     let mut local = Vec::new();
-    for (src, dst) in SCRIPTS {
-        let path = fork.dir.join(src);
+    for (path, dst) in stage_script_sources(repo.as_deref(), &fork.dir) {
         let (_, sha) = file_facts(&path)?;
         local.push((path, dst, sha));
     }
@@ -545,7 +666,10 @@ pub fn stage_scripts(fork: &Fork, serial: Option<&str>) -> Result<()> {
     adb.need_root()?;
     adb.refuse_in_session()?;
     let sums = |adb: &Adb| -> Result<Vec<String>> {
-        let script: String = SCRIPTS.iter().map(|(_, dst)| format!("sha256sum {STAGE}/{dst} 2>/dev/null | cut -d' ' -f1 | grep . || echo none\n")).collect();
+        let script: String = local
+            .iter()
+            .map(|(_, dst, _)| format!("sha256sum {STAGE}/{dst} 2>/dev/null | cut -d' ' -f1 | grep . || echo none\n"))
+            .collect();
         Ok(adb.root_ok(&script, "reading the staged scripts' sha256")?.lines().map(str::to_string).collect())
     };
     let before = sums(&adb)?;
@@ -565,7 +689,8 @@ pub fn stage_scripts(fork: &Fork, serial: Option<&str>) -> Result<()> {
     let after = sums(&adb)?;
     let mut wrong = 0;
     for (i, (_, dst, sha)) in local.iter().enumerate() {
-        let (was, is) = (before.get(i).map(String::as_str).unwrap_or("?"), after.get(i).map(String::as_str).unwrap_or("?"));
+        let (was, is) =
+            (before.get(i).map(String::as_str).unwrap_or("?"), after.get(i).map(String::as_str).unwrap_or("?"));
         let note = if is != sha {
             wrong += 1;
             "NOT the fork's file"
@@ -627,7 +752,13 @@ mod tests {
     fn gradle(dir: &Path, body: &str) {
         let path = dir.join("app-android/app/build.gradle.kts");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, format!("android {{\n    defaultConfig {{\n        applicationId = \"com.fahadali.oneos\"\n{body}    }}\n}}\n")).unwrap();
+        fs::write(
+            path,
+            format!(
+                "android {{\n    defaultConfig {{\n        applicationId = \"com.fahadali.oneos\"\n{body}    }}\n}}\n"
+            ),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -644,8 +775,13 @@ mod tests {
         let s = Scratch::new("version-counted");
         let dir = s.dir("fork");
         let git = |args: &[&str]| {
-            let out = Command::new("git").arg("-C").arg(&dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
-                .args(args).output().unwrap();
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
@@ -680,7 +816,14 @@ mod tests {
         let app = s.dir("oneios/app");
         let e = format!("{:#}", look(&s.places()).err().expect("an empty app/ was taken for a checkout"));
         assert!(e.starts_with("no OneOS checkout"), "{e}");
-        assert!(e.contains(&format!("{} is empty: the app submodule is not initialised (in {}: git submodule update --init --remote app)", text(&app), text(&s.0.join("oneios")))), "{e}");
+        assert!(
+            e.contains(&format!(
+                "{} is empty: the app submodule is not initialised (in {}: git submodule update --init --remote app)",
+                text(&app),
+                text(&s.0.join("oneios"))
+            )),
+            "{e}"
+        );
         assert!(e.contains(&format!("{} is not there", text(&s.0.join("OneOS")))), "{e}");
     }
 
@@ -691,16 +834,23 @@ mod tests {
         let (fork, notes) = look(&s.places()).unwrap();
         assert_eq!((fork.dir, fork.how), (beside, "beside the OneiOS checkout"));
         assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].starts_with(&format!("{} is empty: the app submodule is not initialised", text(&app))) && notes[0].contains(SUBMODULE), "{notes:?}");
+        assert!(
+            notes[0].starts_with(&format!("{} is empty: the app submodule is not initialised", text(&app)))
+                && notes[0].contains(SUBMODULE),
+            "{notes:?}"
+        );
     }
 
     #[test]
     fn a_checkout_is_told_by_what_it_holds_not_by_its_name() {
         let s = Scratch::new("holds");
-        // app/ with files, but not the fork's: only the build file (upstream's branch has no oneios_switch.sh)
+        // app/ with files, but not the fork's: only the build file (upstream's branch has no oneios_root.sh)
         let app = s.dir("oneios/app/app-android/app");
         fs::write(app.join("build.gradle.kts"), "x").unwrap();
-        assert_eq!(folder(&s.0.join("oneios/app")), Folder::Lacks("switcher/assets/oneios_switch.sh"));
+        assert_eq!(
+            folder(&s.0.join("oneios/app")),
+            Folder::Lacks("app-android/app/src/full/assets/root/oneios_root.sh")
+        );
         fs::write(s.dir("oneios/other").join("README.md"), "x").unwrap();
         assert_eq!(folder(&s.0.join("oneios/other")), Folder::Lacks("app-android/app/build.gradle.kts"));
         assert_eq!(folder(&s.dir("oneios/nothing")), Folder::Empty);
@@ -708,7 +858,12 @@ mod tests {
         // a folder of any name that holds both is one
         assert_eq!(folder(&s.checkout("somewhere/else")), Folder::Checkout);
         let e = format!("{:#}", look(&s.places()).err().unwrap());
-        assert!(e.contains("oneios/app is not the fork's checkout (no switcher/assets/oneios_switch.sh; in "), "{e}");
+        assert!(
+            e.contains(
+                "oneios/app is not the fork's checkout (no app-android/app/src/full/assets/root/oneios_root.sh; in "
+            ),
+            "{e}"
+        );
         // and it is passed over, with a note, for the clone beside
         let beside = s.checkout("OneOS");
         let (fork, notes) = look(&s.places()).unwrap();
@@ -764,7 +919,13 @@ mod tests {
     fn from_a_worktree_the_main_checkout_app_and_then_the_clone_beside_it() {
         let s = Scratch::new("worktree");
         let (main, tree) = (s.dir("oneios"), s.dir("oneios/.claude/worktrees/agent-x"));
-        let places = || Places { option: None, env: None, here: tree.clone(), root: Some(tree.clone()), main: Some(main.clone()) };
+        let places = || Places {
+            option: None,
+            env: None,
+            here: tree.clone(),
+            root: Some(tree.clone()),
+            main: Some(main.clone()),
+        };
         // the worktree has no app/ (the submodule is not on its branch yet): the clone beside the main checkout
         let beside = s.checkout("OneOS");
         let (fork, notes) = look(&places()).unwrap();
@@ -784,14 +945,45 @@ mod tests {
         let s = Scratch::new("none");
         let e = format!("{:#}", look(&s.places()).err().unwrap());
         for want in [
-            "no OneOS checkout (a folder with app-android/app/build.gradle.kts and switcher/assets/oneios_switch.sh): ".to_string(),
+            "no OneOS checkout (a folder with app-android/app/build.gradle.kts and app-android/app/src/full/assets/root/oneios_root.sh): ".to_string(),
             format!("{} is not there; {} is not there", text(&s.0.join("oneios/app")), text(&s.0.join("OneOS"))),
             format!("Name one with --oneos DIR or ONEOS_DIR, or get the submodule (in the OneiOS checkout: {SUBMODULE})"),
         ] {
             assert!(e.contains(&want), "{e}\n wanted: {want}");
         }
         // outside every checkout
-        let e = format!("{:#}", look(&Places { option: None, env: None, here: s.dir("x"), root: None, main: None }).err().unwrap());
+        let e = format!(
+            "{:#}",
+            look(&Places { option: None, env: None, here: s.dir("x"), root: None, main: None }).err().unwrap()
+        );
         assert!(e.contains("the current folder is not inside a OneiOS checkout"), "{e}");
+    }
+
+    #[test]
+    fn stage_script_sources_prefers_runtime_scripts_and_falls_back_to_fork() {
+        let s = Scratch::new("stage-scripts");
+        let repo = s.dir("oneios");
+        let fork = s.checkout("fork");
+        let fallback = stage_script_sources(Some(&repo), &fork);
+        assert_eq!(
+            fallback,
+            vec![
+                (fork.join("switcher/assets/oneios_switch.sh"), "oneios_switch.sh"),
+                (fork.join("switcher/assets/oneios_return.sh"), "oneios_return.sh"),
+                (fork.join(ROOT_SCRIPT_REL), "bin/oneios_root.sh"),
+            ]
+        );
+        let rt_scripts = s.dir("oneios/runtime/scripts");
+        fs::write(rt_scripts.join("oneios_switch.sh"), "#!/bin/sh\n").unwrap();
+        fs::write(rt_scripts.join("oneios_return.sh"), "#!/bin/sh\n").unwrap();
+        let preferred = stage_script_sources(Some(&repo), &fork);
+        assert_eq!(
+            preferred,
+            vec![
+                (rt_scripts.join("oneios_switch.sh"), "oneios_switch.sh"),
+                (rt_scripts.join("oneios_return.sh"), "oneios_return.sh"),
+                (fork.join(ROOT_SCRIPT_REL), "bin/oneios_root.sh"),
+            ]
+        );
     }
 }

@@ -103,7 +103,8 @@ impl Out {
         let mut line = ev.line();
         line.push('\n');
         let mut to = self.to.lock().unwrap();
-        if to.write_all(line.as_bytes()).and_then(|()| to.flush()).is_err() && !self.broken.swap(true, Ordering::SeqCst) {
+        if to.write_all(line.as_bytes()).and_then(|()| to.flush()).is_err() && !self.broken.swap(true, Ordering::SeqCst)
+        {
             (self.on_broken)();
         }
     }
@@ -257,7 +258,15 @@ impl Req {
     pub fn list(&self, key: &str) -> Result<Vec<String>, Fail> {
         match self.take(key) {
             None => Ok(Vec::new()),
-            Some(Value::Array(items)) => items.iter().map(|v| v.as_str().filter(|t| !t.contains('\0')).map(str::to_string).ok_or_else(|| self.wrong(key, "a list of texts"))).collect(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .filter(|t| !t.contains('\0'))
+                        .map(str::to_string)
+                        .ok_or_else(|| self.wrong(key, "a list of texts"))
+                })
+                .collect(),
             Some(_) => Err(self.wrong(key, "a list of texts")),
         }
     }
@@ -270,14 +279,19 @@ impl Req {
             .iter()
             .map(|item| {
                 let object = item.as_object().ok_or_else(|| self.wrong(key, &what))?;
-                if object.keys().any(|k| !names.contains(&k.as_str())) || !object.get(names[0]).is_some_and(Value::is_string) {
+                if object.keys().any(|k| !names.contains(&k.as_str()))
+                    || !object.get(names[0]).is_some_and(Value::is_string)
+                {
                     return Err(self.wrong(key, &what));
                 }
-                names.iter().map(|name| match object.get(*name) {
-                    None | Some(Value::Null) => Ok(None),
-                    Some(Value::String(text)) if !text.contains('\0') => Ok(Some(text.clone())),
-                    Some(_) => Err(self.wrong(key, &what)),
-                }).collect()
+                names
+                    .iter()
+                    .map(|name| match object.get(*name) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(Value::String(text)) if !text.contains('\0') => Ok(Some(text.clone())),
+                        Some(_) => Err(self.wrong(key, &what)),
+                    })
+                    .collect()
             })
             .collect()
     }
@@ -298,7 +312,12 @@ mod tests {
 
     #[test]
     fn an_event_is_one_line_that_begins_with_ev() {
-        let ev = Ev::of("progress", "7").f("step", "copy").f("done", 41943040u64).f("percent", one_decimal(22.86)).opt("eta", Some(1u64)).opt("rate", None::<f64>);
+        let ev = Ev::of("progress", "7")
+            .f("step", "copy")
+            .f("done", 41943040u64)
+            .f("percent", one_decimal(22.86))
+            .opt("eta", Some(1u64))
+            .opt("rate", None::<f64>);
         assert_eq!(ev.line(), r#"{"ev":"progress","id":"7","step":"copy","done":41943040,"percent":22.9,"eta":1}"#);
         // a text with a line break, a quote and a path with a space stays one line
         let ev = Ev::of("line", "a.b-c_1").f("text", "two\nlines \"quoted\" /a b/c\t\u{1}");
@@ -316,7 +335,10 @@ mod tests {
         assert_eq!(r.str("dir").unwrap(), "/a b");
         assert_eq!((r.flag("strict").unwrap(), r.flag("quick").unwrap()), (true, false));
         assert_eq!((r.opt_u64("jobs").unwrap(), r.opt_str("list").unwrap()), (Some(2), None));
-        assert_eq!(r.objects("members", &["member", "name"]).unwrap(), vec![vec![Some("x".to_string()), Some("y".to_string())], vec![Some("z".to_string()), None]]);
+        assert_eq!(
+            r.objects("members", &["member", "name"]).unwrap(),
+            vec![vec![Some("x".to_string()), Some("y".to_string())], vec![Some("z".to_string()), None]]
+        );
         assert_eq!(r.list("only").unwrap(), ["a", "b"]);
         assert_eq!(r.done(), Ok(()));
         // a key the command does not read, a missing one, a wrong kind
@@ -325,9 +347,18 @@ mod tests {
         assert_eq!(r.str("dir"), Err(Fail::usage("sums: \"dir\" must be a text")));
         assert_eq!(r.str("list"), Err(Fail::usage("sums: \"list\" is missing")));
         assert_eq!(r.done(), Err(Fail::usage("sums has no key \"dri\"")));
-        assert_eq!(Req::parse(r#"{"id":"1","cmd":"x","n":-1}"#).unwrap().opt_u64("n"), Err(Fail::usage("x: \"n\" must be a whole number, 0 or more")));
-        assert!(Req::parse(r#"{"id":"1","cmd":"x","m":[{"name":"y"}]}"#).unwrap().objects("m", &["member", "name"]).is_err());
-        assert!(Req::parse(r#"{"id":"1","cmd":"x","m":[{"member":"y","other":"z"}]}"#).unwrap().objects("m", &["member", "name"]).is_err());
+        assert_eq!(
+            Req::parse(r#"{"id":"1","cmd":"x","n":-1}"#).unwrap().opt_u64("n"),
+            Err(Fail::usage("x: \"n\" must be a whole number, 0 or more"))
+        );
+        assert!(Req::parse(r#"{"id":"1","cmd":"x","m":[{"name":"y"}]}"#)
+            .unwrap()
+            .objects("m", &["member", "name"])
+            .is_err());
+        assert!(Req::parse(r#"{"id":"1","cmd":"x","m":[{"member":"y","other":"z"}]}"#)
+            .unwrap()
+            .objects("m", &["member", "name"])
+            .is_err());
     }
 
     #[test]
@@ -360,9 +391,12 @@ mod tests {
         }
         let said = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = said.clone();
-        let out = Out::new(Box::new(Gone), Box::new(move || {
-            count.fetch_add(1, Ordering::SeqCst);
-        }));
+        let out = Out::new(
+            Box::new(Gone),
+            Box::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
         out.send(&Ev::new("hello"));
         out.send(&Ev::new("bye"));
         assert!(out.broken());

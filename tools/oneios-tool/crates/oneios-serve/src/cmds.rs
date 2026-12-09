@@ -34,27 +34,113 @@ pub struct Spec {
 
 pub static ALL: &[Spec] = &[
     Spec { name: "wait", heavy: false, pausable: false, steps: &[("wait", "Waiting")], run: wait },
-    Spec { name: "download", heavy: true, pausable: true, steps: &[("download", "Downloading"), ("check", "Checking the file"), ("place", "Putting the file in place")], run: download },
+    Spec {
+        name: "download",
+        heavy: true,
+        pausable: true,
+        steps: &[("download", "Downloading"), ("check", "Checking the file"), ("place", "Putting the file in place")],
+        run: download,
+    },
     Spec { name: "zip-ls", heavy: false, pausable: false, steps: &[], run: zip_ls },
-    Spec { name: "zip-get", heavy: true, pausable: true, steps: &[("directory", "Reading the archive's directory"), ("download", "Downloading and checking the members")], run: zip_get },
-    Spec { name: "fetch", heavy: true, pausable: true, steps: &[("directory", "Reading the IPSW's directory"), ("download", "Downloading and checking the members")], run: fetch },
+    Spec {
+        name: "zip-get",
+        heavy: true,
+        pausable: true,
+        steps: &[
+            ("directory", "Reading the archive's directory"),
+            ("download", "Downloading and checking the members"),
+        ],
+        run: zip_get,
+    },
+    Spec {
+        name: "fetch",
+        heavy: true,
+        pausable: true,
+        steps: &[("directory", "Reading the IPSW's directory"), ("download", "Downloading and checking the members")],
+        run: fetch,
+    },
     Spec { name: "im4p", heavy: true, pausable: false, steps: &[("decode", "Decoding")], run: im4p },
-    Spec { name: "aea", heavy: true, pausable: false, steps: &[("key", "Getting the key from Apple"), ("check", "Checking what an earlier run decrypted"), ("decrypt", "Decrypting"), ("place", "Putting the file in place")], run: aea },
-    Spec { name: "receive", heavy: true, pausable: false, steps: &[("copy", "Copying the file"), ("check", "Checking the file"), ("place", "Putting the file in place")], run: receive },
-    Spec { name: "sums", heavy: true, pausable: false, steps: &[("scan", "Reading the list"), ("hash", "Checking the files")], run: sums },
+    Spec {
+        name: "aea",
+        heavy: true,
+        pausable: false,
+        steps: &[
+            ("key", "Getting the key from Apple"),
+            ("check", "Checking what an earlier run decrypted"),
+            ("decrypt", "Decrypting"),
+            ("place", "Putting the file in place"),
+        ],
+        run: aea,
+    },
+    Spec {
+        name: "receive",
+        heavy: true,
+        pausable: false,
+        steps: &[("copy", "Copying the file"), ("check", "Checking the file"), ("place", "Putting the file in place")],
+        run: receive,
+    },
+    Spec {
+        name: "sums",
+        heavy: true,
+        pausable: false,
+        steps: &[("scan", "Reading the list"), ("hash", "Checking the files")],
+        run: sums,
+    },
     Spec { name: "hashes", heavy: true, pausable: false, steps: &[("hash", "Hashing the file")], run: hashes },
     Spec { name: "verify", heavy: true, pausable: false, steps: &[("verify", "Checking the image set")], run: verify },
     Spec { name: "apfs-ls", heavy: false, pausable: false, steps: &[], run: apfs_ls },
-    Spec { name: "apfs-copy", heavy: true, pausable: false, steps: &[("scan", "Reading the volume"), ("copy", "Copying the files"), ("place", "Putting the folder in place")], run: apfs_copy },
-    Spec { name: "tweaks", heavy: true, pausable: false, steps: &[("tweaks", "Changing the Data tree"), ("place", "Writing the boot contract and the trust list")], run: tweaks },
+    Spec {
+        name: "apfs-copy",
+        heavy: true,
+        pausable: false,
+        steps: &[
+            ("scan", "Reading the volume"),
+            ("copy", "Copying the files"),
+            ("place", "Putting the folder in place"),
+        ],
+        run: apfs_copy,
+    },
+    Spec {
+        name: "tweaks",
+        heavy: true,
+        pausable: false,
+        steps: &[("tweaks", "Changing the Data tree"), ("place", "Writing the boot contract and the trust list")],
+        run: tweaks,
+    },
     Spec { name: "prelink", heavy: true, pausable: false, steps: &oneios_prelink::build::STEPS, run: prelink },
     Spec { name: "make-image", heavy: true, pausable: true, steps: &oneios_imagebuild::STEPS, run: make_image },
-    Spec { name: "stubs-check", heavy: true, pausable: false, steps: &[("check", "Checking the stubs")], run: stubs_check },
-    Spec { name: "package-check", heavy: true, pausable: false, steps: &[("check", "Checking the runtime's files")], run: package_check },
-    Spec { name: "ioslog-boots", heavy: true, pausable: false, steps: &[("read", "Reading iOS's log")], run: ioslog_boots },
-    Spec { name: "ioslog-show", heavy: true, pausable: false, steps: &[("read", "Reading iOS's log")], run: ioslog_show },
+    Spec {
+        name: "stubs-check",
+        heavy: true,
+        pausable: false,
+        steps: &[("check", "Checking the stubs")],
+        run: stubs_check,
+    },
+    Spec {
+        name: "package-check",
+        heavy: true,
+        pausable: false,
+        steps: &[("check", "Checking the runtime's files")],
+        run: package_check,
+    },
+    Spec {
+        name: "ioslog-boots",
+        heavy: true,
+        pausable: false,
+        steps: &[("read", "Reading iOS's log")],
+        run: ioslog_boots,
+    },
+    Spec {
+        name: "ioslog-show",
+        heavy: true,
+        pausable: false,
+        steps: &[("read", "Reading iOS's log")],
+        run: ioslog_show,
+    },
     Spec { name: "log-list", heavy: false, pausable: false, steps: &[], run: log_list },
     Spec { name: "log", heavy: false, pausable: false, steps: &[], run: log },
+    Spec { name: "log-summary", heavy: false, pausable: false, steps: &[], run: log_summary },
+    Spec { name: "log-bundle", heavy: false, pausable: false, steps: &[], run: log_bundle },
     Spec { name: "cpu", heavy: false, pausable: false, steps: &[], run: cpu },
 ];
 
@@ -81,11 +167,23 @@ pub fn hooks() {
 /// The `space` event of the request, and the refusal when the room is short.
 pub fn space_for(sink: &ReqSink, path: &Path, need: u64) -> Result<(), Fail> {
     let Some((folder, free)) = crate::free_bytes(path) else { return Ok(()) };
-    sink.out.send(&crate::proto::Ev::of("space", &sink.id).f("path", folder.to_string_lossy()).f("need", need).f("free", free).f("reserve", SPACE_RESERVE));
+    sink.out.send(
+        &crate::proto::Ev::of("space", &sink.id)
+            .f("path", folder.to_string_lossy())
+            .f("need", need)
+            .f("free", free)
+            .f("reserve", SPACE_RESERVE),
+    );
     if free < need.saturating_add(SPACE_RESERVE) {
         return Err(Fail::refused(
             "space",
-            format!("Not enough free space in {}: {} are needed and {} must stay free, {} are free", folder.display(), size_text(need), size_text(SPACE_RESERVE), size_text(free)),
+            format!(
+                "Not enough free space in {}: {} are needed and {} must stay free, {} are free",
+                folder.display(),
+                size_text(need),
+                size_text(SPACE_RESERVE),
+                size_text(free)
+            ),
         ));
     }
     Ok(())
@@ -225,21 +323,30 @@ fn wait(rq: &Rq) -> Result<Done, Fail> {
     drop(guard);
     let (nice, realtime) = job::nice_now();
     let threads = seen.into_inner().unwrap().len();
-    Ok(Done::new(format!("waited {seconds} s in {threads} thread{}", if threads == 1 { "" } else { "s" })).f("threads", threads).f("nice", nice).f("realtime", realtime))
+    Ok(Done::new(format!("waited {seconds} s in {threads} thread{}", if threads == 1 { "" } else { "s" }))
+        .f("threads", threads)
+        .f("nice", nice)
+        .f("realtime", realtime))
 }
 
 // ---------------------------------------------------------------- downloads
 
 fn source_of(rq: &Rq, key: &str) -> Result<String, Fail> {
     let source = rq.req.str(key)?;
-    if source.starts_with("https://") || source.starts_with("http://127.0.0.1") || source.starts_with("http://localhost") {
+    if source.starts_with("https://")
+        || source.starts_with("http://127.0.0.1")
+        || source.starts_with("http://localhost")
+    {
         return Ok(source);
     }
     if source.contains("://") {
         return Err(Fail::usage(format!("{}: \"{key}\" must be an https URL or a file's absolute path", rq.req.cmd)));
     }
     if !Path::new(&source).is_absolute() || !Path::new(&source).is_file() {
-        return Err(Fail::refused("not-found", format!("{source} is not a file (an https URL or a file's absolute path)")));
+        return Err(Fail::refused(
+            "not-found",
+            format!("{source} is not a file (an https URL or a file's absolute path)"),
+        ));
     }
     Ok(source)
 }
@@ -282,7 +389,11 @@ fn net_fail(text: String) -> Fail {
 /// The SHA-256 of a part's unbroken beginning, read from the part as the download fills it (SHA-256 has one order
 /// and the pieces arrive in any, so the hash follows the lowest piece that is not whole). `hashed` is how far it
 /// is, for the `check` step. Returns how many bytes it hashed, and their sum.
-fn hash_while_it_arrives(part: &str, frontier: &oneios_image::transfer::Frontier, hashed: &AtomicU64) -> Result<(u64, String), Fail> {
+fn hash_while_it_arrives(
+    part: &str,
+    frontier: &oneios_image::transfer::Frontier,
+    hashed: &AtomicU64,
+) -> Result<(u64, String), Fail> {
     use sha2::Digest;
     use std::os::unix::fs::FileExt;
     let (mut hash, mut block, mut at, mut file) = (sha2::Sha256::new(), vec![0u8; 1 << 20], 0u64, None);
@@ -319,7 +430,10 @@ fn download(rq: &Rq) -> Result<Done, Fail> {
     if Path::new(&out).is_file() && oneios_image::sha256_of(&out).map_err(image_fail)? == want {
         names.iter().for_each(|name| remove(Path::new(name)));
         let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-        return Ok(Done::new(format!("{out} is there already, with this SHA-256")).f("out", out.as_str()).f("bytes", size).f("sha256", want));
+        return Ok(Done::new(format!("{out} is there already, with this SHA-256"))
+            .f("out", out.as_str())
+            .f("bytes", size)
+            .f("sha256", want));
     }
     if let Some(parent) = Path::new(&out).parent() {
         std::fs::create_dir_all(parent).map_err(|e| io(&parent.display().to_string(), e))?;
@@ -352,14 +466,25 @@ fn download(rq: &Rq) -> Result<Done, Fail> {
 
 /// The download into `part`, its SHA-256 and the file's name. An error leaves the part to the caller.
 #[allow(clippy::too_many_arguments)]
-fn download_part(rq: &Rq, url: &str, out: &str, part: &str, want: &str, bytes: Option<u64>, connections: usize, wrong: &mut bool) -> Result<Done, Fail> {
+fn download_part(
+    rq: &Rq,
+    url: &str,
+    out: &str,
+    part: &str,
+    want: &str,
+    bytes: Option<u64>,
+    connections: usize,
+    wrong: &mut bool,
+) -> Result<Done, Fail> {
     use oneios_image::transfer::{self, Frontier};
     let refusal: Mutex<Option<Fail>> = Mutex::new(None);
     let begin = |size: u64| -> Result<(), String> {
         // (the room: what the part does not hold yet)
         let have = std::fs::metadata(part).map(|m| (m.blocks() * 512).min(size)).unwrap_or(0);
         let ok = match bytes {
-            Some(bytes) if bytes != size => Err(Fail::refused("mismatch", format!("{url} has {size} bytes, {bytes} were expected"))),
+            Some(bytes) if bytes != size => {
+                Err(Fail::refused("mismatch", format!("{url} has {size} bytes, {bytes} were expected")))
+            }
             _ => rq.space(Path::new(out), size - have),
         };
         job::begin("download", "bytes", size);
@@ -409,7 +534,10 @@ fn download_part(rq: &Rq, url: &str, out: &str, part: &str, want: &str, bytes: O
     }
     if got != want {
         *wrong = true;
-        return Err(Fail::refused("mismatch", format!("{url} did not arrive as expected: its SHA-256 is {got}, not {want}. Nothing was kept")));
+        return Err(Fail::refused(
+            "mismatch",
+            format!("{url} did not arrive as expected: its SHA-256 is {got}, not {want}. Nothing was kept"),
+        ));
     }
     job::step("place");
     check()?;
@@ -429,7 +557,9 @@ fn zip_ls(rq: &Rq) -> Result<Done, Fail> {
     let pattern = rq.req.opt_str("match")?;
     net_keys(rq, false)?;
     rq.req.done()?;
-    let pattern = pattern.map(|p| regex::Regex::new(&p).map_err(|e| Fail::usage(format!("zip-ls: \"match\": {e}")))).transpose()?;
+    let pattern = pattern
+        .map(|p| regex::Regex::new(&p).map_err(|e| Fail::usage(format!("zip-ls: \"match\": {e}"))))
+        .transpose()?;
     let zip = oneios_image::remotezip::RemoteZip::open(&source).map_err(net_fail)?;
     let mut count = 0;
     for info in zip.infos().iter().filter(|i| pattern.as_ref().is_none_or(|p| p.is_match(&i.filename))) {
@@ -439,7 +569,16 @@ fn zip_ls(rq: &Rq) -> Result<Done, Fail> {
             8 => "deflate".to_string(),
             other => other.to_string(),
         };
-        rq.row("member", &[("name", json!(info.filename)), ("bytes", json!(info.file_size)), ("packed", json!(info.compress_size)), ("method", json!(method)), ("crc32", json!(format!("{:08x}", info.crc)))]);
+        rq.row(
+            "member",
+            &[
+                ("name", json!(info.filename)),
+                ("bytes", json!(info.file_size)),
+                ("packed", json!(info.compress_size)),
+                ("method", json!(method)),
+                ("crc32", json!(format!("{:08x}", info.crc))),
+            ],
+        );
     }
     Ok(Done::new(format!("{count} members")).f("members", count))
 }
@@ -476,13 +615,24 @@ fn zip_get(rq: &Rq) -> Result<Done, Fail> {
     for (member, name) in &wanted {
         check()?;
         let out = format!("{}/{name}", outdir.trim_end_matches('/'));
-        let (bytes, crc) = zip.get(member, &out, connections, oneios_image::remotezip::CHUNK, &quiet).map_err(net_fail)?;
+        let (bytes, crc) =
+            zip.get(member, &out, connections, oneios_image::remotezip::CHUNK, &quiet).map_err(net_fail)?;
         job::count_item();
         total += bytes;
-        rq.row("member", &[("name", json!(member)), ("out", json!(out)), ("bytes", json!(bytes)), ("crc32", json!(format!("{crc:08x}")))]);
+        rq.row(
+            "member",
+            &[
+                ("name", json!(member)),
+                ("out", json!(out)),
+                ("bytes", json!(bytes)),
+                ("crc32", json!(format!("{crc:08x}"))),
+            ],
+        );
     }
     job::end();
-    Ok(Done::new(format!("{} members, {}: each CRC-32 as the archive says", wanted.len(), size_text(total))).f("members", wanted.len()).f("bytes", total))
+    Ok(Done::new(format!("{} members, {}: each CRC-32 as the archive says", wanted.len(), size_text(total)))
+        .f("members", wanted.len())
+        .f("bytes", total))
 }
 
 fn fetch(rq: &Rq) -> Result<Done, Fail> {
@@ -510,7 +660,9 @@ fn fetch(rq: &Rq) -> Result<Done, Fail> {
             image_fail(e)
         }
     })?;
-    Ok(Done::new(format!("the profile's members are in {indir}, checked against its pins")).f("indir", indir.as_str()).f("bytes", tree_bytes(Path::new(&indir))))
+    Ok(Done::new(format!("the profile's members are in {indir}, checked against its pins"))
+        .f("indir", indir.as_str())
+        .f("bytes", tree_bytes(Path::new(&indir))))
 }
 
 fn im4p(rq: &Rq) -> Result<Done, Fail> {
@@ -530,7 +682,11 @@ fn im4p(rq: &Rq) -> Result<Done, Fail> {
     // "KIND N bytes sha256 HEX -> PATH"
     let words: Vec<&str> = said.split_whitespace().collect();
     let bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-    Ok(Done::new(format!("{out}: {}", size_text(bytes))).f("out", out.as_str()).f("kind", words.first().copied().unwrap_or("")).f("bytes", bytes).f("sha256", words.get(4).copied().unwrap_or("")))
+    Ok(Done::new(format!("{out}: {}", size_text(bytes)))
+        .f("out", out.as_str())
+        .f("kind", words.first().copied().unwrap_or(""))
+        .f("bytes", bytes)
+        .f("sha256", words.get(4).copied().unwrap_or("")))
 }
 
 // ---------------------------------------------------------------- AEA
@@ -564,15 +720,26 @@ fn aea(rq: &Rq) -> Result<Done, Fail> {
         Some(pem) => AeaKey::Pem(pem.into()),
         None => AeaKey::Service { cache: key_cache.map(Into::into) },
     };
-    let opts = AeaOptions { key, jobs: rq.jobs, resume, plain_sha256: want, log: &|line| println!("{line}"), embedded: false };
+    let opts =
+        AeaOptions { key, jobs: rq.jobs, resume, plain_sha256: want, log: &|line| println!("{line}"), embedded: false };
     let d = aea_decrypt(&input, &out, &opts).map_err(|e| match oneios_image::transfer::take_failure() {
         Some(code) => Fail::Failed(code, e.to_string()),
         None if e.to_string().ends_with("is there already") => Fail::refused("exists", e.to_string()),
         None if e.to_string().contains("was expected: nothing was kept") => Fail::refused("mismatch", e.to_string()),
-        None if e.to_string().contains("authenticate") || e.to_string().contains("does not open") => Fail::refused("auth", e.to_string()),
+        None if e.to_string().contains("authenticate") || e.to_string().contains("does not open") => {
+            Fail::refused("auth", e.to_string())
+        }
         None => image_fail(e),
     })?;
-    let text = if d.already { format!("{out} is there already, with this SHA-256") } else { format!("{out}: {}{}", size_text(d.bytes), if d.resumed_from > 0 { format!(", resumed at {}", size_text(d.resumed_from)) } else { String::new() }) };
+    let text = if d.already {
+        format!("{out} is there already, with this SHA-256")
+    } else {
+        format!(
+            "{out}: {}{}",
+            size_text(d.bytes),
+            if d.resumed_from > 0 { format!(", resumed at {}", size_text(d.resumed_from)) } else { String::new() }
+        )
+    };
     Ok(Done::new(text)
         .f("out", out.as_str())
         .f("bytes", d.bytes)
@@ -602,7 +769,10 @@ fn receive(rq: &Rq) -> Result<Done, Fail> {
     let mode = rq.req.str("mode")?;
     let name = rq.req.opt_str("name")?;
     let lists = [("sums_list", rq.req.opt_str("sums_list")?), ("ids_list", rq.req.opt_str("ids_list")?)];
-    let lists: Vec<Option<String>> = lists.into_iter().map(|(key, given)| given.map(|_| rq.write_path(key)).transpose()).collect::<Result<_, _>>()?;
+    let lists: Vec<Option<String>> = lists
+        .into_iter()
+        .map(|(key, given)| given.map(|_| rq.write_path(key)).transpose())
+        .collect::<Result<_, _>>()?;
     rq.req.done()?;
     if !is_sha256(&want) {
         return Err(Fail::usage("receive: \"sha256\" must be 64 lower-case hex digits"));
@@ -612,14 +782,18 @@ fn receive(rq: &Rq) -> Result<Done, Fail> {
         "0755" => 0o755,
         _ => return Err(Fail::usage("receive: \"mode\" must be \"0644\" or \"0755\"")),
     };
-    let name = name.unwrap_or_else(|| Path::new(&to).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    let name = name
+        .unwrap_or_else(|| Path::new(&to).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
     if name.is_empty() || name.contains('\n') {
         return Err(Fail::usage("receive: \"name\" must be the file's path in its list"));
     }
     let meta = std::fs::metadata(&from).map_err(|_| Fail::refused("not-found", format!("{from} is not there")))?;
     let fifo = std::os::unix::fs::FileTypeExt::is_fifo(&meta.file_type());
     if meta.is_file() && meta.len() != bytes {
-        return Err(Fail::refused("mismatch", format!("{name}: {from} has {} bytes, {bytes} were announced", meta.len())));
+        return Err(Fail::refused(
+            "mismatch",
+            format!("{name}: {from} has {} bytes, {bytes} were announced", meta.len()),
+        ));
     }
     if !meta.is_file() && !fifo {
         return Err(Fail::usage(format!("receive: {from} is not a file or a FIFO")));
@@ -631,7 +805,8 @@ fn receive(rq: &Rq) -> Result<Done, Fail> {
 
     job::begin("copy", "bytes", bytes);
     // (non-blocking: a FIFO without a writer opens at once, and a stop is seen while no byte comes)
-    let mut source = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&from).map_err(|e| io(&from, e))?;
+    let mut source =
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&from).map_err(|e| io(&from, e))?;
     let mut file = std::fs::File::create(part.path()).map_err(|e| io(&part.path().display().to_string(), e))?;
     let mut hash = sha2::Sha256::new();
     let mut block = vec![0u8; 1 << 20];
@@ -683,14 +858,20 @@ fn receive(rq: &Rq) -> Result<Done, Fail> {
     part.keep();
     // the lists, as `oneios_root.sh receive` writes them: "SHA256  NAME" and "DEV:INODE:SIZE:MTIME NAME"
     let placed = std::fs::metadata(&to).map_err(|e| io(&to, e))?;
-    let lines = [format!("{sum}  {name}\n"), format!("{}:{}:{}:{} {name}\n", placed.dev(), placed.ino(), placed.size(), placed.mtime())];
+    let lines = [
+        format!("{sum}  {name}\n"),
+        format!("{}:{}:{}:{} {name}\n", placed.dev(), placed.ino(), placed.size(), placed.mtime()),
+    ];
     for (list, line) in lists.iter().zip(lines) {
         if let Some(list) = list {
             let mut f = std::fs::OpenOptions::new().append(true).create(true).open(list).map_err(|e| io(list, e))?;
             f.write_all(line.as_bytes()).map_err(|e| io(list, e))?;
         }
     }
-    Ok(Done::new(format!("{name}: {}, SHA-256 as announced", size_text(bytes))).f("to", to.as_str()).f("bytes", bytes).f("sha256", sum))
+    Ok(Done::new(format!("{name}: {}, SHA-256 as announced", size_text(bytes)))
+        .f("to", to.as_str())
+        .f("bytes", bytes)
+        .f("sha256", sum))
 }
 
 // ---------------------------------------------------------------- the stage's hashes
@@ -711,12 +892,27 @@ fn sums(rq: &Rq) -> Result<Done, Fail> {
     for (at, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
         let entry = line.split_once("  ").map(|(sum, path)| (sum.trim(), path.trim().trim_start_matches("./")));
         match entry {
-            Some((sum, path)) if is_sha256(sum) && !path.is_empty() && !path.starts_with('/') && path.split('/').all(|p| !p.is_empty() && p != "..") => wanted.push((path.to_string(), sum.to_string())),
-            _ => return Err(Fail::refused("mismatch", format!("{list}: line {} is not `SHA256  PATH` with a path below the folder", at + 1))),
+            Some((sum, path))
+                if is_sha256(sum)
+                    && !path.is_empty()
+                    && !path.starts_with('/')
+                    && path.split('/').all(|p| !p.is_empty() && p != "..") =>
+            {
+                wanted.push((path.to_string(), sum.to_string()))
+            }
+            _ => {
+                return Err(Fail::refused(
+                    "mismatch",
+                    format!("{list}: line {} is not `SHA256  PATH` with a path below the folder", at + 1),
+                ))
+            }
         }
     }
     let full = |path: &str| format!("{}/{path}", dir.trim_end_matches('/'));
-    let sizes: Vec<Option<u64>> = wanted.iter().map(|(path, _)| std::fs::symlink_metadata(full(path)).ok().filter(|m| m.is_file()).map(|m| m.len())).collect();
+    let sizes: Vec<Option<u64>> = wanted
+        .iter()
+        .map(|(path, _)| std::fs::symlink_metadata(full(path)).ok().filter(|m| m.is_file()).map(|m| m.len()))
+        .collect();
     let total: u64 = sizes.iter().flatten().sum();
     let mut unlisted = Vec::new();
     if strict {
@@ -737,15 +933,32 @@ fn sums(rq: &Rq) -> Result<Done, Fail> {
             };
             let got = oneios_image::sha256_of(&full(path)).map_err(image_fail)?;
             let ok = got == *want;
-            job::row("file", &[("path", json!(path)), ("bytes", json!(size)), ("sha256", json!(got)), ("ok", json!(ok))]);
+            job::row(
+                "file",
+                &[("path", json!(path)), ("bytes", json!(size)), ("sha256", json!(got)), ("ok", json!(ok))],
+            );
             job::count_item();
             Ok(ok)
         })
         .collect::<Result<_, Fail>>()?;
     job::end();
-    let bad: Vec<String> = wanted.iter().zip(&oks).zip(&sizes).filter(|((_, ok), _)| !**ok).map(|(((path, _), _), size)| format!("{path} ({})", if size.is_some() { "another SHA-256" } else { "missing" })).collect();
+    let bad: Vec<String> = wanted
+        .iter()
+        .zip(&oks)
+        .zip(&sizes)
+        .filter(|((_, ok), _)| !**ok)
+        .map(|(((path, _), _), size)| {
+            format!("{path} ({})", if size.is_some() { "another SHA-256" } else { "missing" })
+        })
+        .collect();
     if !bad.is_empty() || !unlisted.is_empty() {
-        let some = |names: &[String]| format!("{}{}", names.iter().take(5).cloned().collect::<Vec<_>>().join(", "), if names.len() > 5 { ", ..." } else { "" });
+        let some = |names: &[String]| {
+            format!(
+                "{}{}",
+                names.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+                if names.len() > 5 { ", ..." } else { "" }
+            )
+        };
         let mut parts = Vec::new();
         if !bad.is_empty() {
             parts.push(format!("{} of {} files are not as {list} lists them: {}", bad.len(), wanted.len(), some(&bad)));
@@ -755,7 +968,9 @@ fn sums(rq: &Rq) -> Result<Done, Fail> {
         }
         return Err(Fail::refused("mismatch", parts.join("; ")));
     }
-    Ok(Done::new(format!("{} files, {}: all as listed", wanted.len(), size_text(total))).f("files", wanted.len()).f("bytes", total))
+    Ok(Done::new(format!("{} files, {}: all as listed", wanted.len(), size_text(total)))
+        .f("files", wanted.len())
+        .f("bytes", total))
 }
 
 fn hashes(rq: &Rq) -> Result<Done, Fail> {
@@ -772,12 +987,17 @@ fn hashes(rq: &Rq) -> Result<Done, Fail> {
     }
     let part = job::temp(format!("{out}.part"));
     job::begin("hash", "bytes", size);
-    let (bytes, sha256) = oneios_image::hashes_file(&image, &part.path().to_string_lossy(), chunk).map_err(image_fail)?;
+    let (bytes, sha256) =
+        oneios_image::hashes_file(&image, &part.path().to_string_lossy(), chunk).map_err(image_fail)?;
     job::end();
     check()?;
     std::fs::rename(part.path(), &out).map_err(|e| io(&out, e))?;
     part.keep();
-    Ok(Done::new(format!("{out}: {} chunks of {}", bytes.div_ceil(chunk), size_text(bytes))).f("out", out.as_str()).f("bytes", bytes).f("sha256", sha256).f("chunks", bytes.div_ceil(chunk)))
+    Ok(Done::new(format!("{out}: {} chunks of {}", bytes.div_ceil(chunk), size_text(bytes)))
+        .f("out", out.as_str())
+        .f("bytes", bytes)
+        .f("sha256", sha256)
+        .f("chunks", bytes.div_ceil(chunk)))
 }
 
 fn verify(rq: &Rq) -> Result<Done, Fail> {
@@ -806,7 +1026,16 @@ fn apfs_ls(rq: &Rq) -> Result<Done, Fail> {
     rq.req.done()?;
     let entries = oneios_image::apfs_tools::list(&image, &path, volume.as_deref(), pick).map_err(image_fail)?;
     for (mode, uid, gid, size, name) in &entries {
-        rq.row("entry", &[("name", json!(name)), ("mode", json!(format!("{mode:06o}"))), ("uid", json!(uid)), ("gid", json!(gid)), ("bytes", json!(size))]);
+        rq.row(
+            "entry",
+            &[
+                ("name", json!(name)),
+                ("mode", json!(format!("{mode:06o}"))),
+                ("uid", json!(uid)),
+                ("gid", json!(gid)),
+                ("bytes", json!(size)),
+            ],
+        );
     }
     Ok(Done::new(format!("{} entries", entries.len())).f("entries", entries.len()))
 }
@@ -821,14 +1050,28 @@ fn apfs_copy(rq: &Rq) -> Result<Done, Fail> {
     let part = job::temp(format!("{dst}.part"));
     // (a part a killed process left)
     remove(part.path());
-    let done = oneios_image::apfs_tools::copy_to(&image, &src, &part.path().to_string_lossy(), volume.as_deref(), pick).map_err(image_fail)?;
+    let done = oneios_image::apfs_tools::copy_to(&image, &src, &part.path().to_string_lossy(), volume.as_deref(), pick)
+        .map_err(image_fail)?;
     job::step("place");
     check()?;
     std::fs::rename(part.path(), &dst).map_err(|e| io(&dst, e))?;
     part.keep();
-    let was = if done.compressed == 0 { String::new() } else { format!(" ({} of them were kept compressed)", done.compressed) };
-    let more = if done.skipped == 0 { String::new() } else { format!(", {} compressed files could not be decoded and were left out", done.skipped) };
-    Ok(Done::new(format!("copied {} files, {}{was}{more}", done.files, size_text(done.bytes))).f("dst", dst.as_str()).f("files", done.files).f("bytes", done.bytes).f("compressed", done.compressed).f("skipped", done.skipped))
+    let was = if done.compressed == 0 {
+        String::new()
+    } else {
+        format!(" ({} of them were kept compressed)", done.compressed)
+    };
+    let more = if done.skipped == 0 {
+        String::new()
+    } else {
+        format!(", {} compressed files could not be decoded and were left out", done.skipped)
+    };
+    Ok(Done::new(format!("copied {} files, {}{was}{more}", done.files, size_text(done.bytes)))
+        .f("dst", dst.as_str())
+        .f("files", done.files)
+        .f("bytes", done.bytes)
+        .f("compressed", done.compressed)
+        .f("skipped", done.skipped))
 }
 
 // ---------------------------------------------------------------- the root tweaks, the prelink, the package
@@ -849,9 +1092,13 @@ fn tweaks(rq: &Rq) -> Result<Done, Fail> {
             None => Ok(None),
         }
     };
-    let (helpers, metal_plugin, camera_plugin, config) = (optional("helpers")?, optional("metal_plugin")?, optional("camera_plugin")?, optional("config")?);
+    let (helpers, metal_plugin, camera_plugin, config) =
+        (optional("helpers")?, optional("metal_plugin")?, optional("camera_plugin")?, optional("config")?);
     let build = rq.req.opt_str("build")?;
-    let device = rq.req.opt_str("device")?.filter(|device| !device.is_empty())
+    let device = rq
+        .req
+        .opt_str("device")?
+        .filter(|device| !device.is_empty())
         .or_else(|| std::env::var("ONEIOS_DEVICE").ok().filter(|device| !device.is_empty()));
     let allow_no_metal = std::env::var("ONEIOS_ALLOW_NO_METAL").map_or(false, |value| value == "1");
     let scale = rq.req.opt_u64("scale")?;
@@ -866,7 +1113,10 @@ fn tweaks(rq: &Rq) -> Result<Done, Fail> {
     };
     rq.req.done()?;
     if !Path::new(&data).is_dir() {
-        return Err(Fail::refused("not-found", format!("{data} is not there: the Data tree is copied first (`apfs-copy` of the OS volume's private/var)")));
+        return Err(Fail::refused(
+            "not-found",
+            format!("{data} is not there: the Data tree is copied first (`apfs-copy` of the OS volume's private/var)"),
+        ));
     }
     if os_volume.is_some() && os_image.is_none() {
         return Err(Fail::usage("tweaks: \"os_volume\" goes with \"os_image\""));
@@ -875,7 +1125,11 @@ fn tweaks(rq: &Rq) -> Result<Done, Fail> {
         return Err(Fail::usage("tweaks: \"scale\" is 2 or 3"));
     }
     // the room: what is placed in the Data tree (the plug-ins, the helpers) and the property lists
-    let placed: u64 = [&helpers, &metal_plugin, &camera_plugin].iter().filter_map(|p| p.as_deref()).map(|p| tree_bytes(Path::new(p))).sum();
+    let placed: u64 = [&helpers, &metal_plugin, &camera_plugin]
+        .iter()
+        .filter_map(|p| p.as_deref())
+        .map(|p| tree_bytes(Path::new(p)))
+        .sum();
     rq.space(Path::new(&data), placed + (16 << 20))?;
     let mut hook = oneios_tweaks::Hook {
         os_root: os_root.into(),
@@ -909,27 +1163,67 @@ fn tweaks(rq: &Rq) -> Result<Done, Fail> {
     for item in &done.off {
         rq.row("off", &[("item", json!(item))]);
     }
-    Ok(Done::new(format!("{}: {} jobs disabled, {} CDHashes of ours, {} items off", done.build, done.disabled_jobs, done.owner_cdhashes, done.off.len()))
-        .f("out", done.out.to_string_lossy())
-        .f("build", done.build.as_str())
-        .f("disabled_jobs", done.disabled_jobs)
-        .f("owner_cdhashes", done.owner_cdhashes)
-        .f("first_start_unpacker", done.first_start_unpacker.clone())
-        .f("off", done.off.len())
-        .f("not_found", done.not_found.len()))
+    Ok(Done::new(format!(
+        "{}: {} jobs disabled, {} CDHashes of ours, {} items off",
+        done.build,
+        done.disabled_jobs,
+        done.owner_cdhashes,
+        done.off.len()
+    ))
+    .f("out", done.out.to_string_lossy())
+    .f("build", done.build.as_str())
+    .f("disabled_jobs", done.disabled_jobs)
+    .f("owner_cdhashes", done.owner_cdhashes)
+    .f("first_start_unpacker", done.first_start_unpacker.clone())
+    .f("off", done.off.len())
+    .f("not_found", done.not_found.len()))
 }
 
 fn prelink(rq: &Rq) -> Result<Done, Fail> {
     use oneios_prelink::build::{self, Refused};
+    let kb_dir = match rq.req.opt_str("kb")? {
+        Some(_) => Some(rq.existing("kb")?),
+        None => None,
+    };
+    let from_kb = |key: &str, rel: &str| -> Result<String, Fail> {
+        match rq.req.opt_str(key)? {
+            Some(_) => rq.existing(key),
+            None => match &kb_dir {
+                Some(dir) => {
+                    let p = format!("{}/{rel}", dir.trim_end_matches('/'));
+                    if Path::new(&p).exists() {
+                        Ok(p)
+                    } else {
+                        Err(Fail::refused("not-found", format!("{p} is not there")))
+                    }
+                }
+                None => rq.existing(key),
+            },
+        }
+    };
+    let more_reviewed = {
+        let given = rq.req.list("more_reviewed")?;
+        if !given.is_empty() {
+            given
+        } else if let Some(dir) = &kb_dir {
+            ["lead.json", "user.json"]
+                .into_iter()
+                .map(|name| format!("{}/{name}", dir.trim_end_matches('/')))
+                .filter(|p| Path::new(p).is_file())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
     let args = build::Args {
         kernel: rq.existing("kernel")?,
         kernelcache: rq.existing("kernelcache")?,
-        profile: rq.existing("profile")?,
-        reviewed: rq.existing("reviewed")?,
-        more_reviewed: rq.req.list("more_reviewed")?,
-        pairs: rq.existing("pairs")?,
-        stubs: rq.existing("stubs")?,
-        xnuprelink: rq.existing("xnuprelink")?,
+        profile: from_kb("profile", "profile.toml")?,
+        reviewed: from_kb("reviewed", "reviewed.json")?,
+        more_reviewed,
+        pairs: from_kb("pairs", "pairs.json")?,
+        stubs: from_kb("stubs", "stubs.json")?,
+        xnuprelink: from_kb("xnuprelink", "match")?,
         reference: match rq.req.opt_str("reference")? {
             Some(_) => Some(rq.existing("reference")?),
             None => None,
@@ -945,7 +1239,8 @@ fn prelink(rq: &Rq) -> Result<Done, Fail> {
     rq.req.done()?;
     let size = |path: &str| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     // work holds the kernel twice, the reference, the rewritten kernelcache and the collection; OUT the collection
-    let need = 2 * size(&args.kernel) + args.reference.as_deref().map_or(0, size) + 4 * size(&args.kernelcache) + (64 << 20);
+    let need =
+        2 * size(&args.kernel) + args.reference.as_deref().map_or(0, size) + 4 * size(&args.kernelcache) + (64 << 20);
     std::fs::create_dir_all(&args.out).map_err(|e| io(&args.out, e))?;
     rq.space(Path::new(&args.out), need)?;
     let built = build::build(&args).map_err(|e| match e.downcast_ref::<Refused>() {
@@ -954,7 +1249,10 @@ fn prelink(rq: &Rq) -> Result<Done, Fail> {
         Some(Refused::Audit(text)) => Fail::refused("audit", text.clone()),
         None => Fail::failed(format!("{e:#}")),
     })?;
-    Ok(Done::new(format!("{}: {}, audited", built.kc, size_text(built.bytes))).f("kc", built.kc.as_str()).f("bytes", built.bytes).f("sha256", built.sha256))
+    Ok(Done::new(format!("{}: {}, audited", built.kc, size_text(built.bytes)))
+        .f("kc", built.kc.as_str())
+        .f("bytes", built.bytes)
+        .f("sha256", built.sha256))
 }
 
 fn stubs_check(rq: &Rq) -> Result<Done, Fail> {
@@ -973,7 +1271,8 @@ fn package_check(rq: &Rq) -> Result<Done, Fail> {
     rq.req.done()?;
     job::step("check");
     match pack::check(Path::new(&dir)) {
-        Ok(_) => Ok(Done::new(format!("{dir}: no file of Apple's, and nothing the app's unpacker refuses")).f("dir", dir.as_str())),
+        Ok(_) => Ok(Done::new(format!("{dir}: no file of Apple's, and nothing the app's unpacker refuses"))
+            .f("dir", dir.as_str())),
         Err(pack::Stop::Refused(text)) => Err(Fail::refused("apple-file", text)),
         Err(pack::Stop::Failed(text)) => Err(Fail::failed(text)),
     }
@@ -1013,7 +1312,15 @@ fn ioslog_show(rq: &Rq) -> Result<Done, Fail> {
         return Err(Fail::usage("ioslog-show: \"format\" must be text, csv or jsonl"));
     }
     words.extend(["-f".to_string(), format]);
-    for (key, option) in [("boot", "--boot"), ("since", "--since"), ("until", "--until"), ("subsystem", "--subsystem"), ("category", "--category"), ("type", "--type"), ("grep", "--grep")] {
+    for (key, option) in [
+        ("boot", "--boot"),
+        ("since", "--since"),
+        ("until", "--until"),
+        ("subsystem", "--subsystem"),
+        ("category", "--category"),
+        ("type", "--type"),
+        ("grep", "--grep"),
+    ] {
         if let Some(value) = rq.req.opt_str(key)? {
             words.extend([option.to_string(), value]);
         }
@@ -1086,9 +1393,16 @@ fn log(rq: &Rq) -> Result<Done, Fail> {
         std::fs::create_dir_all(parent).map_err(|e| io(&parent.display().to_string(), e))?;
     }
     let part = out.as_ref().map(|out| job::temp(format!("{out}.part")));
-    let options = oneios_phone::local::LogOptions { file: &file, tail, out: part.as_ref().map(|p| p.path().to_str().unwrap_or("")) };
+    let options = oneios_phone::local::LogOptions {
+        file: &file,
+        tail,
+        out: part.as_ref().map(|p| p.path().to_str().unwrap_or("")),
+    };
     let read = oneios_phone::local::log(stage, &options, filter).map_err(|e| Fail::failed(format!("{e:#}")))?;
-    let mut done = Done::new(format!("{} of {} lines", read.matched, read.lines)).f("lines", read.lines).f("matched", read.matched).f("bytes", read.bytes);
+    let mut done = Done::new(format!("{} of {} lines", read.matched, read.lines))
+        .f("lines", read.lines)
+        .f("matched", read.matched)
+        .f("bytes", read.bytes);
     if let (Some(out), Some(part)) = (&out, part) {
         std::fs::rename(part.path(), out).map_err(|e| io(out, e))?;
         part.keep();
@@ -1097,9 +1411,108 @@ fn log(rq: &Rq) -> Result<Done, Fail> {
     Ok(done)
 }
 
+fn log_summary(rq: &Rq) -> Result<Done, Fail> {
+    let file = rq.req.opt_str("file")?;
+    let log_lines = rq.req.list("log_lines")?;
+    let complete_arg = rq.req.opt_flag("complete")?;
+    rq.req.done()?;
+    let (summary, text_path) = if let Some(spec) = file {
+        if !log_lines.is_empty() {
+            return Err(Fail::usage("log-summary: \"file\" or \"log_lines\", not both"));
+        }
+        let path = if spec.starts_with('/') {
+            crate::plain_path(&spec).map_err(|why| Fail::usage(format!("log-summary: \"file\" {why}")))?;
+            spec
+        } else {
+            let mapped = if spec == "session" {
+                "xnuhost".to_string()
+            } else if spec.starts_with("xnuhost-") && spec["xnuhost-".len()..].bytes().all(|b| b.is_ascii_digit()) {
+                format!("logs/{spec}.log")
+            } else {
+                spec
+            };
+            let rel = oneios_phone::log::rel_path_of(&mapped).map_err(|e| Fail::usage(format!("log-summary: {e}")))?;
+            format!("{}/{rel}", rq.cx.stage.trim_end_matches('/'))
+        };
+        if !Path::new(&path).is_file() {
+            return Err(Fail::refused("not-found", format!("{path} is not there")));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| io(&path, e))?;
+        let text = String::from_utf8_lossy(&bytes);
+        let complete = complete_arg.unwrap_or(true);
+        (oneios_log::app_summary::summarize(text.lines(), complete), Some(path))
+    } else {
+        let complete = complete_arg.unwrap_or(false);
+        (oneios_log::app_summary::summarize(log_lines.iter().map(String::as_str), complete), None)
+    };
+    let mut done = Done::new(summary.end.short.clone()).f("summary", summary.to_json());
+    if let Some(p) = text_path {
+        done = done.f("path", p);
+    }
+    Ok(done)
+}
+
+/// `log-bundle`: the stage's logs collected, redacted and packed into one zip (oneios-log's `log bundle`, the
+/// engine the OneOS app calls instead of reading every stage log through the root script). The zip is streamed as
+/// `b64` rows of about 64 KiB of base64 each (chunks of 48 KiB raw, numbered from 0), so no reply line is long;
+/// the `ok` event carries only the metadata: `bytes`, `raw_bytes`, `sha256`, `files` (name and bytes), the
+/// `redactions` counts, the `missing` ids and, when the session log could be summarized, its `summary` text.
+fn log_bundle(rq: &Rq) -> Result<Done, Fail> {
+    use base64::Engine as _;
+    use serde_json::Value;
+    let report = rq.req.opt_str("report")?;
+    let include = rq.req.list("include")?;
+    let redact = rq.req.opt_flag("redact")?.unwrap_or(true);
+    let max_bytes = rq.req.opt_u64("max_bytes")?.unwrap_or(oneios_log::bundle::DEFAULT_MAX_BYTES);
+    rq.req.done()?;
+    let (inputs, missing) = oneios_log::bundle::stage_inputs(&rq.cx.stage, &include)
+        .map_err(|e| Fail::usage(format!("log-bundle: {e:#}")))?;
+    if inputs.is_empty() {
+        return Err(Fail::refused("not-found", "no log of the stage is there (log-list names which are)".to_owned()));
+    }
+    oneios_log::bundle::checked_total(&inputs, max_bytes).map_err(|why| Fail::refused("too-big", why))?;
+    // The zip is assembled under the stage's work/ and removed after it is streamed (a cancel removes it too).
+    let temp = job::temp(format!("{}/work/log-bundle-{}.zip", rq.cx.stage.trim_end_matches('/'), std::process::id()));
+    std::fs::create_dir_all(Path::new(&temp.path()).parent().expect("under work/"))
+        .map_err(|e| io(&temp.path().display().to_string(), e))?;
+    let file = std::fs::File::create(temp.path()).map_err(|e| io(&temp.path().display().to_string(), e))?;
+    let options = oneios_log::bundle::Options { report: report.as_deref(), redact, max_bytes };
+    let bundle = oneios_log::bundle::build(&inputs, &options, &mut std::io::BufWriter::new(file))
+        .map_err(|e| Fail::failed(format!("{e:#}")))?;
+    let bytes = std::fs::read(temp.path()).map_err(|e| io(&temp.path().display().to_string(), e))?;
+    drop(temp); // the zip is in memory now: the temp file goes
+    for (n, chunk) in bytes.chunks(48 << 10).enumerate() {
+        let text = base64::engine::general_purpose::STANDARD.encode(chunk);
+        rq.row("b64", &[("n", json!(n as u64)), ("text", json!(text))]);
+    }
+    let files: Vec<Value> = bundle.files.iter().map(|(name, bytes)| json!({"name": name, "bytes": bytes})).collect();
+    let redactions: Value = Value::Object(
+        bundle.redactions.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<String, Value>>(),
+    );
+    let mut done = Done::new(format!(
+        "{} log(s), {} in the zip, SHA-256 {}",
+        bundle.files.len(),
+        crate::size_text(bundle.zip_bytes),
+        bundle.sha256
+    ))
+    .f("bytes", bundle.zip_bytes)
+    .f("raw_bytes", bundle.raw_bytes)
+    .f("sha256", bundle.sha256.clone())
+    .f("files", files)
+    .f("redactions", redactions);
+    if !missing.is_empty() {
+        done = done.f("missing", json!(missing));
+    }
+    if let Some(summary) = bundle.summary {
+        done = done.f("summary", summary);
+    }
+    Ok(done)
+}
+
 fn cpu(rq: &Rq) -> Result<Done, Fail> {
     rq.req.done()?;
-    let cpus = oneios_phone::local::cpu(&rq.cx.sys_root, &rq.cx.stage).map_err(|e| Fail::refused("not-found", format!("{e:#}")))?;
+    let cpus = oneios_phone::local::cpu(&rq.cx.sys_root, &rq.cx.stage)
+        .map_err(|e| Fail::refused("not-found", format!("{e:#}")))?;
     Ok(Done::new(format!("{cpus} CPUs")).f("cpus", cpus))
 }
 
@@ -1110,9 +1523,10 @@ fn cpu(rq: &Rq) -> Result<Done, Fail> {
 /// fork for another device sends "profile".
 const DEFAULT_DEVICE: &str = "iPhone18,2";
 
-/// The iOS build of [`DEFAULT_DEVICE`] a request without "profile" gets when the runtime packs several (iOS 27.0.1;
-/// 27.2.1, 24B156, is offered second until a phone boot of it passes: the app names its profile).
-const DEFAULT_BUILD: &str = "24A446";
+/// The iOS build of [`DEFAULT_DEVICE`] a request without "profile" gets when the runtime packs several and its
+/// kernel's build does not choose one: iOS 27.2.1, 24B156 (since 2026-12-04, the build the S24 Ultra boots; until
+/// then 27.0.1's 24A446, "until a phone boot of it passes").
+const DEFAULT_BUILD: &str = "24B156";
 
 /// The IPSW profile of a stage's runtime (`runtime/lib/profiles/`) for a request without "profile": the only file
 /// there; else the one the fetch's `inputs.json` names; else, of the IPSW profiles there (`image profile` reads them;
@@ -1124,18 +1538,35 @@ const DEFAULT_BUILD: &str = "24A446";
 /// request, which named no profile, never got past it (issue 75).
 fn stage_profile(stage: &str, indir: &str) -> Result<String, Fail> {
     let dir = format!("{stage}/runtime/lib/profiles");
-    let mut found: Vec<String> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".toml")).collect();
+    let mut found: Vec<String> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".toml"))
+        .collect();
     found.sort();
     if found.len() == 1 {
         return Ok(format!("{dir}/{}", found[0]));
     }
-    let named = std::fs::read_to_string(format!("{indir}/inputs.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["profile"].as_str().map(|s| s.replace(',', "-")));
+    let named = std::fs::read_to_string(format!("{indir}/inputs.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v["profile"].as_str().map(|s| s.replace(',', "-")));
     if let Some(name) = named.filter(|name| found.contains(name)) {
         return Ok(format!("{dir}/{name}"));
     }
-    let mut pick: Vec<(String, oneios_image::ProfileOs)> = found.iter().filter_map(|n| oneios_image::profile_os(&format!("{dir}/{n}")).map(|os| (n.clone(), os))).collect();
+    let mut pick: Vec<(String, oneios_image::ProfileOs)> = found
+        .iter()
+        .filter_map(|n| oneios_image::profile_os(&format!("{dir}/{n}")).map(|os| (n.clone(), os)))
+        .collect();
     if pick.is_empty() {
-        return Err(Fail::refused("not-found", format!("{dir} holds no iOS profile: give \"profile\" (the staged runtime is older than the profiles in it)")));
+        return Err(Fail::refused(
+            "not-found",
+            format!(
+                "{dir} holds no iOS profile: give \"profile\" (the staged runtime is older than the profiles in it)"
+            ),
+        ));
     }
     // narrowed only while more than one is left, and only to a choice that keeps one or more
     fn narrow(pick: &mut Vec<(String, oneios_image::ProfileOs)>, keep: impl Fn(&oneios_image::ProfileOs) -> bool) {
@@ -1143,8 +1574,11 @@ fn stage_profile(stage: &str, indir: &str) -> Result<String, Fail> {
             pick.retain(|(_, os)| keep(os));
         }
     }
-    let kernel = stage_kernel_profile(stage);
-    narrow(&mut pick, |os| kernel.as_deref() == Some(format!("ios-{}-{}", os.version, os.build).as_str()));
+    let kernels = stage_kernel_profiles(stage);
+    narrow(&mut pick, |os| {
+        let want = format!("ios-{}-{}", os.version, os.build);
+        kernels.iter().any(|k| k == &want)
+    });
     narrow(&mut pick, |os| os.device == DEFAULT_DEVICE);
     narrow(&mut pick, |os| os.device == DEFAULT_DEVICE && os.build == DEFAULT_BUILD);
     match pick.as_slice() {
@@ -1157,11 +1591,30 @@ fn stage_profile(stage: &str, indir: &str) -> Result<String, Fail> {
     }
 }
 
-/// The staged kernel's iOS (`runtime.json` `kernel.profile`, e.g. `ios-27.0.1-24A446`), when the runtime has one.
-fn stage_kernel_profile(stage: &str) -> Option<String> {
-    let text = std::fs::read_to_string(format!("{stage}/runtime/runtime.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    v["kernel"]["profile"].as_str().map(str::to_string)
+/// Every staged kernel's iOS profile in `runtime.json` (`kernel.profile` plus every `kernels[].profile`, e.g.
+/// `ios-27.0.1-24A446` and `ios-27.2.1-24B156`), so multi-kernel runtimes keep every build they can prelink before
+/// [`DEFAULT_BUILD`] picks the latest (`24B156`).
+fn stage_kernel_profiles(stage: &str) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(format!("{stage}/runtime/runtime.json")) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(p) = v["kernel"]["profile"].as_str() {
+        out.push(p.to_owned());
+    }
+    if let Some(arr) = v["kernels"].as_array() {
+        for k in arr {
+            if let Some(p) = k["profile"].as_str() {
+                if !out.iter().any(|existing| existing == p) {
+                    out.push(p.to_owned());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The `runtime.json` "kernels" entry of `build` (iOS 27.2.1's 24B156: `kernel/24B156/xnu.macho`), when the
@@ -1192,20 +1645,56 @@ fn stage_kernel(stage: &str, build: Option<&str>) -> Result<String, Fail> {
     }
 }
 
-/// The stage's pairing files for that kernel: `<stage>/kb-<build>` for a "kernels" entry (the app writes it from its
-/// `assets/kb-<build>/`), else `<stage>/kb`.
+/// The pairing files for that kernel: first the staged runtime's own `lib/kb/<build>` (recorded in `runtime.json`
+/// `"kbs"` or present under `runtime/lib/kb/<build>/`, default `24A446`), falling back to legacy `<stage>/kb-<build>`
+/// or `<stage>/kb` for older runtimes that do not bundle `lib/kb/`.
 fn stage_kb(stage: &str, build: Option<&str>) -> String {
-    match runtime_json(stage).ok().and_then(|v| kernels_entry(&v, build)).and_then(|k| k["build"].as_str().map(str::to_string)) {
+    let v = runtime_json(stage).ok();
+    let other_build =
+        v.as_ref().and_then(|v| kernels_entry(v, build)).and_then(|k| k["build"].as_str().map(str::to_string));
+    let kb_build = other_build.as_deref().unwrap_or("24A446");
+    if let Some(rel) = v
+        .as_ref()
+        .and_then(|v| v["kbs"][kb_build]["path"].as_str())
+        .filter(|p| !p.is_empty() && !p.starts_with('/') && !p.split('/').any(|s| s == ".."))
+    {
+        let rt = format!("{stage}/runtime/{rel}");
+        if Path::new(&rt).is_dir() {
+            return rt;
+        }
+    }
+    let rt_dir = format!("{stage}/runtime/lib/kb/{kb_build}");
+    if Path::new(&rt_dir).is_dir() {
+        return rt_dir;
+    }
+    match other_build {
         Some(b) => format!("{stage}/kb-{b}"),
         None => format!("{stage}/kb"),
     }
+}
+
+/// The stage's writable cached Apple kernelcache (`<stage>/kb-<build>/kernelcache.macho` or `<stage>/kb/kernelcache.macho`),
+/// used when `kb` lives inside read-only `runtime/lib/kb/` and the IPSW profile has no kernelcache member (e.g. A56 20F66).
+fn stage_cached_kernelcache(stage: &str, build: Option<&str>) -> Option<String> {
+    let other_build = runtime_json(stage)
+        .ok()
+        .and_then(|v| kernels_entry(&v, build))
+        .and_then(|k| k["build"].as_str().map(str::to_string));
+    let path = match other_build {
+        Some(b) => format!("{stage}/kb-{b}/kernelcache.macho"),
+        None => format!("{stage}/kb/kernelcache.macho"),
+    };
+    Path::new(&path).is_file().then_some(path)
 }
 
 /// The staged runtime's guest plug-ins: the default target's (`runtime.json` "metal" `bundle` and "camera" `path`,
 /// runtime/package.sh's lib/guest/) and every other target's ("metals" after it, each with the "cameras" entry of its
 /// target: lib/guest/<build>/), each when it is there below the runtime. Older runtimes have neither.
 fn stage_guest(stage: &str) -> (Option<String>, Option<String>, Vec<(String, Option<String>)>) {
-    let Some(v) = std::fs::read_to_string(format!("{stage}/runtime/runtime.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else {
+    let Some(v) = std::fs::read_to_string(format!("{stage}/runtime/runtime.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+    else {
         return (None, None, Vec::new());
     };
     let below = |path: Option<&str>| {
@@ -1215,17 +1704,20 @@ fn stage_guest(stage: &str) -> (Option<String>, Option<String>, Vec<(String, Opt
     };
     let default = v["metal"]["bundle"].as_str();
     let cameras = v["cameras"].as_array().cloned().unwrap_or_default();
-    let more = v["metals"].as_array().into_iter().flatten().filter(|m| m["bundle"].as_str() != default).filter_map(|m| {
-        let bundle = below(m["bundle"].as_str())?;
-        let camera = cameras.iter().find(|c| c["target"] == m["target"]).and_then(|c| below(c["path"].as_str()));
-        Some((bundle, camera))
-    });
+    let more =
+        v["metals"].as_array().into_iter().flatten().filter(|m| m["bundle"].as_str() != default).filter_map(|m| {
+            let bundle = below(m["bundle"].as_str())?;
+            let camera = cameras.iter().find(|c| c["target"] == m["target"]).and_then(|c| below(c["path"].as_str()));
+            Some((bundle, camera))
+        });
     (below(default), below(v["camera"]["path"].as_str()), more.collect())
 }
 
 /// The staged runtime's folder when its runtime.json names the Galaxy A56's GPU plug-ins ("metal_a56", not null).
 fn stage_a56(stage: &str) -> Option<String> {
-    let v = std::fs::read_to_string(format!("{stage}/runtime/runtime.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())?;
+    let v = std::fs::read_to_string(format!("{stage}/runtime/runtime.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())?;
     (!v["metal_a56"].is_null()).then(|| format!("{stage}/runtime"))
 }
 
@@ -1257,7 +1749,11 @@ fn make_image(rq: &Rq) -> Result<Done, Fail> {
     };
     // the staged runtime's Metal bundle and capture plug-in (lib/guest/) stand in for the ones not given, when the
     // bundle is for this image (Tweak::for_image); "runtime_plugins": false leaves them out
-    let (runtime_metal, runtime_camera, runtime_more) = if rq.req.opt_flag("runtime_plugins")?.unwrap_or(true) { stage_guest(&stage) } else { (None, None, Vec::new()) };
+    let (runtime_metal, runtime_camera, runtime_more) = if rq.req.opt_flag("runtime_plugins")?.unwrap_or(true) {
+        stage_guest(&stage)
+    } else {
+        (None, None, Vec::new())
+    };
     // the image's build (the profile's): its kernel and pairing files when the runtime carries a kernel for it
     let image_build = oneios_image::profile_os(&profile).map(|os| os.build);
     let tweak = oneios_imagebuild::Tweak {
@@ -1291,7 +1787,10 @@ fn make_image(rq: &Rq) -> Result<Done, Fail> {
         Some(_) => Some(rq.existing("kernelcache")?),
         None => None,
     };
-    let lists: Vec<Option<String>> = ["sums_list", "ids_list"].into_iter().map(|key| rq.req.opt_str(key).and_then(|given| given.map(|_| rq.write_path(key)).transpose())).collect::<Result<_, _>>()?;
+    let lists: Vec<Option<String>> = ["sums_list", "ids_list"]
+        .into_iter()
+        .map(|key| rq.req.opt_str(key).and_then(|given| given.map(|_| rq.write_path(key)).transpose()))
+        .collect::<Result<_, _>>()?;
     let connections = net_keys(rq, true)?;
     rq.req.done()?;
     let kernel = match (kc, no_kernel) {
@@ -1306,6 +1805,8 @@ fn make_image(rq: &Rq) -> Result<Done, Fail> {
             let mut prelink = Prelink::from_kb(&xnu, &kb);
             if kernelcache.is_some() {
                 prelink.kernelcache = kernelcache;
+            } else if prelink.kernelcache.is_none() {
+                prelink.kernelcache = stage_cached_kernelcache(&stage, image_build.as_deref());
             }
             Kernel::Prelink(prelink)
         }
@@ -1346,18 +1847,58 @@ fn make_image(rq: &Rq) -> Result<Done, Fail> {
         Stop::Fetch(text) => net_fail(text),
         Stop::Stopped(stop) => stopped(stop),
     })?;
-    let mut done = Done::new(format!("iOS {} ({}): {} files, {}, checked", built.version, built.build, built.files, size_text(built.bytes)))
-        .f("files", built.files)
-        .f("format", built.format)
-        .f("version", built.version.as_str())
-        .f("build", built.build.as_str())
-        .f("out", out.as_str())
-        .f("bytes", built.bytes)
-        .f("manifest_sha256", built.manifest_sha256.as_str())
-        .f("seed_sha256", built.seed_sha256.as_str())
-        .f("metal", built.metal.as_str());
+    let mut done = Done::new(format!(
+        "iOS {} ({}): {} files, {}, checked",
+        built.version,
+        built.build,
+        built.files,
+        size_text(built.bytes)
+    ))
+    .f("files", built.files)
+    .f("format", built.format)
+    .f("version", built.version.as_str())
+    .f("build", built.build.as_str())
+    .f("out", out.as_str())
+    .f("bytes", built.bytes)
+    .f("manifest_sha256", built.manifest_sha256.as_str())
+    .f("seed_sha256", built.seed_sha256.as_str())
+    .f("metal", built.metal.as_str());
     if let Some(sha) = &built.kernel_sha256 {
         done = done.f("kernel_sha256", sha.as_str());
     }
     Ok(done)
+}
+
+#[cfg(test)]
+mod stage_profile_tests {
+    use super::*;
+
+    #[test]
+    fn stage_profile_prefers_24b156_on_multi_kernel_runtime() {
+        let dir = std::env::temp_dir().join(format!("oneios-serve-prof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let profiles = dir.join("runtime/lib/profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        let indir = dir.join("in");
+        std::fs::create_dir_all(&indir).unwrap();
+        let repo_profiles = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../profiles");
+        std::fs::copy(repo_profiles.join("ios-27.0.1-iPhone18,2.toml"), profiles.join("ios-27.0.1-iPhone18-2.toml"))
+            .unwrap();
+        std::fs::copy(repo_profiles.join("ios-27.2.1-iPhone18,2.toml"), profiles.join("ios-27.2.1-iPhone18-2.toml"))
+            .unwrap();
+        std::fs::copy(repo_profiles.join("ios-16.5-a56.toml"), profiles.join("ios-16.5-a56.toml")).unwrap();
+        // Multi-kernel runtime carrying both 24A446 (primary kernel) and 24B156 (kernels[]) picks DEFAULT_BUILD (24B156).
+        std::fs::write(
+            dir.join("runtime/runtime.json"),
+            r#"{"kernel":{"profile":"ios-27.0.1-24A446"},"kernels":[{"build":"24B156","profile":"ios-27.2.1-24B156"}]}"#,
+        )
+        .unwrap();
+        let picked = stage_profile(dir.to_str().unwrap(), indir.to_str().unwrap()).unwrap();
+        assert!(picked.ends_with("ios-27.2.1-iPhone18-2.toml"), "{picked}");
+        // Single-kernel 24A446-only runtime stays on 24A446.
+        std::fs::write(dir.join("runtime/runtime.json"), r#"{"kernel":{"profile":"ios-27.0.1-24A446"}}"#).unwrap();
+        let picked_old = stage_profile(dir.to_str().unwrap(), indir.to_str().unwrap()).unwrap();
+        assert!(picked_old.ends_with("ios-27.0.1-iPhone18-2.toml"), "{picked_old}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

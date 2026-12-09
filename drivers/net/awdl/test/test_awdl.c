@@ -4,6 +4,7 @@
 // Host tests of the AWDL core and awdl0's Apple80211 side. Run via drivers/net/awdl/test/run_tests.sh.
 #include "../awdl.h"
 #include "../awdl_apple80211.h"
+#include "../awdl_radio.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -956,6 +957,25 @@ static void test_airdrop_srv_on_scheduled_mif(void)
         }
     }
     CHECK(mifs == 1);
+    uint8_t arpa[80], bloom[32], svcs[64];
+    size_t arpa_len = 0;
+    uint8_t has_bloom = 0;
+    uint16_t sui = 0;
+    const size_t full =
+        switch_awdl_core_pack_fullmac(f.core, arpa, sizeof arpa, &arpa_len, bloom, &has_bloom, svcs, sizeof svcs, &sui);
+    CHECK(has_bloom == 1 && full == 38);
+    uint8_t small[16];
+    CHECK(switch_awdl_core_pack_fullmac(f.core, NULL, 0, NULL, NULL, NULL, small, sizeof small, NULL) == 0);
+    // A second record that would exceed the cap must not drop the first complete record.
+    static const uint8_t txt[] = {
+        2,   42,  0,   27, 0,   12,  '0', '1', '2', '3', '4', '5', '6',  '7',  '8',
+        '9', 'a', 'b', 8,  '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 0xc0, 0x0c, 0,
+        16,  1,   9,   0,  0,   0,   8,   'f', 'l', 'a', 'g', 's', '=',  '1',  '0',
+    };
+    CHECK(switch_test_peer_service(&f, txt, sizeof txt, 0) == 0);
+    const size_t partial =
+        switch_awdl_core_pack_fullmac(f.core, arpa, sizeof arpa, &arpa_len, bloom, &has_bloom, svcs, 48, &sui);
+    CHECK(partial == 38);
 #endif
 }
 
@@ -1152,6 +1172,264 @@ static void test_facade_committed_activation(void)
     awdl_core_stop(f.core);
 }
 
+static void test_wildcard_traffic_registration_coex(void)
+{
+    struct awdl_core *core = (struct awdl_core *)calloc(1, awdl_core_size());
+    const uint8_t addr[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x0a};
+    struct awdl_config cfg;
+    awdl_config_default(&cfg, addr);
+    cfg.backend = AWDL_BACKEND_SOFT;
+    const struct awdl_host h = {NULL, sim_tx, NULL, NULL, NULL, NULL};
+    CHECK(awdl_core_init(core, &h, &cfg) == 0);
+
+    struct a80211_awdl f;
+    const uint8_t caps[12] = {0};
+    const struct a80211_awdl_ops ops = {NULL, f_start, f_stop, NULL, NULL, NULL};
+    a80211_awdl_init(&f, core, &ops, "awdl0", "en0", caps);
+    awdl_core_start(f.core, 1000);
+    awdl_core_set_infra(f.core, 2437, 1000);
+    CHECK(awdl_slots_away(awdl_core_sequence(f.core), 2437) == 2);
+
+    struct a80211_awdl_peer_traffic_registration wildcard = {.version = 1, .active = 1};
+    uint32_t len = sizeof wildcard;
+    int32_t val = 0;
+    CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION, &val, &wildcard, &len, sizeof wildcard,
+                              2000) == 0);
+    CHECK(f.traffic_registrations == 1 && f.peer_traffic_registrations == 0);
+    CHECK(awdl_slots_away(awdl_core_sequence(f.core), 2437) == 2);
+
+    struct a80211_awdl_peer_traffic_registration peer = {.version = 1, .active = 1, .address = {2, 1, 2, 3, 4, 5}};
+    len = sizeof peer;
+    CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION, &val, &peer, &len, sizeof peer, 3000) ==
+          0);
+    CHECK(f.traffic_registrations == 2 && f.peer_traffic_registrations == 1);
+    CHECK(awdl_slots_away(awdl_core_sequence(f.core), 2437) == 7);
+
+    peer.active = 0;
+    CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION, &val, &peer, &len, sizeof peer, 4000) ==
+          0);
+    CHECK(f.traffic_registrations == 1 && f.peer_traffic_registrations == 0);
+    CHECK(awdl_slots_away(awdl_core_sequence(f.core), 2437) == 2);
+
+    wildcard.active = 0;
+    CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION, &val, &wildcard, &len, sizeof wildcard,
+                              5000) == 0);
+    CHECK(f.traffic_registrations == 0 && f.peer_traffic_registrations == 0);
+    awdl_core_stop(f.core);
+    free(core);
+}
+
+struct offload_tx_rec {
+    unsigned count;
+    uint16_t tokens[8];
+    uint8_t fc1[8];
+};
+
+static int offload_rec_tx(void *ctx, const uint8_t *frame, size_t len, uint16_t freq, uint64_t stay, int no_ack)
+{
+    (void)freq;
+    (void)stay;
+    (void)no_ack;
+    struct offload_tx_rec *r = (struct offload_tx_rec *)ctx;
+    uint16_t tok = 0;
+    if (r->count < 8 && switch_awdl_data_token(frame, len, &tok)) {
+        r->tokens[r->count] = tok;
+        r->fc1[r->count] = frame[1];
+        ++r->count;
+    }
+    return 0;
+}
+
+static void test_offload_unacked_retry_and_fifo(void)
+{
+    struct awdl_core *core = (struct awdl_core *)calloc(1, awdl_core_size());
+    const uint8_t us[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x0a};
+    const uint8_t peer[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x0b};
+    struct awdl_config cfg;
+    awdl_config_default(&cfg, us);
+    cfg.offload_af = 1;
+    struct offload_tx_rec rec = {0};
+    const struct awdl_host h = {&rec, offload_rec_tx, NULL, NULL, NULL, NULL};
+    CHECK(awdl_core_init(core, &h, &cfg) == 0);
+    awdl_core_start(core, 1000);
+    switch_awdl_core_fw_peer(core, peer, 1, -45, 0x34, 2, "mac", 1000);
+
+    uint8_t eth[64] = {0};
+    memcpy(eth, peer, 6);
+    memcpy(eth + 6, us, 6);
+    eth[12] = 0x86;
+    eth[13] = 0xdd;
+    CHECK(awdl_core_output(core, eth, sizeof eth, 2000) == 0);
+    CHECK(rec.count == 1 && (rec.fc1[0] & 0x08) == 0);
+
+    /* Up to 3 retries on UNACKED, each with 802.11 Retry bit set; 4th UNACKED retires the frame. */
+    const uint16_t tok0 = rec.tokens[0];
+    for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+        switch_awdl_core_tx_done(core, tok0, SWITCH_AWDL_TX_UNACKED, 0, 2000 + attempt * 1000);
+        switch_awdl_core_tx_ready(core, 2000 + attempt * 1000);
+        CHECK(rec.count == 1 + attempt);
+        CHECK(rec.tokens[attempt] == tok0 && (rec.fc1[attempt] & 0x08) == 0x08);
+    }
+    switch_awdl_core_tx_done(core, tok0, SWITCH_AWDL_TX_UNACKED, 0, 6000);
+    switch_awdl_core_tx_ready(core, 6000);
+    CHECK(rec.count == 4);
+
+    /* FIFO order preserved when an earlier frame expires into retry_after backoff. */
+    rec.count = 0;
+    CHECK(awdl_core_output(core, eth, sizeof eth, 10000) == 0);
+    CHECK(awdl_core_output(core, eth, sizeof eth, 10100) == 0);
+    CHECK(rec.count == 2);
+    const uint16_t first_tok = rec.tokens[0];
+    const uint16_t second_tok = rec.tokens[1];
+    switch_awdl_core_tx_done(core, first_tok, SWITCH_AWDL_TX_EXPIRED, 0, 10200);
+    switch_awdl_core_tx_done(core, second_tok, SWITCH_AWDL_TX_ACKED, 0, 10200);
+    CHECK(awdl_core_output(core, eth, sizeof eth, 10300) == 0);
+    /* Third frame must NOT jump ahead of backed-off first_tok before retry_after (10200 + 16384). */
+    CHECK(rec.count == 2);
+    awdl_core_timer(core, 10200 + 16384);
+    CHECK(rec.count == 4 && rec.tokens[2] == first_tok && rec.tokens[3] != first_tok);
+
+    awdl_core_stop(core);
+    free(core);
+}
+
+struct offload_data_rec {
+    unsigned tx_calls;
+    unsigned deliver_calls;
+};
+
+static int offload_data_tx(void *ctx, const uint8_t *frame, size_t len, uint16_t freq, uint64_t stay, int no_ack)
+{
+    (void)frame;
+    (void)len;
+    (void)freq;
+    (void)stay;
+    (void)no_ack;
+    ++((struct offload_data_rec *)ctx)->tx_calls;
+    return 0;
+}
+
+static void offload_data_deliver(void *ctx, const uint8_t *eth, size_t len)
+{
+    (void)eth;
+    (void)len;
+    ++((struct offload_data_rec *)ctx)->deliver_calls;
+}
+
+static void test_offload_data_bypasses_txq_and_decap(void)
+{
+    struct awdl_core *core = (struct awdl_core *)calloc(1, awdl_core_size());
+    const uint8_t us[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x0a};
+    const uint8_t peer[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x0b};
+    struct awdl_config cfg;
+    awdl_config_default(&cfg, us);
+    cfg.offload_af = 1;
+    cfg.offload_data = 1;
+    struct offload_data_rec rec = {0};
+    const struct awdl_host h = {&rec, offload_data_tx, NULL, NULL, offload_data_deliver, NULL};
+    CHECK(awdl_core_init(core, &h, &cfg) == 0);
+    awdl_core_start(core, 1000);
+    switch_awdl_core_fw_peer(core, peer, 1, -45, 0x34, 2, "mac", 1000);
+
+    uint8_t eth[64] = {0};
+    memcpy(eth, peer, 6);
+    memcpy(eth + 6, us, 6);
+    eth[12] = 0x86;
+    eth[13] = 0xdd;
+    CHECK(awdl_core_output(core, eth, sizeof eth, 2000) < 0);
+    CHECK(rec.tx_calls == 0);
+    switch_awdl_core_tx_ready(core, 3000);
+    CHECK(awdl_core_timer(core, 4000) == UINT64_MAX);
+    CHECK(rec.tx_calls == 0);
+
+    uint8_t enc[AWDL_MAX_FRAME];
+    const size_t enc_len = awdl_data_encap(eth, sizeof eth, peer, 1, enc, sizeof enc);
+    CHECK(enc_len > 0);
+    const struct awdl_rx_meta rxm = {5000, 5745, -45};
+    CHECK(awdl_core_rx(core, enc, enc_len, &rxm) == 0);
+    CHECK(rec.deliver_calls == 0);
+
+    awdl_core_stop(core);
+    free(core);
+}
+
+static void role_log_cb(void *ctx, const char *line)
+{
+    unsigned *count = (unsigned *)ctx;
+    if (line && (!strncmp(line, "AWDL: root,", 11) || !strncmp(line, "AWDL: follower,", 15)))
+        ++(*count);
+}
+
+static void test_election_role_log_only(void)
+{
+    /* Verify awdl_run_election and switch_awdl_core_fw_role only log on role changes, not parent/root MAC rotation. */
+    struct awdl_core *core = (struct awdl_core *)calloc(1, awdl_core_size());
+    const uint8_t us[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x0a};
+    const uint8_t root_a[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x0b};
+    const uint8_t root_b[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x0c};
+    struct awdl_config cfg;
+    awdl_config_default(&cfg, us);
+    cfg.offload_af = 1;
+    unsigned role_logs = 0;
+    const struct awdl_host h = {&role_logs, offload_data_tx, NULL, NULL, NULL, role_log_cb};
+    CHECK(awdl_core_init(core, &h, &cfg) == 0);
+    awdl_core_start(core, 1000);
+    CHECK(role_logs == 0);
+
+    /* ROOT -> FOLLOWER logs once. */
+    switch_awdl_core_fw_role(core, AWDL_ROLE_FOLLOWER, root_a, root_a, 520, 1, 1);
+    CHECK(role_logs == 1);
+    /* Staying FOLLOWER with a rotated root/parent MAC stays quiet. */
+    switch_awdl_core_fw_role(core, AWDL_ROLE_FOLLOWER, root_b, root_b, 530, 2, 1);
+    CHECK(role_logs == 1 && !memcmp(awdl_core_election(core)->root, root_b, 6));
+    /* FOLLOWER -> ROOT logs once. */
+    switch_awdl_core_fw_role(core, AWDL_ROLE_ROOT, us, us, 60, 0, 0);
+    CHECK(role_logs == 2);
+    awdl_core_stop(core);
+    free(core);
+
+    /* Soft-backend election path: two stronger masters arriving sequentially only log on ROOT -> FOLLOWER. */
+    struct awdl_core *soft = (struct awdl_core *)calloc(1, awdl_core_size());
+    struct awdl_core *peer_a = (struct awdl_core *)calloc(1, awdl_core_size());
+    struct awdl_core *peer_b = (struct awdl_core *)calloc(1, awdl_core_size());
+    role_logs = 0;
+    awdl_config_default(&cfg, us);
+    CHECK(awdl_core_init(soft, &h, &cfg) == 0);
+    awdl_config_default(&cfg, root_a);
+    cfg.self_metric = 500;
+    const struct awdl_host h_peer = {NULL, offload_data_tx, NULL, NULL, NULL, NULL};
+    CHECK(awdl_core_init(peer_a, &h_peer, &cfg) == 0);
+    awdl_config_default(&cfg, root_b);
+    cfg.self_metric = 600;
+    CHECK(awdl_core_init(peer_b, &h_peer, &cfg) == 0);
+    awdl_core_start(soft, 1000);
+    awdl_core_start(peer_a, 1000);
+    awdl_core_start(peer_b, 1000);
+    CHECK(role_logs == 0);
+
+    uint8_t frame[AWDL_MAX_FRAME];
+    const struct awdl_rx_meta rxm = {2000, 5745, -45};
+    size_t flen = awdl_core_build_af(peer_a, AWDL_SUBTYPE_MIF, 2000, frame, sizeof frame);
+    CHECK(flen > 0);
+    awdl_core_rx(soft, frame, flen, &rxm);
+    CHECK(awdl_core_role(soft) == AWDL_ROLE_FOLLOWER && role_logs == 1);
+
+    /* Stronger root_b displaces root_a while soft stays FOLLOWER -> no extra role log. */
+    const struct awdl_rx_meta rxm2 = {3000, 5745, -45};
+    flen = awdl_core_build_af(peer_b, AWDL_SUBTYPE_MIF, 3000, frame, sizeof frame);
+    CHECK(flen > 0);
+    awdl_core_rx(soft, frame, flen, &rxm2);
+    CHECK(awdl_core_role(soft) == AWDL_ROLE_FOLLOWER && !memcmp(awdl_core_election(soft)->root, root_b, 6));
+    CHECK(role_logs == 1);
+
+    awdl_core_stop(peer_b);
+    awdl_core_stop(peer_a);
+    awdl_core_stop(soft);
+    free(peer_b);
+    free(peer_a);
+    free(soft);
+}
+
 int main(int argc, char **argv)
 {
     verbose = argc > 1 && !strcmp(argv[1], "-v");
@@ -1164,6 +1442,10 @@ int main(int argc, char **argv)
     test_tsf_clock();
     test_ring();
     test_facade();
+    test_wildcard_traffic_registration_coex();
+    test_offload_unacked_retry_and_fifo();
+    test_offload_data_bypasses_txq_and_decap();
+    test_election_role_log_only();
     test_virtual_interface_state();
     test_peer_service_clear();
     test_airdrop_srv_on_scheduled_mif();

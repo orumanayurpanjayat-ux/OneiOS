@@ -50,9 +50,7 @@ pub struct RepoPaths {
 impl RepoPaths {
     /// Discover the OneiOS repository root and `oneios-tool` binary.
     pub fn discover() -> Self {
-        let root = discover_repo_root().unwrap_or_else(|| {
-            env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-        });
+        let root = discover_repo_root().unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let oneios_tool = discover_oneios_tool(&root);
         Self { root, oneios_tool }
     }
@@ -76,18 +74,12 @@ impl RepoPaths {
     }
 
     pub fn oneios_tool_manifest(&self) -> PathBuf {
-        self.root
-            .join("tools")
-            .join("oneios-tool")
-            .join("Cargo.toml")
+        self.root.join("tools").join("oneios-tool").join("Cargo.toml")
     }
 }
 
 fn looks_like_oneios_root(dir: &Path) -> bool {
-    dir.join("tools")
-        .join("oneios-tool")
-        .join("Cargo.toml")
-        .is_file()
+    dir.join("tools").join("oneios-tool").join("Cargo.toml").is_file()
         || (dir.join("AGENTS.md").is_file() && dir.join("runtime").is_dir())
 }
 
@@ -131,22 +123,12 @@ pub fn discover_oneios_tool(repo_root: &Path) -> OneiosToolBin {
         }
     }
 
-    let release_bin = repo_root
-        .join("tools")
-        .join("oneios-tool")
-        .join("target")
-        .join("release")
-        .join("oneios-tool");
+    let release_bin = repo_root.join("tools").join("oneios-tool").join("target").join("release").join("oneios-tool");
     if release_bin.is_file() {
         return OneiosToolBin::Binary(release_bin);
     }
 
-    let debug_bin = repo_root
-        .join("tools")
-        .join("oneios-tool")
-        .join("target")
-        .join("debug")
-        .join("oneios-tool");
+    let debug_bin = repo_root.join("tools").join("oneios-tool").join("target").join("debug").join("oneios-tool");
     if debug_bin.is_file() {
         return OneiosToolBin::Binary(debug_bin);
     }
@@ -155,12 +137,7 @@ pub fn discover_oneios_tool(repo_root: &Path) -> OneiosToolBin {
         return OneiosToolBin::Binary(in_path);
     }
 
-    OneiosToolBin::CargoRun {
-        manifest_path: repo_root
-            .join("tools")
-            .join("oneios-tool")
-            .join("Cargo.toml"),
-    }
+    OneiosToolBin::CargoRun { manifest_path: repo_root.join("tools").join("oneios-tool").join("Cargo.toml") }
 }
 
 pub fn find_on_path(binary: &str) -> Option<PathBuf> {
@@ -205,12 +182,7 @@ mod tests {
     #[test]
     fn prefers_release_binary_when_present() {
         let tmp = tempfile::tempdir().unwrap();
-        let rel_dir = tmp
-            .path()
-            .join("tools")
-            .join("oneios-tool")
-            .join("target")
-            .join("release");
+        let rel_dir = tmp.path().join("tools").join("oneios-tool").join("target").join("release");
         fs::create_dir_all(&rel_dir).unwrap();
         let bin = rel_dir.join("oneios-tool");
         fs::write(&bin, b"#!/bin/sh\n").unwrap();

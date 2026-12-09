@@ -41,8 +41,8 @@ impl Config {
 }
 
 fn validate_endpoint(label: &str, value: &str) -> crate::Result<()> {
-    let parsed = url::Url::parse(value)
-        .map_err(|_| anyhow::anyhow!("SAP {label} URL must be an absolute HTTPS URL"))?;
+    let parsed =
+        url::Url::parse(value).map_err(|_| anyhow::anyhow!("SAP {label} URL must be an absolute HTTPS URL"))?;
     if parsed.scheme() != "https" || parsed.host_str().is_none() || !parsed.username().is_empty() {
         bail!("SAP {label} URL must be an absolute HTTPS URL");
     }
@@ -54,20 +54,21 @@ pub struct Signer {
     context: u64,
     hardware: Vec<u8>,
     closed: bool,
-    home_override: Option<std::path::PathBuf>,
 }
 
 impl Signer {
-    /// Build the signer: load assets, start the machine, initialize the SAP
-    /// session and complete the setup handshake with Apple.
+    /// Build the signer: fetch Apple's setup certificate first so offline retries
+    /// fail in milliseconds without spinning up Unicorn, then load assets, start
+    /// the machine, initialize the SAP session and complete the setup handshake.
     pub fn new(config: &Config, home_override: Option<std::path::PathBuf>) -> crate::Result<Signer> {
         config.validate()?;
-        let bundle = assets::load(home_override.as_deref())?;
-        let mut machine = Machine::open(&bundle)?;
-        let context = machine.initialize(&config.hardware_id)?;
-
         let protocol = SetupProtocol;
         let certificate = protocol.certificate(&config.certificate_url)?;
+
+        let bundle = assets::load(home_override.as_deref())?;
+        let mut machine = Machine::open_owned(bundle)?;
+        let context = machine.initialize(&config.hardware_id)?;
+
         let (request, state) = machine.exchange(config.version, &config.hardware_id, context, &certificate)?;
         if state != 1 {
             bail!("SAP setup entered unexpected state {state}");
@@ -81,13 +82,7 @@ impl Signer {
             bail!("SAP setup completed in unexpected state {state}");
         }
 
-        Ok(Signer {
-            machine: Some(machine),
-            context,
-            hardware: config.hardware_id.clone(),
-            closed: false,
-            home_override,
-        })
+        Ok(Signer { machine: Some(machine), context, hardware: config.hardware_id.clone(), closed: false })
     }
 
     /// Sign `input` with the SAP session; the signature Apple's software would
@@ -96,10 +91,7 @@ impl Signer {
         if self.closed {
             bail!("SAP signer is closed");
         }
-        let machine = self
-            .machine
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("SAP signer has no machine"))?;
+        let machine = self.machine.as_mut().ok_or_else(|| anyhow::anyhow!("SAP signer has no machine"))?;
         let signature = machine.sign(self.context, input)?;
         if signature.is_empty() {
             bail!("sign Apple request: signature is empty");

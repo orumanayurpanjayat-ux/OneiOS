@@ -13,10 +13,7 @@ use apk_info_zip::ZipEntry;
 pub const CORE_FP: &str = "lib/arm64-v8a/libCoreFP.so";
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::Digest;
-    let mut h = sha2::Sha256::new();
-    h.update(bytes);
-    h.finalize().iter().map(|b| format!("{:02x}", b)).collect::<String>()
+    oneios_common::sha256_hex(bytes)
 }
 
 fn compression_name(c: &apk_info_zip::FileCompressionType) -> String {
@@ -33,7 +30,9 @@ fn compression_name(c: &apk_info_zip::FileCompressionType) -> String {
 /// `lib/arm64-v8a/libCoreFP.so`; the member's name ("") is the top zip, the
 /// manifest is the XAPK's when it has one.
 pub fn find_corefp(path: &Path) -> Result<(ZipEntry, String, Option<Vec<u8>>)> {
-    let top = ZipEntry::open(path).map_err(|e| anyhow::Error::new(e)).with_context(|| format!("{}: not a zip", path.display()))?;
+    let top = ZipEntry::open(path)
+        .map_err(|e| anyhow::Error::new(e))
+        .with_context(|| format!("{}: not a zip", path.display()))?;
     if top.contains(CORE_FP) {
         return Ok((top, String::new(), None));
     }
@@ -72,10 +71,8 @@ pub fn main_impl(apk: &Path, dir: &Path) -> Result<()> {
         if !name.starts_with("lib/arm64-v8a/") || name.ends_with('/') {
             continue; /* only the files; a zip may list its directories */
         }
-        let (bytes, compression) = zip
-            .read(name)
-            .map_err(|e| anyhow::Error::new(e))
-            .with_context(|| format!("read {}", name))?;
+        let (bytes, compression) =
+            zip.read(name).map_err(|e| anyhow::Error::new(e)).with_context(|| format!("read {}", name))?;
         if name == CORE_FP {
             fp_bytes = Some(bytes.clone());
         }

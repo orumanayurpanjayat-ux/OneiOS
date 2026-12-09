@@ -1,0 +1,112 @@
+# Galaxy S24 Ultra performance candidate
+
+This runtime-only candidate responds to the [SM-S928U report #172](https://github.com/akshaynexus/OneiOS/issues/172)
+and separate SM-S928B captures. It does not change the guest's resolution, refresh-rate selection, CPU topology,
+GPU clock settings, locked RAM, or thermal/return safeguards. Host tests are not a phone result.
+
+## Evidence and scope
+
+- The SM-S928U ran 1080x2340 SHM at 120 Hz on v0.1.68 and was charging; its case sensor reached 51.7 C. In a static
+  window the helper posted none of 272 received frames, yet still spent a mean 3.8 ms reading each source frame.
+- The SM-S928B ran native 1440x3120 DRM at 120 Hz on v0.1.69 and was discharging; its case sensor reached 53.2 C.
+  There were periods of nearly full host CPU utilization, and the later run reached up to 194 task trims per minute.
+  These are separate workloads, not a controlled SHM-vs-DRM or charging A/B.
+- Both phones logged far more incoming continuous motion samples than guest reports. On the two known models, compare
+  requested and actual sensor rate and guest delivery rather than assuming the received rate matches the configured rate.
+  Set `s24-motion-coalesce=0` in the session configuration to restore per-event delivery without turning sensors off.
+
+## Run the comparison
+
+1. Stage the candidate runtime against the same known image and guest plug-ins as the baseline. Record the device model,
+   app, runtime, image, actual panel and guest dimensions and refresh, brightness, and starting case and battery
+   temperatures. Compare each phone against itself, unplugged, from comparable ambient and starting temperatures.
+2. Repeat cold start, then idle Home Screen, repeated swipes and Safari scrolls, YouTube Music with the display on then
+   off, rotation and a clean in-place return to One UI. Also test a lock-screen wake and first input after idle. Keep
+   the same display path, refresh and resolution in paired measurements, with 60 Hz first if heat makes 120 Hz unsafe.
+   Stop and return to One UI if the case gets hot instead of waiting for a long sample.
+3. On demand, run `oneios-tool phone cpu --trace 30 --out oneios-s24-scroll.pftrace` during matched scroll windows.
+   Compare host CPU-seconds per action, per-vCPU trap breakdown, actual migrations and wake-to-run p95/p99. Use
+   actual KMS retirement on DRM, or compositor presentations on SHM where available. A guest flush is not a panel
+   presentation. Compare frame p95, first-touch response, dropped frames, and audio underruns.
+4. Compare copied bytes versus submitted damage; check that orientation, first frames and missed buffers do not
+   produce stale pixels. For memory compare unmaps, PTE bytes reclaimed, refault samples, Linux pressure stalls and
+   guest jetsam; a Linux file-cache refault is not a OneiOS guest post-trim fault. Check measured thermal slope and
+   energy under the same work instead of using the requested GPU tier as a power measurement.
+5. Require a physical A/B on both models before tagging any S24 Ultra default change. Record unchanged/no improvement
+   as such. Keep cold/normal/emergency memory cases and delayed display-consumer releases in the host checks.
+
+The existing same-vCPU Mach IPC prototype is a benchmark, not an enabled scheduling policy. The independent
+[AirPlay capture and streaming encoder investigation](../runtime/bridges/encoder/README.md) and the SM-S928U camera
+pipeline failure are out of scope here. Do not infer a camera, AirPlay, rotation, or overheating fix from a clean
+boot alone.
+
+## Memory rollback and scope
+
+The S24 Ultra profile uses budgeted reclaim only with fresh, low-stall host memory PSI and sufficient headroom
+relative to the reserve. Healthy/mild-pressure sweeps prefer candidates with more reclaimable host PTEs and longer
+idle time, then cap order count, reclaimed bytes, and the time before starting another order. A synchronous order
+already in flight is not interrupted. The prior unpaced policy stays available for deep deficits, high swap-in or
+stalls, and missing/stale samples. `ONEIOS_TRIM_PACING=0` restores the prior reclaim policy without disabling trim
+or changing reserved or locked guest RAM. The sampled faults after a successful trim are temporal correlations,
+not proof that the trim caused each fault.
+
+## Display scope
+
+The SHM snapshot still validates and reads the source rows, since a producer rectangle can omit changes from
+superseded frames. Once there is a full baseline, a byte-identical row skips the tile hashes. Changed rows still
+use the existing tiles and fallback paths. The direct SHM and asynchronous DRM paths separately report producer
+damage and actual work so the next optimization can distinguish bad producer damage from damage inflated by
+buffer history. The AHB path skips unsignaled release fences rather than locking a compositor-owned slot;
+when no slot can be acquired within the bounded wait, the existing separate window-buffer fallback remains.
+
+There is no Samsung zero-copy or new scanout claim in this candidate. Direct-import and producer-damage
+experiments must prove lifetime, both split-plane formats, and final image equivalence before replacing the
+known-good copy. SSC batching and a same-vCPU IPC policy also remain separate phone-validated candidates.
+
+## Playback and DRM handoff follow-up
+
+PCM playback copies complete stereo frames directly into host-owned aligned storage. It no longer stages the
+same payload in a second byte buffer, and doesn't copy inactive playback payloads. The software format, partial-frame
+handling, and guest completion contract stay unchanged. Compare the audio period count, late periods and underruns
+during the same track; less copying is not a claim of improved sound or cooler playback.
+
+The DRM copy worker shares the blob's immutable segment metadata with the producer instead of allocating and copying
+the entire list for each frame. This does not change who owns pixel memory, the frame-copy bandwidth, fence timing,
+the worker count, or the guest's rendering workload. Verify queue overflow, completion, resource unref, and return
+to One UI alongside frame pacing. Both changes reduce host work per operation, not clock limits or peak panel rate.
+
+## Medium-use acceptance target: SoC, not case
+
+Target 30–40 °C on the **SoC** sensor during medium use, at native 1440x3120 on the 120 Hz DRM
+path, with at least 100 presented frames per second during active scrolling after warm-up. This is
+a validation goal, not a throttle point, a forecast, or a reason to change the thermal safeguards.
+The earlier SM-S928B capture reached a sampled 97.3 °C SoC and 53.2 °C case, and peaked at 101.8
+presented FPS in a roughly 10-second window. It does not establish sustained FPS. The owner's 33 °C
+spot reading is a reference, not a matched medium-use baseline.
+
+- Start with the same phone unplugged, same ambient and brightness, and a comparable starting SoC
+  temperature. In One UI and in the guest, run a matched sequence (continuous YouTube Music
+  playback and repeatable scrolling on the same page). Record the thermal-zone names and values
+  in both sessions; compare the same SoC zones, not a One UI battery reading against a guest
+  hottest-CPU-zone reading. Record case and battery separately.
+- Use the steady portion of a 15-minute run if the phone stays comfortable; otherwise return to
+  One UI and record the run as stopped, not a pass. Record median, p95, and sampled maximum SoC
+  temperatures, and state the sampling interval; the 30-second load log can miss brief spikes.
+- For active scrolling, report actual completed KMS presentations with 10-second rolling windows
+  and p99 inter-present gaps (goal no more than 16.7 ms). Do not count idle, static playback, a
+  guest flush, or the selected panel refresh as a new frame. Report the worst fully active window
+  as well as the best. A peak over 100 FPS is not a pass.
+- To locate the next fix, compare CPU time, GPU/fence wait, queue time and copy time, alongside
+  case and SoC trends. Keep resolution, refresh, CPU topology and thermal controls unchanged while
+  testing a work-reduction change. If One UI itself exceeds 40 °C on the same sensor and workload,
+  record that rather than re-labeling the result or trying to force the guest below it with caps.
+
+Compare the new `display: DRM stages` line with the KMS retire report. It separates mailbox
+age, waiting for the writer and a reusable buffer, the pixel copy itself, and post-to-prepared
+time. Preparation is not presentation. Packed full-width 8-bit fallback rows use one bulk copy;
+cropped, padded and HDR frames retain their existing paths. This does not claim zero-copy or
+fewer bytes on the main asynchronous blob path. Virtio-net TX skips the unused guest header
+and uses MTU-sized scratch for normal traffic; the jumbo control-frame filter remains in place.
+The adaptive spin calculation also keeps its kernel-turn timing local and stores the previous
+user-turn timing with its owning vCPU instead of using adjacent shared slots. This does not
+change spin thresholds, wakeups, or CPU placement.

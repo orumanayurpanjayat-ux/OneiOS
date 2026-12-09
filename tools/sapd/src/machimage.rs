@@ -6,7 +6,6 @@
 //! `github.com/blacktop/go-macho`. Written by hand for OneiOS so the crate
 //! needs no extra Mach-O dependency and cross-compiles cleanly to iOS.
 
-
 use anyhow::{bail, Context};
 
 pub const PAGE_SIZE: u64 = 0x1000;
@@ -22,6 +21,7 @@ const LC_SYMTAB: u32 = 0x2;
 const LC_DYLD_INFO: u32 = 0x22;
 const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
 const N_EXT: u8 = 0x01;
+#[cfg(test)]
 const N_SECT: u8 = 0x0e;
 
 // Rebase opcodes.
@@ -71,13 +71,13 @@ pub struct Segment {
 }
 
 pub struct Rebase {
-    pub segment: String,
+    pub segment_idx: usize,
     pub offset: u64,
 }
 
 #[derive(Clone)]
 pub struct Bind {
-    pub segment: String,
+    pub segment_idx: usize,
     pub seg_offset: u64,
     pub name: String,
     pub addend: i64,
@@ -95,9 +95,6 @@ pub struct Image {
     loaded_base: u64,
 }
 
-fn u16(b: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([b[at], b[at + 1]])
-}
 fn u32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
@@ -106,13 +103,22 @@ fn u64(b: &[u8], at: usize) -> u64 {
 }
 
 fn checked_add(left: u64, right: u64) -> crate::Result<u64> {
-    left.checked_add(right)
-        .ok_or_else(|| anyhow::anyhow!("address overflow"))
+    left.checked_add(right).ok_or_else(|| anyhow::anyhow!("address overflow"))
 }
 
 impl Image {
     pub fn open(name: &str, input: &[u8]) -> crate::Result<Image> {
         let data = amd64_slice(input).context("select x86-64 slice")?;
+        Self::from_slice(name, data)
+    }
+
+    /// Open from an owned buffer without copying when the input is already a thin x86-64 Mach-O.
+    pub fn open_owned(name: &str, input: Vec<u8>) -> crate::Result<Image> {
+        let data = amd64_slice_owned(input).context("select x86-64 slice")?;
+        Self::from_slice(name, data)
+    }
+
+    fn from_slice(name: &str, data: Vec<u8>) -> crate::Result<Image> {
         if u32(&data, 0) != MH_MAGIC_64 {
             bail!("{name}: not a 64-bit little-endian Mach-O");
         }
@@ -157,7 +163,12 @@ impl Image {
                         bail!("{name}: short LC_SYMTAB");
                     }
                     let raw = &data[cursor..cursor + cmdsize];
-                    symtab = Some((u32(raw, 8) as usize, u32(raw, 12) as usize, u32(raw, 16) as usize, u32(raw, 20) as usize));
+                    symtab = Some((
+                        u32(raw, 8) as usize,
+                        u32(raw, 12) as usize,
+                        u32(raw, 16) as usize,
+                        u32(raw, 20) as usize,
+                    ));
                 }
                 LC_DYLD_INFO | LC_DYLD_INFO_ONLY => {
                     if cmdsize < 48 {
@@ -165,11 +176,16 @@ impl Image {
                     }
                     let raw = &data[cursor..cursor + cmdsize];
                     dyld_info = Some((
-                        u32(raw, 8) as usize, u32(raw, 12) as usize,
-                        u32(raw, 16) as usize, u32(raw, 20) as usize,
-                        u32(raw, 24) as usize, u32(raw, 28) as usize,
-                        u32(raw, 32) as usize, u32(raw, 36) as usize,
-                        u32(raw, 40) as usize, u32(raw, 44) as usize,
+                        u32(raw, 8) as usize,
+                        u32(raw, 12) as usize,
+                        u32(raw, 16) as usize,
+                        u32(raw, 20) as usize,
+                        u32(raw, 24) as usize,
+                        u32(raw, 28) as usize,
+                        u32(raw, 32) as usize,
+                        u32(raw, 36) as usize,
+                        u32(raw, 40) as usize,
+                        u32(raw, 44) as usize,
                     ));
                 }
                 _ => {}
@@ -189,12 +205,8 @@ impl Image {
                 bail!("{name}: segment {} data exceeds the file", s.name);
             }
         }
-        let base = segments
-            .iter()
-            .find(|s| s.name == "__TEXT")
-            .or_else(|| segments.first())
-            .map(|s| s.vmaddr)
-            .unwrap_or(0);
+        let base =
+            segments.iter().find(|s| s.name == "__TEXT").or_else(|| segments.first()).map(|s| s.vmaddr).unwrap_or(0);
 
         let mut image = Image {
             name: name.to_string(),
@@ -207,7 +219,9 @@ impl Image {
             loaded_base: 0,
         };
 
-        if let Some((rebase_off, rebase_size, bind_off, bind_size, weak_off, weak_size, lazy_off, lazy_size, _, _)) = dyld_info {
+        if let Some((rebase_off, rebase_size, bind_off, bind_size, weak_off, weak_size, lazy_off, lazy_size, _, _)) =
+            dyld_info
+        {
             image.rebases = decode_rebases(&image.data, rebase_off, rebase_size, &image.segments)
                 .with_context(|| format!("rebase stream of {name}"))?;
             image.binds = decode_binds(&image.data, bind_off, bind_size, &image.segments, false)
@@ -238,7 +252,7 @@ impl Image {
     pub fn binds_debug(&self) -> Vec<(String, u64, String, i64)> {
         self.binds
             .iter()
-            .map(|b| (b.segment.clone(), b.seg_offset, b.name.clone(), b.addend))
+            .map(|b| (self.segments[b.segment_idx].name.clone(), b.seg_offset, b.name.clone(), b.addend))
             .collect()
     }
 
@@ -313,26 +327,32 @@ impl Image {
     }
 
     /// Apply rebases and binds against `resolve`, mutating the in-memory copy.
-    pub fn relocate(&mut self, load_base: u64, resolve: &mut dyn FnMut(&str) -> crate::Result<u64>) -> crate::Result<()> {
+    pub fn relocate(
+        &mut self,
+        load_base: u64,
+        resolve: &mut dyn FnMut(&str) -> crate::Result<u64>,
+    ) -> crate::Result<()> {
         if self.relocated {
             bail!("{} is already relocated", self.name);
         }
         // Collect the fixups first (borrowing self immutably), then apply them.
-        let mut fixups: Vec<(usize, u64)> = Vec::new();
+        let mut fixups: Vec<(usize, u64)> = Vec::with_capacity(self.rebases.len() + self.binds.len());
         for rebase in &self.rebases {
-            let offset = self.segment_file_offset(&rebase.segment, rebase.offset, POINTER_SIZE)?;
+            let offset = self.segment_file_offset(rebase.segment_idx, rebase.offset, POINTER_SIZE)?;
             let value = u64(&self.data, offset);
-            let address = checked_add(load_base, value.checked_sub(self.base).ok_or_else(|| {
-                anyhow::anyhow!("{} rebase value {value:#x} below image base {:#x}", self.name, self.base)
-            })?)?;
+            let address = checked_add(
+                load_base,
+                value.checked_sub(self.base).ok_or_else(|| {
+                    anyhow::anyhow!("{} rebase value {value:#x} below image base {:#x}", self.name, self.base)
+                })?,
+            )?;
             fixups.push((offset, address));
         }
-        let binds: Vec<Bind> = self.binds.clone();
-        for bind in &binds {
+        for bind in &self.binds {
             if bind.bind_type != 0 && bind.bind_type != BIND_TYPE_POINTER {
                 bail!("{} uses unsupported bind type {} for {}", self.name, bind.bind_type, bind.name);
             }
-            let offset = self.segment_file_offset(&bind.segment, bind.seg_offset, POINTER_SIZE)?;
+            let offset = self.segment_file_offset(bind.segment_idx, bind.seg_offset, POINTER_SIZE)?;
             let mut address = resolve(&bind.name)?;
             address = add_signed(address, bind.addend)?;
             fixups.push((offset, address));
@@ -361,7 +381,7 @@ impl Image {
             }
             span = span.max(end);
         }
-        span = align(span, PAGE_SIZE);
+        span = crate::align(span, PAGE_SIZE);
         if span == 0 {
             bail!("{} has no loadable segments", self.name);
         }
@@ -383,32 +403,28 @@ impl Image {
         Ok(())
     }
 
-    fn segment_file_offset(&self, name: &str, offset: u64, size: u64) -> crate::Result<usize> {
-        for s in &self.segments {
-            if s.name != name {
-                continue;
-            }
-            let seg_end = checked_add(offset, size)?;
-            if seg_end > s.vmsize {
-                bail!("fixup at {offset:#x} exceeds segment {name} in {}", self.name);
-            }
-            if seg_end > s.filesize {
-                bail!("fixup at {offset:#x} exceeds file data for segment {name} in {}", self.name);
-            }
-            let result = checked_add(s.fileoff, offset)?;
-            let end = checked_add(result, size)?;
-            if end > self.data.len() as u64 {
-                bail!("fixup at {result:#x} exceeds {}", self.name);
-            }
-            return Ok(result as usize);
+    fn segment_file_offset(&self, segment_idx: usize, offset: u64, size: u64) -> crate::Result<usize> {
+        let s = self
+            .segments
+            .get(segment_idx)
+            .ok_or_else(|| anyhow::anyhow!("fixup references unknown segment index {segment_idx} in {}", self.name))?;
+        let seg_end = checked_add(offset, size)?;
+        if seg_end > s.vmsize {
+            bail!("fixup at {offset:#x} exceeds segment {} in {}", s.name, self.name);
         }
-        bail!("fixup references unknown segment {name} in {}", self.name)
+        if seg_end > s.filesize {
+            bail!("fixup at {offset:#x} exceeds file data for segment {} in {}", s.name, self.name);
+        }
+        let result = checked_add(s.fileoff, offset)?;
+        let end = checked_add(result, size)?;
+        if end > self.data.len() as u64 {
+            bail!("fixup at {result:#x} exceeds {}", self.name);
+        }
+        Ok(result as usize)
     }
 
     fn put_pointer(&mut self, offset: usize, value: u64) -> crate::Result<()> {
-        let end = offset
-            .checked_add(8)
-            .ok_or_else(|| anyhow::anyhow!("fixup offset overflows in {}", self.name))?;
+        let end = offset.checked_add(8).ok_or_else(|| anyhow::anyhow!("fixup offset overflows in {}", self.name))?;
         if end > self.data.len() {
             bail!("fixup at {offset:#x} exceeds {}", self.name);
         }
@@ -417,14 +433,13 @@ impl Image {
     }
 }
 
-/// Pick the x86-64 slice of a (possibly fat) Mach-O (public for the host tests).
-pub fn amd64_slice(input: &[u8]) -> crate::Result<Vec<u8>> {
+fn amd64_slice_range(input: &[u8]) -> crate::Result<Option<(usize, usize)>> {
     if input.len() < 4 {
         bail!("input too short for a Mach-O");
     }
     let magic = u32::from_be_bytes([input[0], input[1], input[2], input[3]]);
     if magic != FAT_MAGIC {
-        return Ok(input.to_vec());
+        return Ok(None);
     }
     let nfat = u32::from_be_bytes([input[4], input[5], input[6], input[7]]) as usize;
     let mut cursor = 8usize;
@@ -434,18 +449,35 @@ pub fn amd64_slice(input: &[u8]) -> crate::Result<Vec<u8>> {
         }
         // fat_arch: cputype(4) cpusubtype(4) offset(4) size(4) align(4), big-endian
         let cputype = u32::from_be_bytes([input[cursor], input[cursor + 1], input[cursor + 2], input[cursor + 3]]);
-        let offset = u32::from_be_bytes([input[cursor + 8], input[cursor + 9], input[cursor + 10], input[cursor + 11]]) as u64;
-        let size = u32::from_be_bytes([input[cursor + 12], input[cursor + 13], input[cursor + 14], input[cursor + 15]]) as u64;
+        let offset =
+            u32::from_be_bytes([input[cursor + 8], input[cursor + 9], input[cursor + 10], input[cursor + 11]]) as u64;
+        let size =
+            u32::from_be_bytes([input[cursor + 12], input[cursor + 13], input[cursor + 14], input[cursor + 15]]) as u64;
         if cputype == CPU_TYPE_X86_64 {
             let end = checked_add(offset, size)?;
             if end > input.len() as u64 {
                 bail!("x86-64 slice exceeds input size");
             }
-            return Ok(input[offset as usize..end as usize].to_vec());
+            return Ok(Some((offset as usize, end as usize)));
         }
         cursor += 20;
     }
     bail!("universal binary has no x86-64 slice")
+}
+
+/// Pick the x86-64 slice of a (possibly fat) Mach-O (public for the host tests).
+pub fn amd64_slice(input: &[u8]) -> crate::Result<Vec<u8>> {
+    match amd64_slice_range(input)? {
+        None => Ok(input.to_vec()),
+        Some((start, end)) => Ok(input[start..end].to_vec()),
+    }
+}
+
+fn amd64_slice_owned(input: Vec<u8>) -> crate::Result<Vec<u8>> {
+    match amd64_slice_range(&input)? {
+        None => Ok(input),
+        Some((start, end)) => Ok(input[start..end].to_vec()),
+    }
 }
 
 fn decode_rebases(data: &[u8], off: usize, size: usize, segments: &[Segment]) -> crate::Result<Vec<Rebase>> {
@@ -516,10 +548,10 @@ fn push_rebase(
     if rebase_type != REBASE_TYPE_POINTER {
         bail!("unsupported rebase type {rebase_type}");
     }
-    let segment = segments
-        .get(index)
-        .ok_or_else(|| anyhow::anyhow!("rebase references segment {index}"))?;
-    out.push(Rebase { segment: segment.name.clone(), offset });
+    if index >= segments.len() {
+        bail!("rebase references segment {index}");
+    }
+    out.push(Rebase { segment_idx: index, offset });
     Ok(())
 }
 
@@ -620,16 +652,10 @@ fn push_bind(
     addend: i64,
     bind_type: u8,
 ) -> crate::Result<()> {
-    let segment = segments
-        .get(index)
-        .ok_or_else(|| anyhow::anyhow!("bind references segment {index}"))?;
-    out.push(Bind {
-        segment: segment.name.clone(),
-        seg_offset: offset,
-        name: symbol.to_string(),
-        addend,
-        bind_type,
-    });
+    if index >= segments.len() {
+        bail!("bind references segment {index}");
+    }
+    out.push(Bind { segment_idx: index, seg_offset: offset, name: symbol.to_string(), addend, bind_type });
     Ok(())
 }
 
@@ -670,7 +696,9 @@ fn trie_lookup(data: &[u8], off: usize, size: usize, wanted: &[u8]) -> Option<u6
             let child_offset = read_uleb(data, &mut cursor).ok()?;
             let remaining = &wanted[prefix..];
             if remaining.len() >= edge.len() && &remaining[..edge.len()] == edge {
-                if let Some(addr) = walk(data, trie_start + child_offset as usize, trie_start, wanted, prefix + edge.len()) {
+                if let Some(addr) =
+                    walk(data, trie_start + child_offset as usize, trie_start, wanted, prefix + edge.len())
+                {
                     return Some(addr);
                 }
             }
@@ -724,9 +752,7 @@ fn add_signed(value: u64, delta: i64) -> crate::Result<u64> {
         checked_add(value, delta as u64)
     } else {
         let magnitude = (-(delta + 1) as u64).wrapping_add(1);
-        value
-            .checked_sub(magnitude)
-            .ok_or_else(|| anyhow::anyhow!("address underflow"))
+        value.checked_sub(magnitude).ok_or_else(|| anyhow::anyhow!("address underflow"))
     }
 }
 
@@ -738,7 +764,9 @@ fn cstr(bytes: &[u8]) -> &str {
 /// (rebase_off, rebase_size, bind_off, bind_size, weak_off, weak_size,
 /// lazy_off, lazy_size, export_off, export_size) of a Mach-O's dyld_info.
 /// Exposed for the host test's offline verification.
-pub fn dyld_info_offsets(data: &[u8]) -> crate::Result<(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize)> {
+pub fn dyld_info_offsets(
+    data: &[u8],
+) -> crate::Result<(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize)> {
     if data.len() < 32 || u32(&data, 0) != MH_MAGIC_64 {
         bail!("not a 64-bit Mach-O");
     }
@@ -750,20 +778,21 @@ pub fn dyld_info_offsets(data: &[u8]) -> crate::Result<(usize, usize, usize, usi
         if (cmd == LC_DYLD_INFO || cmd == LC_DYLD_INFO_ONLY) && cmdsize >= 48 {
             let raw = &data[cursor..cursor + cmdsize];
             return Ok((
-                u32(raw, 8) as usize, u32(raw, 12) as usize,
-                u32(raw, 16) as usize, u32(raw, 20) as usize,
-                u32(raw, 24) as usize, u32(raw, 28) as usize,
-                u32(raw, 32) as usize, u32(raw, 36) as usize,
-                u32(raw, 40) as usize, u32(raw, 44) as usize,
+                u32(raw, 8) as usize,
+                u32(raw, 12) as usize,
+                u32(raw, 16) as usize,
+                u32(raw, 20) as usize,
+                u32(raw, 24) as usize,
+                u32(raw, 28) as usize,
+                u32(raw, 32) as usize,
+                u32(raw, 36) as usize,
+                u32(raw, 40) as usize,
+                u32(raw, 44) as usize,
             ));
         }
         cursor += cmdsize;
     }
     bail!("no dyld_info")
-}
-
-fn align(value: u64, alignment: u64) -> u64 {
-    (value + alignment - 1) & !(alignment - 1)
 }
 
 /// A tiny 64-bit Mach-O with one segment and a symtab, for the tests.
@@ -803,11 +832,7 @@ fn synthetic_macho(symbols: &[(&str, u64)]) -> Vec<u8> {
     symtab.extend_from_slice(&(symbols_at as u32).to_le_bytes());
     symtab.extend_from_slice(&(symbols.len() as u32).to_le_bytes());
     symtab.extend_from_slice(&(strings_at as u32).to_le_bytes());
-    let strings_size = symbols
-        .iter()
-        .map(|(n, _)| n.len() as u32 + 1)
-        .sum::<u32>()
-        + 1;
+    let strings_size = symbols.iter().map(|(n, _)| n.len() as u32 + 1).sum::<u32>() + 1;
     symtab.extend_from_slice(&strings_size.to_le_bytes());
     body.extend_from_slice(&symtab);
 

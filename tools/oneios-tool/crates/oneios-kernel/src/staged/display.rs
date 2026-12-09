@@ -146,3 +146,55 @@ pub const VSYNC: &[(&str, &str)] = &[(
         "        }\n",
     ),
 )];
+
+/// NativeMobileDisplay's NativeLegacyDisplay.cpp (opt-in `oneios-display-relbuf=1`, default 0):
+/// 24B156 IOMobileFramebufferRelbufInfo (SupportRelbufInfoCb, notification type 7, EnableNotifications selector 72).
+/// Captures the swap request's swapId (`kRequestMasks - 4`, offset 0x3d4 in 24A446/24B156) before completeCurrentSwap()
+/// releases the request, and notifies ready clients lock-free via OneiOSDisplay.cpp right after swap retirement
+/// (and before any frame_info notification). Primary client attachment and hardware start publish hooks stay inert
+/// unless `oneios-display-relbuf=1` is passed on the boot arguments.
+pub const RELBUF: &[(&str, &str)] = &[
+    (
+        "extern \"C\" void native_legacy_client_observed(IOReturn,IOUserClient *);\n",
+        concat!(
+            "extern \"C\" void native_legacy_client_observed(IOReturn,IOUserClient *);\n",
+            "extern \"C\" void oneios_display_relbuf_start(IOService *);\n",
+            "extern \"C\" void oneios_display_relbuf_attach(IOUserClient *,task_t);\n",
+            "extern \"C\" void oneios_display_relbuf_notify(uint32_t,uint64_t);\n",
+        ),
+    ),
+    (
+        concat!(
+            "        if(!activateOnlyPendingSwap(request))return false;\n",
+            "        stat(11);note(6,-1,request);\n",
+            "        removeValidated(request);\n",
+            "        IOMobileFramebufferLegacy::completeCurrentSwap();\n",
+            "        native_legacy_retirement_observed(this);\n",
+        ),
+        concat!(
+            "        if(!activateOnlyPendingSwap(request))return false;\n",
+            "        uint32_t retiredId=0;\n",
+            "        if(primary && request)memcpy(&retiredId,reinterpret_cast<const unsigned char *>(request)+(kRequestMasks-4),sizeof(retiredId));\n",
+            "        stat(11);note(6,-1,request);\n",
+            "        removeValidated(request);\n",
+            "        IOMobileFramebufferLegacy::completeCurrentSwap();\n",
+            "        native_legacy_retirement_observed(this);\n",
+            "        if(primary && retiredId)oneios_display_relbuf_notify(retiredId,mach_absolute_time());\n",
+        ),
+    ),
+    (
+        "        native_legacy_client_observed(status,status==kIOReturnSuccess && client?*client:nullptr);return status;\n",
+        concat!(
+            "        native_legacy_client_observed(status,status==kIOReturnSuccess && client?*client:nullptr);\n",
+            "        if(status==kIOReturnSuccess && client && *client && primary)oneios_display_relbuf_attach(*client,task);\n",
+            "        return status;\n",
+        ),
+    ),
+    (
+        "                if(valid)valid=installDefaultSurface(width,height);\n",
+        concat!(
+            "                if(valid)valid=installDefaultSurface(width,height);\n",
+            "                if(valid && primary)oneios_display_relbuf_start(this);\n",
+        ),
+    ),
+];

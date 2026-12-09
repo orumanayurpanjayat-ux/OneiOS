@@ -13,7 +13,10 @@ use regex::Regex;
 use toml::{Table, Value};
 
 fn table(path: &Path) -> Result<Table> {
-    std::fs::read_to_string(path).with_context(|| path.display().to_string())?.parse().with_context(|| path.display().to_string())
+    std::fs::read_to_string(path)
+        .with_context(|| path.display().to_string())?
+        .parse()
+        .with_context(|| path.display().to_string())
 }
 
 /// `table[a][b]...`: a missing key ends the check, as Python's KeyError did.
@@ -43,7 +46,10 @@ fn repr(value: &Value) -> String {
 fn series(root: &Path, errors: &mut Vec<String>) -> Result<()> {
     let series = root.join("kernel/device/patches/xnu-12377/series");
     let folder = series.parent().unwrap();
-    let external = Regex::new(r"^\.\./\.\./\.\./\.\./external/(UniXNU-droidvm|xnu-linux-toolchain|Droid-VM-UniXNU)/[A-Za-z0-9_./-]+\.patch$").unwrap();
+    let external = Regex::new(
+        r"^\.\./\.\./\.\./\.\./external/(UniXNU-droidvm|xnu-linux-toolchain|Droid-VM-UniXNU)/[A-Za-z0-9_./-]+\.patch$",
+    )
+    .unwrap();
     let content = std::fs::read_to_string(&series).with_context(|| series.display().to_string())?;
     let entries: Vec<&str> = content.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
     if entries.len() != entries.iter().collect::<BTreeSet<_>>().len() {
@@ -66,7 +72,10 @@ fn series(root: &Path, errors: &mut Vec<String>) -> Result<()> {
             }
         }
     }
-    let mut patches: Vec<String> = std::fs::read_dir(folder)?.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let mut patches: Vec<String> = std::fs::read_dir(folder)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
     patches.sort();
     for name in patches.iter().filter(|n| n.ends_with(".patch") && !own.contains(*n)) {
         errors.push(format!("{name} is not in the series"));
@@ -80,16 +89,28 @@ fn profiles(root: &Path, errors: &mut Vec<String>) -> Result<()> {
     if text(&profile, &["os", "arch"])? != "arm64e" || text(&profile, &["os", "xnu_version"])? != "12377.121.6" {
         errors.push("OS profile: not arm64e on xnu-12377.121.6".to_string());
     }
-    if at(&profile, &["adt", "root", "string", "model"])?.as_str() != Some("iPhone18,2") || at(&profile, &["ipsw", "product"])?.as_str() != Some("iPhone18,2") {
+    if at(&profile, &["adt", "root", "string", "model"])?.as_str() != Some("iPhone18,2")
+        || at(&profile, &["ipsw", "product"])?.as_str() != Some("iPhone18,2")
+    {
         errors.push("OS profile: the identity is not iPhone18,2".to_string());
     }
     let image_path = root.join("profiles/ios-27.0.1-iPhone18,2.toml");
     if image_path.is_file() {
         let image = table(&image_path)?;
-        for (ours, theirs) in [("url", ["ipsw", "url"]), ("build", ["os", "build"]), ("device_class", ["os", "board"]), ("chip_id", ["os", "chip_id"]), ("board_id", ["os", "board_id"])] {
+        for (ours, theirs) in [
+            ("url", ["ipsw", "url"]),
+            ("build", ["os", "build"]),
+            ("device_class", ["os", "board"]),
+            ("chip_id", ["os", "chip_id"]),
+            ("board_id", ["os", "board_id"]),
+        ] {
             let (mine, other) = (at(&profile, &["ipsw", ours])?, at(&image, &theirs)?);
             if mine != other {
-                errors.push(format!("OS profile [ipsw] {ours} = {}, the image profile says {}", repr(mine), repr(other)));
+                errors.push(format!(
+                    "OS profile [ipsw] {ours} = {}, the image profile says {}",
+                    repr(mine),
+                    repr(other)
+                ));
             }
         }
     }

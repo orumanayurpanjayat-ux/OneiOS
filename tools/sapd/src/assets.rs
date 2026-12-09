@@ -13,7 +13,7 @@ use crate::httpc;
 use anyhow::{bail, Context};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{self, Cursor, Read};
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 /// Apple's OS X 10.9 update package holding the four files (the reference's
@@ -129,14 +129,13 @@ fn read_cache(dir: &Path) -> crate::Result<Bundle> {
         let data = read_cache_file(&dir.join(spec.name), spec.size)?;
         files.insert(spec.name, data);
     }
-    let bundle = bundle_from(&files);
+    let bundle = bundle_from(files);
     validate(&bundle)?;
     Ok(bundle)
 }
 
 fn read_cache_file(path: &Path, expected: usize) -> crate::Result<Vec<u8>> {
-    let meta = fs::metadata(path)
-        .with_context(|| format!("open cached asset {}", path.display()))?;
+    let meta = fs::metadata(path).with_context(|| format!("open cached asset {}", path.display()))?;
     if meta.len() != expected as u64 {
         bail!("cached asset {} has size {}, expected {}", path.display(), meta.len(), expected);
     }
@@ -150,8 +149,7 @@ fn read_cache_file(path: &Path, expected: usize) -> crate::Result<Vec<u8>> {
 /// Atomically write the four files into the cache directory.
 pub fn write_cache(dir: &Path, bundle: &Bundle) -> crate::Result<()> {
     validate(bundle)?;
-    fs::create_dir_all(dir)
-        .with_context(|| format!("create SAP asset cache {}", dir.display()))?;
+    fs::create_dir_all(dir).with_context(|| format!("create SAP asset cache {}", dir.display()))?;
     for spec in required_files() {
         let data = bundle_file(bundle, name_of(spec));
         let path = dir.join(spec.name);
@@ -163,21 +161,18 @@ pub fn write_cache(dir: &Path, bundle: &Bundle) -> crate::Result<()> {
 }
 
 /// Download and validate the four files from Apple's update package.
-pub fn download() -> crate::Result<Bundle> {    let remote = httpc::RangedFile::new(UPDATE_URL)?;
+pub fn download() -> crate::Result<Bundle> {
+    let remote = httpc::RangedFile::new(UPDATE_URL)?;
     let mut xar = crate::xar::Xar::open(remote).context("open Apple software update (XAR)")?;
-    let payload = xar
-        .find(PAYLOAD_NAME)
-        .ok_or_else(|| anyhow::anyhow!("Apple update has no {} entry", PAYLOAD_NAME))?
-        .clone();
-    let mut raw = xar.open_file(&payload).context("open update payload")?;
+    let payload =
+        xar.find(PAYLOAD_NAME).ok_or_else(|| anyhow::anyhow!("Apple update has no {} entry", PAYLOAD_NAME))?.clone();
+    let mut raw = xar.open_file_at(&payload, PAYLOAD_BZ_OFFSET).context("open update payload")?;
 
     // The filesystem stream starts mid-payload; the reference prepends the
     // bzip2 magic that the stream at that offset lacks.
-    let mut seeker = PayloadSeek::new(&mut raw);
-    seeker.skip(PAYLOAD_BZ_OFFSET)?;
     let mut magic = [0u8; 4];
     magic.copy_from_slice(b"BZh9");
-    let compressed = Cursor::new(magic.to_vec()).chain(seeker);
+    let compressed = Cursor::new(magic.to_vec()).chain(&mut raw);
     // The stream at the offset is expected to be a single bzip2 stream to the
     // payload's end (bzip2-rs stops at the first stream's end; a concatenated
     // payload would need a multi-stream reader — the host test verifies this).
@@ -187,9 +182,7 @@ pub fn download() -> crate::Result<Bundle> {    let remote = httpc::RangedFile::
     let mut skipped = 0u64;
     while skipped < PAYLOAD_CPIO {
         let want = ((PAYLOAD_CPIO - skipped) as usize).min(skip.len());
-        let n = archive
-            .read(&mut skip[..want])
-            .map_err(|e| anyhow::anyhow!("skip payload archive: {e}"))?;
+        let n = archive.read(&mut skip[..want]).map_err(|e| anyhow::anyhow!("skip payload archive: {e}"))?;
         if n == 0 {
             break;
         }
@@ -221,48 +214,17 @@ pub fn download() -> crate::Result<Bundle> {    let remote = httpc::RangedFile::
         found.insert(spec.name, data);
     }
 
-    let bundle = bundle_from(&found);
+    let bundle = bundle_from(found);
     validate(&bundle)?;
     Ok(bundle)
 }
 
-/// A reader that counts skipped bytes (the payload's bzip2 stream offset).
-struct PayloadSeek<'a, R: Read> {
-    inner: &'a mut R,
-    skipped: u64,
-}
-
-impl<'a, R: Read> PayloadSeek<'a, R> {
-    fn new(inner: &'a mut R) -> Self {
-        PayloadSeek { inner, skipped: 0 }
-    }
-    fn skip(&mut self, mut n: u64) -> io::Result<()> {
-        let mut buf = [0u8; 65536];
-        while n > 0 {
-            let want = n.min(buf.len() as u64) as usize;
-            let got = self.inner.read(&mut buf[..want])?;
-            if got == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "payload ended early"));
-            }
-            self.skipped += got as u64;
-            n -= got as u64;
-        }
-        Ok(())
-    }
-}
-
-impl<'a, R: Read> Read for PayloadSeek<'a, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.inner.read(buf)
-    }
-}
-
-fn bundle_from(files: &std::collections::BTreeMap<&'static str, Vec<u8>>) -> Bundle {
+fn bundle_from(mut files: std::collections::BTreeMap<&'static str, Vec<u8>>) -> Bundle {
     Bundle {
-        commerce_kit: files.get("CommerceKit").cloned().unwrap_or_default(),
-        commerce_core: files.get("CommerceCore").cloned().unwrap_or_default(),
-        core_fp: files.get("CoreFP").cloned().unwrap_or_default(),
-        core_fp_icxs: files.get("CoreFP.icxs").cloned().unwrap_or_default(),
+        commerce_kit: files.remove("CommerceKit").unwrap_or_default(),
+        commerce_core: files.remove("CommerceCore").unwrap_or_default(),
+        core_fp: files.remove("CoreFP").unwrap_or_default(),
+        core_fp_icxs: files.remove("CoreFP.icxs").unwrap_or_default(),
     }
 }
 
@@ -280,12 +242,7 @@ fn validate(bundle: &Bundle) -> crate::Result<()> {
     for spec in required_files() {
         let data = bundle_file(bundle, name_of(spec));
         if data.len() != spec.size {
-            bail!(
-                "apple SAP asset {} has size {}, expected {}",
-                spec.name,
-                data.len(),
-                spec.size
-            );
+            bail!("apple SAP asset {} has size {}, expected {}", spec.name, data.len(), spec.size);
         }
         let mut h = Sha256::new();
         h.update(data);

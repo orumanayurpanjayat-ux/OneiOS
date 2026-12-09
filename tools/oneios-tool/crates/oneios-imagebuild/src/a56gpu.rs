@@ -12,7 +12,6 @@
 //! nothing is written for it.
 
 use oneios_common::json::{self, Value};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 /// The sidecar's name in the set (xnuhost: `<kernel>.gpuaddon`, the kernel being the set's kernel.kc).
@@ -60,7 +59,8 @@ pub fn runtime_plugins(runtime: &Path) -> Result<Option<Plugins>, String> {
     };
     let metal = below(entry.get("metal"))?.ok_or("runtime.json metal_a56 names no Metal bundle")?;
     let gl = below(entry.get("gl"))?;
-    let target = entry.get("target").and_then(Value::as_str).ok_or("runtime.json metal_a56 names no target")?.to_string();
+    let target =
+        entry.get("target").and_then(Value::as_str).ok_or("runtime.json metal_a56 names no target")?.to_string();
     Ok(Some(Plugins { metal, gl, target }))
 }
 
@@ -83,7 +83,7 @@ pub fn trust_with(text: &str, add: &[String]) -> Result<(String, usize), String>
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+    oneios_common::sha256_hex(data)
 }
 
 /// The image a set is (`<device> <build>` of its manifest.json).
@@ -104,7 +104,8 @@ pub fn for_set(set: &Path, plugins: Option<&Plugins>) -> Result<Result<Placed, S
     if image != p.target {
         return Ok(Err(format!("the image is {image}, the A56 GPU plug-ins are for {}", p.target)));
     }
-    let (addon, cdhashes) = oneios_ios::metal::a56_addon(&p.metal, p.gl.as_deref()).map_err(|e| format!("the A56 addon: {e:#}"))?;
+    let (addon, cdhashes) =
+        oneios_ios::metal::a56_addon(&p.metal, p.gl.as_deref()).map_err(|e| format!("the A56 addon: {e:#}"))?;
     let tpath = set.join(TRUST);
     let text = std::fs::read_to_string(&tpath).map_err(|e| format!("{}: {e}", tpath.display()))?;
     let (trust, new) = trust_with(&text, &cdhashes)?;
@@ -122,7 +123,9 @@ pub fn for_set(set: &Path, plugins: Option<&Plugins>) -> Result<Result<Placed, S
 
 fn put_file(path: &Path, data: &[u8]) -> Result<(), String> {
     let part = path.with_extension("part");
-    std::fs::write(&part, data).and_then(|()| std::fs::rename(&part, path)).map_err(|e| format!("{}: {e}", path.display()))
+    std::fs::write(&part, data)
+        .and_then(|()| std::fs::rename(&part, path))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Write a placing's three files under `dir` (DIR/kernel.kc.gpuaddon, DIR/owner-trust.json, DIR/manifest.json for

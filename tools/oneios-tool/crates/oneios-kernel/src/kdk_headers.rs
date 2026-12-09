@@ -35,7 +35,8 @@ use anyhow::{bail, Context, Result};
 
 use crate::gen::fail;
 
-const DEFAULT_URL: &str = "https://github.com/dortania/KdkSupportPkg/releases/download/25F84/Kernel_Debug_Kit_26.5.2_build_25F84.dmg";
+const DEFAULT_URL: &str =
+    "https://github.com/dortania/KdkSupportPkg/releases/download/25F84/Kernel_Debug_Kit_26.5.2_build_25F84.dmg";
 const PLATFORM: &str = "System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform/";
 const KERNEL_SUPPORT: &str = "System/Library/KernelSupport/CoreEntitlements/";
 const KERNEL_H: &str = "System/Library/KernelSupport/CoreEntitlements/V2/Kernel.h";
@@ -62,11 +63,18 @@ struct Wanted {
 }
 
 fn wanted(apple_kernel_h: bool) -> Vec<Wanted> {
-    let platform = ["CoreEntitlements", "TrustCache", "CodeSignature", "TrustedExecutionMonitor"].iter().map(|n| format!("{PLATFORM}{n}/")).collect();
+    let platform = ["CoreEntitlements", "TrustCache", "CodeSignature", "TrustedExecutionMonitor"]
+        .iter()
+        .map(|n| format!("{PLATFORM}{n}/"))
+        .collect();
     let mut list = vec![Wanted { payload: "KDK_SDK.pkg/Payload", prefixes: platform, stop_after: None }];
     if apple_kernel_h {
         // stop after this directory: the rest of the 1.1 GB payload is kernels and kexts
-        list.push(Wanted { payload: "KDK.pkg/Payload", prefixes: vec![KERNEL_SUPPORT.to_string()], stop_after: Some(KERNEL_SUPPORT) });
+        list.push(Wanted {
+            payload: "KDK.pkg/Payload",
+            prefixes: vec![KERNEL_SUPPORT.to_string()],
+            stop_after: Some(KERNEL_SUPPORT),
+        });
     }
     list
 }
@@ -85,7 +93,8 @@ fn synthesize_kernel_h(output: &Path) -> Result<()> {
         }
     }
     // CE<Name> -> <name> with a lowercase first letter
-    let members: Vec<String> = names.iter().map(|n| format!("    __typeof__(&{n}) {}{};", n[2..3].to_lowercase(), &n[3..])).collect();
+    let members: Vec<String> =
+        names.iter().map(|n| format!("    __typeof__(&{n}) {}{};", n[2..3].to_lowercase(), &n[3..])).collect();
     let target = output.join(KERNEL_H);
     crate::gen::mkdirs(target.parent().unwrap())?;
     let text = format!(
@@ -108,18 +117,34 @@ fn xar_entries(handle: &mut File) -> Result<HashMap<String, (u64, u64, String)>>
     let toc_packed = u64::from_be_bytes(header[8..16].try_into().unwrap());
     handle.seek(SeekFrom::Start(header_size))?;
     let mut toc = String::new();
-    flate2::read::ZlibDecoder::new(handle.take(toc_packed)).read_to_string(&mut toc).context("the xar table of contents")?;
+    flate2::read::ZlibDecoder::new(handle.take(toc_packed))
+        .read_to_string(&mut toc)
+        .context("the xar table of contents")?;
     let document = roxmltree::Document::parse(&toc).context("the xar table of contents")?;
     let (heap, mut entries) = (header_size + toc_packed, HashMap::new());
     fn child<'a>(node: roxmltree::Node<'a, 'a>, name: &str) -> Option<roxmltree::Node<'a, 'a>> {
         node.children().find(|c| c.has_tag_name(name))
     }
-    fn walk(node: roxmltree::Node, prefix: &str, heap: u64, entries: &mut HashMap<String, (u64, u64, String)>) -> Result<()> {
+    fn walk(
+        node: roxmltree::Node,
+        prefix: &str,
+        heap: u64,
+        entries: &mut HashMap<String, (u64, u64, String)>,
+    ) -> Result<()> {
         for item in node.children().filter(|c| c.has_tag_name("file")) {
-            let path = format!("{prefix}{}", child(item, "name").and_then(|n| n.text()).context("a xar file without a name")?);
+            let path =
+                format!("{prefix}{}", child(item, "name").and_then(|n| n.text()).context("a xar file without a name")?);
             if let Some(data) = child(item, "data") {
-                let number = |name: &str| -> Result<u64> { Ok(child(data, name).and_then(|n| n.text()).with_context(|| format!("{path}: no {name}"))?.trim().parse()?) };
-                let style = child(data, "encoding").and_then(|e| e.attribute("style")).with_context(|| format!("{path}: no encoding"))?;
+                let number = |name: &str| -> Result<u64> {
+                    Ok(child(data, name)
+                        .and_then(|n| n.text())
+                        .with_context(|| format!("{path}: no {name}"))?
+                        .trim()
+                        .parse()?)
+                };
+                let style = child(data, "encoding")
+                    .and_then(|e| e.attribute("style"))
+                    .with_context(|| format!("{path}: no encoding"))?;
                 entries.insert(path.clone(), (heap + number("offset")?, number("length")?, style.to_string()));
             }
             walk(item, &format!("{path}/"), heap, entries)?;
@@ -160,7 +185,8 @@ impl<'a> Stream<'a> {
         self.handle.read_exact(&mut chunk)?;
         if chunk.starts_with(b"\xfd7zXZ\x00") {
             let mut plain = Vec::new();
-            lzma_rs::xz_decompress(&mut chunk.as_slice(), &mut plain).map_err(|e| anyhow::anyhow!("a pbzx chunk: {e:?}"))?;
+            lzma_rs::xz_decompress(&mut chunk.as_slice(), &mut plain)
+                .map_err(|e| anyhow::anyhow!("a pbzx chunk: {e:?}"))?;
             return Ok(Some(plain));
         }
         Ok(Some(chunk))
@@ -254,15 +280,30 @@ fn find(dir: &Path, name: &str) -> Option<PathBuf> {
 /// attaches the image (a local one, or the remote one over HTTP). Returns the package and whether it is attached.
 fn package(args: &Args, work: &Path, mount: &Path) -> Result<(PathBuf, bool)> {
     if let (Some(dmg), false) = (&args.dmg, cfg!(target_os = "macos")) {
-        run(Command::new("7z").args(["e", "-y"]).arg(format!("-o{}", work.display())).arg(dmg).args(["*/KernelDebugKit.pkg", "-r"]), false)?;
+        run(
+            Command::new("7z")
+                .args(["e", "-y"])
+                .arg(format!("-o{}", work.display()))
+                .arg(dmg)
+                .args(["*/KernelDebugKit.pkg", "-r"]),
+            false,
+        )?;
         return Ok((work.join("KernelDebugKit.pkg"), false));
     }
     let source = match &args.dmg {
         Some(dmg) => crate::gen::s(&crate::gen::resolve(dmg)),
         // hdiutil does not follow the download's redirect: a HEAD request gives the final URL
-        None => ureq::head(&args.url).timeout(std::time::Duration::from_secs(60)).call().with_context(|| args.url.clone())?.get_url().to_string(),
+        None => ureq::head(&args.url)
+            .timeout(std::time::Duration::from_secs(60))
+            .call()
+            .with_context(|| args.url.clone())?
+            .get_url()
+            .to_string(),
     };
-    run(Command::new("hdiutil").args(["attach", "-nobrowse", "-readonly", "-mountpoint"]).arg(mount).arg(source), true)?;
+    run(
+        Command::new("hdiutil").args(["attach", "-nobrowse", "-readonly", "-mountpoint"]).arg(mount).arg(source),
+        true,
+    )?;
     Ok((find(mount, "KernelDebugKit.pkg").context("the disk image has no KernelDebugKit.pkg")?, true))
 }
 
@@ -271,7 +312,8 @@ fn extract(pkg: &Path, wanted: &[Wanted], output: &Path) -> Result<()> {
     let mut handle = File::open(pkg).with_context(|| pkg.display().to_string())?;
     let entries = xar_entries(&mut handle)?;
     for want in wanted {
-        let (offset, length, encoding) = entries.get(want.payload).with_context(|| format!("the package has no {}", want.payload))?;
+        let (offset, length, encoding) =
+            entries.get(want.payload).with_context(|| format!("the package has no {}", want.payload))?;
         if encoding != "application/octet-stream" {
             fail!("{}: unexpected xar encoding {encoding}", want.payload);
         }

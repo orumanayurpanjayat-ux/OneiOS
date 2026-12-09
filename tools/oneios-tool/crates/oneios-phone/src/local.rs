@@ -36,7 +36,12 @@ pub fn cpu_lines(sys_root: &str, stage: &str) -> String {
         if !Path::new(&format!("{f}/cpuinfo_max_freq")).exists() && !Path::new(&format!("{d}/cpu_capacity")).exists() {
             continue;
         }
-        let top = read_word(&format!("{f}/scaling_available_frequencies")).split_whitespace().filter_map(|w| w.parse::<u64>().ok()).max().map(|k| k.to_string()).unwrap_or_default();
+        let top = read_word(&format!("{f}/scaling_available_frequencies"))
+            .split_whitespace()
+            .filter_map(|w| w.parse::<u64>().ok())
+            .max()
+            .map(|k| k.to_string())
+            .unwrap_or_default();
         out += &format!(
             "cpu {n} midr {} cap {} cluster {} online {} related {} max {} smax {} smin {} cur {} gov {} boostf {} top {top}\n",
             read_word(&format!("{d}/regs/identification/midr_el1")),
@@ -58,7 +63,9 @@ pub fn cpu_lines(sys_root: &str, stage: &str) -> String {
     }
     let pid = read_word(&format!("{stage}/session/xnuhost.pid"));
     let proc = format!("{sys_root}/proc/{pid}");
-    let alive = !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && std::fs::read(format!("{proc}/cmdline")).is_ok_and(|c| String::from_utf8_lossy(&c).contains("xnuhost"));
+    let alive = !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && std::fs::read(format!("{proc}/cmdline")).is_ok_and(|c| String::from_utf8_lossy(&c).contains("xnuhost"));
     if alive {
         let status = std::fs::read_to_string(format!("{proc}/status")).unwrap_or_default();
         let allowed = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).map(str::trim).unwrap_or("");
@@ -66,7 +73,8 @@ pub fn cpu_lines(sys_root: &str, stage: &str) -> String {
         // /proc/PID/stat: after the name in brackets, the 17th word is nice, the 18th the thread count, the 37th the
         // CPU it last ran on
         let stat = std::fs::read_to_string(format!("{proc}/stat")).unwrap_or_default();
-        let words: Vec<&str> = stat.rsplit_once(')').map(|(_, rest)| rest.split_whitespace().collect()).unwrap_or_default();
+        let words: Vec<&str> =
+            stat.rsplit_once(')').map(|(_, rest)| rest.split_whitespace().collect()).unwrap_or_default();
         if let (Some(nice), Some(threads), Some(psr)) = (words.get(16), words.get(17), words.get(36)) {
             out += &format!("process {threads} {psr} {nice}\n");
         }
@@ -110,17 +118,23 @@ pub fn cpu(sys_root: &str, stage: &str) -> Result<usize> {
 pub fn log_list(stage: &str) -> Result<usize> {
     use std::os::unix::fs::MetadataExt;
     let mut there = 0;
-    let mut one = |name: &str, rel: &str, what: &str| {
-        match std::fs::metadata(format!("{stage}/{rel}")) {
-            Ok(meta) if meta.is_file() => {
-                there += 1;
-                println!("{name:9} {:>10} bytes  changed {}  {rel}: {what}", meta.len(), meta.mtime());
-                job::row("log", &[("name", json!(name)), ("path", json!(rel)), ("bytes", json!(meta.len())), ("changed", json!(meta.mtime()))]);
-            }
-            _ => {
-                println!("{name:9} {:>10}        {rel}: {what}", "missing");
-                job::row("log", &[("name", json!(name)), ("path", json!(rel)), ("missing", json!(true))]);
-            }
+    let mut one = |name: &str, rel: &str, what: &str| match std::fs::metadata(format!("{stage}/{rel}")) {
+        Ok(meta) if meta.is_file() => {
+            there += 1;
+            println!("{name:9} {:>10} bytes  changed {}  {rel}: {what}", meta.len(), meta.mtime());
+            job::row(
+                "log",
+                &[
+                    ("name", json!(name)),
+                    ("path", json!(rel)),
+                    ("bytes", json!(meta.len())),
+                    ("changed", json!(meta.mtime())),
+                ],
+            );
+        }
+        _ => {
+            println!("{name:9} {:>10}        {rel}: {what}", "missing");
+            job::row("log", &[("name", json!(name)), ("path", json!(rel)), ("missing", json!(true))]);
         }
     };
     for (name, rel, what) in FILES {
@@ -252,7 +266,10 @@ mod tests {
 
     /// A stand-in of the S24 Ultra's files: two of its CPUs, the cpusets, and a session.
     fn phone(root: &Path, stage: &Path, session: bool) {
-        for (n, midr, cap, related, max, smax) in [(0, "0x00000000410fd801", "325", "0 1", "2265600", "2265600"), (7, "0x00000000411fd821", "1024", "7", "3052800", "2400000")] {
+        for (n, midr, cap, related, max, smax) in [
+            (0, "0x00000000410fd801", "325", "0 1", "2265600", "2265600"),
+            (7, "0x00000000411fd821", "1024", "7", "3052800", "2400000"),
+        ] {
             let d = format!("sys/devices/system/cpu/cpu{n}");
             put(root, &format!("{d}/regs/identification/midr_el1"), &format!("{midr}\n"));
             put(root, &format!("{d}/cpu_capacity"), &format!("{cap}\n"));
@@ -284,13 +301,32 @@ mod tests {
         let lines = cpu_lines(root.to_str().unwrap(), stage.to_str().unwrap());
         // the lines the adb form's script prints (cpu.rs parses and renders both)
         assert!(lines.contains("cpu 7 midr 0x00000000411fd821 cap 1024 cluster  online 1 related 7 max 3052800 smax 2400000 smin  cur 1000000 gov schedutil boostf 3398400 top 3052800\n"), "{lines}");
-        assert!(lines.contains("cpu 0 midr 0x00000000410fd801 cap 325 cluster  online 1 related 0,1 max 2265600"), "{lines}");
+        assert!(
+            lines.contains("cpu 0 midr 0x00000000410fd801 cap 325 cluster  online 1 related 0,1 max 2265600"),
+            "{lines}"
+        );
         assert!(!lines.contains("cpu 3 "), "a CPU that is not there has no line");
-        assert!(lines.contains("boost 1\n") && lines.contains("cpuset top-app 0-7\n") && lines.contains("cpuset foreground \n"));
-        assert!(lines.contains("xnuhost 4242 cpuset /top-app allowed 0-7\n") && lines.contains("process 23 6 0\n"), "{lines}");
+        assert!(
+            lines.contains("boost 1\n")
+                && lines.contains("cpuset top-app 0-7\n")
+                && lines.contains("cpuset foreground \n")
+        );
+        assert!(
+            lines.contains("xnuhost 4242 cpuset /top-app allowed 0-7\n") && lines.contains("process 23 6 0\n"),
+            "{lines}"
+        );
         let text = cpu::render(&lines);
-        assert!(text.contains("cpu7 Cortex-X4") && text.contains("CAPPED: scaling_max_freq 2400.0 MHz") && text.contains("boost 3398400"), "{text}");
-        assert!(text.contains("cpuset foreground         cpus ?") && text.contains("xnuhost 4242 cpuset /top-app allowed 0-7"), "{text}");
+        assert!(
+            text.contains("cpu7 Cortex-X4")
+                && text.contains("CAPPED: scaling_max_freq 2400.0 MHz")
+                && text.contains("boost 3398400"),
+            "{text}"
+        );
+        assert!(
+            text.contains("cpuset foreground         cpus ?")
+                && text.contains("xnuhost 4242 cpuset /top-app allowed 0-7"),
+            "{text}"
+        );
         assert!(text.contains("23 threads") && text.contains("cpu6") && text.contains("nice 0"), "{text}");
         assert_eq!(cpu(root.to_str().unwrap(), stage.to_str().unwrap()).unwrap(), 2);
 
@@ -306,7 +342,10 @@ mod tests {
         assert!(lines.ends_with("xnuhost none\n") && cpu::render(&lines).contains("xnuhost: no session"));
         // a PC: nothing to read is said, not printed as an empty report
         let empty = tmp("cpu-empty");
-        assert!(cpu(empty.to_str().unwrap(), stage.to_str().unwrap()).unwrap_err().to_string().contains("no CPU could be read"));
+        assert!(cpu(empty.to_str().unwrap(), stage.to_str().unwrap())
+            .unwrap_err()
+            .to_string()
+            .contains("no CPU could be read"));
         for d in [root, stage, empty] {
             let _ = std::fs::remove_dir_all(d);
         }
@@ -325,14 +364,27 @@ mod tests {
     #[test]
     fn log_reads_filters_and_tails() {
         let stage = tmp("log");
-        let text: String = (0..10).map(|i| format!("[{:>9}.000] guest     {}\n", i, if i % 2 == 0 { "oneios-gpu-report: frame" } else { "oneios-hid: touch" })).collect();
+        let text: String = (0..10)
+            .map(|i| {
+                format!(
+                    "[{:>9}.000] guest     {}\n",
+                    i,
+                    if i % 2 == 0 { "oneios-gpu-report: frame" } else { "oneios-hid: touch" }
+                )
+            })
+            .collect();
         put(&stage, "session/xnuhost.log", &text);
         put(&stage, "logs/xnuhost-1794000000.log", "old\n");
         put(&stage, "logs/not-a-log.txt", "x\n");
         let s = stage.to_str().unwrap();
         let out = stage.join("out.txt");
-        let all = |tail, filter: Filter| log(s, &LogOptions { file: "xnuhost", tail, out: Some(out.to_str().unwrap()) }, filter).unwrap();
-        assert_eq!(all(None, Filter::new(&[], &[], false, None).unwrap()), LogRead { lines: 10, matched: 10, bytes: text.len() as u64 });
+        let all = |tail, filter: Filter| {
+            log(s, &LogOptions { file: "xnuhost", tail, out: Some(out.to_str().unwrap()) }, filter).unwrap()
+        };
+        assert_eq!(
+            all(None, Filter::new(&[], &[], false, None).unwrap()),
+            LogRead { lines: 10, matched: 10, bytes: text.len() as u64 }
+        );
         assert_eq!(std::fs::read_to_string(&out).unwrap(), text);
         // a named filter, and --since
         let read = all(None, Filter::new(&[], &["gpu"], false, Some(5.0)).unwrap());
@@ -344,12 +396,32 @@ mod tests {
         assert!(std::fs::read_to_string(&out).unwrap().starts_with("[        8.000]"));
         assert_eq!(all(Some(0), Filter::new(&[], &[], false, None).unwrap()).lines, 0);
         // an earlier session's log by its name; nothing else of the stage can be named
-        assert_eq!(log(s, &LogOptions { file: "logs/xnuhost-1794000000.log", tail: None, out: Some(out.to_str().unwrap()) }, Filter::new(&[], &[], false, None).unwrap()).unwrap().lines, 1);
+        assert_eq!(
+            log(
+                s,
+                &LogOptions { file: "logs/xnuhost-1794000000.log", tail: None, out: Some(out.to_str().unwrap()) },
+                Filter::new(&[], &[], false, None).unwrap()
+            )
+            .unwrap()
+            .lines,
+            1
+        );
         for bad in ["logs/../session/xnuhost.pid", "session/xnuhost.pid", "/etc/passwd", "logs/not-a-log.txt"] {
-            assert!(log(s, &LogOptions { file: bad, tail: None, out: None }, Filter::new(&[], &[], false, None).unwrap()).is_err(), "{bad}");
+            assert!(
+                log(s, &LogOptions { file: bad, tail: None, out: None }, Filter::new(&[], &[], false, None).unwrap())
+                    .is_err(),
+                "{bad}"
+            );
         }
         // a log that is not there says where to look
-        assert!(log(s, &LogOptions { file: "switch", tail: None, out: None }, Filter::new(&[], &[], false, None).unwrap()).unwrap_err().to_string().contains("log-list"));
+        assert!(log(
+            s,
+            &LogOptions { file: "switch", tail: None, out: None },
+            Filter::new(&[], &[], false, None).unwrap()
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("log-list"));
         // the list: the session's log and the earlier one are there, the others missing
         assert_eq!(log_list(s).unwrap(), 2);
         let _ = std::fs::remove_dir_all(&stage);

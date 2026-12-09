@@ -9,7 +9,6 @@ use crate::adb::{last_lines, Adb, STAGE};
 use crate::log::{catch_stop, sleep_or_stop, stopped, Mark, Markers};
 use crate::{app, phone, pull};
 use anyhow::{anyhow, bail, Context, Result};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::io::AsRawFd;
@@ -18,8 +17,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub const STEPS: [&str; 8] = ["build", "tests", "stage", "switch", "watch", "hold", "return", "collect"];
-/// The iOS build whose kernel collection and image set this is (kernel/prelink/build.sh's BUILD).
-const BUILD: &str = "24A446";
+/// The iOS build whose kernel collection and image set this is (24B156, iOS 27.2.1, since 2026-12-04;
+/// kernel/prelink/build.sh's BUILD).
+const BUILD: &str = "24B156";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -35,17 +35,18 @@ pub struct Args {
     /// The session's name: out/session-logs/DATE/NAME (default cycle-HHMMSS)
     #[arg(long)]
     name: Option<String>,
-    /// build: the hosted kernel's tree (HOSTED_OUT; out/kernel/current-hosted-NAME). Without it no kernel is built
+    /// build: output name for the hosted kernel and collection (out/kernel/BUILD-NAME/kernel.kc)
+    /// Without it, use out/kernel/24B156/kernel.kc if present.
     #[arg(long)]
     kernel_out: Option<String>,
-    /// build: make the runtime package of this version (runtime/package.sh VERSION) and stage it
+    /// build: make the runtime package of this version (oneios-tool build package VERSION) and stage it
     #[arg(long)]
     runtime_version: Option<String>,
     /// stage: an unpacked runtime package that is built already
     #[arg(long)]
     runtime: Option<String>,
-    /// stage: files of the image set at their paths (default: kernel.kc, its hash list, manifest.json and
-    /// xnuhost.conf of out/kernel/24A446 and out/image/24A446); iOS plug-ins built elsewhere go here too
+    /// stage: files of the image set at their paths (default: the collection and its hash list)
+    /// iOS plug-ins built elsewhere go here too
     #[arg(long)]
     image: Option<String>,
     /// build: also these parts whatever their state: kernel, prelink, runtime, plugins (macOS), app
@@ -118,14 +119,14 @@ pub fn local_date_time() -> (String, String) {
         libc::localtime_r(&now, &mut tm);
         tm
     };
-    (format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday), format!("{:02}{:02}{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec))
+    (
+        format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday),
+        format!("{:02}{:02}{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec),
+    )
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
-    let mut f = fs::File::open(path).with_context(|| path.display().to_string())?;
-    let mut h = Sha256::new();
-    std::io::copy(&mut f, &mut h).with_context(|| path.display().to_string())?;
-    Ok(oneios_common::hex(&h.finalize()))
+    Ok(oneios_common::sha256_file(path)?.1)
 }
 
 fn newer(a: &Path, b: &Path) -> bool {
@@ -141,10 +142,20 @@ fn phone_lock(root: &Path, name: &str) -> Result<fs::File> {
     let dir = main_checkout(root).join("out");
     fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
     let path = dir.join("phone.lock");
-    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).with_context(|| path.display().to_string())?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| path.display().to_string())?;
     // Safety: the descriptor is open; flock only takes the lock.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        bail!("the phone is taken: {} is locked by another cycle ({})", path.display(), fs::read_to_string(&path).unwrap_or_default().trim());
+        bail!(
+            "the phone is taken: {} is locked by another cycle ({})",
+            path.display(),
+            fs::read_to_string(&path).unwrap_or_default().trim()
+        );
     }
     file.set_len(0).ok();
     fs::write(&path, format!("pid {} cycle {name}\n", std::process::id())).ok();
@@ -191,7 +202,12 @@ impl Cycle<'_> {
             return Ok(());
         }
         let exit = self.root.join(format!("logs/{job}.exit"));
-        let status = Command::new(self.root.join("scripts/bg.sh")).arg(job).args(cmd).current_dir(&self.root).status().context("scripts/bg.sh")?;
+        let status = Command::new(self.root.join("scripts/bg.sh"))
+            .arg(job)
+            .args(cmd)
+            .current_dir(&self.root)
+            .status()
+            .context("scripts/bg.sh")?;
         if !status.success() {
             bail!("scripts/bg.sh {job} did not start ({status})");
         }
@@ -222,19 +238,38 @@ impl Cycle<'_> {
     fn build(&mut self) -> Result<()> {
         let forced = |part: &str| self.a.force.iter().any(|f| f == part);
         let root = self.root.clone();
-        let kc = root.join(format!("out/kernel/{BUILD}/kernel.kc"));
+        let tool = std::env::current_exe().context("this program's path")?.to_string_lossy().into_owned();
+        let kc = self.a.kernel_out.as_ref().map_or_else(
+            || root.join(format!("out/kernel/{BUILD}/kernel.kc")),
+            |name| root.join(format!("out/kernel/{BUILD}-{name}/kernel.kc")),
+        );
         // the hosted kernel: when its tree is named and older than the newest patch (or forced)
-        let tree = self.a.kernel_out.as_ref().map(|n| root.join(format!("out/kernel/current-hosted-{n}")));
+        let tree = self.a.kernel_out.as_ref().map(|n| root.join(format!("out/kernel/current-hosted-{n}-{BUILD}")));
         if let (Some(name), Some(tree)) = (&self.a.kernel_out, &tree) {
             let macho = tree.join("xnu.macho");
-            let newest = fs::read_dir(root.join("kernel/patches/oneios-hosted")).ok().and_then(|d| d.flatten().filter_map(|e| e.metadata().ok()?.modified().ok()).max());
+            let newest = fs::read_dir(root.join("kernel/patches/oneios-hosted"))
+                .ok()
+                .and_then(|d| d.flatten().filter_map(|e| e.metadata().ok()?.modified().ok()).max());
             let stale = match (fs::metadata(&macho).and_then(|m| m.modified()), newest) {
                 (Ok(built), Some(patch)) => patch > built,
                 (Err(_), _) => true,
                 _ => false,
             };
             if stale || forced("kernel") {
-                self.job("cycle-kernel", &["env".into(), format!("HOSTED_OUT={name}"), "XNU_FILESET_REFERENCE=1".into(), "kernel/build-hosted.sh".into()])?;
+                self.job(
+                    "cycle-kernel",
+                    &[
+                        tool.clone(),
+                        "build".into(),
+                        "kernel".into(),
+                        "--profile".into(),
+                        BUILD.into(),
+                        "--out".into(),
+                        name.clone(),
+                        "--reference".into(),
+                        "--no-prelink".into(),
+                    ],
+                )?;
             } else {
                 self.say(&format!("kernel: up to date ({} is newer than every patch)", macho.display()));
             }
@@ -245,27 +280,40 @@ impl Cycle<'_> {
         if let Some(tree) = &tree {
             let macho = tree.join("xnu.macho");
             if newer(&macho, &kc) || forced("prelink") || forced("kernel") || (self.dry && !kc.is_file()) {
-                let mut cmd = vec!["env".to_string(), format!("KERNEL={}", macho.display())];
-                let reference = tree.join("reference.macho");
-                if reference.is_file() || self.dry {
-                    cmd.push(format!("REFERENCE={}", reference.display()));
-                }
-                cmd.push("kernel/prelink/build.sh".into());
+                let name = self.a.kernel_out.as_ref().expect("the tree has its name").clone();
+                let cmd = vec![
+                    tool.clone(),
+                    "build".into(),
+                    "kernel".into(),
+                    "--profile".into(),
+                    BUILD.into(),
+                    "--out".into(),
+                    name,
+                    "--kernel".into(),
+                    macho.to_string_lossy().into_owned(),
+                    "--reference".into(),
+                ];
                 self.job("cycle-prelink", &cmd)?;
-                self.say("the audit: kernel/prelink/build.sh stops on a failure; then oneios-tool prelink stubs-check (every stub good, or the cycle stops)");
+                self.say("the audit: the Rust prelink stops on a failure; then oneios-tool prelink stubs-check (every stub good, or the cycle stops)");
                 if !self.dry {
                     // this binary's own step (it was kernel/prelink/stubs-check.py)
-                    let out = Command::new(std::env::current_exe().context("this program's path")?).args(["prelink", "stubs-check"]).arg(&kc).current_dir(&root).output().context("prelink stubs-check")?;
+                    let out = Command::new(std::env::current_exe().context("this program's path")?)
+                        .args(["prelink", "stubs-check"])
+                        .arg(&kc)
+                        .current_dir(&root)
+                        .output()
+                        .context("prelink stubs-check")?;
                     let text = String::from_utf8_lossy(&out.stdout).to_string();
                     let line = text.lines().find(|l| l.starts_with("stubs: ")).unwrap_or("").to_string();
                     println!("  {line}");
                     if !out.status.success() || !line.ends_with(", 0 bad") {
                         // the count, then the first bad stubs (the check prints up to ten after its count line)
-                        let first: Vec<&str> = text.lines().filter(|l| !l.starts_with("stubs: ")).take(3).map(str::trim).collect();
+                        let first: Vec<&str> =
+                            text.lines().filter(|l| !l.starts_with("stubs: ")).take(3).map(str::trim).collect();
                         let first = if first.is_empty() { String::new() } else { format!(" ({})", first.join("; ")) };
                         bail!("the collection's stubs are not all good: {line}{first}");
                     }
-                    self.notes.push(format!("prelink: audit 0 failures (build.sh exit 0), {line}"));
+                    self.notes.push(format!("prelink: audit 0 failures (Rust build exit 0), {line}"));
                 }
             } else {
                 self.say(&format!("prelink: up to date ({} is newer than the kernel)", kc.display()));
@@ -273,14 +321,20 @@ impl Cycle<'_> {
         }
         // the runtime package
         if let Some(version) = &self.a.runtime_version {
-            self.job("cycle-runtime", &["runtime/package.sh".to_string(), version.clone()])?;
+            self.job("cycle-runtime", &[tool.clone(), "build".into(), "package".into(), version.clone()])?;
             let dir = root.join(format!("out/cycle/runtime-{version}"));
             let pack = root.join(format!("out/release/oneios-runtime-{version}-arm64.tar.zst"));
             self.say(&format!("unpack {} into {}", pack.display(), dir.display()));
             if !self.dry {
                 let _ = fs::remove_dir_all(&dir);
                 fs::create_dir_all(&dir)?;
-                let status = Command::new("sh").arg("-c").arg("zstd -dc \"$1\" | tar -xf - -C \"$2\"").arg("sh").arg(&pack).arg(&dir).status()?;
+                let status = Command::new("sh")
+                    .arg("-c")
+                    .arg("zstd -dc \"$1\" | tar -xf - -C \"$2\"")
+                    .arg("sh")
+                    .arg(&pack)
+                    .arg(&dir)
+                    .status()?;
                 if !status.success() || !dir.join("runtime.json").is_file() {
                     bail!("unpacking {} gave no runtime.json", pack.display());
                 }
@@ -303,7 +357,15 @@ impl Cycle<'_> {
             let parts = [(kc.clone(), "kernel.kc"), (kc.with_file_name("kernel.kc.hashes"), "kernel.kc.hashes")];
             let dir = root.join("out/cycle/image");
             let have: Vec<&(PathBuf, &str)> = parts.iter().filter(|(src, _)| src.is_file()).collect();
-            self.say(&format!("image parts: {} into {}", if have.is_empty() { "none built here".to_string() } else { have.iter().map(|p| p.1).collect::<Vec<_>>().join(", ") }, dir.display()));
+            self.say(&format!(
+                "image parts: {} into {}",
+                if have.is_empty() {
+                    "none built here".to_string()
+                } else {
+                    have.iter().map(|p| p.1).collect::<Vec<_>>().join(", ")
+                },
+                dir.display()
+            ));
             if !self.dry && !have.is_empty() {
                 let _ = fs::remove_dir_all(&dir);
                 for (src, rel) in have {
@@ -320,13 +382,24 @@ impl Cycle<'_> {
         // the iOS plug-ins: Xcode builds them
         if forced("plugins") {
             if cfg!(target_os = "macos") {
-                self.job("cycle-metal", &["userland/metal/build.sh".to_string()])?;
-                self.job("cycle-camera", &["userland/camera/build.sh".to_string()])?;
+                self.job(
+                    "cycle-guest",
+                    &[
+                        tool.clone(),
+                        "build".into(),
+                        "guest".into(),
+                        "all".into(),
+                        "--out".into(),
+                        root.join("out/userland").to_string_lossy().into_owned(),
+                    ],
+                )?;
             } else {
                 bail!("the iOS plug-ins build on macOS only: build them there and give their files in --image DIR at their paths in the set");
             }
         } else {
-            self.say("plug-ins: not built (macOS only, with --force plugins; from elsewhere: their files in --image DIR)");
+            self.say(
+                "plug-ins: not built (macOS only, with --force plugins; from elsewhere: their files in --image DIR)",
+            );
         }
         // the app: said, and built only when asked. Its checkout is the one `oneios-tool app` finds (app::look:
         // --oneos, ONEOS_DIR, the current folder, app/ of this checkout, of the main checkout, OneOS beside it)
@@ -340,7 +413,14 @@ impl Cycle<'_> {
                     self.say(&format!("app: oneios-tool app build && app install ({} {}) of {at}", v.name, v.code));
                     if !self.dry {
                         app::build(&fork, false)?;
-                        app::install(Some(&fork), self.a.serial.as_deref(), None, None, "akshaynexus/OneOS", Path::new("out/app"))?;
+                        app::install(
+                            Some(&fork),
+                            self.a.serial.as_deref(),
+                            None,
+                            None,
+                            "akshaynexus/OneOS",
+                            Path::new("out/app"),
+                        )?;
                     }
                 } else {
                     self.say(&format!("app: the source is {} (versionCode {}) in {at}; the stage step compares it with the installed app (--force app builds and installs it)", v.name, v.code));
@@ -383,16 +463,22 @@ impl Cycle<'_> {
                 }
             }
             if dir.join("data.seed").exists() {
-                println!("  data.seed in {} is never staged by a cycle: a new seed starts the phone's Data store over", dir.display());
+                println!(
+                    "  data.seed in {} is never staged by a cycle: a new seed starts the phone's Data store over",
+                    dir.display()
+                );
             }
         }
         let mut runtime = false;
         if let Some(dir) = &self.runtime_dir {
-            let raw = fs::read(dir.join("runtime.json")).with_context(|| format!("{} has no runtime.json", dir.display()))?;
+            let raw =
+                fs::read(dir.join("runtime.json")).with_context(|| format!("{} has no runtime.json", dir.display()))?;
             let j: serde_json::Value = serde_json::from_slice(&raw).context("runtime.json")?;
-            runtime = phone.get("runtime/runtime.json") != Some(&oneios_common::hex(&Sha256::digest(&raw)));
+            runtime = phone.get("runtime/runtime.json") != Some(&oneios_common::sha256_hex(&raw));
             for f in j.get("files").and_then(|f| f.as_array()).into_iter().flatten() {
-                if let (Some(path), Some(sha)) = (f.get("path").and_then(|p| p.as_str()), f.get("sha256").and_then(|s| s.as_str())) {
+                if let (Some(path), Some(sha)) =
+                    (f.get("path").and_then(|p| p.as_str()), f.get("sha256").and_then(|s| s.as_str()))
+                {
                     runtime |= phone.get(&format!("runtime/{path}")).map(String::as_str) != Some(sha);
                 }
             }
@@ -403,16 +489,25 @@ impl Cycle<'_> {
     fn stage(&mut self, adb: &Adb) -> Result<()> {
         if self.image_dir.is_none() && self.runtime_dir.is_none() {
             // the build step did not run: the same choices, without building
-            self.image_dir = self.a.image.as_ref().map(PathBuf::from).or_else(|| Some(self.root.join("out/cycle/image")).filter(|d| d.is_dir()));
+            self.image_dir = self
+                .a
+                .image
+                .as_ref()
+                .map(PathBuf::from)
+                .or_else(|| Some(self.root.join("out/cycle/image")).filter(|d| d.is_dir()));
             self.runtime_dir = self.a.runtime.as_ref().map(PathBuf::from);
         }
         let before = Self::sums(&phone::sums_text(adb)?);
         let (image, runtime) = self.differences(&before)?;
-        println!("  against the phone's sums: {}; the runtime {}", if image.is_empty() { "no image file differs".to_string() } else { format!("{} differ", image.join(", ")) }, match (&self.runtime_dir, runtime) {
-            (None, _) => "is not given",
-            (_, true) => "differs",
-            _ => "is the same",
-        });
+        println!(
+            "  against the phone's sums: {}; the runtime {}",
+            if image.is_empty() { "no image file differs".to_string() } else { format!("{} differ", image.join(", ")) },
+            match (&self.runtime_dir, runtime) {
+                (None, _) => "is not given",
+                (_, true) => "differs",
+                _ => "is the same",
+            }
+        );
         if !image.is_empty() {
             // only the files that differ, at their paths
             let part = self.root.join(format!("out/cycle/stage-{}", self.name));
@@ -430,7 +525,14 @@ impl Cycle<'_> {
                 // the files staged need their own entries in the set's manifest, or xnuhost refuses the set
                 let (text, changed) = phone::manifest_for(adb, &part.display().to_string())?;
                 fs::write(part.join("manifest.json"), text)?;
-                println!("  manifest.json: the phone's, {}", if changed.is_empty() { "no entry changed".to_string() } else { format!("new entries: {}", changed.join(", ")) });
+                println!(
+                    "  manifest.json: the phone's, {}",
+                    if changed.is_empty() {
+                        "no entry changed".to_string()
+                    } else {
+                        format!("new entries: {}", changed.join(", "))
+                    }
+                );
             }
             phone::stage(adb, "image", &part.display().to_string())?;
             let _ = fs::remove_dir_all(&part);
@@ -446,9 +548,17 @@ impl Cycle<'_> {
         let after = Self::sums(&text);
         let (image, runtime) = self.differences(&after)?;
         if !image.is_empty() || runtime {
-            bail!("after staging the phone's sums still differ from the local files: {}{}", image.join(", "), if runtime { " the runtime" } else { "" });
+            bail!(
+                "after staging the phone's sums still differ from the local files: {}{}",
+                image.join(", "),
+                if runtime { " the runtime" } else { "" }
+            );
         }
-        self.notes.push(format!("staged: kernel.kc {}, runtime {}", after.get("image/kernel.kc").map(|s| &s[..16]).unwrap_or("?"), after.get("conf:version").map(String::as_str).unwrap_or("?")));
+        self.notes.push(format!(
+            "staged: kernel.kc {}, runtime {}",
+            after.get("image/kernel.kc").map(|s| &s[..16]).unwrap_or("?"),
+            after.get("conf:version").map(String::as_str).unwrap_or("?")
+        ));
         println!("  the phone's sums are the local files' (sums.txt)");
         if let Ok(Some((code, name))) = phone::installed_app(adb, phone::APP_ID) {
             self.notes.push(format!("app installed: {name} (versionCode {code})"));
@@ -472,7 +582,9 @@ impl Cycle<'_> {
         let status = phone::root_status(adb)?;
         match status.iter().find(|l| l.starts_with("@@RESULT ready ")) {
             Some(line) if line.starts_with("@@RESULT ready 1") => Ok(()),
-            Some(line) => bail!("no switch: the preflight refuses: {}", line.trim_start_matches("@@RESULT ready 0").trim()),
+            Some(line) => {
+                bail!("no switch: the preflight refuses: {}", line.trim_start_matches("@@RESULT ready 0").trim())
+            }
             None => bail!("no switch: oneios_root.sh status gave no ready line: {}", last_lines(&status.join("\n"), 2)),
         }
     }
@@ -545,8 +657,14 @@ impl Cycle<'_> {
     fn hold(&mut self, adb: &Adb) -> Result<bool> {
         let start = Instant::now();
         match self.a.hold {
-            Some(s) => println!("  holding the session for {s} s (Ctrl-C returns{})", if self.a.stay { "; with --stay it leaves the session open" } else { "" }),
-            None => println!("  holding the session until Ctrl-C{}", if self.a.stay { " (--stay: the session is left open)" } else { " (which returns to One UI)" }),
+            Some(s) => println!(
+                "  holding the session for {s} s (Ctrl-C returns{})",
+                if self.a.stay { "; with --stay it leaves the session open" } else { "" }
+            ),
+            None => println!(
+                "  holding the session until Ctrl-C{}",
+                if self.a.stay { " (--stay: the session is left open)" } else { " (which returns to One UI)" }
+            ),
         }
         loop {
             if self.a.hold.is_some_and(|s| start.elapsed().as_secs() >= s) {
@@ -568,9 +686,18 @@ impl Cycle<'_> {
     // ------------------------------------------------------------ collect
 
     fn collect(&mut self, adb: &Adb) -> Result<()> {
-        for (name, file) in [("xnuhost.log", "session/xnuhost.log"), ("switch.log", "switch.log"), ("return.log", "return.log"), ("return.outcome", "return.outcome")] {
+        for (name, file) in [
+            ("xnuhost.log", "session/xnuhost.log"),
+            ("switch.log", "switch.log"),
+            ("return.log", "return.log"),
+            ("return.outcome", "return.outcome"),
+        ] {
             // the last 2000 lines of the fork's own logs, the whole session log
-            let cmd = if name == "xnuhost.log" || name == "return.outcome" { adb.root_cmd(&format!("cat {STAGE}/{file}")) } else { adb.root_cmd(&format!("tail -n 2000 {STAGE}/{file}")) };
+            let cmd = if name == "xnuhost.log" || name == "return.outcome" {
+                adb.root_cmd(&format!("cat {STAGE}/{file}"))
+            } else {
+                adb.root_cmd(&format!("tail -n 2000 {STAGE}/{file}"))
+            };
             let mut child = adb.exec_out(&cmd)?;
             let mut out = fs::File::create(self.out.join(name))?;
             std::io::copy(child.stdout.as_mut().expect("piped"), &mut out)?;
@@ -584,7 +711,11 @@ impl Cycle<'_> {
         }
         if self.a.pull_data {
             // with ioslog: boots, checks, and health into this folder's ioslog-health.txt
-            pull::pull_data(adb, &self.out.join("data.img").display().to_string(), &pull::Options { ioslog: true, ..Default::default() })?;
+            pull::pull_data(
+                adb,
+                &self.out.join("data.img").display().to_string(),
+                &pull::Options { ioslog: true, ..Default::default() },
+            )?;
         } else {
             // no copy in this run: the Data store's copy an earlier run of this name left here, else iOS's log as
             // text (`ioslog show -o`)
@@ -603,7 +734,10 @@ impl Cycle<'_> {
     /// (the collect step's, of this run or of an earlier one of this name). Empty when the folder has none.
     fn health(&self) -> String {
         let Ok(report) = fs::read_to_string(self.out.join(pull::HEALTH_FILE)) else { return String::new() };
-        let mut s = format!("\n## iOS's log: hangs, kills and timeouts (`ioslog health`; `{}` has the details)\n\n```\n", pull::HEALTH_FILE);
+        let mut s = format!(
+            "\n## iOS's log: hangs, kills and timeouts (`ioslog health`; `{}` has the details)\n\n```\n",
+            pull::HEALTH_FILE
+        );
         s += report.lines().next().unwrap_or_default();
         s.push('\n');
         for line in oneios_ioslog::health::summary_of(&report) {
@@ -629,7 +763,11 @@ impl Cycle<'_> {
             parts.push(format!("**stopped**: {why}"));
         }
         if !failed.is_empty() {
-            parts.push(format!("**failed {}**: {}", if failed.len() == 1 { "step" } else { "steps" }, failed.join("; ")));
+            parts.push(format!(
+                "**failed {}**: {}",
+                if failed.len() == 1 { "step" } else { "steps" },
+                failed.join("; ")
+            ));
         }
         if parts.is_empty() {
             "every step that ran ended well".to_string()
@@ -663,7 +801,14 @@ impl Cycle<'_> {
         let mut s = format!("# Cycle {}\n\n", self.name);
         let (date, time) = local_date_time();
         s += &format!("- written {date} {time} by oneios-tool cycle; the result: {}\n", self.result_line(result));
-        let commit = Command::new("git").arg("-C").arg(&self.root).args(["rev-parse", "--short", "HEAD"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        let commit = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["rev-parse", "--short", "HEAD"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
         s += &format!("- OneiOS checkout: {} at {commit}\n", self.root.display());
         s += "\n## Versions and hashes\n\n";
         for note in &self.notes {
@@ -706,8 +851,18 @@ impl Cycle<'_> {
             &saved.found
         };
         let panics: Vec<&String> = found.iter().filter(|(m, _)| *m == Mark::Panic).map(|(_, l)| l).collect();
-        s += &format!("\n## Panics\n\n{}\n", if panics.is_empty() { "none".to_string() } else { panics.iter().map(|l| format!("- `{l}`")).collect::<Vec<_>>().join("\n") });
-        s += &format!("\n## The way back\n\n{}\n", if self.way_back.is_empty() { "no return was made by this cycle" } else { &self.way_back });
+        s += &format!(
+            "\n## Panics\n\n{}\n",
+            if panics.is_empty() {
+                "none".to_string()
+            } else {
+                panics.iter().map(|l| format!("- `{l}`")).collect::<Vec<_>>().join("\n")
+            }
+        );
+        s += &format!(
+            "\n## The way back\n\n{}\n",
+            if self.way_back.is_empty() { "no return was made by this cycle" } else { &self.way_back }
+        );
         s += &self.health();
         fs::write(self.out.join("summary.md"), s).context("summary.md")
     }
@@ -735,7 +890,9 @@ impl Cycle<'_> {
         if on("tests") {
             println!("== tests");
             let start = Instant::now();
-            let r = if self.a.tests { self.job("cycle-tests", &["runtime/host-tests.sh".to_string()]) } else {
+            let r = if self.a.tests {
+                self.job("cycle-tests", &["runtime/host-tests.sh".to_string()])
+            } else {
                 self.say("tests: not asked (--tests runs runtime/host-tests.sh)");
                 Ok(())
             };
@@ -813,7 +970,10 @@ impl Cycle<'_> {
             // a boot that did not get ready is a failed watch in the Steps table too
             let ended = match &r {
                 Ok(true) => Ok(()),
-                Ok(false) => Err(anyhow!("the boot did not reach its first frame ({})", self.notes.last().cloned().unwrap_or_default())),
+                Ok(false) => Err(anyhow!(
+                    "the boot did not reach its first frame ({})",
+                    self.notes.last().cloned().unwrap_or_default()
+                )),
                 Err(e) => Err(anyhow!("{e:#}")),
             };
             self.timed("watch", start, &ended);
@@ -838,7 +998,10 @@ impl Cycle<'_> {
             println!("== return");
             let start = Instant::now();
             let r = phone::return_to_one_ui(adb, &format!("oneios-tool cycle {}", self.name), 180);
-            let outcome = adb.root(&format!("cat {STAGE}/return.outcome\n")).map(|r| r.out.trim().to_string()).unwrap_or_default();
+            let outcome = adb
+                .root(&format!("cat {STAGE}/return.outcome\n"))
+                .map(|r| r.out.trim().to_string())
+                .unwrap_or_default();
             match &r {
                 Ok(phone::Returned::Restored(seconds, line)) => {
                     self.way_back = format!("{line} ({seconds} s after the request); return.outcome: {outcome}");
@@ -880,15 +1043,40 @@ pub fn main(a: Args) -> i32 {
                 bail!("{s} is not a step ({})", STEPS.join(", "));
             }
         }
-        let steps: Vec<&str> = STEPS.iter().copied().filter(|s| (a.only.is_empty() || a.only.iter().any(|o| o == s)) && !a.skip.iter().any(|k| k == s)).collect();
+        let steps: Vec<&str> = STEPS
+            .iter()
+            .copied()
+            .filter(|s| (a.only.is_empty() || a.only.iter().any(|o| o == s)) && !a.skip.iter().any(|k| k == s))
+            .collect();
         let root = repo_root()?;
         let (date, time) = local_date_time();
         let name = a.name.clone().unwrap_or_else(|| format!("cycle-{time}"));
         crate::adb::plain(&name, "the session's name")?;
         let out = root.join("out/session-logs").join(date).join(&name);
         catch_stop();
-        println!("cycle {name}: {}{}", steps.join(", "), if a.dry_run { " (dry run: nothing is built, the phone is not touched)" } else { "" });
-        let mut c = Cycle { a: &a, root, name, out, dry: a.dry_run, times: Vec::new(), notes: Vec::new(), markers: Markers::default(), marker_times: Vec::new(), watched: false, lines_seen: 0, switched: None, switch_epoch: None, runtime_dir: None, image_dir: None, way_back: String::new() };
+        println!(
+            "cycle {name}: {}{}",
+            steps.join(", "),
+            if a.dry_run { " (dry run: nothing is built, the phone is not touched)" } else { "" }
+        );
+        let mut c = Cycle {
+            a: &a,
+            root,
+            name,
+            out,
+            dry: a.dry_run,
+            times: Vec::new(),
+            notes: Vec::new(),
+            markers: Markers::default(),
+            marker_times: Vec::new(),
+            watched: false,
+            lines_seen: 0,
+            switched: None,
+            switch_epoch: None,
+            runtime_dir: None,
+            image_dir: None,
+            way_back: String::new(),
+        };
         let result = c.run(&steps);
         if stopped() && result.is_ok() {
             println!("cycle: ended by Ctrl-C");

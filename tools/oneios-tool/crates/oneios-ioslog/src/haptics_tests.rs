@@ -85,7 +85,10 @@ fn the_report_has_one_line_per_kind_with_each_step() {
     assert_eq!(text.lines().count(), 1 + HAPTICS.len());
     let feedback = text.lines().nth(1).unwrap();
     assert!(feedback.starts_with("feedback"), "{feedback}");
-    assert!(feedback.contains("asked 2") && feedback.contains("core haptics 1") && feedback.contains("system sound 1"), "{feedback}");
+    assert!(
+        feedback.contains("asked 2") && feedback.contains("core haptics 1") && feedback.contains("system sound 1"),
+        "{feedback}"
+    );
     let server = text.lines().find(|l| l.starts_with("server")).unwrap();
     assert!(server.contains("gave up 0"), "{server}");
 }

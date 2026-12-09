@@ -34,7 +34,8 @@ fn runtime(root: &Path, target: Option<&str>) -> Vec<String> {
         ),
         None => "null".into(),
     };
-    std::fs::write(rt.join("runtime.json"), format!("{{\"format\": 1, \"metal\": null, \"metal_a56\": {entry}}}\n")).unwrap();
+    std::fs::write(rt.join("runtime.json"), format!("{{\"format\": 1, \"metal\": null, \"metal_a56\": {entry}}}\n"))
+        .unwrap();
     let mut all = vec![a, b, c];
     all.sort();
     all
@@ -64,7 +65,8 @@ fn an_ios16_set_gets_the_addon_its_trust_and_its_manifest() {
     set(&root, "iPhone10,3", "20F66", &known);
     let out = root.join("out");
     std::fs::create_dir(&out).unwrap();
-    let args: Vec<String> = ["--stage", root.to_str().unwrap(), "--out", out.to_str().unwrap()].iter().map(|s| s.to_string()).collect();
+    let args: Vec<String> =
+        ["--stage", root.to_str().unwrap(), "--out", out.to_str().unwrap()].iter().map(|s| s.to_string()).collect();
     assert_eq!(place_cmd(&args), 0);
     // the addon: both bundles under addons/, the Metal one with its .publish marker, the CDHashes all three
     let blob = std::fs::read(out.join(ADDON)).unwrap();
@@ -72,13 +74,22 @@ fn an_ios16_set_gets_the_addon_its_trust_and_its_manifest() {
     assert!(names.contains(&"addons/OneiOSRadeonMetal.bundle/OneiOSRadeonMetal".to_string()), "{names:?}");
     assert!(names.contains(&"addons/OneiOSRadeonGL.bundle/OneiOSRadeonGL".to_string()), "{names:?}");
     let trust = json::load(out.join("owner-trust.json")).unwrap();
-    let listed: Vec<String> = trust.get("cdhashes").unwrap().as_list().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    let listed: Vec<String> =
+        trust.get("cdhashes").unwrap().as_list().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
     assert_eq!(listed, hashes, "every CDHash once, sorted, the one already there kept");
     assert!(trust.get("schema").is_some(), "the other keys kept");
     // manifest.json: owner-trust.json's entry has the new file's size and SHA-256, the rest as it was
     let manifest = json::load(out.join(MANIFEST)).unwrap();
     let text = std::fs::read(out.join("owner-trust.json")).unwrap();
-    let entry = manifest.get("files").unwrap().as_list().unwrap().iter().find(|f| f.get("path").and_then(Value::as_str) == Some(TRUST)).unwrap().clone();
+    let entry = manifest
+        .get("files")
+        .unwrap()
+        .as_list()
+        .unwrap()
+        .iter()
+        .find(|f| f.get("path").and_then(Value::as_str) == Some(TRUST))
+        .unwrap()
+        .clone();
     assert_eq!(entry.get("sha256").and_then(Value::as_str), Some(sha256_hex(&text).as_str()));
     assert_eq!(entry.get("size").and_then(Value::as_u64), Some(text.len() as u64));
     assert_eq!(entry.get("role").and_then(Value::as_str), Some("overlay"));
@@ -100,7 +111,8 @@ fn nothing_is_placed_for_ios27_or_without_the_plugins() {
     assert_eq!(r.unwrap_err(), "the image is iPhone18,2 24A446, the A56 GPU plug-ins are for iPhone10,3 20F66");
     let out = root.join("out");
     std::fs::create_dir(&out).unwrap();
-    let args: Vec<String> = ["--stage", root.to_str().unwrap(), "--out", out.to_str().unwrap()].iter().map(|s| s.to_string()).collect();
+    let args: Vec<String> =
+        ["--stage", root.to_str().unwrap(), "--out", out.to_str().unwrap()].iter().map(|s| s.to_string()).collect();
     assert_eq!(place_cmd(&args), 0);
     assert!(std::fs::read_dir(&out).unwrap().next().is_none());
     let _ = std::fs::remove_dir_all(&root);
@@ -127,7 +139,8 @@ fn faults_are_errors_and_dir_must_be_empty() {
     let out = root.join("out");
     std::fs::create_dir(&out).unwrap();
     std::fs::write(out.join("x"), b"").unwrap();
-    let args: Vec<String> = ["--stage", root.to_str().unwrap(), "--out", out.to_str().unwrap()].iter().map(|s| s.to_string()).collect();
+    let args: Vec<String> =
+        ["--stage", root.to_str().unwrap(), "--out", out.to_str().unwrap()].iter().map(|s| s.to_string()).collect();
     assert_eq!(place_cmd(&args), 1);
     // runtime.json naming a bundle the runtime does not hold
     std::fs::remove_dir_all(root.join("runtime/lib/guest/OneiOSRadeonGL.bundle")).unwrap();
@@ -139,7 +152,8 @@ fn faults_are_errors_and_dir_must_be_empty() {
 
 #[test]
 fn the_trust_merge_keeps_every_key_and_each_cdhash_once() {
-    let (text, new) = trust_with("{\"cdhashes\": [\"BB\"], \"files\": [1], \"schema\": 1}", &["aa".into(), "bb".into()]).unwrap();
+    let (text, new) =
+        trust_with("{\"cdhashes\": [\"BB\"], \"files\": [1], \"schema\": 1}", &["aa".into(), "bb".into()]).unwrap();
     assert_eq!(new, 1);
     let v = json::parse(&text).unwrap();
     let listed: Vec<&str> = v.get("cdhashes").unwrap().as_list().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
@@ -194,7 +208,15 @@ fn make_image_places_the_sidecar_after_the_verify() {
     assert!(!s.join(ADDON).exists(), "no sidecar before the verify");
     // the verify make-image runs: the new owner-trust.json against the new manifest.json, nothing extra
     oneios_image::verify_set(set_s, false).unwrap();
-    let listed: Vec<String> = json::load(s.join(TRUST)).unwrap().get("cdhashes").unwrap().as_list().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    let listed: Vec<String> = json::load(s.join(TRUST))
+        .unwrap()
+        .get("cdhashes")
+        .unwrap()
+        .as_list()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
     assert_eq!(listed, hashes);
 
     let sha = write_sidecar(&placed, &s).unwrap();

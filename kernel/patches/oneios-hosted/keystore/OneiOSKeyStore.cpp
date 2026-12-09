@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // OneiOS, hosted kernel: the AppleKeyStore of a guest with no Secure Enclave.
 //
-// THIS IS NOT A SECURITY BOUNDARY. The class keys below are derived from a constant in this file. Anything that can
-// read the Data store can unwrap every key this service wrapped. It exists so that iOS's daemons find the service
-// they expect and the keychain can store items; the Data store's protection is whatever One UI gives the file.
+// The default software path is not a security boundary. Anyone who can read the Data store can unwrap keys that
+// path wrapped. The opt-in Android KeyMint path handles new wraps and still reads pre-existing software wraps.
 //
 // The service and its user client are UniXNU's AppleKeyStoreState (NativeKeyStoreEvents.cpp, BSD-2-Clause-Patent,
-// compiled unchanged but for two inserted lines: build-oneios-keystore.py): an IOService of class "AppleKeyStore"
+// with dispatch and logging adapted by oneios-tool kernel gen keystore): an IOService of class "AppleKeyStore"
 // on IOResources, whose user client answers libaks/MobileKeyBag's state queries for a device with no passcode:
 //   - the system keybag is handle 0 and is always loaded (aks_get_system); keybagd needs no systembag.kb;
 //   - nothing is ever locked (lock state "unlocked since boot", device state sls = 3, "no passcode").
@@ -21,16 +20,26 @@
 //     class than the one it was wrapped with fails, as on a phone.
 // The collection's own AppleSEPKeyStore kext (the real class of this name) is left out of kernel.kc
 // (kernel/prelink/roots.py): with it in, this class could not register.
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/crypto/aes.h>
 #include <libkern/crypto/crypto_internal.h>
+#include <libkern/crypto/sha2.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+
+#if XNU_HOSTED
+#include <IOKit/IOLocks.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include "../../../../drivers/bridge/oneios_bridge.h"
+#endif
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void oneios_late_init_keystore(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
@@ -43,11 +52,13 @@ volatile uint32_t oneios_keystore_stage;
 volatile uint32_t oneios_keystore_opens, oneios_keystore_calls, oneios_keystore_refused_opens;
 void oneios_keystore_start(void);
 IOReturn oneios_keystore_wrap(uint32_t selector, IOExternalMethodArguments *args);
+IOReturn oneios_keystore_migration(uint32_t selector, IOExternalMethodArguments *args);
+IOReturn oneios_keystore_selector(uint32_t selector, IOExternalMethodArguments *args);
 // NativeKeyStoreEvents.cpp's hooks.
 void native_keyevents_open_refused(void);
 bool native_aks_state_enabled(void);
 uint32_t native_aks_lock_state(void);
-void native_aks_call(uint32_t selector, int32_t result);
+void native_aks_call(uint32_t selector, int32_t result, IOExternalMethodArguments *args);
 void native_aks_opened(void);
 }
 
@@ -167,7 +178,80 @@ constexpr unsigned kSelectors = 256;
 volatile uint32_t gSelectorCount[kSelectors];
 volatile uint32_t gSelectorLogged[kSelectors];   // 1 the first call was logged, 2 its first failure too
 volatile uint32_t gHighSelectorLogged;           // rate-limits selectors >= kSelectors
+uint32_t gNotifyState;                           // selector 102/103 first-unlock notification latch
+uint8_t gSystemBagUuid[16];                      // selector 23 stable per-device system keybag UUID (RFC 9562 v8)
 }  // namespace
+
+#include "OneiOSKeyStoreMigration.inc"
+#include "OneiOSKeyStoreSelectors.inc"
+#if XNU_HOSTED
+#include "OneiOSKeyStoreTEE.inc"
+#endif
+
+namespace {
+IOReturn writeStructOutput(IOExternalMethodArguments *args, const uint8_t *bytes, uint32_t length)
+{
+    if (args->structureOutputDescriptor) {
+        IOMemoryDescriptor *const desc = args->structureOutputDescriptor;
+        if (length > desc->getLength()) return kIOReturnNoSpace;
+        const IOReturn prep = desc->prepare(kIODirectionIn);
+        if (prep != kIOReturnSuccess) return prep;
+        const IOByteCount wrote = desc->writeBytes(0, bytes, length);
+        (void)desc->complete(kIODirectionIn);
+        if (wrote != length) return kIOReturnVMError;
+        args->structureOutputDescriptorSize = length;
+        return kIOReturnSuccess;
+    }
+    if (!args->structureOutput || length > args->structureOutputSize) return kIOReturnNoSpace;
+    memcpy(args->structureOutput, bytes, length);
+    args->structureOutputSize = length;
+    return kIOReturnSuccess;
+}
+
+// Stable per-device 16-byte system keybag UUID derived from /arm-io/data-store's volume UUID and seed hash
+// (written by xnuhost's loader), falling back to kRoot when absent.
+void makeSystemBagUuid()
+{
+    SHA256_CTX ctx;
+    SHA256_Init(&ctx);
+    static const char label[] = "OneiOS AppleKeyStore bag uuid v1";
+    const uint8_t handleBe[4] = {0, 0, 0, 0};
+    SHA256_Update(&ctx, label, sizeof label - 1);
+    SHA256_Update(&ctx, handleBe, sizeof handleBe);
+
+    bool fromStore = false;
+    if (IORegistryEntry *dt = IORegistryEntry::fromPath("/arm-io/data-store", gIODTPlane)) {
+        OSData *uuid = OSDynamicCast(OSData, dt->getProperty("oneios,volume-uuid"));
+        OSData *sha = OSDynamicCast(OSData, dt->getProperty("oneios,sha256"));
+        if (uuid && uuid->getLength() > 0 && sha && sha->getLength() > 0) {
+            SHA256_Update(&ctx, uuid->getBytesNoCopy(), uuid->getLength());
+            SHA256_Update(&ctx, sha->getBytesNoCopy(), sha->getLength());
+            fromStore = true;
+        }
+        dt->release();
+    }
+    if (!fromStore) {
+        SHA256_Update(&ctx, kRoot, sizeof kRoot);
+    }
+
+    uint8_t digest[32];
+    SHA256_Final(digest, &ctx);
+    oneios_aks::formatBagUuidV8(digest, gSystemBagUuid);
+    memset(digest, 0, sizeof digest);
+}
+}  // namespace
+
+IOReturn oneios_keystore_migration(uint32_t selector, IOExternalMethodArguments *args)
+{
+    if (!native_aks_state_enabled()) return kAksError;
+    return keystoreMigrationReply(selector, args);
+}
+
+IOReturn oneios_keystore_selector(uint32_t selector, IOExternalMethodArguments *args)
+{
+    if (!native_aks_state_enabled()) return kAksError;
+    return oneios_aks::dispatchExtendedSelector(selector, args, &gNotifyState, gSystemBagUuid, writeStructOutput);
+}
 
 // Selectors 10 (wrap) and 11 (unwrap), as libaks calls them: scalars in {keybag handle, class}, the key in and out
 // as structures, and for 10 the class as the one scalar out.
@@ -175,8 +259,18 @@ IOReturn oneios_keystore_wrap(uint32_t selector, IOExternalMethodArguments *args
 {
     const bool wrap = selector == 10;
     if (oneios_keystore_stage != 3) return kAksError;
+    if (!args) return kIOReturnBadArgument;
     if (args->scalarInputCount != 2 || !args->scalarInput) return kIOReturnBadArgument;
     if (wrap ? (args->scalarOutputCount < 1 || !args->scalarOutput) : args->scalarOutputCount != 0) return kIOReturnBadArgument;
+#if XNU_HOSTED
+    if (gTeeRequested) {
+        const IOByteCount length = args->structureInputDescriptor
+            ? args->structureInputDescriptor->getLength() : args->structureInputSize;
+        // RFC 5649 blobs are always a multiple of eight. Tee errors never retry with the legacy key.
+        if (wrap || length % 8 == 4)
+            return oneios_keystore_tee_wrap(wrap, args, length, (uint32_t)args->scalarInput[1]);
+    }
+#endif
     uint8_t in[kMaxKey + 8], out[kMaxKey + 8];
     uint32_t length = 0, produced = 0;
     if (args->structureInputDescriptor) {
@@ -250,27 +344,40 @@ void native_aks_opened(void)
     }
 }
 
-// Each selector is logged the first time it is called and the first time it fails, with the calling process: the
-// boot log then names what the guest asks for that this service does not answer.
-void native_aks_call(uint32_t selector, int32_t result)
+// Each selector is logged on its first success, first failure and first unsupported reply.
+void native_aks_call(uint32_t selector, int32_t result, IOExternalMethodArguments *args)
 {
     __atomic_add_fetch(&oneios_keystore_calls, 1, __ATOMIC_RELAXED);
+    const bool unsupported = result == (int32_t)kIOReturnUnsupported;
     if (selector >= kSelectors) {
         if (__atomic_add_fetch(&gHighSelectorLogged, 1, __ATOMIC_RELAXED) > 8) return;
-        char name[32] = "";
-        proc_selfname(name, sizeof name);
-        IOLog("oneios-keystore: selector %u from %s: 0x%x%s\n", selector, name, (uint32_t)result,
-              result == (int32_t)0xe00002c7 ? " (not answered by this service)" : "");
-        return;
+    } else {
+        __atomic_add_fetch(&gSelectorCount[selector], 1, __ATOMIC_RELAXED);
+        const uint32_t level = unsupported ? 4 : (result ? 2 : 1);
+        if (__atomic_fetch_or(&gSelectorLogged[selector], level, __ATOMIC_RELAXED) & level) return;
     }
-    __atomic_add_fetch(&gSelectorCount[selector], 1, __ATOMIC_RELAXED);
-    const uint32_t level = result ? 2 : 1;
-    const uint32_t before = __atomic_fetch_or(&gSelectorLogged[selector], level, __ATOMIC_RELAXED);
-    if (before & level) return;
+
     char name[32] = "";
     proc_selfname(name, sizeof name);
     IOLog("oneios-keystore: selector %u from %s: 0x%x%s\n", selector, name, (uint32_t)result,
-          result == (int32_t)0xe00002c7 ? " (not answered by this service)" : "");
+          unsupported ? " (not answered by this service)" : "");
+
+    if (!unsupported || !native_aks_state_enabled() || !args) return;
+    // IOKit's scalar input is bounded by the MIG ABI (16 words). Never read structure payloads.
+    constexpr uint32_t kMaxDiagnosticScalars = 16;
+    char scalars[kMaxDiagnosticScalars * 19 + 1] = "";
+    size_t offset = 0;
+    for (uint32_t i = 0; args->scalarInput && i < args->scalarInputCount && i < kMaxDiagnosticScalars; ++i) {
+        offset += snprintf(scalars + offset, sizeof scalars - offset, "%s0x%llx",
+                           i ? "," : "", (unsigned long long)args->scalarInput[i]);
+    }
+    const IOByteCount inputSize = args->structureInputDescriptor
+        ? args->structureInputDescriptor->getLength() : args->structureInputSize;
+    const IOByteCount outputSize = args->structureOutputDescriptor
+        ? args->structureOutputDescriptor->getLength() : args->structureOutputSize;
+    IOLog("oneios-keystore: selector %u arguments: scalar-in=%u [%s] struct-in=%llu scalar-out=%u struct-out=%llu\n",
+          selector, args->scalarInputCount, scalars, (unsigned long long)inputSize,
+          args->scalarOutputCount, (unsigned long long)outputSize);
 }
 
 void oneios_keystore_start(void)
@@ -309,7 +416,15 @@ void oneios_keystore_start(void)
               g_crypto_funcs ? "registered" : "not registered");
         return;
     }
+    makeSystemBagUuid();
     oneios_keystore_stage = 2;
+#if XNU_HOSTED
+    if (!teeStart()) {
+        oneios_keystore_stage = 0x83;
+        IOLog("oneios-keystore: unable to initialize the requested KeyMint path\n");
+        return;
+    }
+#endif
     IOService *resources = IOService::getResourceService();
     IOService *service = native_keyevents_allocate();
     if (!service || !resources || !service->init() || !service->attach(resources)) {
@@ -327,6 +442,13 @@ void oneios_keystore_start(void)
         return;
     }
     service->setProperty("OneiOSSoftwareKeyStore", true);
+#if XNU_HOSTED
+    if (gTeeRequested) {
+        service->release();
+        IOLog("oneios-keystore: AppleKeyStore started with KeyMint wrapping requested; software reads legacy keys\n");
+        return;
+    }
+#endif
     service->release();
     IOLog("oneios-keystore: AppleKeyStore started in software: system keybag loaded, no passcode, %u class keys, "
           "wrap and unwrap by AES key wrap. Not a security boundary.\n", kClasses - 1);

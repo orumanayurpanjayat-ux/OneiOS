@@ -83,13 +83,17 @@ impl<'a> Cache<'a> {
             return Ok(None);
         }
         let kext = self.image.entry(bundle)?;
-        let segment = kext.segments.iter().find(|s| s.name == "__TEXT_EXEC" && (!on_disk || s.filesize != 0))
+        let segment = kext
+            .segments
+            .iter()
+            .find(|s| s.name == "__TEXT_EXEC" && (!on_disk || s.filesize != 0))
             .ok_or_else(|| anyhow!("{bundle} has no __TEXT_EXEC"))?;
         Ok(Some((segment.va, segment.va + if on_disk { segment.filesize } else { segment.size })))
     }
 
     pub fn read(&self, address: u64, size: u64) -> Result<&'a [u8]> {
-        let at = self.image.offset(address, size).ok_or_else(|| anyhow!("{address:#x} is not mapped in the kernelcache"))?;
+        let at =
+            self.image.offset(address, size).ok_or_else(|| anyhow!("{address:#x} is not mapped in the kernelcache"))?;
         Ok(&self.raw[at..at + size as usize])
     }
 

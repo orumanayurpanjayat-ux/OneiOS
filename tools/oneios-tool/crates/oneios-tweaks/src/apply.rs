@@ -56,7 +56,9 @@ pub fn apply(a: &Apply) -> Result<Applied> {
         Some(d) => Tree::new(d, "data", false)?,
         // one volume: the Data tree is the root's /private/var
         None if a.rw => Tree::new(&root.host("private/var")?, "data", false)?,
-        None => bail!(Refused("--layout sealed needs --data DIR, the tree that becomes the Data volume (/private/var)".into())),
+        None => bail!(Refused(
+            "--layout sealed needs --data DIR, the tree that becomes the Data volume (/private/var)".into()
+        )),
     };
     if !root.is_image() && root.top.starts_with(&data.top) {
         bail!(Refused("--data must not contain --root".into()));
@@ -67,10 +69,20 @@ pub fn apply(a: &Apply) -> Result<Applied> {
     let earlier = a.out.join("tweaks.manifest.json");
     if crate::tree::is_file(&earlier) {
         let old = json::load(&earlier)?;
-        let num_is = |v: Option<&Value>, n: i128| matches!(v, Some(Value::Int(i)) if *i == n) || matches!(v, Some(Value::Bool(b)) if *b as i128 == n) || matches!(v, Some(Value::Float(f)) if *f == n as f64);
+        let num_is = |v: Option<&Value>, n: i128| {
+            matches!(v, Some(Value::Int(i)) if *i == n)
+                || matches!(v, Some(Value::Bool(b)) if *b as i128 == n)
+                || matches!(v, Some(Value::Float(f)) if *f == n as f64)
+        };
         if num_is(old.get("schema"), SCHEMA as i128) && old.get("layout").and_then(Value::as_str) == Some(layout) {
             for e in old.get("entries").and_then(Value::as_list).unwrap_or(&[]) {
-                let (Some(volume), Some(kind), Some(path)) = (e.get("volume").and_then(Value::as_str), e.get("type").and_then(Value::as_str), e.get("path").and_then(Value::as_str)) else { continue };
+                let (Some(volume), Some(kind), Some(path)) = (
+                    e.get("volume").and_then(Value::as_str),
+                    e.get("type").and_then(Value::as_str),
+                    e.get("path").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
                 let tree = match volume {
                     "root" => &root,
                     "data" => &data,
@@ -100,7 +112,11 @@ pub fn apply(a: &Apply) -> Result<Applied> {
             format!("{:<9} {}: {}", s("state"), s("item"), s("note"))
         })
         .collect();
-    let report = std::iter::once(format!("roottweak schema {SCHEMA}, layout {layout}, build {}", cx.build)).chain(lines).collect::<Vec<_>>().join("\n") + "\n";
+    let report = std::iter::once(format!("roottweak schema {SCHEMA}, layout {layout}, build {}", cx.build))
+        .chain(lines)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
     cx.data.tweak = "report".into();
     cx.data.write(&mut cx.m, &format!("{ONEIOS}/roottweak-report.txt"), report.as_bytes(), ROOT, 0o644, None)?;
 
@@ -129,11 +145,17 @@ pub fn apply(a: &Apply) -> Result<Applied> {
     report_json.set("layout", layout);
     report_json.set("build", cx.build.as_str());
     report_json.set("results", Value::List(cx.results.clone()));
-    for (name, value) in [("tweaks.manifest.json", &manifest), ("boot-contract.json", &contract), ("owner-trust.json", &trust), ("report.json", &report_json)] {
+    for (name, value) in [
+        ("tweaks.manifest.json", &manifest),
+        ("boot-contract.json", &contract),
+        ("owner-trust.json", &trust),
+        ("report.json", &report_json),
+    ] {
         write_file(&a.out.join(name), (json::dumps(value, Some(2), true) + "\n").as_bytes())?;
     }
     // xnuhost's part of the display: it reads this file from the image set's overlay/userland (docs/booter.md).
-    let scale = oneios_common::pyrepr::str_value(cx.device.get("display").and_then(|d| d.get("scale")).unwrap_or(&Value::Null));
+    let scale =
+        oneios_common::pyrepr::str_value(cx.device.get("display").and_then(|d| d.get("scale")).unwrap_or(&Value::Null));
     let mut conf = format!("# written by roottweak: the UI scale this image was made for (2 or 3)\nscale={scale}\n");
     // The S Pen as an Apple Pencil (docs/hardware.md 7f): xnuhost reads the digitizer and never grabs it, and finds
     // nothing on a phone without one. The S24 Ultra's image carried this by hand since 2026-11-16 and a rebuilt image
@@ -156,7 +178,10 @@ pub fn apply(a: &Apply) -> Result<Applied> {
         );
         let keybagd = "usr/libexec/keybagd";
         // Scope the software keystore path to keybagd: the 20F66 binary only.
-        if cx.root.isfile(keybagd)? && format!("{:x}", Sha256::digest(cx.root.read(keybagd)?)) == "3fab018f83b3c4a89d1e0e726caf16a4dcf27adeb662dbe7b09a500abf841b64" {
+        if cx.root.isfile(keybagd)?
+            && format!("{:x}", Sha256::digest(cx.root.read(keybagd)?))
+                == "3fab018f83b3c4a89d1e0e726caf16a4dcf27adeb662dbe7b09a500abf841b64"
+        {
             conf.push_str("text-fixup=keybagd,cf5c,600000b4,1f2003d5\n");
         }
         // QuartzCore (subcache .03): IOMobileFramebuffer's vsync notifications as with CA_FORCE_TIMER.
@@ -170,7 +195,9 @@ pub fn apply(a: &Apply) -> Result<Applied> {
         .iter()
         .filter(|r| {
             let state = r.get("state").and_then(Value::as_str).unwrap_or("");
-            state == "off" || state == "not-found" || r.get("item").and_then(Value::as_str).unwrap_or("").starts_with("warning")
+            state == "off"
+                || state == "not-found"
+                || r.get("item").and_then(Value::as_str).unwrap_or("").starts_with("warning")
         })
         .count();
     if off > 0 {
@@ -181,7 +208,8 @@ pub fn apply(a: &Apply) -> Result<Applied> {
 
 /// owner-trust.json's value of the trusted files.
 pub fn trust_value(files: &[Value]) -> Value {
-    let mut cdhashes: Vec<String> = files.iter().filter_map(|f| f.get("cdhash").and_then(Value::as_str).map(str::to_string)).collect();
+    let mut cdhashes: Vec<String> =
+        files.iter().filter_map(|f| f.get("cdhash").and_then(Value::as_str).map(str::to_string)).collect();
     cdhashes.sort();
     cdhashes.dedup();
     let mut trust = Value::dict();

@@ -276,12 +276,7 @@ impl TableBuilder {
         self.max_slide = max_slide;
     }
 
-    pub fn add_excluded_counts(
-        &mut self,
-        fips_pages: u64,
-        header_pages: u64,
-        filtered_page_safe: u64,
-    ) {
+    pub fn add_excluded_counts(&mut self, fips_pages: u64, header_pages: u64, filtered_page_safe: u64) {
         self.stats.fips_pages_excluded += fips_pages;
         self.stats.header_pages_excluded += header_pages;
         self.stats.filtered_page_safe_edits += filtered_page_safe;
@@ -302,10 +297,7 @@ impl TableBuilder {
         has_trampoline: bool,
     ) -> Result<()> {
         if edits.is_empty() || edits.len() > WORDS_PER_PAGE {
-            bail!(
-                "hash page edit count {} out of range 1..={WORDS_PER_PAGE}",
-                edits.len()
-            );
+            bail!("hash page edit count {} out of range 1..={WORDS_PER_PAGE}", edits.len());
         }
         if let Some(va) = unslid_va {
             if va == 0 || (va & (u64::from(PAGE_SIZE) - 1)) != 0 {
@@ -330,15 +322,7 @@ impl TableBuilder {
                 }
                 self.hash_entries.insert(
                     sha256,
-                    HashSlot::Active {
-                        page: HashPage {
-                            sha256,
-                            unslid_va: va,
-                            page_flags,
-                            edits,
-                        },
-                        count: 1,
-                    },
+                    HashSlot::Active { page: HashPage { sha256, unslid_va: va, page_flags, edits }, count: 1 },
                 );
             }
             Some(slot) => match slot {
@@ -359,9 +343,7 @@ impl TableBuilder {
                         if prev_has_tramp || has_trampoline {
                             self.stats.dropped_trampoline_pages += 1;
                         }
-                        *slot = HashSlot::Collision {
-                            count: prev_count + 1,
-                        };
+                        *slot = HashSlot::Collision { count: prev_count + 1 };
                     }
                 }
                 HashSlot::Collision { count } => {
@@ -382,8 +364,7 @@ impl TableBuilder {
     pub fn record_unmodified_collision(&mut self, sha256: [u8; 32], has_trampoline: bool) {
         match self.hash_entries.get_mut(&sha256) {
             None => {
-                self.hash_entries
-                    .insert(sha256, HashSlot::Collision { count: 1 });
+                self.hash_entries.insert(sha256, HashSlot::Collision { count: 1 });
                 self.stats.skipped_hash_collisions += 1;
                 if has_trampoline {
                     self.stats.dropped_trampoline_pages += 1;
@@ -398,9 +379,7 @@ impl TableBuilder {
                     if prev_has_tramp || has_trampoline {
                         self.stats.dropped_trampoline_pages += 1;
                     }
-                    *slot = HashSlot::Collision {
-                        count: prev_count + 1,
-                    };
+                    *slot = HashSlot::Collision { count: prev_count + 1 };
                 }
                 HashSlot::Collision { count } => {
                     *count += 1;
@@ -419,10 +398,7 @@ impl TableBuilder {
             bail!("zero page unslid_va {unslid_va:#x} is not 4 KiB-aligned");
         }
         if words.is_empty() || words.len() > WORDS_PER_PAGE {
-            bail!(
-                "zero page word count {} out of range 1..={WORDS_PER_PAGE}",
-                words.len()
-            );
+            bail!("zero page word count {} out of range 1..={WORDS_PER_PAGE}", words.len());
         }
         words.sort_unstable_by_key(|w| w.word_idx);
         validate_zero_words(&words)?;
@@ -442,11 +418,8 @@ impl TableBuilder {
         }
         hash_pages.sort_unstable_by_key(|p| p.sha256);
 
-        let zero_pages: Vec<ZeroPage> = self
-            .zero_entries
-            .into_iter()
-            .map(|(unslid_va, words)| ZeroPage { unslid_va, words })
-            .collect();
+        let zero_pages: Vec<ZeroPage> =
+            self.zero_entries.into_iter().map(|(unslid_va, words)| ZeroPage { unslid_va, words }).collect();
 
         let table = RuntimeTable {
             shared_region_start: self.shared_region_start,
@@ -468,10 +441,7 @@ impl TableBuilder {
 
 fn validate_word_edits(edits: &[WordEdit]) -> Result<()> {
     if edits.is_empty() || edits.len() > WORDS_PER_PAGE {
-        bail!(
-            "edit_count {} out of range 1..={WORDS_PER_PAGE}",
-            edits.len()
-        );
+        bail!("edit_count {} out of range 1..={WORDS_PER_PAGE}", edits.len());
     }
     let mut prev: Option<u16> = None;
     for e in edits {
@@ -490,10 +460,7 @@ fn validate_word_edits(edits: &[WordEdit]) -> Result<()> {
 
 fn validate_zero_words(words: &[ZeroWord]) -> Result<()> {
     if words.is_empty() || words.len() > WORDS_PER_PAGE {
-        bail!(
-            "word_count {} out of range 1..={WORDS_PER_PAGE}",
-            words.len()
-        );
+        bail!("word_count {} out of range 1..={WORDS_PER_PAGE}", words.len());
     }
     let mut prev: Option<u16> = None;
     for w in words {
@@ -526,9 +493,7 @@ impl RuntimeTable {
     }
 
     pub fn encoded_size(&self) -> usize {
-        self.payload_offset() as usize
-            + self.total_edits() * WORD_EDIT_SIZE
-            + self.total_zero_words() * ZERO_WORD_SIZE
+        self.payload_offset() as usize + self.total_edits() * WORD_EDIT_SIZE + self.total_zero_words() * ZERO_WORD_SIZE
     }
 
     /// Validate all `A64T` v1 structural and ordering invariants.
@@ -556,10 +521,7 @@ impl RuntimeTable {
                 bail!("FLAG_UNIQUE_DSC_VA set with unslid_va == 0");
             }
             if (p.page_flags & FLAG_UNIQUE_DSC_VA) == 0 && p.unslid_va != 0 {
-                bail!(
-                    "FLAG_UNIQUE_DSC_VA clear with non-zero unslid_va {:#x}",
-                    p.unslid_va
-                );
+                bail!("FLAG_UNIQUE_DSC_VA clear with non-zero unslid_va {:#x}", p.unslid_va);
             }
             validate_word_edits(&p.edits)?;
         }
@@ -669,34 +631,27 @@ impl RuntimeTable {
     pub fn write_file(&self, path: &Path) -> Result<u64> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("create parent dir {}", parent.display()))?;
+                fs::create_dir_all(parent).with_context(|| format!("create parent dir {}", parent.display()))?;
             }
         }
         let tmp_name = format!(
             ".{}.tmp.{}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("runtime-table"),
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("runtime-table"),
             std::process::id()
         );
         let tmp_path = path.with_file_name(tmp_name);
         let write_res = (|| -> Result<u64> {
-            let file = File::create(&tmp_path)
-                .with_context(|| format!("create {}", tmp_path.display()))?;
+            let file = File::create(&tmp_path).with_context(|| format!("create {}", tmp_path.display()))?;
             let mut bw = BufWriter::new(file);
             let n = self.write_to(&mut bw)?;
             bw.flush()?;
-            bw.into_inner()
-                .map_err(|e| anyhow!("flush {}: {}", tmp_path.display(), e.error()))?
-                .sync_all()?;
+            bw.into_inner().map_err(|e| anyhow!("flush {}: {}", tmp_path.display(), e.error()))?.sync_all()?;
             Ok(n as u64)
         })();
         match write_res {
             Ok(n) => {
-                fs::rename(&tmp_path, path).with_context(|| {
-                    format!("rename {} -> {}", tmp_path.display(), path.display())
-                })?;
+                fs::rename(&tmp_path, path)
+                    .with_context(|| format!("rename {} -> {}", tmp_path.display(), path.display()))?;
                 Ok(n)
             }
             Err(e) => {
@@ -709,10 +664,7 @@ impl RuntimeTable {
     /// Parse and strictly validate an `A64T` v1 binary table.
     pub fn from_bytes(data: &[u8]) -> Result<RuntimeTable> {
         if data.len() < HEADER_SIZE {
-            bail!(
-                "A64T table too short: {} bytes (need at least {HEADER_SIZE})",
-                data.len()
-            );
+            bail!("A64T table too short: {} bytes (need at least {HEADER_SIZE})", data.len());
         }
         if data[0x00..0x04] != MAGIC {
             bail!("bad A64T magic: {:?}", &data[0x00..0x04]);
@@ -782,9 +734,8 @@ impl RuntimeTable {
             if edit_count == 0 || edit_count > WORDS_PER_PAGE {
                 bail!("hash entry {i}: edit_count {edit_count} out of range 1..={WORDS_PER_PAGE}");
             }
-            let edit_end = edit_offset
-                .checked_add(edit_count)
-                .ok_or_else(|| anyhow!("hash entry {i}: edit_offset overflow"))?;
+            let edit_end =
+                edit_offset.checked_add(edit_count).ok_or_else(|| anyhow!("hash entry {i}: edit_offset overflow"))?;
             if edit_end > total_edits {
                 bail!("hash entry {i}: edit range {edit_offset}..{edit_end} exceeds total_edits {total_edits}");
             }
@@ -798,18 +749,9 @@ impl RuntimeTable {
                 }
                 let expected_old = read_u32(data, eo + 4)?;
                 let new_word = read_u32(data, eo + 8)?;
-                edits.push(WordEdit {
-                    word_idx,
-                    expected_old,
-                    new_word,
-                });
+                edits.push(WordEdit { word_idx, expected_old, new_word });
             }
-            hash_pages.push(HashPage {
-                sha256,
-                unslid_va,
-                page_flags,
-                edits,
-            });
+            hash_pages.push(HashPage { sha256, unslid_va, page_flags, edits });
         }
 
         // Parse Section 2: ZeroPageEntry array
@@ -827,11 +769,12 @@ impl RuntimeTable {
             if word_count == 0 || word_count > WORDS_PER_PAGE {
                 bail!("zero entry {i}: word_count {word_count} out of range 1..={WORDS_PER_PAGE}");
             }
-            let word_end = word_offset
-                .checked_add(word_count)
-                .ok_or_else(|| anyhow!("zero entry {i}: word_offset overflow"))?;
+            let word_end =
+                word_offset.checked_add(word_count).ok_or_else(|| anyhow!("zero entry {i}: word_offset overflow"))?;
             if word_end > total_zero_words {
-                bail!("zero entry {i}: word range {word_offset}..{word_end} exceeds total_zero_words {total_zero_words}");
+                bail!(
+                    "zero entry {i}: word range {word_offset}..{word_end} exceeds total_zero_words {total_zero_words}"
+                );
             }
             let mut words = Vec::with_capacity(word_count);
             for k in word_offset..word_end {
@@ -847,41 +790,25 @@ impl RuntimeTable {
             zero_pages.push(ZeroPage { unslid_va, words });
         }
 
-        let table = RuntimeTable {
-            shared_region_start,
-            shared_region_size,
-            max_slide,
-            hash_pages,
-            zero_pages,
-        };
+        let table = RuntimeTable { shared_region_start, shared_region_size, max_slide, hash_pages, zero_pages };
         table.validate()?;
         Ok(table)
     }
 
     /// Binary search for a non-zero page by its original 4096-byte SHA-256.
     pub fn lookup_hash(&self, sha256: &[u8; 32]) -> Option<&HashPage> {
-        self.hash_pages
-            .binary_search_by_key(sha256, |p| p.sha256)
-            .ok()
-            .map(|i| &self.hash_pages[i])
+        self.hash_pages.binary_search_by_key(sha256, |p| p.sha256).ok().map(|i| &self.hash_pages[i])
     }
 
     /// Binary search for an all-zero dyld shared cache slack page by its 4 KiB-aligned `unslid_va`.
     pub fn lookup_zero(&self, unslid_va: u64) -> Option<&ZeroPage> {
-        self.zero_pages
-            .binary_search_by_key(&unslid_va, |p| p.unslid_va)
-            .ok()
-            .map(|i| &self.zero_pages[i])
+        self.zero_pages.binary_search_by_key(&unslid_va, |p| p.unslid_va).ok().map(|i| &self.zero_pages[i])
     }
 
     /// Apply this table's patches to one original 4 KiB page (returns the number of words patched).
     ///
     /// Mirrors how `xnuhost` applies the sidecar table on an untouched Apple page before `non_pac_one_word_page_safe`.
-    pub fn apply_to_page(
-        &self,
-        page: &mut [u32; WORDS_PER_PAGE],
-        unslid_va: Option<u64>,
-    ) -> Result<usize> {
+    pub fn apply_to_page(&self, page: &mut [u32; WORDS_PER_PAGE], unslid_va: Option<u64>) -> Result<usize> {
         let mut raw = [0u8; PAGE_SIZE as usize];
         for (i, &w) in page.iter().enumerate() {
             raw[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
@@ -896,10 +823,7 @@ impl RuntimeTable {
             for zw in &zp.words {
                 let idx = usize::from(zw.word_idx);
                 if page[idx] != 0 {
-                    bail!(
-                        "zero page {va:#x} word {idx}: expected 0, found {:#x}",
-                        page[idx]
-                    );
+                    bail!("zero page {va:#x} word {idx}: expected 0, found {:#x}", page[idx]);
                 }
                 page[idx] = zw.new_word;
             }
@@ -912,11 +836,7 @@ impl RuntimeTable {
         for e in &hp.edits {
             let idx = usize::from(e.word_idx);
             if page[idx] != e.expected_old {
-                bail!(
-                    "hash page word {idx}: expected {:#x}, found {:#x}",
-                    e.expected_old,
-                    page[idx]
-                );
+                bail!("hash page word {idx}: expected {:#x}, found {:#x}", e.expected_old, page[idx]);
             }
             page[idx] = e.new_word;
         }
@@ -925,23 +845,17 @@ impl RuntimeTable {
 }
 
 fn read_u16(b: &[u8], off: usize) -> Result<u16> {
-    let s = b
-        .get(off..off + 2)
-        .ok_or_else(|| anyhow!("read u16 at {off:#x} out of range"))?;
+    let s = b.get(off..off + 2).ok_or_else(|| anyhow!("read u16 at {off:#x} out of range"))?;
     Ok(u16::from_le_bytes(s.try_into().unwrap()))
 }
 
 fn read_u32(b: &[u8], off: usize) -> Result<u32> {
-    let s = b
-        .get(off..off + 4)
-        .ok_or_else(|| anyhow!("read u32 at {off:#x} out of range"))?;
+    let s = b.get(off..off + 4).ok_or_else(|| anyhow!("read u32 at {off:#x} out of range"))?;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 
 fn read_u64(b: &[u8], off: usize) -> Result<u64> {
-    let s = b
-        .get(off..off + 8)
-        .ok_or_else(|| anyhow!("read u64 at {off:#x} out of range"))?;
+    let s = b.get(off..off + 8).ok_or_else(|| anyhow!("read u64 at {off:#x} out of range"))?;
     Ok(u64::from_le_bytes(s.try_into().unwrap()))
 }
 
@@ -977,16 +891,8 @@ mod tests {
             sha_a,
             Some(0x1_8000_4000),
             vec![
-                WordEdit {
-                    word_idx: 5,
-                    expected_old: 0x88e0_fc41,
-                    new_word: enc::bl_words(1024),
-                },
-                WordEdit {
-                    word_idx: 0,
-                    expected_old: 0xf820_2420,
-                    new_word: 0xf940_0820,
-                },
+                WordEdit { word_idx: 5, expected_old: 0x88e0_fc41, new_word: enc::bl_words(1024) },
+                WordEdit { word_idx: 0, expected_old: 0xf820_2420, new_word: 0xf940_0820 },
             ],
             false,
         )
@@ -995,16 +901,8 @@ mod tests {
             sha_b,
             Some(0x1_8000_8000),
             vec![
-                WordEdit {
-                    word_idx: 513,
-                    expected_old: 0,
-                    new_word: RET,
-                },
-                WordEdit {
-                    word_idx: 512,
-                    expected_old: 0,
-                    new_word: enc::sub_sp(a64::TRAMP_FRAME),
-                },
+                WordEdit { word_idx: 513, expected_old: 0, new_word: RET },
+                WordEdit { word_idx: 512, expected_old: 0, new_word: enc::sub_sp(a64::TRAMP_FRAME) },
             ],
             true,
         )
@@ -1012,25 +910,12 @@ mod tests {
         b.add_zero_page(
             0x1_8001_0000,
             vec![
-                ZeroWord {
-                    word_idx: 1,
-                    new_word: RET,
-                },
-                ZeroWord {
-                    word_idx: 0,
-                    new_word: enc::sub_sp(a64::TRAMP_FRAME),
-                },
+                ZeroWord { word_idx: 1, new_word: RET },
+                ZeroWord { word_idx: 0, new_word: enc::sub_sp(a64::TRAMP_FRAME) },
             ],
         )
         .unwrap();
-        b.add_zero_page(
-            0x1_8000_c000,
-            vec![ZeroWord {
-                word_idx: 10,
-                new_word: 0xf817_0ffe,
-            }],
-        )
-        .unwrap();
+        b.add_zero_page(0x1_8000_c000, vec![ZeroWord { word_idx: 10, new_word: 0xf817_0ffe }]).unwrap();
 
         let (table, stats) = b.build().unwrap();
         assert_eq!(stats.hash_pages, 2);
@@ -1044,8 +929,7 @@ mod tests {
         assert_eq!(table.zero_pages[1].unslid_va, 0x1_8001_0000);
 
         let bytes = table.to_bytes().unwrap();
-        let expected_payload =
-            (HEADER_SIZE + 2 * HASH_PAGE_ENTRY_SIZE + 2 * ZERO_PAGE_ENTRY_SIZE) as u64;
+        let expected_payload = (HEADER_SIZE + 2 * HASH_PAGE_ENTRY_SIZE + 2 * ZERO_PAGE_ENTRY_SIZE) as u64;
         let expected_total = expected_payload as usize + 4 * WORD_EDIT_SIZE + 3 * ZERO_WORD_SIZE;
         assert_eq!(bytes.len(), expected_total);
         assert_eq!(stats.output_bytes as usize, expected_total);
@@ -1087,10 +971,7 @@ mod tests {
         assert_eq!(read_u16(&bytes, zero_arr_off + 2).unwrap(), 0);
         assert_eq!(read_u32(&bytes, zero_arr_off + 4).unwrap(), 0xf817_0ffe);
         assert_eq!(read_u16(&bytes, zero_arr_off + 8).unwrap(), 0);
-        assert_eq!(
-            read_u32(&bytes, zero_arr_off + 12).unwrap(),
-            enc::sub_sp(a64::TRAMP_FRAME)
-        );
+        assert_eq!(read_u32(&bytes, zero_arr_off + 12).unwrap(), enc::sub_sp(a64::TRAMP_FRAME));
 
         // Parse roundtrip.
         let parsed = RuntimeTable::from_bytes(&bytes).unwrap();
@@ -1106,32 +987,17 @@ mod tests {
 
         // Apply to pages and verify patched words.
         let mut sim_a = page_a;
-        assert_eq!(
-            parsed
-                .apply_to_page(&mut sim_a, Some(0x1_8000_4000))
-                .unwrap(),
-            2
-        );
+        assert_eq!(parsed.apply_to_page(&mut sim_a, Some(0x1_8000_4000)).unwrap(), 2);
         assert_eq!(sim_a[0], 0xf940_0820);
         assert_eq!(sim_a[5], enc::bl_words(1024));
 
         let mut sim_b = page_b;
-        assert_eq!(
-            parsed
-                .apply_to_page(&mut sim_b, Some(0x1_8000_8000))
-                .unwrap(),
-            2
-        );
+        assert_eq!(parsed.apply_to_page(&mut sim_b, Some(0x1_8000_8000)).unwrap(), 2);
         assert_eq!(sim_b[512], enc::sub_sp(a64::TRAMP_FRAME));
         assert_eq!(sim_b[513], RET);
 
         let mut sim_z = [0u32; WORDS_PER_PAGE];
-        assert_eq!(
-            parsed
-                .apply_to_page(&mut sim_z, Some(0x1_8001_0000))
-                .unwrap(),
-            2
-        );
+        assert_eq!(parsed.apply_to_page(&mut sim_z, Some(0x1_8001_0000)).unwrap(), 2);
         assert_eq!(sim_z[0], enc::sub_sp(a64::TRAMP_FRAME));
         assert_eq!(sim_z[1], RET);
     }
@@ -1142,33 +1008,20 @@ mod tests {
         let sha_conflict = [0x22u8; 32];
         let sha_unique = [0x33u8; 32];
 
-        let edits_1 = vec![WordEdit {
-            word_idx: 3,
-            expected_old: 0x9ac0_3020,
-            new_word: 0xd280_0000,
-        }];
-        let edits_2 = vec![WordEdit {
-            word_idx: 3,
-            expected_old: 0x9ac0_3020,
-            new_word: 0xd280_0001,
-        }];
+        let edits_1 = vec![WordEdit { word_idx: 3, expected_old: 0x9ac0_3020, new_word: 0xd280_0000 }];
+        let edits_2 = vec![WordEdit { word_idx: 3, expected_old: 0x9ac0_3020, new_word: 0xd280_0001 }];
 
         let mut b = TableBuilder::new();
         // Identical SHA-256 with identical edits -> merged into 1 entry, FLAG_UNIQUE_DSC_VA cleared, unslid_va = 0.
-        b.add_hash_page(sha_same, Some(0x1_8000_1000), edits_1.clone(), false)
-            .unwrap();
-        b.add_hash_page(sha_same, Some(0x1_8000_2000), edits_1.clone(), false)
-            .unwrap();
+        b.add_hash_page(sha_same, Some(0x1_8000_1000), edits_1.clone(), false).unwrap();
+        b.add_hash_page(sha_same, Some(0x1_8000_2000), edits_1.clone(), false).unwrap();
 
         // Identical SHA-256 with differing edits -> both dropped and counted in skipped_hash_collisions.
-        b.add_hash_page(sha_conflict, Some(0x1_8000_3000), edits_1.clone(), false)
-            .unwrap();
-        b.add_hash_page(sha_conflict, Some(0x1_8000_4000), edits_2.clone(), false)
-            .unwrap();
+        b.add_hash_page(sha_conflict, Some(0x1_8000_3000), edits_1.clone(), false).unwrap();
+        b.add_hash_page(sha_conflict, Some(0x1_8000_4000), edits_2.clone(), false).unwrap();
 
         // Unique page stays intact with FLAG_UNIQUE_DSC_VA set.
-        b.add_hash_page(sha_unique, Some(0x1_8000_5000), edits_1.clone(), false)
-            .unwrap();
+        b.add_hash_page(sha_unique, Some(0x1_8000_5000), edits_1.clone(), false).unwrap();
 
         let (table, stats) = b.build().unwrap();
         assert_eq!(stats.hash_pages, 2);
@@ -1212,10 +1065,7 @@ mod tests {
         ];
         for w in filtered_words {
             let (_, new) = a64::one_word(w, &rules).unwrap().unwrap();
-            assert!(
-                is_page_safe_one_word(w, new),
-                "expected {w:#010x} -> {new:#010x} to be filtered as page-safe"
-            );
+            assert!(is_page_safe_one_word(w, new), "expected {w:#010x} -> {new:#010x} to be filtered as page-safe");
         }
 
         // Kept (NOT handled by non_pac_one_word_page_safe):
@@ -1231,19 +1081,13 @@ mod tests {
         ];
         for w in kept_one_words {
             let (_, new) = a64::one_word(w, &rules).unwrap().unwrap();
-            assert!(
-                !is_page_safe_one_word(w, new),
-                "expected {w:#010x} -> {new:#010x} to be KEPT in A64T table"
-            );
+            assert!(!is_page_safe_one_word(w, new), "expected {w:#010x} -> {new:#010x} to be KEPT in A64T table");
             // Also verify the rewritten word itself is not touched by non_pac_one_word_page_safe.
             assert_eq!(non_pac_one_word_page_safe(new), None);
         }
 
         // objc_bucket_race edits, LSE/FP16 branches, and trampoline words are all KEPT.
-        assert!(!is_page_safe_one_word(
-            a64::OBJC_EOR_SEL,
-            0xb400_0000 | (0x117 << 5) | 17
-        ));
+        assert!(!is_page_safe_one_word(a64::OBJC_EOR_SEL, 0xb400_0000 | (0x117 << 5) | 17));
         assert!(!is_page_safe_one_word(a64::OBJC_EOR_CLS, NOP));
         assert!(!is_page_safe_one_word(0x88e0_fc41, enc::bl_words(64)));
         assert!(!is_page_safe_one_word(0xf8e0_0041, enc::b_words(64)));
@@ -1293,11 +1137,7 @@ mod tests {
         b.add_hash_page(
             [0xaa; 32],
             Some(0x1_8000_1000),
-            vec![WordEdit {
-                word_idx: 0,
-                expected_old: 1,
-                new_word: 2,
-            }],
+            vec![WordEdit { word_idx: 0, expected_old: 1, new_word: 2 }],
             false,
         )
         .unwrap();

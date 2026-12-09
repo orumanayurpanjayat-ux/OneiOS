@@ -6,8 +6,9 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use oneios_json::{Map, Value};
-use std::io::Write;
 use std::path::Path;
+
+use crate::addon as boot_addon;
 
 /// Replace the one `old` of `path` (under `root`) by `new`, for each pair, and say why.
 fn edit(root: &Path, path: &str, pairs: &[(&str, String, &str)]) -> Result<()> {
@@ -53,10 +54,10 @@ fn s<'a>(v: &'a serde_json::Value, key: &str) -> Result<&'a str> {
 }
 
 /// The line of build-turnip-darwin.py that writes the meson cross file's compile and link arguments.
-const TURNIP_CROSS_ARGS: &str = r"''.join('%s = %r\n' % (k, flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args',";
+const TURNIP_CROSS_ARGS: &str =
+    r"''.join('%s = %r\n' % (k, flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args',";
 /// The same line with `-D_DARWIN_C_SOURCE` in the three compile arguments (not the link ones).
-const TURNIP_CROSS_ARGS_DARWIN: &str =
-    r"''.join('%s = %r\n' % (k, flags + ([] if 'link' in k else ['-D_DARWIN_C_SOURCE'])) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args',";
+const TURNIP_CROSS_ARGS_DARWIN: &str = r"''.join('%s = %r\n' % (k, flags + ([] if 'link' in k else ['-D_DARWIN_C_SOURCE'])) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args',";
 /// Why. flex 2.6.10 (Arch, 2026-11) writes `#define _POSIX_C_SOURCE 1` into every scanner it makes (for
 /// fileno()); flex 2.6.4 (macOS's /usr/bin/flex, and the laptop's until 2026-11) does not. With _POSIX_C_SOURCE and
 /// no _DARWIN_C_SOURCE, Darwin's sys/cdefs.h lowers __DARWIN_C_LEVEL, and dlfcn.h hides Dl_info and dladdr, which
@@ -65,40 +66,58 @@ const TURNIP_CROSS_ARGS_DARWIN: &str =
 const TURNIP_CROSS_ARGS_WHY: &str =
     "Mesa's cross c/cpp/objc args get -D_DARWIN_C_SOURCE (flex 2.6.10's scanners define _POSIX_C_SOURCE, which hides Darwin's Dl_info from ir3_lexer.c)";
 
+/// OneiOS-owned additions applied after the public UniXNU pin's patch list, in order.
+/// Used for both Rust staging and the generated compiler manifest.
+pub const MESA_PATCHES: &[&str] = &[
+    "trace-turnip-init.patch",
+    // userland/metal/turnip-idle-bo-cache.patch: the idle trim of Turnip's BO cache, applied after the trace patch.
+    "turnip-idle-bo-cache.patch",
+    // userland/metal/turnip-submit-split.patch (Droid-VM/UniXNU fb9fb47): a kernel submission ends only where a
+    // command buffer begins, after the idle one.
+    "turnip-submit-split.patch",
+    // userland/metal/turnip-clear-unused-sp-xs-bases.patch (Mesa 78fd465c, CHIP >= A8XX): clear unused SP_xS_BASEs.
+    "turnip-clear-unused-sp-xs-bases.patch",
+    // userland/metal/turnip-a8xx-no-fs-tex-prefetch.patch (CHIP.A8XX): disable has_fs_tex_prefetch on a8xx_base (Adreno 830).
+    "turnip-a8xx-no-fs-tex-prefetch.patch",
+    // userland/metal/turnip-a8xx-bindless-invalidate.patch (CHIP >= A8XX): emit SP_{GFX,CS}_BINDLESS_INVALIDATE on descriptor bind / init / r3d.
+    "turnip-a8xx-bindless-invalidate.patch",
+    // userland/metal/turnip-a830-double-pvtmem.patch (Mesa 791d6d0f, QCTDD10982019, a8xx gen1 only): double per-SP size of per-wave private memory layout.
+    "turnip-a830-double-pvtmem.patch",
+    // userland/metal/turnip-gmem-mutable-swap.patch: GMEM swap fixup, linear view->is_mutable, unpadded attachments, lazy BO GMEM preference.
+    "turnip-gmem-mutable-swap.patch",
+    // userland/metal/turnip-darwin-lazy-mappable-and-ro.patch: lazy BLOB_FLAG_MAPPABLE on BoAlloc, "map"/"idl"/"act" GEM_SET_NAME hints, MSM_BO_GPU_READONLY propagation.
+    "turnip-darwin-lazy-mappable-and-ro.patch",
+    // userland/metal/turnip-descriptor-set-align.patch (Mesa cd38201d): 64-byte bindless descriptor-set alignment + alloc_high=false on reset.
+    "turnip-descriptor-set-align.patch",
+    // userland/metal/turnip-dynamic-feedback-gmem.patch: prevent tu6_draw_common early exit skipping dynamic feedback-loop disable_gmem on Adreno 750.
+    "turnip-dynamic-feedback-gmem.patch",
+    // userland/metal/turnip-a750-sysmem-clear-coherency.patch: Adreno 750 has_generic_clear SYSMEM CCU flush + conditional BLIT cache clean.
+    "turnip-a750-sysmem-clear-coherency.patch",
+    // userland/metal/turnip-a750-sysmem-prim-mode.patch: Adreno 750 dynamic FLUSH_PER_OVERLAP override on dynamic feedback / input-attachment draws.
+    "turnip-a750-sysmem-prim-mode.patch",
+    // emiliauh/OneiOS fa97c5b76: bind each client to the address range returned by its live connection.
+    "turnip-darwin-device-va-refresh.patch",
+    "turnip-darwin-live-va-diagnostic.patch",
+];
+
 /// `ios metal-stage-edit ROOT HOOKS JOBS KNOWS [--rt]`: what build.sh's `stage` changes in the staged copy ROOT. With `rt`, the
 /// plug-in script links the bridge on metal2vulkan-rt (userland/metal/rt/build.sh ios builds it into the place the script
 /// reads) instead of building the old one.
 pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) -> Result<()> {
-    let hooks: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(hooks).with_context(|| hooks.display().to_string())?).with_context(|| hooks.display().to_string())?;
+    let hooks: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(hooks).with_context(|| hooks.display().to_string())?)
+            .with_context(|| hooks.display().to_string())?;
     let pins = root.join("scripts/data/adreno-compiler-inputs.json");
     let mut source = oneios_json::read(&pins.to_string_lossy())?;
     match &mut source {
         Value::Object(m) => match m.get_mut("patches") {
             Some(Value::Array(a)) => {
-                a.push(Value::String("patches/mesa/trace-turnip-init.patch".into()));
-                // userland/metal/turnip-idle-bo-cache.patch: the idle trim of Turnip's BO cache, applied after the trace patch.
-                a.push(Value::String("patches/mesa/turnip-idle-bo-cache.patch".into()));
-                // userland/metal/turnip-submit-split.patch (Droid-VM/UniXNU fb9fb47): a kernel submission ends only where a
-                // command buffer begins, after the idle one.
-                a.push(Value::String("patches/mesa/turnip-submit-split.patch".into()));
-                // userland/metal/turnip-clear-unused-sp-xs-bases.patch (Mesa 78fd465c, CHIP >= A8XX): clear unused SP_xS_BASEs.
-                a.push(Value::String("patches/mesa/turnip-clear-unused-sp-xs-bases.patch".into()));
-                // userland/metal/turnip-a8xx-no-fs-tex-prefetch.patch (CHIP.A8XX): disable has_fs_tex_prefetch on a8xx_base (Adreno 830).
-                a.push(Value::String("patches/mesa/turnip-a8xx-no-fs-tex-prefetch.patch".into()));
-                // userland/metal/turnip-a8xx-bindless-invalidate.patch (CHIP >= A8XX): emit SP_{GFX,CS}_BINDLESS_INVALIDATE on descriptor bind / init / r3d.
-                a.push(Value::String("patches/mesa/turnip-a8xx-bindless-invalidate.patch".into()));
-                // userland/metal/turnip-gmem-mutable-swap.patch: GMEM swap fixup, linear view->is_mutable, unpadded attachments, lazy BO GMEM preference.
-                a.push(Value::String("patches/mesa/turnip-gmem-mutable-swap.patch".into()));
-                // userland/metal/turnip-darwin-lazy-mappable-and-ro.patch: lazy BLOB_FLAG_MAPPABLE on BoAlloc, "map"/"idl"/"act" GEM_SET_NAME hints, MSM_BO_GPU_READONLY propagation.
-                a.push(Value::String("patches/mesa/turnip-darwin-lazy-mappable-and-ro.patch".into()));
-                // userland/metal/turnip-descriptor-set-align.patch (Mesa cd38201d): 64-byte bindless descriptor-set alignment + alloc_high=false on reset.
-                a.push(Value::String("patches/mesa/turnip-descriptor-set-align.patch".into()));
-                // userland/metal/turnip-dynamic-feedback-gmem.patch: prevent tu6_draw_common early exit skipping dynamic feedback-loop disable_gmem on Adreno 750.
-                a.push(Value::String("patches/mesa/turnip-dynamic-feedback-gmem.patch".into()));
-                // userland/metal/turnip-a750-sysmem-clear-coherency.patch: Adreno 750 has_generic_clear SYSMEM CCU flush + conditional BLIT cache clean.
-                a.push(Value::String("patches/mesa/turnip-a750-sysmem-clear-coherency.patch".into()));
-                // userland/metal/turnip-a750-sysmem-prim-mode.patch: Adreno 750 dynamic FLUSH_PER_OVERLAP override on dynamic feedback / input-attachment draws.
-                a.push(Value::String("patches/mesa/turnip-a750-sysmem-prim-mode.patch".into()));
+                for name in MESA_PATCHES {
+                    let path = format!("patches/mesa/{name}");
+                    if !a.iter().any(|entry| matches!(entry, Value::String(existing) if existing == &path)) {
+                        a.push(Value::String(path));
+                    }
+                }
             }
             _ => bail!("{}: no list \"patches\"", pins.display()),
         },
@@ -169,7 +188,8 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
     // frontend's goes, the script's is inserted.
     let frontend = root.join("drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm");
     let text = std::fs::read_to_string(&frontend).with_context(|| frontend.display().to_string())?;
-    let (begin, end) = ("static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);\n", "static void installAnswers(Class cls) {\n");
+    let (begin, end) =
+        ("static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);\n", "static void installAnswers(Class cls) {\n");
     if text.matches(begin).count() != 1 || text.matches(end).count() != 1 || text.find(begin) > text.find(end) {
         bail!("NativeBridgeMetalFrontend.mm: the supportsFamily: caller block is not where it was");
     }
@@ -219,17 +239,27 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
     let cut = |from: &str, to: &str, after: usize| -> Result<(usize, usize)> {
         let a = text.find(from).ok_or_else(|| anyhow!("NativeAdrenoMetalPlugin.mm has no {from:?}"))?;
         let b = a.max(after);
-        let z = text[b..].find(to).map(|i| i + b).ok_or_else(|| anyhow!("NativeAdrenoMetalPlugin.mm has no {to:?} after {from:?}"))?;
+        let z = text[b..]
+            .find(to)
+            .map(|i| i + b)
+            .ok_or_else(|| anyhow!("NativeAdrenoMetalPlugin.mm has no {to:?} after {from:?}"))?;
         Ok((a, z))
     };
     let (a1, z1) = cut("setenv(\"CA_DISABLE_FRAMEBUFFER_COMPRESSION\"", "#endif", 0)?;
-    let a2 = text.find("static unsigned patchFramebufferBranch").ok_or_else(|| anyhow!("NativeAdrenoMetalPlugin.mm has no patchFramebufferBranch"))?;
-    let z2 = text.find("static unsigned gReports").ok_or_else(|| anyhow!("NativeAdrenoMetalPlugin.mm has no gReports"))?;
+    let a2 = text
+        .find("static unsigned patchFramebufferBranch")
+        .ok_or_else(|| anyhow!("NativeAdrenoMetalPlugin.mm has no patchFramebufferBranch"))?;
+    let z2 =
+        text.find("static unsigned gReports").ok_or_else(|| anyhow!("NativeAdrenoMetalPlugin.mm has no gReports"))?;
     let arm64e_only = format!("{}{}", &text[a1..z1], text.get(a2..z2).unwrap_or(""));
     let re = regex::Regex::new(r"0x1[0-9a-f]{8}\b").expect("the pattern");
-    let unknown: std::collections::BTreeSet<&str> = re.find_iter(&arm64e_only).map(|m| m.as_str()).filter(|a| !known.contains(*a)).collect();
+    let unknown: std::collections::BTreeSet<&str> =
+        re.find_iter(&arm64e_only).map(|m| m.as_str()).filter(|a| !known.contains(*a)).collect();
     if !unknown.is_empty() {
-        bail!("shared cache addresses in the arm64e code that the hooks file does not name: {}", unknown.into_iter().collect::<Vec<_>>().join(", "));
+        bail!(
+            "shared cache addresses in the arm64e code that the hooks file does not name: {}",
+            unknown.into_iter().collect::<Vec<_>>().join(", ")
+        );
     }
     // at the top, so that the plug-in's own code and the OneiOS files appended to it (DisplayWide.inc) both see them
     let defines = hook_defines(&hooks)?;
@@ -253,9 +283,14 @@ pub fn hook_options(text: &str, hooks: &serde_json::Value) -> Result<(String, Ve
     let Some(options) = hooks.get("options") else { return Ok((text.to_string(), Vec::new())) };
     let base = s(options, "base")?;
     let mut map: Vec<(u64, u64, String)> = Vec::new();
-    let list = options.get("bool").and_then(|v| v.as_array()).ok_or_else(|| anyhow!("the hooks file: \"options\" has no list \"bool\""))?;
+    let list = options
+        .get("bool")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("the hooks file: \"options\" has no list \"bool\""))?;
     for o in list {
-        let n = |k: &str| o.get(k).and_then(|v| v.as_u64()).ok_or_else(|| anyhow!("the hooks file: option {o} has no number {k:?}"));
+        let n = |k: &str| {
+            o.get(k).and_then(|v| v.as_u64()).ok_or_else(|| anyhow!("the hooks file: option {o} has no number {k:?}"))
+        };
         map.push((n("upstream")?, n("value")?, s(o, "name")?.to_string()));
     }
     let lead = format!("{base} + ");
@@ -265,11 +300,12 @@ pub fn hook_options(text: &str, hooks: &serde_json::Value) -> Result<(String, Ve
         let after = &rest[i + lead.len()..];
         let digits = after.chars().take_while(char::is_ascii_digit).count();
         out.push_str(&rest[..i + lead.len()]);
-        let number: u64 = after[..digits].parse().map_err(|_| anyhow!("NativeAdrenoMetalPlugin.mm: {lead}is not followed by a number"))?;
-        let k = map
-            .iter()
-            .position(|(up, _, _)| *up == number)
-            .ok_or_else(|| anyhow!("NativeAdrenoMetalPlugin.mm has {lead}{number}, an option the hooks file does not name"))?;
+        let number: u64 = after[..digits]
+            .parse()
+            .map_err(|_| anyhow!("NativeAdrenoMetalPlugin.mm: {lead}is not followed by a number"))?;
+        let k = map.iter().position(|(up, _, _)| *up == number).ok_or_else(|| {
+            anyhow!("NativeAdrenoMetalPlugin.mm has {lead}{number}, an option the hooks file does not name")
+        })?;
         seen[k] += 1;
         out.push_str(&map[k].1.to_string());
         rest = &after[digits..];
@@ -313,14 +349,20 @@ pub fn hook_defines(hooks: &serde_json::Value) -> Result<String> {
             if name.is_empty() || !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
                 bail!("the hooks file: option name {name:?} is not a C name");
             }
-            let value = o.get("value").and_then(|v| v.as_u64()).ok_or_else(|| anyhow!("the hooks file: option {name} has no number \"value\""))?;
+            let value = o
+                .get("value")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| anyhow!("the hooks file: option {name} has no number \"value\""))?;
             out.push_str(&format!("#define ONEIOS_CA_OPTION_{name} {value}\n"));
         }
     }
     if let Some(scaler) = hooks.get("scaler") {
         let token = s(scaler, "token")?;
         let value = s(scaler, "value")?;
-        let checks = scaler.get("checks").and_then(|v| v.as_array()).ok_or_else(|| anyhow!("the hooks file: \"scaler\" has no list \"checks\""))?;
+        let checks = scaler
+            .get("checks")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow!("the hooks file: \"scaler\" has no list \"checks\""))?;
         if checks.is_empty() {
             bail!("the hooks file: \"scaler\" \"checks\" is empty");
         }
@@ -1186,6 +1228,19 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
                 "  id<MTLDevice> device=gDeviceObject;if(!device)return;\n",
                 "  std::vector<id<MTLLibrary>> loaded;\n",
                 "  for(const std::string &file:libraries){NSError *e=nil;id<MTLLibrary> l=[device newLibraryWithFile:[NSString stringWithUTF8String:file.c_str()] error:&e];if(l)loaded.push_back(l);}\n",
+                "  // This cache is private to replay; foreground/archive callers and pipeline keys are unchanged.\n",
+                "  using FunctionCache=std::unordered_map<std::string,id<MTLFunction>>;\n",
+                "  std::vector<FunctionCache> functions(loaded.size());\n",
+                "  const size_t maxFunctions=256;size_t cached=0,resolved=0,reused=0;\n",
+                "  auto resolve=[&](size_t i,const std::string &token,const std::string &constants,MTLFunctionConstantValues *values) {\n",
+                "   // token includes SOURCE@SPECIALIZED, and library slot is part of the identity.\n",
+                "   std::string key=token;key.push_back('\\0');key+=constants;\n",
+                "   auto &cache=functions[i];auto it=cache.find(key);\n",
+                "   if(it!=cache.end()){reused++;return it->second;}\n",
+                "   resolved++;id<MTLFunction> function=oneiosPrewarmFunction(loaded[i],token,values);\n",
+                "   if(function && cached<maxFunctions){cache.emplace(std::move(key),function);cached++;}\n",
+                "   return function;  // preserve lookup order, and retry every miss as before\n",
+                "  };\n",
                 "  unsigned made=0,refused=0,kept=0;size_t done=0;\n",
                 "  for(const std::string &text:lines) {\n",
                 "   if(++done>oneiosKeptMost())break;\n",
@@ -1196,12 +1251,12 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
                 "    MTLFunctionConstantValues *vc=nil,*fc=nil;\n",
                 "    if(!oneiosPrewarmConstants(p.vertexConstants,&vc) || !oneiosPrewarmConstants(p.fragmentConstants,&fc)){refused++;continue;}\n",
                 "    bool found=false;\n",
-                "    for(id<MTLLibrary> library:loaded) {\n",
-                "     id<MTLFunction> vf=oneiosPrewarmFunction(library,p.vertex,vc);\n",
+                "    for(size_t i=0;i<loaded.size();i++) {\n",
+                "     id<MTLFunction> vf=resolve(i,p.vertex,p.vertexConstants,vc);\n",
                 "     if(!vf)continue;\n",
                 "     id<MTLFunction> ff=nil;\n",
                 "     if(p.fragment!=\"-\" && !p.fragment.empty()) {\n",
-                "      ff=oneiosPrewarmFunction(library,p.fragment,fc);\n",
+                "      ff=resolve(i,p.fragment,p.fragmentConstants,fc);\n",
                 "      if(!ff)continue;\n",
                 "     }\n",
                 "     d.vertexFunction=vf;d.fragmentFunction=ff;found=true;break;\n",
@@ -1217,6 +1272,7 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
                 "  }\n",
                 "  NBLOG(@\"native-metal: prewarm: %u of %zu descriptors made in %llu ms (%u refused, %u already kept)\",made,lines.size(),\n",
                 "        (unsigned long long)((nowUs()-began)/1000),refused,kept);\n",
+                "  NBLOG(@\"native-metal: prewarm functions: %zu resolved, %zu reused, %zu retained\",resolved,reused,cached);\n",
                 "  if(oneiosArchiveOn())oneiosArchiveSay(\"at the boot pass's end\");\n",
                 "  oneiosCacheSay(\"at the boot pass's end\");\n",
                 " });\n",
@@ -1284,7 +1340,12 @@ fn prime_shaders_edits() -> Vec<(&'static str, String, &'static str)> {
 fn first_line(cmd: &[&str], stderr: bool) -> String {
     let Some((prog, args)) = cmd.split_first() else { return String::new() };
     match std::process::Command::new(prog).args(args).output() {
-        Ok(o) => String::from_utf8_lossy(if stderr { &o.stderr } else { &o.stdout }).lines().next().unwrap_or("").trim().to_string(),
+        Ok(o) => String::from_utf8_lossy(if stderr { &o.stderr } else { &o.stdout })
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
         Err(_) => String::new(),
     }
 }
@@ -1307,7 +1368,11 @@ pub fn record(root: &Path, bundle: &Path, record: &Path, hooks: &Path, target: &
     for name in ["NativeAdrenoMetal", "libvulkan_freedreno.dylib"] {
         let path = bundle.join(name);
         let data = std::fs::read(&path).with_context(|| path.display().to_string())?;
-        let info = oneios_tweaks::macho::describe(&data).map_err(|e| anyhow!("{}: {e}", path.display()))?.into_iter().next().ok_or_else(|| anyhow!("{}: no slice", path.display()))?;
+        let info = oneios_tweaks::macho::describe(&data)
+            .map_err(|e| anyhow!("{}: {e}", path.display()))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("{}: no slice", path.display()))?;
         let mut f = Map::new();
         f.insert("bytes".into(), Value::Number(data.len().into()));
         f.insert("cdhash".into(), Value::String(info.cdhash));
@@ -1317,7 +1382,10 @@ pub fn record(root: &Path, bundle: &Path, record: &Path, hooks: &Path, target: &
         f.insert("minos".into(), info.minos.map(Value::String).unwrap_or(Value::Null));
         files.insert(name.into(), Value::Object(f));
     }
-    let mut cdhashes: Vec<String> = files.values().filter_map(|f| if let Value::Object(m) = f { m.get("cdhash").map(Value::text) } else { None }).collect();
+    let mut cdhashes: Vec<String> = files
+        .values()
+        .filter_map(|f| if let Value::Object(m) = f { m.get("cdhash").map(Value::text) } else { None })
+        .collect();
     cdhashes.sort();
     let tbd_root = std::path::PathBuf::from(env("IOS_TBD")?);
     let tbd = tbd_root.join("tbd.json");
@@ -1344,7 +1412,8 @@ pub fn record(root: &Path, bundle: &Path, record: &Path, hooks: &Path, target: &
     r.insert("linker".into(), Value::String(first_line(&[&env("IOS_LD")?, "-v"], true)));
     r.insert("rustc".into(), Value::String(first_line(&["rustc", "+1.98.0", "--version"], false)));
     r.insert("sources".into(), Value::Object(sources));
-    let hooks_rel = hooks.strip_prefix(root).map(|p| p.display().to_string()).unwrap_or_else(|_| hooks.display().to_string());
+    let hooks_rel =
+        hooks.strip_prefix(root).map(|p| p.display().to_string()).unwrap_or_else(|_| hooks.display().to_string());
     r.insert("hooks".into(), Value::String(hooks_rel));
     let check = if checked_with_guest_stubs {
         "ios macho-check passed against the guest's shared-cache stubs"
@@ -1357,7 +1426,13 @@ pub fn record(root: &Path, bundle: &Path, record: &Path, hooks: &Path, target: &
     for (name, f) in &files {
         if let Value::Object(m) = f {
             let g = |k: &str| m.get(k).map(Value::text).unwrap_or_default();
-            println!("metal:   {name}: {} bytes, CDHash {} ({}, {}-byte pages)", g("bytes"), g("cdhash"), g("arch"), g("page_size"));
+            println!(
+                "metal:   {name}: {} bytes, CDHash {} ({}, {}-byte pages)",
+                g("bytes"),
+                g("cdhash"),
+                g("arch"),
+                g("page_size")
+            );
         }
     }
     println!("metal:   SDK {} {}", env("IOS_SDK_VERSION")?, env("IOS_SDK")?);
@@ -1365,14 +1440,18 @@ pub fn record(root: &Path, bundle: &Path, record: &Path, hooks: &Path, target: &
 }
 
 /// The sidecar's limit in xnuhost.
-pub const ADDON_MAX: usize = 64 << 20;
+pub use crate::addon::ADDON_MAX;
 
 /// A file of a sidecar: its name below /private/var/ngpu, its mode and its bytes.
-type AddonFile = (String, u32, Vec<u8>);
+type AddonFile = crate::addon::AddonFile;
 
 fn file_mode(p: &Path) -> Result<u32> {
     use std::os::unix::fs::PermissionsExt;
-    Ok(if std::fs::metadata(p).with_context(|| p.display().to_string())?.permissions().mode() & 0o111 != 0 { 0o755 } else { 0o644 })
+    Ok(if std::fs::metadata(p).with_context(|| p.display().to_string())?.permissions().mode() & 0o111 != 0 {
+        0o755
+    } else {
+        0o644
+    })
 }
 
 /// The Galaxy A56's Metal plug-in (userland/metal-amd): a bundle folder of this name keeps it under addons/.
@@ -1414,7 +1493,8 @@ fn bundle_files(bundle: &Path, publish: bool) -> Result<Vec<AddonFile>> {
     let mut files: Vec<AddonFile> = Vec::new();
     let name = addon_bundle_name(bundle);
     fn walk(dir: &Path, rel: &str, bundle: &str, out: &mut Vec<AddonFile>) -> Result<()> {
-        let mut entries: Vec<_> = std::fs::read_dir(dir).with_context(|| dir.display().to_string())?.flatten().collect();
+        let mut entries: Vec<_> =
+            std::fs::read_dir(dir).with_context(|| dir.display().to_string())?.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         // os.walk's order: this folder's files (by name), then each folder (by name)
         let (mut dirs, mut names) = (Vec::new(), Vec::new());
@@ -1452,49 +1532,9 @@ fn camera_files(dir: &Path) -> Result<Vec<AddonFile>> {
     if file.file_name().and_then(|n| n.to_str()) != Some("H9ISP.mediacapture") {
         bail!("{}: not H9ISP.mediacapture (or a folder that holds it)", file.display());
     }
-    let data = std::fs::read(&file).with_context(|| format!("{}: run userland/camera/build.sh first", file.display()))?;
+    let data =
+        std::fs::read(&file).with_context(|| format!("{}: run userland/camera/build.sh first", file.display()))?;
     Ok(vec![("camera/MediaCapture/H9ISP.mediacapture".into(), file_mode(&file)?, data)])
-}
-
-/// The files as an NGPUADD2 sidecar (Droid-VM-UniXNU's make-gpu-addon.py's format): "NGPUADD2", u32 count, u32 0,
-/// u64 size; per file u32 name length (with its NUL), u32 mode, u64 size, u64 packed size, the name and the zlib
-/// stream each padded to 8. Refused over xnuhost's limit or with a name the kernel would refuse.
-fn pack(files: &[AddonFile]) -> Result<Vec<u8>> {
-    let pad = |v: &mut Vec<u8>| {
-        let n = (8 - v.len() % 8) % 8;
-        v.extend(std::iter::repeat_n(0u8, n));
-    };
-    let mut body = Vec::new();
-    for (name, mode, data) in files {
-        let mut encoded = name.as_bytes().to_vec();
-        encoded.push(0);
-        if encoded.len() > 160 {
-            bail!("{name}: a name of over 159 bytes");
-        }
-        if name.starts_with('/') || name.contains("..") {
-            bail!("{name}: the kernel takes only names below /private/var/ngpu without \"..\"");
-        }
-        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(9));
-        z.write_all(data)?;
-        let mut packed = z.finish()?;
-        body.extend((encoded.len() as u32).to_le_bytes());
-        body.extend(mode.to_le_bytes());
-        body.extend((data.len() as u64).to_le_bytes());
-        body.extend((packed.len() as u64).to_le_bytes());
-        pad(&mut encoded);
-        pad(&mut packed);
-        body.extend(encoded);
-        body.extend(packed);
-    }
-    let mut blob = b"NGPUADD2".to_vec();
-    blob.extend((files.len() as u32).to_le_bytes());
-    blob.extend(0u32.to_le_bytes());
-    blob.extend(((24 + body.len()) as u64).to_le_bytes());
-    blob.extend(body);
-    if blob.len() > ADDON_MAX {
-        bail!("{} bytes: over xnuhost's 64 MiB limit for the sidecar", blob.len());
-    }
-    Ok(blob)
 }
 
 /// `ios gpuaddon BUNDLE OUTPUT`: the Metal bundle alone as the boot addon (byte for byte what it was before
@@ -1504,55 +1544,88 @@ pub fn gpuaddon(bundle: &Path, output: &Path, gl: Option<&Path>) -> Result<()> {
     if let Some(gl) = gl {
         files.extend(gl_files(gl)?);
     }
-    let blob = pack(&files)?;
+    let blob = boot_addon::pack(&files)?;
     std::fs::write(output, &blob).with_context(|| output.display().to_string())?;
     println!("metal: {}: {} files, {} bytes", output.display(), files.len(), blob.len());
     Ok(())
 }
 
-/// `ios addon OUTPUT [--metal BUNDLE] [--camera DIR]`: the boot addon (the kernel.kc.gpuaddon sidecar) with the Metal
-/// plug-in under addons/ (hosted 0031's union), the capture plug-in under camera/ (hosted 0090's), or both; and
-/// OUTPUT.cdhashes, one `CDHASH NAME` line for each Mach-O file in it: the CDHashes the image's owner-trust.json must
-/// list (`oneios-tool phone addon OUTPUT` adds them).
+/// `ios addon OUTPUT [--metal BUNDLE] [--camera DIR] [--compat DIR]`: the boot addon (the kernel.kc.gpuaddon sidecar)
+/// with the Metal plug-in under addons/ (hosted 0031's union), the capture plug-in under camera/ (hosted 0090's),
+/// the 3 compat shims under addons/ (hosted 0031), or any combination; and OUTPUT.cdhashes, one `CDHASH NAME` line
+/// for each Mach-O file in it: the CDHashes the image's owner-trust.json must list (`oneios-tool phone addon OUTPUT`
+/// adds them).
 pub fn addon(output: &Path, metal: Option<&Path>, camera: Option<&Path>, gl: Option<&Path>) -> Result<()> {
-    if metal.is_none() && camera.is_none() {
-        bail!("ios addon OUTPUT --metal BUNDLE and/or --camera DIR: nothing to put in it");
+    addon_with(output, metal, camera, gl, None, None, false, None)
+}
+
+/// The composable form of [`addon`]. `compat` adds the 3 signed compatibility shim dylibs under `addons/`;
+/// `merge` keeps an existing sidecar's Metal/camera (or other) files; `service_tree` adds the OneiOS service
+/// namespace from a TREE/oneios layout (hosted 0121).
+#[allow(clippy::too_many_arguments)]
+pub fn addon_with(
+    output: &Path,
+    metal: Option<&Path>,
+    camera: Option<&Path>,
+    gl: Option<&Path>,
+    compat: Option<&Path>,
+    merge: Option<&Path>,
+    replace: bool,
+    service_tree: Option<&Path>,
+) -> Result<()> {
+    if metal.is_none() && camera.is_none() && compat.is_none() && merge.is_none() && service_tree.is_none() {
+        bail!("ios addon OUTPUT --metal BUNDLE and/or --camera DIR, --compat DIR, --service-tree DIR or --merge ADDON: nothing to put in it");
     }
-    let mut files = Vec::new();
+    let mut files = if let Some(path) = merge {
+        let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
+        boot_addon::read(&bytes).with_context(|| format!("{}: invalid existing addon", path.display()))?
+    } else {
+        Vec::new()
+    };
+    let mut added = Vec::new();
     if let Some(bundle) = metal {
-        files.extend(metal_files(bundle)?);
+        added.extend(metal_files(bundle)?);
     }
     if let Some(bundle) = gl {
-        files.extend(gl_files(bundle)?);
+        added.extend(gl_files(bundle)?);
     }
-    let metal_count = files.len();
     if let Some(dir) = camera {
-        files.extend(camera_files(dir)?);
+        added.extend(camera_files(dir)?);
     }
-    let mut cdhashes = String::new();
-    for (name, _, data) in &files {
-        if let Ok(slices) = oneios_tweaks::macho::describe(data) {
-            for s in slices {
-                cdhashes += &format!("{} {name}\n", s.cdhash);
-            }
-        }
+    if let Some(dir) = compat {
+        added.extend(boot_addon::compat_files(dir)?);
     }
-    let blob = pack(&files)?;
-    std::fs::write(output, &blob).with_context(|| output.display().to_string())?;
+    if let Some(tree) = service_tree {
+        added.extend(boot_addon::service_tree_files(tree)?);
+    }
+    if replace {
+        let Some(path) = merge else { bail!("ios addon --replace needs --merge ADDON: there is nothing to replace") };
+        let dropped = boot_addon::replace(&mut files, &added, camera.is_some());
+        println!(
+            "addon: --replace: {} of {}'s files left out for the ones given ({})",
+            dropped.len(),
+            path.display(),
+            if dropped.is_empty() { "none matched".to_owned() } else { dropped.join(", ") }
+        );
+    }
+    files.extend(added);
+    // Refuse collisions before writing either output. A service addon must never displace a Metal/camera file.
+    files = boot_addon::merge(&[], &files)?;
+    let (blob, cdhashes) = boot_addon::write(output, &files)?;
     let list = format!("{}.cdhashes", output.display());
-    std::fs::write(&list, &cdhashes).with_context(|| list.clone())?;
+    let count = |prefix: &str| files.iter().filter(|(name, _, _)| name.starts_with(prefix)).count();
     println!(
-        "addon: {}: {} files ({} of the Metal plug-in (and the A56's OpenGL ES) under addons/, {} of the capture plug-in under camera/), {} bytes; {} CDHashes in {list}",
+        "addon: {}: {} files ({} under addons/, {} under camera/, {} OneiOS service files), {} bytes; {} CDHashes in {list}",
         output.display(),
         files.len(),
-        metal_count,
-        files.len() - metal_count,
+        count("addons/"),
+        count("camera/"),
+        count("oneios/"),
         blob.len(),
         cdhashes.lines().count()
     );
     Ok(())
 }
-
 
 /// The Galaxy A56's boot addon in memory: the Metal plug-in (`OneiOSRadeonMetal.bundle`) and, when given, its OpenGL ES
 /// (`OneiOSRadeonGL.bundle`) under addons/, as `ios gpuaddon BUNDLE OUT --gl GL` writes it, and the CDHash of every Mach-O
@@ -1575,7 +1648,7 @@ pub fn a56_addon(metal: &Path, gl: Option<&Path>) -> Result<(Vec<u8>, Vec<String
     }
     cdhashes.sort();
     cdhashes.dedup();
-    Ok((pack(&files)?, cdhashes))
+    Ok((boot_addon::pack(&files)?, cdhashes))
 }
 
 /// `ios bundle-record ROOT BUNDLE RECORD TARGET [SOURCE...]`: the build record of one of our guest bundles (the Galaxy
@@ -1587,7 +1660,8 @@ pub fn bundle_record(root: &Path, bundle: &Path, record: &Path, target: &str, so
     let mut files = Map::new();
     let mut stack = vec![(bundle.to_path_buf(), String::new())];
     while let Some((dir, rel)) = stack.pop() {
-        let mut entries: Vec<_> = std::fs::read_dir(&dir).with_context(|| dir.display().to_string())?.flatten().collect();
+        let mut entries: Vec<_> =
+            std::fs::read_dir(&dir).with_context(|| dir.display().to_string())?.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let p = e.path();
@@ -1601,7 +1675,11 @@ pub fn bundle_record(root: &Path, bundle: &Path, record: &Path, target: &str, so
             if data.get(..4) != Some(&[0xcf, 0xfa, 0xed, 0xfe]) {
                 continue;
             }
-            let info = oneios_tweaks::macho::describe(&data).map_err(|e| anyhow!("{}: {e}", p.display()))?.into_iter().next().ok_or_else(|| anyhow!("{}: no slice", p.display()))?;
+            let info = oneios_tweaks::macho::describe(&data)
+                .map_err(|e| anyhow!("{}: {e}", p.display()))?
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("{}: no slice", p.display()))?;
             let mut f = Map::new();
             f.insert("bytes".into(), Value::Number(data.len().into()));
             f.insert("cdhash".into(), Value::String(info.cdhash));
@@ -1615,7 +1693,10 @@ pub fn bundle_record(root: &Path, bundle: &Path, record: &Path, target: &str, so
     if files.is_empty() {
         bail!("{}: no Mach-O in the bundle", bundle.display());
     }
-    let mut cdhashes: Vec<String> = files.values().filter_map(|f| if let Value::Object(m) = f { m.get("cdhash").map(Value::text) } else { None }).collect();
+    let mut cdhashes: Vec<String> = files
+        .values()
+        .filter_map(|f| if let Value::Object(m) = f { m.get("cdhash").map(Value::text) } else { None })
+        .collect();
     cdhashes.sort();
     let mut pins = Map::new();
     for s in sources {
@@ -1636,44 +1717,17 @@ pub fn bundle_record(root: &Path, bundle: &Path, record: &Path, target: &str, so
     Ok(())
 }
 
-/// The files of a sidecar: (name, mode, the unpacked bytes). The reader the tests check `gpuaddon` with.
-pub fn read_gpuaddon(blob: &[u8]) -> Result<Vec<(String, u32, Vec<u8>)>> {
-    use std::io::Read;
-    let u32_at = |at: usize| blob.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default())).ok_or_else(|| anyhow!("cut at {at}"));
-    let u64_at = |at: usize| blob.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default())).ok_or_else(|| anyhow!("cut at {at}"));
-    if blob.get(..8) != Some(b"NGPUADD2".as_slice()) {
-        bail!("not NGPUADD2");
-    }
-    let count = u32_at(8)? as usize;
-    if u64_at(16)? as usize != blob.len() {
-        bail!("the size field is not the length");
-    }
-    let mut at = 24;
-    let mut out = Vec::new();
-    let up8 = |n: usize| n.div_ceil(8) * 8;
-    for _ in 0..count {
-        let (nlen, mode, size, plen) = (u32_at(at)? as usize, u32_at(at + 4)?, u64_at(at + 8)? as usize, u64_at(at + 16)? as usize);
-        at += 24;
-        let name = blob.get(at..at + nlen - 1).ok_or_else(|| anyhow!("cut"))?;
-        at += up8(nlen);
-        let packed = blob.get(at..at + plen).ok_or_else(|| anyhow!("cut"))?;
-        at += up8(plen);
-        let mut data = Vec::new();
-        flate2::read::ZlibDecoder::new(packed).read_to_end(&mut data)?;
-        if data.len() != size {
-            bail!("a file's size field is wrong");
-        }
-        out.push((String::from_utf8_lossy(name).into_owned(), mode, data));
-    }
-    Ok(out)
-}
+/// The files of a sidecar: (name, mode, the unpacked bytes). The fully validating reader the tests check `gpuaddon` with.
+pub use crate::addon::read as read_gpuaddon;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn hooks_file(target: &str) -> serde_json::Value {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/metal/hooks").join(format!("{}.json", target.replace(' ', "-")));
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../userland/metal/hooks")
+            .join(format!("{}.json", target.replace(' ', "-")));
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
     }
 
@@ -1689,8 +1743,14 @@ mod tests {
         assert_eq!(said.len(), 2);
         assert!(said[0].contains("+ 128 -> 0x1e702116c + 129 (2 places): CA_FORCE_FP16_FRAMEBUFFER"), "{said:?}");
         // an option the file does not name, or a named one not in the text: refused
-        assert!(hook_options("x(0x1e702116c + 140)", &hooks_file("iPhone18,2 24B156")).unwrap_err().to_string().contains("+ 140, an option the hooks file does not name"));
-        assert!(hook_options("x(0x1e702116c + 128)", &hooks_file("iPhone18,2 24B156")).unwrap_err().to_string().contains("no 0x1e702116c + 156 (CA_ALLOW_EDR_MIRRORING)"));
+        assert!(hook_options("x(0x1e702116c + 140)", &hooks_file("iPhone18,2 24B156"))
+            .unwrap_err()
+            .to_string()
+            .contains("+ 140, an option the hooks file does not name"));
+        assert!(hook_options("x(0x1e702116c + 128)", &hooks_file("iPhone18,2 24B156"))
+            .unwrap_err()
+            .to_string()
+            .contains("no 0x1e702116c + 156 (CA_ALLOW_EDR_MIRRORING)"));
         // no "options": the text as it was
         assert_eq!(hook_options("0x1e702116c + 140", &serde_json::json!({})).unwrap().0, "0x1e702116c + 140");
     }
@@ -1725,17 +1785,38 @@ mod tests {
         // A hooks file without "scaler" defines 0ull so ScreenRecord.inc skips cleanly
         let minimal = serde_json::json!({"target": "test", "anchor": {"value": "0x180000000"}});
         let m = hook_defines(&minimal).unwrap();
-        assert!(m.contains("#define ONEIOS_CA_SCALER_TOKEN 0ull\n") && m.contains("#define ONEIOS_CA_SCALER_VALUE 0ull\n") && !m.contains("ONEIOS_CA_SCALER_CHECKS"), "{m}");
+        assert!(
+            m.contains("#define ONEIOS_CA_SCALER_TOKEN 0ull\n")
+                && m.contains("#define ONEIOS_CA_SCALER_VALUE 0ull\n")
+                && !m.contains("ONEIOS_CA_SCALER_CHECKS"),
+            "{m}"
+        );
         // DisplayWide.inc and ScreenRecord.inc use the defines, and no build's addresses of their own
         let addr_re = regex::Regex::new(r"0x1[0-9a-f]{8}").unwrap();
-        let inc = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/metal/DisplayWide.inc")).unwrap();
+        let inc = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/metal/DisplayWide.inc"),
+        )
+        .unwrap();
         let code: String = inc.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-        assert!(code.contains("ONEIOS_CA_DEBUG_OPTIONS + ONEIOS_CA_OPTION_CA_FORCE_FP16_FRAMEBUFFER + slide") && code.contains("- ONEIOS_CA_RENDER_SERVER_START;"));
+        assert!(
+            code.contains("ONEIOS_CA_DEBUG_OPTIONS + ONEIOS_CA_OPTION_CA_FORCE_FP16_FRAMEBUFFER + slide")
+                && code.contains("- ONEIOS_CA_RENDER_SERVER_START;")
+        );
         assert!(addr_re.find(&code).is_none(), "an address in DisplayWide.inc's code");
-        let sr = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/metal/ScreenRecord.inc")).unwrap();
+        let sr = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/metal/ScreenRecord.inc"),
+        )
+        .unwrap();
         let sr_code: String = sr.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-        assert!(sr_code.contains("ONEIOS_CA_SCALER_TOKEN") && sr_code.contains("ONEIOS_CA_SCALER_VALUE") && sr_code.contains("ONEIOS_CA_SCALER_CHECKS"));
-        assert!(sr_code.contains("(token & 3) != 2"), "ScreenRecord.inc must treat arm64 libdispatch generation tokens as done");
+        assert!(
+            sr_code.contains("ONEIOS_CA_SCALER_TOKEN")
+                && sr_code.contains("ONEIOS_CA_SCALER_VALUE")
+                && sr_code.contains("ONEIOS_CA_SCALER_CHECKS")
+        );
+        assert!(
+            sr_code.contains("(token & 3) != 2"),
+            "ScreenRecord.inc must treat arm64 libdispatch generation tokens as done"
+        );
         assert!(addr_re.find(&sr_code).is_none(), "an address in ScreenRecord.inc's code");
     }
 
@@ -1743,7 +1824,8 @@ mod tests {
     /// the arm64e code uses is named, and what stage_edit makes of it holds only the target's.
     #[test]
     fn both_hooks_files_fit_the_pinned_plugin() {
-        let upstream = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeAdrenoMetalPlugin.mm");
+        let upstream =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeAdrenoMetalPlugin.mm");
         let Ok(text) = std::fs::read_to_string(&upstream) else {
             eprintln!("skipped: no {} (scripts/setup/get-references.sh NativeMetal)", upstream.display());
             return;
@@ -1760,7 +1842,17 @@ mod tests {
             }
             assert!(t.contains(&format!("{} + slide", hooks["branch"]["address"].as_str().unwrap())), "{target}");
             if target.ends_with("24B156") {
-                for gone in ["0x1846dce88", "0x184461928", "0x184461838", "0x1e7021014", "0x1e7021104", "0x1e702116c", "0x1e701bdd9", "0x1e7020780", "0x1e9021680"] {
+                for gone in [
+                    "0x1846dce88",
+                    "0x184461928",
+                    "0x184461838",
+                    "0x1e7021014",
+                    "0x1e7021104",
+                    "0x1e702116c",
+                    "0x1e701bdd9",
+                    "0x1e7020780",
+                    "0x1e9021680",
+                ] {
                     assert!(!t.contains(gone), "{target}: {gone} is still there");
                 }
                 assert!(t.contains("0x1edf3e5cc + 159 + slide") && t.contains("0x1edf3e5cc + 129 + gSlide"));
@@ -1819,7 +1911,8 @@ mod tests {
         }
         let out = dir.join("a.gpuaddon");
         gpuaddon(&m, &out, Some(&g)).unwrap();
-        let names: Vec<String> = read_gpuaddon(&std::fs::read(&out).unwrap()).unwrap().into_iter().map(|f| f.0).collect();
+        let names: Vec<String> =
+            read_gpuaddon(&std::fs::read(&out).unwrap()).unwrap().into_iter().map(|f| f.0).collect();
         assert_eq!(
             names,
             vec![
@@ -1870,19 +1963,39 @@ mod tests {
     /// the bridge has none), an empty scope to none, any other scope and the resource form to the full one; the encode
     /// thread's fixed priority only with the debug file.
     fn check_barrier_and_priority(text: &str) {
-        assert_eq!(text.matches("extern \"C\" bool nmb_encoder_texture_barrier(NmbEncoder *) __attribute__((weak));").count(), 1);
-        assert!(text.contains("return nmb_encoder_texture_barrier?nmb_encoder_texture_barrier:nmb_encoder_memory_barrier;"));
+        assert_eq!(
+            text.matches("extern \"C\" bool nmb_encoder_texture_barrier(NmbEncoder *) __attribute__((weak));").count(),
+            1
+        );
+        assert!(
+            text.contains("return nmb_encoder_texture_barrier?nmb_encoder_texture_barrier:nmb_encoder_memory_barrier;")
+        );
         // the texture barrier is declared after the memory barrier it falls back to
-        assert!(text.find("extern \"C\" bool nmb_encoder_memory_barrier(").unwrap() < text.find("extern \"C\" bool nmb_encoder_texture_barrier(").unwrap());
+        assert!(
+            text.find("extern \"C\" bool nmb_encoder_memory_barrier(").unwrap()
+                < text.find("extern \"C\" bool nmb_encoder_texture_barrier(").unwrap()
+        );
         assert!(text.contains("- (void)textureBarrier {bool (*f)(NmbEncoder *)=nbRenderTargetBarrier();if(f)ENCODE([self check:f(self.handle) what:\"textureBarrier\"]);}"));
-        let scope = text.lines().find(|l| l.starts_with("- (void)memoryBarrierWithScope:(MTLBarrierScope)s afterStages:")).unwrap();
-        let (empty, rt, full) = (scope.find("if(!s)return;").unwrap(), scope.find("if((s&~(MTLBarrierScope)4)==0){").unwrap(), scope.find("nmb_encoder_memory_barrier(self.handle)").unwrap());
+        let scope = text
+            .lines()
+            .find(|l| l.starts_with("- (void)memoryBarrierWithScope:(MTLBarrierScope)s afterStages:"))
+            .unwrap();
+        let (empty, rt, full) = (
+            scope.find("if(!s)return;").unwrap(),
+            scope.find("if((s&~(MTLBarrierScope)4)==0){").unwrap(),
+            scope.find("nmb_encoder_memory_barrier(self.handle)").unwrap(),
+        );
         assert!(empty < rt && rt < full, "{scope}");
         assert!(scope[rt..full].contains("nbRenderTargetBarrier()") && scope[rt..full].contains("return;}"), "{scope}");
-        let resources = text.lines().find(|l| l.contains("memoryBarrierWithResources:") && l.contains("afterStages:")).unwrap();
-        assert!(resources.contains("nmb_encoder_memory_barrier(self.handle)") && !resources.contains("texture_barrier"));
+        let resources =
+            text.lines().find(|l| l.contains("memoryBarrierWithResources:") && l.contains("afterStages:")).unwrap();
+        assert!(
+            resources.contains("nmb_encoder_memory_barrier(self.handle)") && !resources.contains("texture_barrier")
+        );
         // the compute encoder's stay the full barrier
-        assert!(text.contains("- (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;if(nmb_encoder_memory_barrier)ENCODE("));
+        assert!(text.contains(
+            "- (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;if(nmb_encoder_memory_barrier)ENCODE("
+        ));
         assert!(!text.contains("|| isRenderServer();"));
         assert!(text.contains(" return access(\"/private/var/ngpu/debug/encode-priority\",F_OK)==0;\n}\n"));
         assert!(text.contains(" if(access(\"/private/var/ngpu/debug/no-encode-priority\",F_OK)==0)return false;\n"));
@@ -1904,12 +2017,14 @@ mod tests {
     /// stage_edit makes them: the supportsFamily: block out, then each anchor found exactly once, in order.
     #[test]
     fn the_frontend_edits_fit_the_pinned_frontend() {
-        let upstream = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeBridgeMetalFrontend.mm");
+        let upstream =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeBridgeMetalFrontend.mm");
         let Ok(text) = std::fs::read_to_string(&upstream) else {
             eprintln!("skipped: no {} (scripts/setup/get-references.sh NativeMetal)", upstream.display());
             return;
         };
-        let (begin, end) = ("static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);\n", "static void installAnswers(Class cls) {\n");
+        let (begin, end) =
+            ("static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);\n", "static void installAnswers(Class cls) {\n");
         let (b, e) = (text.find(begin).unwrap(), text.find(end).unwrap());
         let dir = std::env::temp_dir().join(format!("oneios-ios-frontend-pin-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("d")).unwrap();
@@ -1917,7 +2032,8 @@ mod tests {
         edit(&dir, "d/F.mm", &frontend_camera_edits()).unwrap();
         check_barrier_and_priority(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
         // Also verify client_cache_edits and pool_row_edits against the pinned NativeAdrenoMetalPlugin.mm.
-        let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeAdrenoMetalPlugin.mm");
+        let plugin =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeAdrenoMetalPlugin.mm");
         if let Ok(ptext) = std::fs::read_to_string(&plugin) {
             std::fs::write(dir.join("d/P.mm"), &ptext).unwrap();
             edit(&dir, "d/P.mm", &pool_row_edits()).unwrap();
@@ -1941,7 +2057,8 @@ mod tests {
         assert!(text.contains("(k, flags + ([] if 'link' in k else ['-D_DARWIN_C_SOURCE'])) for k in ('c_args',"));
         assert!(text.ends_with("'cpp_link_args',\n"));
         // a second stage of the same copy finds no upstream line: refused, as every other edit
-        assert!(edit(&dir, "s/t.py", &[(TURNIP_CROSS_ARGS, TURNIP_CROSS_ARGS_DARWIN.into(), TURNIP_CROSS_ARGS_WHY)]).is_err());
+        assert!(edit(&dir, "s/t.py", &[(TURNIP_CROSS_ARGS, TURNIP_CROSS_ARGS_DARWIN.into(), TURNIP_CROSS_ARGS_WHY)])
+            .is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1956,10 +2073,14 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("d/F.mm")).unwrap();
         assert_eq!(text.matches("static uint64_t nbKnownOptions(uint64_t raw,const char *what) {").count(), 1);
         assert_eq!(text.matches("nbKnownOptions(").count(), 8);
-        assert!(text.contains("pipelineLibrary:(id)library\n                                 error:(NSError **)error {"));
+        assert!(
+            text.contains("pipelineLibrary:(id)library\n                                 error:(NSError **)error {")
+        );
         assert!(text.contains("heap.options=(MTLResourceOptions)heapOptions;"));
         // NativeMetal 3c46b5e: the rebuilt function is declared before the retry's block, not inside it
-        assert!(text.contains(" NBFunction *rebuilt=nil;\n if(!handle) {\n  rebuilt=zeroRestFunction((NBFunction *)d.computeFunction);\n"));
+        assert!(text.contains(
+            " NBFunction *rebuilt=nil;\n if(!handle) {\n  rebuilt=zeroRestFunction((NBFunction *)d.computeFunction);\n"
+        ));
         assert!(!text.contains("  NBFunction *rebuilt=zeroRestFunction((NBFunction *)d.computeFunction);"));
         assert!(text.contains("static dispatch_source_t timer=dispatch_source_create("));
         assert!(text.contains("- (BOOL)isCompressed {"));
@@ -1977,6 +2098,12 @@ mod tests {
         assert!(text.contains("nmb_heap_new_texture_swizzle("));
         assert!(text.contains("@property(nonatomic,copy) NSString *sourceName;"));
         assert!(text.contains("prewarm2.log"));
+        assert!(text.contains("std::vector<FunctionCache> functions(loaded.size())"));
+        assert!(text.contains("if(function && cached<maxFunctions)"));
+        assert!(text.contains("resolve(i,p.vertex,p.vertexConstants,vc)"));
+        assert!(text.contains("resolve(i,p.fragment,p.fragmentConstants,fc)"));
+        assert!(text.contains("native-metal: prewarm functions:"));
+
         assert!(text.contains("getenv(\"ONEIOS_PREWARM\");return v && !strcmp(v,\"1\")"));
         assert!(text.contains("getenv(\"ONEIOS_PREWARM_ARCHIVE\");return v && !strcmp(v,\"1\")"));
         assert!(text.contains("native-metal: shader cache (%s):"));
@@ -2018,17 +2145,25 @@ mod tests {
         let out = dir.join("c.gpuaddon");
         addon(&out, None, Some(&cam), None).unwrap();
         let files = read_gpuaddon(&std::fs::read(&out).unwrap()).unwrap();
-        assert_eq!(files.iter().map(|f| (f.0.as_str(), f.1)).collect::<Vec<_>>(), vec![("camera/MediaCapture/H9ISP.mediacapture", 0o644)]);
+        assert_eq!(
+            files.iter().map(|f| (f.0.as_str(), f.1)).collect::<Vec<_>>(),
+            vec![("camera/MediaCapture/H9ISP.mediacapture", 0o644)]
+        );
         assert_eq!(files[0].2, b"not a Mach-O");
         // no Mach-O in it: an empty CDHash list
         assert_eq!(std::fs::read_to_string(dir.join("c.gpuaddon.cdhashes")).unwrap(), "");
         // both: the Metal files first (as `ios gpuaddon` writes them), then the camera's; the file itself is taken too
         let both = dir.join("b.gpuaddon");
         addon(&both, Some(&b), Some(&cam.join("H9ISP.mediacapture")), None).unwrap();
-        let names: Vec<String> = read_gpuaddon(&std::fs::read(&both).unwrap()).unwrap().into_iter().map(|f| f.0).collect();
+        let names: Vec<String> =
+            read_gpuaddon(&std::fs::read(&both).unwrap()).unwrap().into_iter().map(|f| f.0).collect();
         assert_eq!(
             names,
-            ["addons/NativeAdrenoMetal.bundle/Info.plist", "addons/NativeAdrenoMetal.publish", "camera/MediaCapture/H9ISP.mediacapture"]
+            [
+                "addons/NativeAdrenoMetal.bundle/Info.plist",
+                "addons/NativeAdrenoMetal.publish",
+                "camera/MediaCapture/H9ISP.mediacapture"
+            ]
         );
         // the Metal part is byte for byte `ios gpuaddon`'s
         let metal = dir.join("m.gpuaddon");
@@ -2039,6 +2174,89 @@ mod tests {
         assert!(addon(&dir.join("x"), None, None, None).is_err());
         std::fs::write(dir.join("other.dylib"), b"x").unwrap();
         assert!(addon(&dir.join("x"), None, Some(&dir.join("other.dylib")), None).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn addon_with_compat_packs_dylibs_and_writes_cdhashes() {
+        use sha2::Digest;
+        let dir = std::env::temp_dir().join(format!("oneios-ios-addon-compat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let compat = dir.join("compat");
+        std::fs::create_dir_all(&compat).unwrap();
+
+        let make_signed = |ident: &str| -> Vec<u8> {
+            let payload = ident.as_bytes();
+            let mut ident_z = ident.as_bytes().to_vec();
+            ident_z.push(0);
+            let hash_offset = 44 + ident_z.len() as u32;
+            let code_hash = sha2::Sha256::digest(payload).to_vec();
+            let mut fields = Vec::new();
+            for value in [0x20400u32, 0x2, hash_offset, 44, 0, 1, payload.len() as u32] {
+                fields.extend_from_slice(&value.to_be_bytes());
+            }
+            fields.extend_from_slice(&[32, 2, 0, 12]);
+            fields.extend_from_slice(&0u32.to_be_bytes());
+            let mut directory = vec![0xFADE0C02u32.to_be_bytes().as_slice()].concat();
+            directory.extend_from_slice(&((8 + fields.len() + ident_z.len() + code_hash.len()) as u32).to_be_bytes());
+            directory.extend_from_slice(&fields);
+            directory.extend_from_slice(&ident_z);
+            directory.extend_from_slice(&code_hash);
+            let mut signature = Vec::new();
+            for value in [0xFADE0CC0u32, 20 + directory.len() as u32, 1, 0, 20] {
+                signature.extend_from_slice(&value.to_be_bytes());
+            }
+            signature.extend_from_slice(&directory);
+            let build: Vec<u8> =
+                [0x32u32, 24, 2, 27 << 16, 27 << 16, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+            let commands_size = build.len() as u32 + 16;
+            let signature_offset = 32 + commands_size + payload.len() as u32;
+            let mut data = Vec::new();
+            for value in [0xFEEDFACFu32, 0x0100000C, 0x8000_0002u32, 6, 2, commands_size, 0, 0] {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            data.extend_from_slice(&build);
+            for value in [0x1Du32, 16, signature_offset, signature.len() as u32] {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            data.extend_from_slice(payload);
+            data.extend_from_slice(&signature);
+            data
+        };
+
+        let mut expected_hashes = String::new();
+        for (name, id) in [
+            ("liboneios-appleid.dylib", "org.oneios.compat.appleid"),
+            ("liboneios-activation.dylib", "org.oneios.compat.activation"),
+            ("liboneios-location.dylib", "org.oneios.compat.location"),
+        ] {
+            let bytes = make_signed(id);
+            let cd = oneios_tweaks::macho::describe(&bytes).unwrap()[0].cdhash.clone();
+            expected_hashes.push_str(&format!("{cd} addons/{name}\n"));
+            std::fs::write(compat.join(name), bytes).unwrap();
+        }
+
+        let out = dir.join("compat.gpuaddon");
+        addon_with(&out, None, None, None, Some(&compat), None, false, None).unwrap();
+        let files = read_gpuaddon(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(
+            files.iter().map(|(n, m, _)| (n.as_str(), *m)).collect::<Vec<_>>(),
+            vec![
+                ("addons/liboneios-appleid.dylib", 0o755),
+                ("addons/liboneios-activation.dylib", 0o755),
+                ("addons/liboneios-location.dylib", 0o755),
+            ]
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("compat.gpuaddon.cdhashes")).unwrap(), expected_hashes);
+
+        // Unsigned compat dylib is refused
+        std::fs::write(compat.join("liboneios-activation.dylib"), b"unsigned").unwrap();
+        assert!(addon_with(&dir.join("bad1.gpuaddon"), None, None, None, Some(&compat), None, false, None).is_err());
+
+        // Missing compat dylib is refused
+        std::fs::remove_file(compat.join("liboneios-activation.dylib")).unwrap();
+        assert!(addon_with(&dir.join("bad2.gpuaddon"), None, None, None, Some(&compat), None, false, None).is_err());
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

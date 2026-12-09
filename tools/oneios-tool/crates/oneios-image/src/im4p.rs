@@ -31,7 +31,8 @@ pub fn decode(data: &[u8]) -> Result<(String, Vec<u8>), Fail> {
     let (kind, mut payload) = payload(data)?;
     if matches!(payload.get(..4), Some(b"bvx2" | b"bvx1" | b"bvxn" | b"bvx-")) {
         let mut plain = Vec::new();
-        lzfse_rust::decode_bytes(&payload, &mut plain).map_err(|e| err!("the payload is LZFSE and does not decode: {e}"))?;
+        lzfse_rust::decode_bytes(&payload, &mut plain)
+            .map_err(|e| err!("the payload is LZFSE and does not decode: {e}"))?;
         payload = plain;
     } else if payload.get(..8) == Some(b"complzss") {
         return Err(err!("the payload is LZSS, which this tool does not decode"));
@@ -44,7 +45,9 @@ pub fn decode(data: &[u8]) -> Result<(String, Vec<u8>), Fail> {
         for i in 0..count {
             let at = 8 + 20 * i;
             let (cpu, offset, size) = (word(at), word(at + 8), word(at + 12));
-            let (Some(cpu), Some(offset), Some(size)) = (cpu, offset, size) else { return Err(crash!("a fat header that ends early")) };
+            let (Some(cpu), Some(offset), Some(size)) = (cpu, offset, size) else {
+                return Err(crash!("a fat header that ends early"));
+            };
             if cpu == 0x0100_000C {
                 arm64.push((offset as usize, size as usize));
             }

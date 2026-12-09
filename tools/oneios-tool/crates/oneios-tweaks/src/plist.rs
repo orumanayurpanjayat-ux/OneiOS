@@ -8,7 +8,6 @@
 //! microseconds from 2001-01-01; the crate keeps what the file holds (a binary date's seconds, an XML date's
 //! text), and the microseconds are rounded from that.
 
-
 /// A value of a property list.
 #[derive(Clone, Debug)]
 pub enum P {
@@ -145,7 +144,9 @@ pub fn py_eq(a: &P, b: &P) -> bool {
         return match (x, y) {
             (Num::I(x), Num::I(y)) => x == y,
             (Num::F(x), Num::F(y)) => x == y,
-            (Num::I(i), Num::F(f)) | (Num::F(f), Num::I(i)) => f.is_finite() && f.fract() == 0.0 && f.abs() < 1.7e38 && f as i128 == i,
+            (Num::I(i), Num::F(f)) | (Num::F(f), Num::I(i)) => {
+                f.is_finite() && f.fract() == 0.0 && f.abs() < 1.7e38 && f as i128 == i
+            }
         };
     }
     match (a, b) {
@@ -155,7 +156,9 @@ pub fn py_eq(a: &P, b: &P) -> bool {
         (P::Str(x), P::Str(y)) => x == y,
         (P::Uid(x), P::Uid(y)) => x == y,
         (P::Array(x), P::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| py_eq(x, y)),
-        (P::Dict(x), P::Dict(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.iter().any(|(k2, v2)| k == k2 && py_eq(v, v2))),
+        (P::Dict(x), P::Dict(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| y.iter().any(|(k2, v2)| k == k2 && py_eq(v, v2)))
+        }
         _ => false,
     }
 }
@@ -189,7 +192,9 @@ fn from_crate(v: ::plist::Value) -> Result<P, String> {
         V::String(s) => P::Str(s),
         V::Uid(u) => P::Uid(u.get() as u128),
         V::Array(a) => P::Array(a.into_iter().map(from_crate).collect::<Result<_, _>>()?),
-        V::Dictionary(d) => P::Dict(d.into_iter().map(|(k, v)| Ok((k, from_crate(v)?))).collect::<Result<_, String>>()?),
+        V::Dictionary(d) => {
+            P::Dict(d.into_iter().map(|(k, v)| Ok((k, from_crate(v)?))).collect::<Result<_, String>>()?)
+        }
         other => return Err(format!("a value this reader does not know: {other:?}")),
     })
 }
@@ -288,7 +293,22 @@ mod tests {
         let mut inner = P::dict();
         inner.set("z", P::Int(1));
         inner.set("y", P::Array(vec![]));
-        v.set("a", P::Array(vec![P::Int(1), P::Int(1), P::Bool(true), P::Real(1.0), P::Real(-0.5), P::Str("x".into()), P::Str("\u{e9}".into()), P::Data(vec![0; 100]), P::Date(date), inner, P::dict()]));
+        v.set(
+            "a",
+            P::Array(vec![
+                P::Int(1),
+                P::Int(1),
+                P::Bool(true),
+                P::Real(1.0),
+                P::Real(-0.5),
+                P::Str("x".into()),
+                P::Str("\u{e9}".into()),
+                P::Data(vec![0; 100]),
+                P::Date(date),
+                inner,
+                P::dict(),
+            ]),
+        );
         v.set("big", P::Int((1i128 << 64) - 1));
         v.set("neg", P::Int(-5));
         if uid {

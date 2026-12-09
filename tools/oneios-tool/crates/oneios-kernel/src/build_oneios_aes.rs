@@ -35,8 +35,13 @@ use crate::gen::{self, fail, Compile, Ctx};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-const REQUIRED: [&str; 5] = ["_oneios_software_aes_start", "__GLOBAL__sub_I_NativeAES.cpp", "__ZN9NativeAES10gMetaClassE",
-                             "_oneios_aes_parent_meta_link", "__ZN16IOAESAcceleratorC2EPK11OSMetaClass"];
+const REQUIRED: [&str; 5] = [
+    "_oneios_software_aes_start",
+    "__GLOBAL__sub_I_NativeAES.cpp",
+    "__ZN9NativeAES10gMetaClassE",
+    "_oneios_aes_parent_meta_link",
+    "__ZN16IOAESAcceleratorC2EPK11OSMetaClass",
+];
 const CLASS: &str = "IOAESAccelerator";
 /// vtable slot -> symbol
 const SLOTS: [(i128, &str); 19] = [
@@ -71,12 +76,17 @@ pub fn bindings(classes: &Path) -> Result<(String, String)> {
     }
     let family = record.own_slots()?;
     if !family.iter().copied().eq(SLOTS.iter().map(|(slot, _)| *slot)) {
-        fail!("{script}: {CLASS} overrides or adds slots {}, not {}: the method order must be reviewed", pylist(&family),
-              pylist(SLOTS.iter().map(|(slot, _)| slot)));
+        fail!(
+            "{script}: {CLASS} overrides or adds slots {}, not {}: the method order must be reviewed",
+            pylist(&family),
+            pylist(SLOTS.iter().map(|(slot, _)| slot))
+        );
     }
     record.check_structors(script, CLASS)?;
-    let mut functions = vec![("__ZN16IOAESAcceleratorC2EPK11OSMetaClass".to_string(), record.constructor(script, CLASS)?),
-                             ("__ZN16IOAESAcceleratorD2Ev".to_string(), record.base_destructor()?)];
+    let mut functions = vec![
+        ("__ZN16IOAESAcceleratorC2EPK11OSMetaClass".to_string(), record.constructor(script, CLASS)?),
+        ("__ZN16IOAESAcceleratorD2Ev".to_string(), record.base_destructor()?),
+    ];
     for (slot, name) in SLOTS {
         functions.push((name.to_string(), record.slot(slot)?));
     }
@@ -98,7 +108,10 @@ pub fn staged_text(text: String, keys: &str) -> Result<String> {
 
 fn staged_native_aes(software_aes: &Path, keys: &Path, out: &Path) -> Result<PathBuf> {
     let staged = out.join("NativeAES.cpp"); // the same file name: the static initializer is named after it
-    gen::write_text(&staged, &staged_text(gen::read_text(&software_aes.join("NativeAES.cpp"))?, &gen::read_text(keys)?)?)?;
+    gen::write_text(
+        &staged,
+        &staged_text(gen::read_text(&software_aes.join("NativeAES.cpp"))?, &gen::read_text(keys)?)?,
+    )?;
     Ok(staged)
 }
 
@@ -108,12 +121,25 @@ pub fn main() -> Result<()> {
     let software_aes = ctx.repo.join("external/Droid-VM-UniXNU/drivers/SoftwareAES");
     let keys = ctx.repo.join("external/UniXNU-droidvm/package/SoftwareAESKeys.inc");
     let classes = ctx.layout(&here, "IOAESAccelerator")?;
-    gen::need_files(&[ctx.repo.join("drivers/sources.txt"), software_aes.join("NativeAES.cpp"), software_aes.join("OriginalAESABI.h"), keys.clone(),
-                      ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"), here.join("OneiOSSoftwareAES.cpp")],
-                    |path| format!("build-oneios-aes: {} missing (external/Droid-VM-UniXNU: git submodule update --init drivers/SoftwareAES; \
-                                    scripts/setup/get-references.sh UniXNU-droidvm)", path.display()))?;
+    gen::need_files(
+        &[
+            ctx.repo.join("drivers/sources.txt"),
+            software_aes.join("NativeAES.cpp"),
+            software_aes.join("OriginalAESABI.h"),
+            keys.clone(),
+            ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"),
+            here.join("OneiOSSoftwareAES.cpp"),
+        ],
+        |path| {
+            format!("build-oneios-aes: {} missing (external/Droid-VM-UniXNU: git submodule update --init drivers/SoftwareAES; \
+                                    scripts/setup/get-references.sh UniXNU-droidvm)", path.display())
+        },
+    )?;
     if !classes.is_file() {
-        fail!("build-oneios-aes: {} missing: kernel/prelink/classes.py makes it from the kernelcache", classes.display());
+        fail!(
+            "build-oneios-aes: {} missing: kernel/prelink/classes.py makes it from the kernelcache",
+            classes.display()
+        );
     }
     let out = ctx.tree.join("build/oneios-aes");
     gen::mkdirs(&out)?;
@@ -127,16 +153,40 @@ pub fn main() -> Result<()> {
     // NativeAES's static initializer registers its class: it must run inside the board's module load, not with the
     // kernel's own initializers. Out of __mod_init_func, and global so OneiOSSoftwareAES.cpp can call it.
     let late = out.join("NativeAES.late.o");
-    gen::late_object(&gen::which("llvm-objcopy", "objcopy"), &out.join("NativeAES.o"), &late, &["__DATA,__mod_init_func"],
-                     "__GLOBAL__sub_I_NativeAES.cpp")?;
+    gen::late_object(
+        &gen::which("llvm-objcopy", "objcopy"),
+        &out.join("NativeAES.o"),
+        &late,
+        &["__DATA,__mod_init_func"],
+        "__GLOBAL__sub_I_NativeAES.cpp",
+    )?;
     objects[1] = late;
     let (stubs, targets) = bindings(&classes)?;
-    objects.extend(gen::assemble(&record, &out, &[("IOAESAccelerator-bindings", &stubs), ("IOAESAccelerator-originals", &targets)])?);
+    objects.extend(gen::assemble(
+        &record,
+        &out,
+        &[("IOAESAccelerator-bindings", &stubs), ("IOAESAccelerator-originals", &targets)],
+    )?);
     let archive = out.join("liboneiosaes.a");
     gen::archive(&archive, &objects)?;
     gen::require_definitions(&ctx, &archive, &REQUIRED)?;
-    gen::write_objects(&ctx, &out, Some("iokit"), &[here.join("OneiOSSoftwareAES.cpp"), software_aes.join("NativeAES.cpp"),
-                                                    software_aes.join("OriginalAESABI.h"), keys, classes])?;
-    println!("build-oneios-aes: {} ({} objects, {CLASS} bound at its {} iPhone18,2 addresses)", archive.display(), objects.len(), ctx.build);
+    gen::write_objects(
+        &ctx,
+        &out,
+        Some("iokit"),
+        &[
+            here.join("OneiOSSoftwareAES.cpp"),
+            software_aes.join("NativeAES.cpp"),
+            software_aes.join("OriginalAESABI.h"),
+            keys,
+            classes,
+        ],
+    )?;
+    println!(
+        "build-oneios-aes: {} ({} objects, {CLASS} bound at its {} iPhone18,2 addresses)",
+        archive.display(),
+        objects.len(),
+        ctx.build
+    );
     Ok(())
 }

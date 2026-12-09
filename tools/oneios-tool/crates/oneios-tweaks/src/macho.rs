@@ -27,13 +27,19 @@ pub struct Slice {
 }
 
 fn be32(d: &[u8], at: usize) -> Result<u32, String> {
-    d.get(at..at + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap())).ok_or_else(|| "unpack_from requires a buffer of more bytes".to_string())
+    d.get(at..at + 4)
+        .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| "unpack_from requires a buffer of more bytes".to_string())
 }
 fn le32(d: &[u8], at: usize) -> Result<u32, String> {
-    d.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).ok_or_else(|| "unpack_from requires a buffer of more bytes".to_string())
+    d.get(at..at + 4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| "unpack_from requires a buffer of more bytes".to_string())
 }
 fn be64(d: &[u8], at: usize) -> Result<u64, String> {
-    d.get(at..at + 8).map(|b| u64::from_be_bytes(b.try_into().unwrap())).ok_or_else(|| "unpack_from requires a buffer of more bytes".to_string())
+    d.get(at..at + 8)
+        .map(|b| u64::from_be_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| "unpack_from requires a buffer of more bytes".to_string())
 }
 
 /// `data[a:b]` of Python: clamped.
@@ -117,7 +123,11 @@ fn describe_slice(data: &[u8]) -> Result<Slice, String> {
         return Err("not a 64-bit little-endian Mach-O".into());
     }
     let arch = if cputype == CPU_TYPE_ARM64 {
-        if cpusubtype & 0x00FF_FFFF == 2 { "arm64e".to_string() } else { "arm64".to_string() }
+        if cpusubtype & 0x00FF_FFFF == 2 {
+            "arm64e".to_string()
+        } else {
+            "arm64".to_string()
+        }
     } else {
         format!("cpu-{cputype:#x}")
     };
@@ -167,7 +177,10 @@ fn describe_slice(data: &[u8]) -> Result<Slice, String> {
             };
             let cdhash: String = digest[..20].iter().map(|b| format!("{b:02x}")).collect();
             // directory.find(b'\0', ident_offset); an identifier only when the zero is past the start
-            let end = directory.get(ident_offset..).and_then(|rest| rest.iter().position(|b| *b == 0)).map(|p| p + ident_offset);
+            let end = directory
+                .get(ident_offset..)
+                .and_then(|rest| rest.iter().position(|b| *b == 0))
+                .map(|p| p + ident_offset);
             let identifier = match end {
                 Some(end) if end > 0 => String::from_utf8_lossy(slice(directory, ident_offset, end)).into_owned(),
                 _ => String::new(),
@@ -192,7 +205,10 @@ fn describe_slice(data: &[u8]) -> Result<Slice, String> {
 
 /// One record per architecture of a signed Mach-O file.
 pub fn describe(data: &[u8]) -> Result<Vec<Slice>, String> {
-    slices(data)?.into_iter().map(|(offset, size)| describe_slice(slice(data, offset, offset.saturating_add(size)))).collect()
+    slices(data)?
+        .into_iter()
+        .map(|(offset, size)| describe_slice(slice(data, offset, offset.saturating_add(size))))
+        .collect()
 }
 
 pub fn is_macho(data: &[u8]) -> bool {

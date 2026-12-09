@@ -123,7 +123,10 @@ pub fn hw(adb: &Adb, out: &str) -> Result<()> {
         report += &match *name {
             "fdt.dtb" => {
                 if n < 40 || data[..4] != [0xd0, 0x0d, 0xfe, 0xed] {
-                    bail!("{}: {n} bytes, not a flattened device tree (no d00dfeed): the phone's kernel has no {remote}?", path.display());
+                    bail!(
+                        "{}: {n} bytes, not a flattened device tree (no d00dfeed): the phone's kernel has no {remote}?",
+                        path.display()
+                    );
                 }
                 let total = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
                 format!("{name}: {n} bytes, the header says {total}\n")
@@ -157,7 +160,8 @@ mod tests {
             assert!(line.contains("ls -l /dev/block/by-name") || line.contains("ls -lZ $f 2>&1"), "{line}");
         }
         let named = s.lines().find(|l| l.contains("for f in /dev/gunyah")).expect("the named files' loop");
-        let list = named.split("for f in ").nth(1).and_then(|rest| rest.split("; do").next()).expect("for f in ...; do");
+        let list =
+            named.split("for f in ").nth(1).and_then(|rest| rest.split("; do").next()).expect("for f in ...; do");
         let files: Vec<&str> = list.split_whitespace().collect();
         assert!(files.len() >= 5 && files.contains(&"/dev/gunyah"), "{files:?}");
         for f in files {

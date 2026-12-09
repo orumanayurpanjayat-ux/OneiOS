@@ -14,6 +14,7 @@
 
 mod capture;
 mod cmds;
+mod plain;
 pub mod proto;
 
 use capture::Capture;
@@ -83,10 +84,16 @@ fn parse_thermal(text: &str) -> Result<Option<[f64; 4]>, String> {
     if text == "off" {
         return Ok(None);
     }
-    let values: Vec<f64> = text.split(',').map(|v| v.trim().parse::<f64>()).collect::<Result<_, _>>().map_err(|_| format!("--thermal {text}: four numbers of degrees C, or off"))?;
+    let values: Vec<f64> = text
+        .split(',')
+        .map(|v| v.trim().parse::<f64>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| format!("--thermal {text}: four numbers of degrees C, or off"))?;
     match values[..] {
         [a, b, c, d] if a < b && c < d && values.iter().all(|v| (0.0..=120.0).contains(v)) => Ok(Some([a, b, c, d])),
-        _ => Err(format!("--thermal {text}: the case's pause and stop limit, then the battery's, each pause below its stop")),
+        _ => Err(format!(
+            "--thermal {text}: the case's pause and stop limit, then the battery's, each pause below its stop"
+        )),
     }
 }
 
@@ -95,15 +102,24 @@ fn parse_thermal(text: &str) -> Result<Option<[f64; 4]>, String> {
 pub fn session_open(stage: &str, sys_root: &str) -> bool {
     let word = |path: String| std::fs::read_to_string(path).map(|t| t.trim().to_string()).unwrap_or_default();
     let boot = word(format!("{sys_root}/proc/sys/kernel/random/boot_id"));
-    if !boot.is_empty() && word(format!("{stage}/control/boot")) == boot && matches!(word(format!("{stage}/control/state")).as_str(), "starting" | "running" | "returning") {
+    if !boot.is_empty()
+        && word(format!("{stage}/control/boot")) == boot
+        && matches!(word(format!("{stage}/control/state")).as_str(), "starting" | "running" | "returning")
+    {
         return true;
     }
     let pid = word(format!("{stage}/session/xnuhost.pid"));
-    !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && std::fs::read(format!("{sys_root}/proc/{pid}/cmdline")).is_ok_and(|c| String::from_utf8_lossy(&c).contains("xnuhost"))
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && std::fs::read(format!("{sys_root}/proc/{pid}/cmdline"))
+            .is_ok_and(|c| String::from_utf8_lossy(&c).contains("xnuhost"))
 }
 
 fn heat_fields(ev: Ev, r: &Reading) -> Ev {
-    ev.opt("case", r.case.map(one_decimal)).opt("battery", r.battery.map(one_decimal)).opt("level", r.level).opt("charging", r.charging)
+    ev.opt("case", r.case.map(one_decimal))
+        .opt("battery", r.battery.map(one_decimal))
+        .opt("level", r.level)
+        .opt("charging", r.charging)
 }
 
 /// The free bytes of the volume that holds `path` (its nearest folder that exists).
@@ -160,7 +176,11 @@ impl job::Sink for ReqSink {
             }
             *last = Some(now);
         }
-        let mut ev = Ev::of("progress", &self.id).f("step", s.step.as_str()).f("done", s.done).f("total", s.total).f("unit", s.unit);
+        let mut ev = Ev::of("progress", &self.id)
+            .f("step", s.step.as_str())
+            .f("done", s.done)
+            .f("total", s.total)
+            .f("unit", s.unit);
         if s.total > 0 {
             ev = ev.f("percent", one_decimal((s.done.min(s.total) as f64) * 100.0 / s.total as f64));
         }
@@ -172,7 +192,10 @@ impl job::Sink for ReqSink {
     }
 
     fn row(&self, kind: &str, fields: &[(&str, Value)]) {
-        self.rows.lock().unwrap().insert(kind.to_string(), fields.iter().map(|(k, v)| (k.to_string(), v.clone())).collect());
+        self.rows
+            .lock()
+            .unwrap()
+            .insert(kind.to_string(), fields.iter().map(|(k, v)| (k.to_string(), v.clone())).collect());
         self.out.send(&Ev::of("row", &self.id).f("kind", kind).fields(fields));
     }
 
@@ -281,7 +304,10 @@ impl Cx {
         if self.roots.iter().any(|root| real.starts_with(root) && real != *root) {
             return Ok(());
         }
-        Err(format!("{path} is outside the stage ({}): this tool writes only there", self.roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(", ")))
+        Err(format!(
+            "{path} is outside the stage ({}): this tool writes only there",
+            self.roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(", ")
+        ))
     }
 }
 
@@ -368,7 +394,15 @@ fn run_one(shared: &Shared, req: Req) {
     let started = Instant::now();
     job::take_removed();
     let spec = cmds::find(&req.cmd).expect("only known commands are queued");
-    let sink = ReqSink { id: req.id.clone(), out: cx.out.clone(), steps: spec.steps, rows: Default::default(), refusal: Default::default(), last_progress: Default::default(), space_asked: Default::default() };
+    let sink = ReqSink {
+        id: req.id.clone(),
+        out: cx.out.clone(),
+        steps: spec.steps,
+        rows: Default::default(),
+        refusal: Default::default(),
+        last_progress: Default::default(),
+        space_asked: Default::default(),
+    };
     let sink = Arc::new(sink);
     let own = (|| -> Result<(usize, u64), Fail> {
         let jobs = match req.opt_u64("jobs")? {
@@ -406,7 +440,10 @@ fn run_one(shared: &Shared, req: Req) {
             .num_threads(jobs)
             .spawn_handler(|thread| {
                 // (the main thread's stack size, which the commands have when they run alone)
-                let handle = std::thread::Builder::new().name(format!("serve-job-{}", thread.index())).stack_size(8 << 20).spawn(move || thread.run())?;
+                let handle = std::thread::Builder::new()
+                    .name(format!("serve-job-{}", thread.index()))
+                    .stack_size(8 << 20)
+                    .spawn(move || thread.run())?;
                 handles.lock().unwrap().push(handle);
                 Ok(())
             })
@@ -435,7 +472,11 @@ fn run_one(shared: &Shared, req: Req) {
         match result {
             Ok(result) => result,
             Err(panic) => {
-                let text = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "a panic".to_string());
+                let text = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "a panic".to_string());
                 Err(Fail::Failed("internal", format!("the tool itself failed in {}: {text}", req.cmd)))
             }
         }
@@ -454,11 +495,21 @@ fn run_one(shared: &Shared, req: Req) {
         (result, _) => result,
     };
     let mut ev = match (result, stop) {
-        (Ok(Done { text, fields }), _) => Ev::of("ok", &req.id).f("cmd", cmd).f("seconds", one_decimal(started.elapsed().as_secs_f64())).f("text", text).fields(&fields),
-        (Err(_), Some(Stop::Cancelled)) => cancelled_ev(&req.id, cmd, by, removed, &match removed {
-            0 => "stopped".to_string(),
-            n => format!("stopped; {n} unfinished file{} removed", if n == 1 { " was" } else { "s were" }),
-        }),
+        (Ok(Done { text, fields }), _) => Ev::of("ok", &req.id)
+            .f("cmd", cmd)
+            .f("seconds", one_decimal(started.elapsed().as_secs_f64()))
+            .f("text", text)
+            .fields(&fields),
+        (Err(_), Some(Stop::Cancelled)) => cancelled_ev(
+            &req.id,
+            cmd,
+            by,
+            removed,
+            &match removed {
+                0 => "stopped".to_string(),
+                n => format!("stopped; {n} unfinished file{} removed", if n == 1 { " was" } else { "s were" }),
+            },
+        ),
         (Err(_), Some(stop)) => fail_ev(&req.id, cmd, &stop_fail(&stop)),
         (Err(fail), None) => fail_ev(&req.id, cmd, &fail),
     };
@@ -477,10 +528,15 @@ fn stop_fail(stop: &Stop) -> Fail {
 }
 
 fn fail_ev(id: &str, cmd: &str, fail: &Fail) -> Ev {
-    match fail {
-        Fail::Refused(code, text) => Ev::of("refused", id).f("cmd", cmd).f("code", *code).f("text", text.as_str()),
-        Fail::Failed(code, text) => Ev::of("failed", id).f("cmd", cmd).f("code", *code).f("text", text.as_str()),
+    let (ev_name, code, text) = match fail {
+        Fail::Refused(code, text) => ("refused", *code, text.as_str()),
+        Fail::Failed(code, text) => ("failed", *code, text.as_str()),
+    };
+    let mut ev = Ev::of(ev_name, id).f("cmd", cmd).f("code", code).f("text", text);
+    if let Some((title, line)) = plain::for_error(cmd, code, text) {
+        ev = ev.f("plain_title", title).f("plain_line", line);
     }
+    ev
 }
 
 /// The running request's sink, for the hooks other crates call without knowing the request.
@@ -522,7 +578,11 @@ fn runner(shared: Arc<Shared>) {
 /// The threads this process has (`/proc/self/status`), and whether it has a child (`waitpid` says so without
 /// waiting).
 fn left_behind() -> (Option<u64>, u64) {
-    let count = || -> Option<u64> { std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find_map(|l| l.strip_prefix("Threads:")).and_then(|v| v.trim().parse().ok())) };
+    let count = || -> Option<u64> {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| s.lines().find_map(|l| l.strip_prefix("Threads:")).and_then(|v| v.trim().parse().ok()))
+    };
     // A thread that was joined has ended its work, but the kernel may still count it for a moment (the join is
     // woken while the thread exits): the count is read until it says one thread, for a quarter of a second at most.
     let mut threads = count();
@@ -535,7 +595,13 @@ fn left_behind() -> (Option<u64>, u64) {
     }
     let mut status = 0;
     // Safety: waitpid with WNOHANG on this process's own children.
-    let children = if unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) } == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) { 0 } else { 1 };
+    let children = if unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+    {
+        0
+    } else {
+        1
+    };
     (threads, children)
 }
 
@@ -552,7 +618,9 @@ fn health(cx: &Cx, id: &str) -> Ev {
         Verdict::Pause(_, text) => text,
         Verdict::Stop(stop) => stop.to_string(),
     };
-    heat_fields(Ev::of("ok", id).f("cmd", "health").f("seconds", 0.0).f("text", text), &reading).f("state", state).f("session", session_open(&cx.stage, &cx.sys_root))
+    heat_fields(Ev::of("ok", id).f("cmd", "health").f("seconds", 0.0).f("text", text), &reading)
+        .f("state", state)
+        .f("session", session_open(&cx.stage, &cx.sys_root))
 }
 
 /// One line of standard input.
@@ -578,10 +646,19 @@ fn take_line(shared: &Shared, line: &str) {
             } else if let Some(at) = q.waiting.iter().position(|r| r.id == req.id) {
                 let gone = q.waiting.remove(at).expect("a waiting request");
                 drop(q);
-                shared.finish(&gone.id, cancelled_ev(&gone.id, &gone.cmd, "request", 0, "was waiting; it did not start"), false);
+                shared.finish(
+                    &gone.id,
+                    cancelled_ev(&gone.id, &gone.cmd, "request", 0, "was waiting; it did not start"),
+                    false,
+                );
             } else {
                 drop(q);
-                cx.out.send(&Ev::new("error").f("id", req.id.as_str()).f("code", "no-such-request").f("text", format!("cancel: no request {} is running or waiting", req.id)));
+                cx.out.send(
+                    &Ev::new("error")
+                        .f("id", req.id.as_str())
+                        .f("code", "no-such-request")
+                        .f("text", format!("cancel: no request {} is running or waiting", req.id)),
+                );
             }
         }
         // Hold the running request's transfer, or let it go on (README "Downloads on a mobile network"). The answer
@@ -592,14 +669,24 @@ fn take_line(shared: &Shared, line: &str) {
             let said = |ev: &str, words: &str, now: Option<job::Snapshot>| {
                 let ev = Ev::of(ev, &req.id);
                 cx.out.send(&match now {
-                    Some(s) => ev.f("step", s.step.as_str()).f("done", s.done).f("total", s.total).f("unit", s.unit).f("text", format!("{words} {} of {}", size_text(s.done), size_text(s.total))),
+                    Some(s) => ev
+                        .f("step", s.step.as_str())
+                        .f("done", s.done)
+                        .f("total", s.total)
+                        .f("unit", s.unit)
+                        .f("text", format!("{words} {} of {}", size_text(s.done), size_text(s.total))),
                     None => ev.f("text", words.trim_end_matches(" at").trim_end_matches(" from")),
                 });
             };
             let refusal = match () {
-                _ if !open(&q, &req.id) && q.waiting.iter().any(|r| r.id == req.id) => Some(("not-running", "is waiting in the queue: there is nothing to pause yet")),
+                _ if !open(&q, &req.id) && q.waiting.iter().any(|r| r.id == req.id) => {
+                    Some(("not-running", "is waiting in the queue: there is nothing to pause yet"))
+                }
                 _ if !open(&q, &req.id) => Some(("no-such-request", "is not running or waiting")),
-                _ if !q.pausable => Some(("not-pausable", "has no transfer to pause (download, zip-get and fetch have one, until their last step is done)")),
+                _ if !q.pausable => Some((
+                    "not-pausable",
+                    "has no transfer to pause (download, zip-get and fetch have one, until their last step is done)",
+                )),
                 _ if cmd == "pause" => {
                     job::pause(|now| said("paused", "paused at", now));
                     None
@@ -609,17 +696,29 @@ fn take_line(shared: &Shared, line: &str) {
             };
             if let Some((code, why)) = refusal {
                 drop(q);
-                cx.out.send(&Ev::new("error").f("id", req.id.as_str()).f("code", code).f("text", format!("{cmd}: request {} {why}", req.id)));
+                cx.out.send(
+                    &Ev::new("error")
+                        .f("id", req.id.as_str())
+                        .f("code", code)
+                        .f("text", format!("{cmd}: request {} {why}", req.id)),
+                );
             }
         }
         _ if live(&q, &req.id) => {
             drop(q);
-            cx.out.send(&Ev::new("error").f("id", req.id.as_str()).f("code", "duplicate").f("text", format!("a request with the id {} is still running or waiting: this line was not taken", req.id)));
+            cx.out.send(&Ev::new("error").f("id", req.id.as_str()).f("code", "duplicate").f(
+                "text",
+                format!("a request with the id {} is still running or waiting: this line was not taken", req.id),
+            ));
         }
         "ping" => {
             drop(q);
             match req.done() {
-                Ok(()) => shared.finish(&req.id, Ev::of("ok", &req.id).f("cmd", "ping").f("seconds", 0.0).f("text", "here"), false),
+                Ok(()) => shared.finish(
+                    &req.id,
+                    Ev::of("ok", &req.id).f("cmd", "ping").f("seconds", 0.0).f("text", "here"),
+                    false,
+                ),
                 Err(fail) => shared.finish(&req.id, fail_ev(&req.id, "ping", &fail), false),
             }
         }
@@ -632,12 +731,26 @@ fn take_line(shared: &Shared, line: &str) {
         }
         cmd if cmds::find(cmd).is_none() => {
             drop(q);
-            shared.finish(&req.id, Ev::of("refused", &req.id).f("cmd", cmd).f("code", "unknown").f("text", format!("this tool has no command \"{cmd}\" (hello's cmds lists them)")), false);
+            shared.finish(
+                &req.id,
+                Ev::of("refused", &req.id)
+                    .f("cmd", cmd)
+                    .f("code", "unknown")
+                    .f("text", format!("this tool has no command \"{cmd}\" (hello's cmds lists them)")),
+                false,
+            );
         }
         // (32 behind the running one: a request the runner has not taken yet is the one that runs next)
         _ if q.waiting.len() >= QUEUE_MAX + usize::from(q.running.is_none()) => {
             drop(q);
-            shared.finish(&req.id, Ev::of("refused", &req.id).f("cmd", req.cmd.as_str()).f("code", "busy").f("text", format!("{QUEUE_MAX} requests are waiting already")), false);
+            shared.finish(
+                &req.id,
+                Ev::of("refused", &req.id)
+                    .f("cmd", req.cmd.as_str())
+                    .f("code", "busy")
+                    .f("text", format!("{QUEUE_MAX} requests are waiting already")),
+                false,
+            );
         }
         _ => {
             let ahead = q.waiting.len() + usize::from(q.running.is_some());
@@ -652,7 +765,10 @@ fn take_line(shared: &Shared, line: &str) {
 
 /// Wait for standard input or a wake-up for at most `timeout`; what came.
 fn wait_for(input: bool, wake_fd: i32, timeout: Option<Duration>) -> (bool, bool) {
-    let mut fds = [libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 }];
+    let mut fds = [
+        libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 },
+    ];
     let count = if input { 2 } else { 1 };
     let ms = timeout.map_or(-1, |t| t.as_millis().min(i32::MAX as u128) as i32);
     // Safety: poll on two descriptors of this process, in a local array.
@@ -701,7 +817,9 @@ pub fn main(cli: Cli) -> i32 {
     let mut requests = Vec::new();
     for text in &cli.request {
         match Req::parse(text) {
-            Ok(req) if cmds::find(&req.cmd).is_some() || matches!(req.cmd.as_str(), "ping" | "health") => requests.push(text.clone()),
+            Ok(req) if cmds::find(&req.cmd).is_some() || matches!(req.cmd.as_str(), "ping" | "health") => {
+                requests.push(text.clone())
+            }
             Ok(req) => {
                 eprintln!("oneios-tool serve: --request: no command \"{}\"", req.cmd);
                 return 3;
@@ -715,7 +833,10 @@ pub fn main(cli: Cli) -> i32 {
     job::set_jobs(jobs);
     let sys_root = cli.sys_root.clone().unwrap_or_default();
     // (a root that is not there yet counts as written: the first request may make the stage's folder)
-    let roots: Vec<PathBuf> = std::iter::once(&cli.stage).chain(&cli.allow).map(|dir| std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir))).collect();
+    let roots: Vec<PathBuf> = std::iter::once(&cli.stage)
+        .chain(&cli.allow)
+        .map(|dir| std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir)))
+        .collect();
     let limits = Limits { root: sys_root.clone(), thermal, battery_min: cli.battery_min };
 
     // The wake-up pipe and the signals.
@@ -771,11 +892,19 @@ pub fn main(cli: Cli) -> i32 {
             .f("kb", oneios_prelink::build::KB_FORMAT)
             .f("note", niced),
     );
-    let shared = Arc::new(Shared { cx, queue: Mutex::new(Queue::default()), work: Condvar::new(), capture: Mutex::new(Some(capture)) });
+    let shared = Arc::new(Shared {
+        cx,
+        queue: Mutex::new(Queue::default()),
+        work: Condvar::new(),
+        capture: Mutex::new(Some(capture)),
+    });
     cmds::hooks();
     let run = {
         let shared = shared.clone();
-        std::thread::Builder::new().name("serve-runner".into()).spawn(move || runner(shared)).expect("the runner thread")
+        std::thread::Builder::new()
+            .name("serve-runner".into())
+            .spawn(move || runner(shared))
+            .expect("the runner thread")
     };
     let one_shot = !requests.is_empty();
     shared.queue.lock().unwrap().status_of = requests.last().and_then(|text| Req::parse(text).ok()).map(|req| req.id);
@@ -805,7 +934,8 @@ pub fn main(cli: Cli) -> i32 {
             last = Instant::now();
         }
         was_busy = busy;
-        let idle_left = (cli.idle > 0 && !busy && !one_shot).then(|| Duration::from_secs(cli.idle).saturating_sub(last.elapsed()));
+        let idle_left =
+            (cli.idle > 0 && !busy && !one_shot).then(|| Duration::from_secs(cli.idle).saturating_sub(last.elapsed()));
         if idle_left.is_some_and(|left| left.is_zero()) {
             break "idle";
         }
@@ -894,7 +1024,12 @@ pub fn main(cli: Cli) -> i32 {
         let q = shared.queue.lock().unwrap();
         (q.requests, q.cancelled, q.status)
     };
-    let mut bye = Ev::new("bye").f("why", why).f("requests", count).f("cancelled", cancelled).opt("threads", threads).f("children", children);
+    let mut bye = Ev::new("bye")
+        .f("why", why)
+        .f("requests", count)
+        .f("cancelled", cancelled)
+        .opt("threads", threads)
+        .f("children", children);
     if forced {
         bye = bye.f("forced", true);
     }
@@ -923,8 +1058,16 @@ mod tests {
 
     fn cx(stage: &Path, allow: &[&Path]) -> Cx {
         let out = Arc::new(Out::new(Box::new(std::io::sink()), Box::new(|| {})));
-        let roots = std::iter::once(stage).chain(allow.iter().copied()).map(|d| std::fs::canonicalize(d).unwrap()).collect();
-        Cx { out, stage: stage.to_string_lossy().into_owned(), roots, sys_root: String::new(), jobs: 2, limits: Limits { root: String::new(), thermal: None, battery_min: 0 } }
+        let roots =
+            std::iter::once(stage).chain(allow.iter().copied()).map(|d| std::fs::canonicalize(d).unwrap()).collect();
+        Cx {
+            out,
+            stage: stage.to_string_lossy().into_owned(),
+            roots,
+            sys_root: String::new(),
+            jobs: 2,
+            limits: Limits { root: String::new(), thermal: None, battery_min: 0 },
+        }
     }
 
     fn tmp(name: &str) -> PathBuf {
@@ -996,6 +1139,9 @@ mod tests {
 
     #[test]
     fn sizes_in_plain_words() {
-        assert_eq!([size_text(7), size_text(12_345), size_text(340_000_000), size_text(10_359_930_880)], ["7 bytes", "12 KB", "340 MB", "10.4 GB"]);
+        assert_eq!(
+            [size_text(7), size_text(12_345), size_text(340_000_000), size_text(10_359_930_880)],
+            ["7 bytes", "12 KB", "340 MB", "10.4 GB"]
+        );
     }
 }

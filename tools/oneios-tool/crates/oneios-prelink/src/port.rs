@@ -148,9 +148,19 @@ impl<'a> Side<'a> {
             let entry = image.entry(name)?;
             // a function ends at the next start or at the end of its section; each import stub (16 bytes in
             // __auth_stubs, 12 in __stubs) is a function of its own, so that calls through stubs pair too
-            let mut texts: Vec<(u64, u64)> = entry.sections.iter().filter(|s| s.segment == "__TEXT_EXEC" && s.size != 0).map(|s| (s.va, s.va + s.size)).collect();
+            let mut texts: Vec<(u64, u64)> = entry
+                .sections
+                .iter()
+                .filter(|s| s.segment == "__TEXT_EXEC" && s.size != 0)
+                .map(|s| (s.va, s.va + s.size))
+                .collect();
             if texts.is_empty() {
-                texts = entry.segments.iter().filter(|s| s.name == "__TEXT_EXEC" && s.filesize != 0).map(|s| (s.va, s.va + s.filesize)).collect();
+                texts = entry
+                    .segments
+                    .iter()
+                    .filter(|s| s.name == "__TEXT_EXEC" && s.filesize != 0)
+                    .map(|s| (s.va, s.va + s.filesize))
+                    .collect();
             }
             let mut starts = entry.function_starts()?;
             for s in entry.sections.iter().filter(|s| s.segment == "__TEXT_EXEC") {
@@ -191,7 +201,15 @@ impl<'a> Side<'a> {
         let by_start = functions.iter().enumerate().map(|(i, f)| (f.start, i)).collect();
         let mut sorted: Vec<(u64, usize)> = functions.iter().enumerate().map(|(i, f)| (f.start, i)).collect();
         sorted.sort_unstable();
-        Ok(Side { image, fixups, functions, by_start, sorted, entries: names.to_vec(), sha256: oneios_common::sha256_hex(raw) })
+        Ok(Side {
+            image,
+            fixups,
+            functions,
+            by_start,
+            sorted,
+            entries: names.to_vec(),
+            sha256: oneios_common::sha256_hex(raw),
+        })
     }
 
     /// The function holding `address`.
@@ -202,7 +220,10 @@ impl<'a> Side<'a> {
     }
 
     fn mapped(&self, address: u64) -> bool {
-        self.image.segments.iter().any(|s| s.name != "__LINKEDIT" && s.size != 0 && s.va <= address && address < s.va + s.size)
+        self.image
+            .segments
+            .iter()
+            .any(|s| s.name != "__LINKEDIT" && s.size != 0 && s.va <= address && address < s.va + s.size)
     }
 }
 
@@ -277,7 +298,8 @@ fn order(from: &Side, to: &Side, map: &mut Map, queue: &mut VecDeque<usize>) -> 
     let mut added = 0;
     for entry in 0..from.entries.len() {
         let list = |side: &Side| -> Vec<usize> {
-            let mut v: Vec<usize> = side.functions.iter().enumerate().filter(|(_, f)| f.entry == entry).map(|(i, _)| i).collect();
+            let mut v: Vec<usize> =
+                side.functions.iter().enumerate().filter(|(_, f)| f.entry == entry).map(|(i, _)| i).collect();
             v.sort_by_key(|&i| side.functions[i].start);
             v
         };
@@ -301,13 +323,16 @@ fn order(from: &Side, to: &Side, map: &mut Map, queue: &mut VecDeque<usize>) -> 
         bounds.push((la.len() as isize, lb.len() as isize));
         for w in bounds.windows(2) {
             let ((a0, b0), (a1, b1)) = (w[0], w[1]);
-            let gap_a: Vec<usize> = ((a0 + 1)..a1).map(|p| la[p as usize]).filter(|i| !map.function.contains_key(i)).collect();
-            let gap_b: Vec<usize> = ((b0 + 1)..b1).map(|p| lb[p as usize]).filter(|i| !map.taken.contains_key(i)).collect();
+            let gap_a: Vec<usize> =
+                ((a0 + 1)..a1).map(|p| la[p as usize]).filter(|i| !map.function.contains_key(i)).collect();
+            let gap_b: Vec<usize> =
+                ((b0 + 1)..b1).map(|p| lb[p as usize]).filter(|i| !map.taken.contains_key(i)).collect();
             if gap_a.is_empty() || gap_a.len() != gap_b.len() {
                 continue;
             }
             let close = gap_a.iter().zip(&gap_b).all(|(&ia, &ib)| {
-                let (x, y) = (from.functions[ia].end - from.functions[ia].start, to.functions[ib].end - to.functions[ib].start);
+                let (x, y) =
+                    (from.functions[ia].end - from.functions[ia].start, to.functions[ib].end - to.functions[ib].start);
                 4 * x.abs_diff(y) <= x.max(y)
             });
             if !close {
@@ -332,7 +357,11 @@ fn lcs(a: &[u32], b: &[u32]) -> Option<HashMap<usize, usize>> {
     let mut table = vec![0u32; (n + 1) * (m + 1)];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            table[i * (m + 1) + j] = if a[i] == b[j] { table[(i + 1) * (m + 1) + j + 1] + 1 } else { table[(i + 1) * (m + 1) + j].max(table[i * (m + 1) + j + 1]) };
+            table[i * (m + 1) + j] = if a[i] == b[j] {
+                table[(i + 1) * (m + 1) + j + 1] + 1
+            } else {
+                table[(i + 1) * (m + 1) + j].max(table[i * (m + 1) + j + 1])
+            };
         }
     }
     let (mut i, mut j, mut out) = (0, 0, HashMap::new());
@@ -369,20 +398,35 @@ impl<'a> Porter<'a> {
         if let Some(&ia) = self.from.by_start.get(&a) {
             let &(ib, how) = self.map.function.get(&ia)?;
             let same = self.from.functions[ia].key == self.to.functions[ib].key;
-            return Some(Carried { to: self.to.functions[ib].start, sure: how != How::Order, how: format!("{}{}", how.name(), if same { "" } else { ", shape changed" }) });
+            return Some(Carried {
+                to: self.to.functions[ib].start,
+                sure: how != How::Order,
+                how: format!("{}{}", how.name(), if same { "" } else { ", shape changed" }),
+            });
         }
         if let Some(ia) = self.from.holding(a) {
             let &(ib, how) = self.map.function.get(&ia)?;
             let (fa, fb) = (&self.from.functions[ia], &self.to.functions[ib]);
             let offset = a - fa.start;
             if fa.key == fb.key {
-                return Some(Carried { to: fb.start + offset, sure: how != How::Order, how: format!("{} (+{offset:#x})", how.name()) });
+                return Some(Carried {
+                    to: fb.start + offset,
+                    sure: how != How::Order,
+                    how: format!("{} (+{offset:#x})", how.name()),
+                });
             }
             if offset % 4 != 0 {
                 return None;
             }
             let at = lcs(&fa.shape, &fb.shape)?.get(&(offset as usize / 4)).copied()?;
-            return Some(Carried { to: fb.start + 4 * at as u64, sure: false, how: format!("{} (+{offset:#x}), shape changed: the instruction the two shapes have in common", how.name()) });
+            return Some(Carried {
+                to: fb.start + 4 * at as u64,
+                sure: false,
+                how: format!(
+                    "{} (+{offset:#x}), shape changed: the instruction the two shapes have in common",
+                    how.name()
+                ),
+            });
         }
         if let Some(b) = self.map.data(a) {
             return Some(Carried { to: b, sure: true, how: "data".into() });
@@ -393,13 +437,25 @@ impl<'a> Porter<'a> {
         for d in (8..=64u64).step_by(8) {
             let Some(q) = self.map.data(a + d) else { continue };
             let b = q.checked_sub(d)?;
-            let same = (0..d).step_by(8).all(|w| match (self.from.fixups.get(&(a + w)), self.to.fixups.get(&(b + w))) {
-                (Some(x), Some(y)) => x.meta() == y.meta() && self.pairs(x.target, y.target),
-                (None, None) => self.from.image.read(a + w, 8).is_some() && self.from.image.read(a + w, 8) == self.to.image.read(b + w, 8),
-                _ => false,
-            });
+            let same =
+                (0..d).step_by(8).all(|w| match (self.from.fixups.get(&(a + w)), self.to.fixups.get(&(b + w))) {
+                    (Some(x), Some(y)) => x.meta() == y.meta() && self.pairs(x.target, y.target),
+                    (None, None) => {
+                        self.from.image.read(a + w, 8).is_some()
+                            && self.from.image.read(a + w, 8) == self.to.image.read(b + w, 8)
+                    }
+                    _ => false,
+                });
             if same {
-                return Some(Carried { to: b, sure: false, how: format!("data, {d} bytes before the pair {} -> {}, the words between the same", hex(a + d), hex(q)) });
+                return Some(Carried {
+                    to: b,
+                    sure: false,
+                    how: format!(
+                        "data, {d} bytes before the pair {} -> {}, the words between the same",
+                        hex(a + d),
+                        hex(q)
+                    ),
+                });
             }
             break; // the nearest pair only
         }
@@ -413,10 +469,22 @@ impl<'a> Porter<'a> {
         for w in (0..32u64).step_by(8) {
             let Some(fix) = self.from.fixups.get(&(a + w)) else { continue };
             let Some(name) = cstr(&self.from.image, fix.target) else { continue };
-            let mut found = self.to.fixups.iter().filter(|(_, y)| y.meta() == fix.meta() && cstr(&self.to.image, y.target) == Some(name)).map(|(&site, _)| site);
+            let mut found = self
+                .to
+                .fixups
+                .iter()
+                .filter(|(_, y)| y.meta() == fix.meta() && cstr(&self.to.image, y.target) == Some(name))
+                .map(|(&site, _)| site);
             let (Some(site), None) = (found.next(), found.next()) else { return None };
             let b = site.checked_sub(w)?;
-            return Some(Carried { to: b, sure: false, how: format!("data, named by its content: the one pointer to \"{}\" at +{w}", String::from_utf8_lossy(name)) });
+            return Some(Carried {
+                to: b,
+                sure: false,
+                how: format!(
+                    "data, named by its content: the one pointer to \"{}\" at +{w}",
+                    String::from_utf8_lossy(name)
+                ),
+            });
         }
         None
     }
@@ -457,11 +525,12 @@ impl<'a> Porter<'a> {
                     return Ok(());
                 }
                 let Some(address) = is_address(text) else { return Ok(()) };
-                let (original, linked) = if !self.from.mapped(address) && self.from.mapped(address.wrapping_sub(LINKED_SLIDE)) {
-                    (address - LINKED_SLIDE, true)
-                } else {
-                    (address, false)
-                };
+                let (original, linked) =
+                    if !self.from.mapped(address) && self.from.mapped(address.wrapping_sub(LINKED_SLIDE)) {
+                        (address - LINKED_SLIDE, true)
+                    } else {
+                        (address, false)
+                    };
                 if !self.from.mapped(original) {
                     return Ok(());
                 }
@@ -509,19 +578,31 @@ impl<'a> Porter<'a> {
     }
 
     fn digest(&self, address: u64, size: u64) -> Result<String> {
-        let bytes = self.to.image.read(address, size).ok_or_else(|| anyhow!("{} +{size}: not in the TO kernelcache", hex(address)))?;
+        let bytes = self
+            .to
+            .image
+            .read(address, size)
+            .ok_or_else(|| anyhow!("{} +{size}: not in the TO kernelcache", hex(address)))?;
         Ok(oneios_common::sha256_hex(bytes))
     }
 
     fn recheck_dict(&self, value: &mut Value, out: &mut Walked) -> Result<()> {
-        let (Some(address), Some(size), Some(_)) = (value.get("address").and_then(Value::as_str), value.get("size"), value.get("sha256")) else { return Ok(()) };
+        let (Some(address), Some(size), Some(_)) =
+            (value.get("address").and_then(Value::as_str), value.get("size"), value.get("sha256"))
+        else {
+            return Ok(());
+        };
         let new = unhex(address)?;
         let size = match size {
             Value::Int(n) => *n as u64,
             Value::Str(s) => unhex(s)?,
             _ => return Ok(()),
         };
-        let old = self.map.taken.get(&self.to.by_start.get(&new).copied().unwrap_or(usize::MAX)).map(|&ia| self.from.functions[ia].start);
+        let old = self
+            .map
+            .taken
+            .get(&self.to.by_start.get(&new).copied().unwrap_or(usize::MAX))
+            .map(|&ia| self.from.functions[ia].start);
         let size = self.check_size(old, new, size);
         value.set("size", size as i128);
         value.set("sha256", self.digest(new, size)?);
@@ -541,7 +622,6 @@ impl<'a> Porter<'a> {
         Ok(())
     }
 }
-
 
 /// A struct field an instruction reaches: (the instruction with its registers and offset masked out, the byte
 /// offset), for LDR/STR (unsigned offset), LDUR/STUR, LDP/STP (signed offset) and ADD (immediate, 64-bit) off a
@@ -575,10 +655,13 @@ fn field_offset(word: u32) -> Option<(u32, u64)> {
 
 /// A shape with every field offset masked out, so that two builds' functions align across a moved field.
 fn coarse(shape: &[u32]) -> Vec<u32> {
-    shape.iter().map(|&w| match field_offset(w) {
-        Some((class, _)) => class | 0x3e0 & w | 0x1f & w,
-        None => w,
-    }).collect()
+    shape
+        .iter()
+        .map(|&w| match field_offset(w) {
+            Some((class, _)) => class | 0x3e0 & w | 0x1f & w,
+            None => w,
+        })
+        .collect()
 }
 
 /// One field's votes: TO offset -> (sure votes, unsure votes).
@@ -595,10 +678,15 @@ impl<'a> Porter<'a> {
             }
             let Some(&(ib, how)) = self.map.function.get(&ia) else { continue };
             let (fa, fb) = (&self.from.functions[ia], &self.to.functions[ib]);
-            let wanted: Vec<(usize, u32, &String)> = fa.shape.iter().enumerate().filter_map(|(i, &w)| {
-                let (class, offset) = field_offset(w)?;
-                fields.iter().find(|(_, v)| *v == offset).map(|(n, _)| (i, class, n))
-            }).collect();
+            let wanted: Vec<(usize, u32, &String)> = fa
+                .shape
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &w)| {
+                    let (class, offset) = field_offset(w)?;
+                    fields.iter().find(|(_, v)| *v == offset).map(|(n, _)| (i, class, n))
+                })
+                .collect();
             if wanted.is_empty() {
                 continue;
             }
@@ -619,7 +707,11 @@ impl<'a> Porter<'a> {
                     continue;
                 }
                 let slot = votes.get_mut(name).unwrap().entry(offset_to).or_default();
-                if sure { slot.0 += 1 } else { slot.1 += 1 }
+                if sure {
+                    slot.0 += 1
+                } else {
+                    slot.1 += 1
+                }
             }
         }
         votes
@@ -628,11 +720,21 @@ impl<'a> Porter<'a> {
 
 /// `--fields KEY`: the record's KEY object of field offsets, read again from TO's code (see the header). Returns the
 /// report lines; a field with no vote, or with votes for several offsets, is an error unless `loose`.
-fn port_fields(porter: &Porter, record: &mut Value, keys: &[String], low: u64, high: u64, loose: bool) -> Result<Vec<Value>> {
+fn port_fields(
+    porter: &Porter,
+    record: &mut Value,
+    keys: &[String],
+    low: u64,
+    high: u64,
+    loose: bool,
+) -> Result<Vec<Value>> {
     let mut lines = Vec::new();
     for key in keys {
-        let Some(Value::Dict(items)) = record.get(key) else { bail!("--fields {key}: the record has no object \"{key}\"") };
-        let fields: Vec<(String, u64)> = items.iter().filter_map(|(n, v)| v.as_int().map(|i| (n.clone(), i as u64))).collect();
+        let Some(Value::Dict(items)) = record.get(key) else {
+            bail!("--fields {key}: the record has no object \"{key}\"")
+        };
+        let fields: Vec<(String, u64)> =
+            items.iter().filter_map(|(n, v)| v.as_int().map(|i| (n.clone(), i as u64))).collect();
         let votes = porter.field_votes(low, high, &fields);
         let mut new = Value::dict();
         for (name, old) in &fields {
@@ -659,10 +761,15 @@ fn port_record(porter: &Porter, input: &str, output: &str, fields: &[String], lo
     let mut summary = Value::dict();
     // the field offsets first, while "family_text" still names FROM's range
     let from_vtable = record.get("vtable").and_then(Value::as_str).and_then(|v| unhex(v).ok());
-    let range = record.get("family_text").and_then(Value::as_list).and_then(|l| Some((unhex(l.first()?.as_str()?).ok()?, unhex(l.get(1)?.as_str()?).ok()?)));
+    let range = record
+        .get("family_text")
+        .and_then(Value::as_list)
+        .and_then(|l| Some((unhex(l.first()?.as_str()?).ok()?, unhex(l.get(1)?.as_str()?).ok()?)));
     match (fields.is_empty(), range) {
         (true, _) => {}
-        (false, Some((low, high))) => summary.set("fields", Value::List(port_fields(porter, &mut record, fields, low, high, loose)?)),
+        (false, Some((low, high))) => {
+            summary.set("fields", Value::List(port_fields(porter, &mut record, fields, low, high, loose)?))
+        }
         (false, None) => {}
     }
     summary.set("in", input);
@@ -678,7 +785,10 @@ fn port_record(porter: &Porter, input: &str, output: &str, fields: &[String], lo
                     porter.rewrite(&mut element, &mut walked)?;
                     checks += walked.checks;
                     if !walked.missing.is_empty() {
-                        left.push(Value::str(format!("{key}[{index}]: {} not carried over", walked.missing.join(", "))));
+                        left.push(Value::str(format!(
+                            "{key}[{index}]: {} not carried over",
+                            walked.missing.join(", ")
+                        )));
                         continue;
                     }
                     if !walked.review.is_empty() {
@@ -711,22 +821,34 @@ fn port_record(porter: &Porter, input: &str, output: &str, fields: &[String], lo
     // error; a slot whose two functions are not a pair of the map is marked. A slot the record holds as FROM's vtable
     // does takes TO's function; one it holds otherwise (a pure slot under its callers' diversity) keeps the record's
     // diversity and its function as carried. Slots of another shape (the hid layout's objects) were walked above.
-    let pairs = |slots: &Value| slots.as_list().is_some_and(|l| l.iter().all(|s| matches!(s.as_list(), Some([Value::Str(_), Value::Str(_)]))));
-    if let (Some(from_vtable), Some(vtable), Some(Value::List(slots))) = (from_vtable, record.get("vtable").and_then(Value::as_str).map(str::to_string), record.get("slots").filter(|s| pairs(s)).cloned()) {
+    let pairs = |slots: &Value| {
+        slots.as_list().is_some_and(|l| l.iter().all(|s| matches!(s.as_list(), Some([Value::Str(_), Value::Str(_)]))))
+    };
+    if let (Some(from_vtable), Some(vtable), Some(Value::List(slots))) = (
+        from_vtable,
+        record.get("vtable").and_then(Value::as_str).map(str::to_string),
+        record.get("slots").filter(|s| pairs(s)).cloned(),
+    ) {
         let vtable = unhex(&vtable)?;
         let (mut moved, mut fixed) = (0u64, Vec::new());
         for (i, slot) in slots.iter().enumerate() {
             let at = |v: u64| v + 16 + 8 * i as u64;
-            let (Some(fa), Some(fb)) = (porter.from.fixups.get(&at(from_vtable)), porter.to.fixups.get(&at(vtable))) else {
+            let (Some(fa), Some(fb)) = (porter.from.fixups.get(&at(from_vtable)), porter.to.fixups.get(&at(vtable)))
+            else {
                 bail!("{input}: slot {i}: no pointer in FROM's vtable {} or TO's {}", hex(from_vtable), hex(vtable));
             };
             if fa.meta() != fb.meta() {
                 bail!("{input}: slot {i}: TO's pointer is {:?}, FROM's {:?} (another method)", fb.meta(), fa.meta());
             }
             if !porter.pairs(fa.target, fb.target) {
-                marked.push(Value::str(format!("slots[{i}]: {} -> {}: not a pair of the map (taken from TO's vtable)", hex(fa.target), hex(fb.target))));
+                marked.push(Value::str(format!(
+                    "slots[{i}]: {} -> {}: not a pair of the map (taken from TO's vtable)",
+                    hex(fa.target),
+                    hex(fb.target)
+                )));
             }
-            let ported = slot.as_list().and_then(|s| Some((s.first()?.as_str()?.to_string(), s.get(1)?.as_str()?.to_string())));
+            let ported =
+                slot.as_list().and_then(|s| Some((s.first()?.as_str()?.to_string(), s.get(1)?.as_str()?.to_string())));
             let Some((target, diversity)) = ported else { bail!("{input}: slots[{i}] is not [function, diversity]") };
             let as_vtable = u64::from(fa.diversity) == unhex(&diversity)?;
             let mut row = Value::list();
@@ -743,13 +865,20 @@ fn port_record(porter: &Porter, input: &str, output: &str, fields: &[String], lo
         }
         if let Some(next) = porter.to.fixups.get(&(vtable + 16 + 8 * slots.len() as u64)) {
             if porter.to.by_start.contains_key(&next.target) && next.auth {
-                marked.push(Value::str(format!("slots: TO's vtable {} has a pointer after slot {} (a slot more?)", hex(vtable), slots.len() - 1)));
+                marked.push(Value::str(format!(
+                    "slots: TO's vtable {} has a pointer after slot {} (a slot more?)",
+                    hex(vtable),
+                    slots.len() - 1
+                )));
             }
         }
         record.set("slots", Value::List(fixed));
         summary.set("slots_read_again", slots.len() as i128);
         summary.set("slots_not_as_carried", moved as i128);
-        println!("port: {input}: {} vtable slots read again from the two vtables, {moved} not where the map put them", slots.len());
+        println!(
+            "port: {input}: {} vtable slots read again from the two vtables, {moved} not where the map put them",
+            slots.len()
+        );
     }
     let mut ported = Value::dict();
     ported.set("from_kernelcache_sha256", porter.from.sha256.as_str());
@@ -772,7 +901,12 @@ pub fn run(args: Args) -> Result<()> {
     let (raw_a, raw_b) = (oneios_common::Map::open(&args.from)?, oneios_common::Map::open(&args.to)?);
     let (ia, ib) = (Image::new(&raw_a, 0)?, Image::new(&raw_b, 0)?);
     let names: Vec<String> = ia.entries.keys().filter(|n| ib.entries.contains_key(*n)).cloned().collect();
-    let only: Vec<&String> = ia.entries.keys().filter(|n| !ib.entries.contains_key(*n)).chain(ib.entries.keys().filter(|n| !ia.entries.contains_key(*n))).collect();
+    let only: Vec<&String> = ia
+        .entries
+        .keys()
+        .filter(|n| !ib.entries.contains_key(*n))
+        .chain(ib.entries.keys().filter(|n| !ia.entries.contains_key(*n)))
+        .collect();
     let (from, to) = (Side::new(&raw_a, &names)?, Side::new(&raw_b, &names)?);
     let mut map = Map { function: HashMap::new(), taken: HashMap::new(), data_votes: HashMap::new(), conflicts: 0 };
     let mut queue = VecDeque::new();
@@ -785,10 +919,13 @@ pub fn run(args: Args) -> Result<()> {
         c
     };
     let (ka, kb) = (count(&from), count(&to));
-    let mut unique: Vec<(usize, usize)> = ka.iter().filter_map(|(k, v)| match (v.as_slice(), kb.get(k).map(Vec::as_slice)) {
-        ([a], Some([b])) => Some((*a, *b)),
-        _ => None,
-    }).collect();
+    let mut unique: Vec<(usize, usize)> = ka
+        .iter()
+        .filter_map(|(k, v)| match (v.as_slice(), kb.get(k).map(Vec::as_slice)) {
+            ([a], Some([b])) => Some((*a, *b)),
+            _ => None,
+        })
+        .collect();
     unique.sort_unstable();
     for (a, b) in unique {
         map.pair(a, b, How::Shape, &mut queue);
@@ -863,7 +1000,11 @@ pub fn run(args: Args) -> Result<()> {
         let summary = port_record(&porter, input, output, &args.fields, args.fields_loose)?;
         let left = summary.get("left_out").and_then(Value::as_list).map_or(0, |l| l.len());
         let review = summary.get("review").and_then(Value::as_list).map_or(0, |l| l.len());
-        println!("port: {input} -> {output}: {} kept ({review} to review), {left} left out, {} checks read again", summary.get("kept").and_then(Value::as_int).unwrap_or(0), summary.get("checks_read_again").and_then(Value::as_int).unwrap_or(0));
+        println!(
+            "port: {input} -> {output}: {} kept ({review} to review), {left} left out, {} checks read again",
+            summary.get("kept").and_then(Value::as_int).unwrap_or(0),
+            summary.get("checks_read_again").and_then(Value::as_int).unwrap_or(0)
+        );
         left_total += left;
         report.push(summary);
     }

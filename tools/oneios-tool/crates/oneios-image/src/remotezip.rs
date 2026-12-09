@@ -20,8 +20,8 @@
 //! The ZIP directory is read here (70 lines: the end record, its ZIP64 form, the entries): the reader needs the
 //! directory alone, from two range requests, and each member's own header only when that member is read.
 
-pub use crate::transfer::{download, Fetched, Frontier, Result, Source, CHUNK};
 use crate::transfer::Part;
+pub use crate::transfer::{download, Fetched, Frontier, Result, Source, CHUNK};
 use oneios_common::job;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -58,7 +58,8 @@ fn directory(source: &Source) -> Result<Vec<Info>> {
     // the end record is the last 22 bytes, or before a comment of up to 64 KiB; the ZIP64 locator is 20 bytes before it
     let tail_start = source.size.saturating_sub(22 + 65535 + 20);
     let tail = source.read(tail_start, source.size.saturating_sub(1))?;
-    let end = (0..tail.len().saturating_sub(21)).rev().find(|&at| &tail[at..at + 4] == b"PK\x05\x06").ok_or_else(not_zip)?;
+    let end =
+        (0..tail.len().saturating_sub(21)).rev().find(|&at| &tail[at..at + 4] == b"PK\x05\x06").ok_or_else(not_zip)?;
     let (mut count, mut size, mut offset) = (u16_at(&tail, end + 10), u32_at(&tail, end + 12), u32_at(&tail, end + 16));
     if end >= 20 && &tail[end - 20..end - 16] == b"PK\x06\x07" {
         let record = source.read(u64_at(&tail, end - 12), u64_at(&tail, end - 12) + 55)?;
@@ -73,7 +74,8 @@ fn directory(source: &Source) -> Result<Vec<Info>> {
         if at + 46 > data.len() || &data[at..at + 4] != b"PK\x01\x02" {
             return Err(not_zip());
         }
-        let (name_len, extra_len, comment_len) = (u16_at(&data, at + 28) as usize, u16_at(&data, at + 30) as usize, u16_at(&data, at + 32) as usize);
+        let (name_len, extra_len, comment_len) =
+            (u16_at(&data, at + 28) as usize, u16_at(&data, at + 30) as usize, u16_at(&data, at + 32) as usize);
         let mut info = Info {
             filename: String::from_utf8_lossy(&data[at + 46..at + 46 + name_len]).into_owned(),
             file_size: u32_at(&data, at + 24),
@@ -159,7 +161,9 @@ impl RemoteZip {
             0 => packed,
             8 => {
                 let mut data = Vec::with_capacity(info.file_size as usize);
-                flate2::read::DeflateDecoder::new(&packed[..]).read_to_end(&mut data).map_err(|e| format!("{}: {e}", info.filename))?;
+                flate2::read::DeflateDecoder::new(&packed[..])
+                    .read_to_end(&mut data)
+                    .map_err(|e| format!("{}: {e}", info.filename))?;
                 data
             }
             other => return Err(format!("{}: compression method {other} is not supported", info.filename)),
@@ -181,7 +185,14 @@ impl RemoteZip {
     }
 
     /// Fetch one member to the path out, `chunk` bytes at a time. Returns (size, crc32).
-    pub fn get(&self, name: &str, out: &str, jobs: usize, chunk: u64, log: &(dyn Fn(String) + Sync)) -> Result<(u64, u32)> {
+    pub fn get(
+        &self,
+        name: &str,
+        out: &str,
+        jobs: usize,
+        chunk: u64,
+        log: &(dyn Fn(String) + Sync),
+    ) -> Result<(u64, u32)> {
         let info = self.find(name)?;
         if info.compress_type != 0 && info.compress_type != 8 {
             return Err(format!("{}: compression method {} is not supported", info.filename, info.compress_type));
@@ -189,7 +200,8 @@ impl RemoteZip {
         if info.flag_bits & 1 != 0 {
             return Err(format!("{}: encrypted ZIP member", info.filename));
         }
-        if std::fs::metadata(out).is_ok_and(|m| m.is_file() && m.len() == info.file_size) && crc_file(out)? == info.crc {
+        if std::fs::metadata(out).is_ok_and(|m| m.is_file() && m.len() == info.file_size) && crc_file(out)? == info.crc
+        {
             job::count(info.compress_size);
             log(format!("{}: already complete", info.filename));
             return Ok((info.file_size, info.crc));
@@ -197,7 +209,16 @@ impl RemoteZip {
         let stored = info.compress_type == 0;
         let part = format!("{out}{}", if stored { ".part" } else { ".deflate.part" });
         let state_path = format!("{part}.state");
-        let parts: Vec<job::Temp> = if self.keep_parts { Vec::new() } else { vec![job::temp(&part), job::temp(&state_path), job::temp(format!("{state_path}.tmp")), job::temp(format!("{out}.part"))] };
+        let parts: Vec<job::Temp> = if self.keep_parts {
+            Vec::new()
+        } else {
+            vec![
+                job::temp(&part),
+                job::temp(&state_path),
+                job::temp(format!("{state_path}.tmp")),
+                job::temp(format!("{out}.part")),
+            ]
+        };
         if let Err(e) = self.packed(info, &part, jobs, chunk, log) {
             // (a request that was paused when the process ended keeps its part: the user had it on hold)
             if job::held_at_the_end() {
@@ -216,7 +237,10 @@ impl RemoteZip {
         let size = std::fs::metadata(&tmp).map_err(|e| format!("{tmp}: {e}"))?.len();
         if crc != info.crc || size != info.file_size {
             let _ = std::fs::remove_file(&state_path);
-            return Err(format!("{}: CRC-32 {crc:08x}, the archive says {:08x}; chunk list reset, run again", info.filename, info.crc));
+            return Err(format!(
+                "{}: CRC-32 {crc:08x}, the archive says {:08x}; chunk list reset, run again",
+                info.filename, info.crc
+            ));
         }
         std::fs::rename(&tmp, out).map_err(|e| format!("{out}: {e}"))?;
         let _ = std::fs::remove_file(&state_path);
@@ -232,9 +256,26 @@ impl RemoteZip {
     /// The member's packed bytes into `part`, in pieces of `chunk` bytes, `jobs` connections at a time. The part's
     /// state file (`PART.state`, transfer.rs) lists what is there and names the member, so a later run fetches the
     /// rest only.
-    fn packed(&self, info: &Info, part: &str, jobs: usize, chunk: u64, log: &(dyn Fn(String) + Sync)) -> Result<Fetched> {
+    fn packed(
+        &self,
+        info: &Info,
+        part: &str,
+        jobs: usize,
+        chunk: u64,
+        log: &(dyn Fn(String) + Sync),
+    ) -> Result<Fetched> {
         let what = format!("member {:08x} {}", info.crc, info.filename);
-        let part = Part { name: &info.filename, what, offset: self.data_start(info)?, length: info.compress_size, path: part, connections: jobs, piece: chunk, whole: false, frontier: None };
+        let part = Part {
+            name: &info.filename,
+            what,
+            offset: self.data_start(info)?,
+            length: info.compress_size,
+            path: part,
+            connections: jobs,
+            piece: chunk,
+            whole: false,
+            frontier: None,
+        };
         self.source.fetch(&part, log)
     }
 }
@@ -283,15 +324,22 @@ fn command(args: &[String]) -> Result<bool> {
                     8 => "deflate".to_string(),
                     other => other.to_string(),
                 };
-                let _ = writeln!(out, "{:>13} {:>13} {method:<7} {:08x} {}", i.file_size, i.compress_size, i.crc, i.filename);
+                let _ = writeln!(
+                    out,
+                    "{:>13} {:>13} {method:<7} {:08x} {}",
+                    i.file_size, i.compress_size, i.crc, i.filename
+                );
             }
         }
         ("cat", [member, ..]) => out.write_all(&z.read(member)?).map_err(|e| e.to_string())?,
-        ("head", [member, count, ..]) => out.write_all(&z.head(member, count.parse().map_err(|_| format!("{count} is not a number of bytes"))?)?).map_err(|e| e.to_string())?,
+        ("head", [member, count, ..]) => out
+            .write_all(&z.head(member, count.parse().map_err(|_| format!("{count} is not a number of bytes"))?)?)
+            .map_err(|e| e.to_string())?,
         ("get", [outdir, members @ ..]) => {
             drop(out);
             // (8 requests at a time; `oneios-tool --jobs N remotezip get` names another count, as -j N does)
-            let (mut jobs, mut names, mut words) = (if job::jobs_given() { job::jobs() } else { 8 }, Vec::new(), members.iter());
+            let (mut jobs, mut names, mut words) =
+                (if job::jobs_given() { job::jobs() } else { 8 }, Vec::new(), members.iter());
             while let Some(word) = words.next() {
                 match word.as_str() {
                     "-j" => jobs = words.next().and_then(|n| n.parse().ok()).ok_or("-j needs a number")?,

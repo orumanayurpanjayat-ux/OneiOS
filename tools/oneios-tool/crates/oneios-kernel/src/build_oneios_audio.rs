@@ -52,7 +52,8 @@ use anyhow::Result;
 use oneios_common::json::Value;
 use std::path::{Path, PathBuf};
 
-const REQUIRED: [&str; 4] = ["_oneios_audio_start", "_droidvm_snd_start", "_droidvm_audio_attach", "__GLOBAL__sub_I_DroidVMAudio.cpp"];
+const REQUIRED: [&str; 4] =
+    ["_oneios_audio_start", "_droidvm_snd_start", "_droidvm_audio_attach", "__GLOBAL__sub_I_DroidVMAudio.cpp"];
 
 /// DroidVMAudio.cpp with the UIDs and the speaker's output latency from boot arguments, and the Actuator device.
 pub fn staged_text(text: String) -> Result<String> {
@@ -75,11 +76,27 @@ pub fn main() -> Result<()> {
     }
     let here = ctx.repo.join("kernel/patches/oneios-hosted/audio");
     let package = ctx.repo.join("external/UniXNU-droidvm/package");
-    let (transport, devices, start) = (package.join("DroidVMVirtioSnd.c"), package.join("DroidVMAudio.cpp"), here.join("OneiOSAudio.c"));
-    gen::need_files(&[ctx.repo.join("drivers/sources.txt"), transport.clone(), devices.clone(), start.clone(), package.join("DroidVMDmaRegion.h"),
-                      ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"), ctx.records.join("osfmk/DEVELOPMENT/startup.o.json")],
-                    |path| format!("build-oneios-audio: {} missing (scripts/setup/get-references.sh UniXNU-droidvm; kernel/fetch.sh)", path.display()))?;
-    let out = gen::env("ONEIOS_AUDIO_OUT").map(|o| gen::pypath(&o)).unwrap_or_else(|| ctx.tree.join("build/oneios-audio"));
+    let (transport, devices, start) =
+        (package.join("DroidVMVirtioSnd.c"), package.join("DroidVMAudio.cpp"), here.join("OneiOSAudio.c"));
+    gen::need_files(
+        &[
+            ctx.repo.join("drivers/sources.txt"),
+            transport.clone(),
+            devices.clone(),
+            start.clone(),
+            package.join("DroidVMDmaRegion.h"),
+            ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"),
+            ctx.records.join("osfmk/DEVELOPMENT/startup.o.json"),
+        ],
+        |path| {
+            format!(
+                "build-oneios-audio: {} missing (scripts/setup/get-references.sh UniXNU-droidvm; kernel/fetch.sh)",
+                path.display()
+            )
+        },
+    )?;
+    let out =
+        gen::env("ONEIOS_AUDIO_OUT").map(|o| gen::pypath(&o)).unwrap_or_else(|| ctx.tree.join("build/oneios-audio"));
     gen::mkdirs(&out)?;
 
     let compile = Compile { ctx: &ctx, shown: 8000 };
@@ -87,18 +104,29 @@ pub fn main() -> Result<()> {
         ["-I".to_string(), gen::s(&package)].into_iter().chain(extra.iter().map(|e| e.to_string())).collect()
     };
     let mach = ctx.record("mach")?;
-    let transport_object = compile.object(&mach, &transport, &out.join("DroidVMVirtioSnd.o"), &include(&["-DDROIDVM_DEVICE_DYNAMIC=1"]))?;
+    let transport_object = compile.object(
+        &mach,
+        &transport,
+        &out.join("DroidVMVirtioSnd.o"),
+        &include(&["-DDROIDVM_DEVICE_DYNAMIC=1"]),
+    )?;
     let start_object = compile.object(&mach, &start, &out.join("OneiOSAudio.o"), &include(&[]))?;
     let staged = stage_audio(&devices, &out)?;
     let devices_object = compile.object(&ctx.record("iokit")?, &staged, &out.join("DroidVMAudio.o"), &include(&[]))?;
     let late = devices_object.with_extension("late.o");
-    gen::late_object(&gen::which("llvm-objcopy", "objcopy"), &devices_object, &late, &["__DATA,__mod_init_func"],
-                     "__GLOBAL__sub_I_DroidVMAudio.cpp")?;
+    gen::late_object(
+        &gen::which("llvm-objcopy", "objcopy"),
+        &devices_object,
+        &late,
+        &["__DATA,__mod_init_func"],
+        "__GLOBAL__sub_I_DroidVMAudio.cpp",
+    )?;
     let objects = [transport_object, start_object, late.clone()];
     let archive = out.join("liboneiosaudio.a");
     gen::archive(&archive, &objects)?;
     gen::require_definitions(&ctx, &archive, &REQUIRED)?;
-    let sections = gen::capture(&[gen::which("llvm-objdump", "objdump"), "-h".into(), gen::s(&late)], None, None)?.stdout;
+    let sections =
+        gen::capture(&[gen::which("llvm-objdump", "objdump"), "-h".into(), gen::s(&late)], None, None)?.stdout;
     if sections.contains("__mod_init_func") {
         fail!("build-oneios-audio: DroidVMAudio.late.o still has a __mod_init_func section: its classes would register twice");
     }
@@ -110,7 +138,11 @@ pub fn main() -> Result<()> {
     let mut listing = Value::dict();
     listing.set("sources", list);
     gen::write_json(&out.join("objects.json"), &listing, 2)?;
-    println!("build-oneios-audio: {} ({} objects: the virtio-snd transport, the Speaker, Mic and Actuator IOAudio2Devices, \
-              the start; output latency {OUTPUT_LATENCY} frames)", archive.display(), objects.len());
+    println!(
+        "build-oneios-audio: {} ({} objects: the virtio-snd transport, the Speaker, Mic and Actuator IOAudio2Devices, \
+              the start; output latency {OUTPUT_LATENCY} frames)",
+        archive.display(),
+        objects.len()
+    );
     Ok(())
 }

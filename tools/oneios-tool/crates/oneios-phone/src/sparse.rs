@@ -55,7 +55,11 @@ pub fn hole_block(file: &File) -> usize {
     let mut block = match unsafe { libc::fstatvfs(file.as_raw_fd(), vfs.as_mut_ptr()) } {
         0 => {
             let vfs = unsafe { vfs.assume_init() };
-            if vfs.f_frsize != 0 { vfs.f_frsize as usize } else { vfs.f_bsize as usize }
+            if vfs.f_frsize != 0 {
+                vfs.f_frsize as usize
+            } else {
+                vfs.f_bsize as usize
+            }
         }
         _ => 0,
     };
@@ -63,7 +67,11 @@ pub fn hole_block(file: &File) -> usize {
         // SAFETY: sysconf reads a constant of the system.
         block = block.max(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0) as usize);
     }
-    if block.is_power_of_two() && (512..=BUFFER).contains(&block) { block } else { 4096 }
+    if block.is_power_of_two() && (512..=BUFFER).contains(&block) {
+        block
+    } else {
+        4096
+    }
 }
 
 /// Whether holes in front of a write are punched: on macOS, or as ONEIOS_SPARSE_PUNCH (0 or 1) says.
@@ -78,7 +86,8 @@ fn punch_wanted() -> bool {
 /// Give the blocks of `len` bytes at `at` back to the file system; the range then reads as zeros.
 #[cfg(target_os = "macos")]
 fn punch_hole(file: &File, at: u64, len: u64) -> io::Result<()> {
-    let hole = libc::fpunchhole_t { fp_flags: 0, reserved: 0, fp_offset: at as libc::off_t, fp_length: len as libc::off_t };
+    let hole =
+        libc::fpunchhole_t { fp_flags: 0, reserved: 0, fp_offset: at as libc::off_t, fp_length: len as libc::off_t };
     // SAFETY: F_PUNCHHOLE reads the fpunchhole_t it is given.
     match unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &hole) } {
         -1 => Err(io::Error::last_os_error()),
@@ -221,12 +230,26 @@ pub fn copy_at(from: impl Read, out: &File, at: u64, progress: impl FnMut(u64, u
     copy_from(from, out, hole_block(out), punch_wanted(), at, false, progress)
 }
 
-fn copy_to<S: Sink>(from: impl Read, sink: S, block: usize, punch: bool, progress: impl FnMut(u64, u64)) -> Result<Written> {
+fn copy_to<S: Sink>(
+    from: impl Read,
+    sink: S,
+    block: usize,
+    punch: bool,
+    progress: impl FnMut(u64, u64),
+) -> Result<Written> {
     copy_from(from, sink, block, punch, 0, true, progress)
 }
 
 /// `at`: where the stream begins in the file. `whole`: the stream is the whole file (`Writer::finish`).
-fn copy_from<S: Sink>(mut from: impl Read, sink: S, block: usize, punch: bool, at: u64, whole: bool, mut progress: impl FnMut(u64, u64)) -> Result<Written> {
+fn copy_from<S: Sink>(
+    mut from: impl Read,
+    sink: S,
+    block: usize,
+    punch: bool,
+    at: u64,
+    whole: bool,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<Written> {
     let mut w = Writer { sink, block, punch, end: at, data: 0, punched: 0 };
     let mut buf = vec![0u8; BUFFER];
     let mut size = 0u64;
@@ -379,7 +402,7 @@ mod tests {
         data(19 * MIB, 4096); // 15 MiB of zeros in front: APFS fills that
         data(37 * MIB, 3 * MIB + 17); // 18 MiB in front: APFS keeps that; a run longer than a buffer
         data(100 * MIB, 4096); // 60 MiB in front
-        // the last 50 MiB and the 1000 bytes of the tail are zeros
+                               // the last 50 MiB and the 1000 bytes of the tail are zeros
         all.push(Layout { name: "runs", stream: s });
         // a data byte at the very end, in a tail that is not a whole block
         let mut s = vec![0u8; 40 * MIB + 1000];
@@ -491,8 +514,13 @@ mod tests {
                     let file = File::options().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
                     let block = hole_block(&file);
                     if n == 0 {
-                        println!("--- {}: block {block}, page {}, punch {}{}", dir.display(), unsafe { libc::sysconf(libc::_SC_PAGESIZE) },
-                            if punch { "on" } else { "off" }, if holes { "" } else { "; this file system keeps no holes: only the bytes are checked" });
+                        println!(
+                            "--- {}: block {block}, page {}, punch {}{}",
+                            dir.display(),
+                            unsafe { libc::sysconf(libc::_SC_PAGESIZE) },
+                            if punch { "on" } else { "off" },
+                            if holes { "" } else { "; this file system keeps no holes: only the bytes are checked" }
+                        );
                     }
                     let stream = &layout.stream;
                     let mut calls = 0;
@@ -506,7 +534,12 @@ mod tests {
                     println!("{:>13}: {size} bytes, {} written in {} runs, {} punched; st_blocks {} ({allocated} bytes); data: {}",
                         layout.name, w.data, want.len(), w.punched, meta.blocks(), show(&map));
                     assert_eq!((w.size, w.block, meta.len()), (size, bl, size), "{}", layout.name);
-                    assert_eq!(w.data, total(&want), "{}: the bytes written are the blocks that hold data", layout.name);
+                    assert_eq!(
+                        w.data,
+                        total(&want),
+                        "{}: the bytes written are the blocks that hold data",
+                        layout.name
+                    );
                     assert_eq!(calls, stream.len().div_ceil(BUFFER), "{}: progress after every buffer", layout.name);
                     assert!(std::fs::read(&path).unwrap() == *stream, "{}: the file is not the stream", layout.name);
                     std::fs::remove_file(&path).unwrap();
@@ -519,17 +552,41 @@ mod tests {
                     if cfg!(target_os = "macos") && !punch {
                         // APFS as it is: a hole shorter than about 16 MiB (in front of a write; here also at the end)
                         // may be filled. Longer ones stay.
-                        let filled: u64 = want.iter().copied().chain([(size, size)]).scan(0u64, |end, (from, to)| {
-                            let gap = from - *end;
-                            *end = to;
-                            Some(if gap <= 32 << 20 { gap } else { 0 })
-                        }).sum();
-                        assert!(total(&got) <= total(&want) + filled, "{}: data {} where holes of more than 32 MiB were left", layout.name, show(&got));
-                        assert!(allocated <= total(&want) + filled + spare, "{}: {allocated} bytes allocated", layout.name);
+                        let filled: u64 = want
+                            .iter()
+                            .copied()
+                            .chain([(size, size)])
+                            .scan(0u64, |end, (from, to)| {
+                                let gap = from - *end;
+                                *end = to;
+                                Some(if gap <= 32 << 20 { gap } else { 0 })
+                            })
+                            .sum();
+                        assert!(
+                            total(&got) <= total(&want) + filled,
+                            "{}: data {} where holes of more than 32 MiB were left",
+                            layout.name,
+                            show(&got)
+                        );
+                        assert!(
+                            allocated <= total(&want) + filled + spare,
+                            "{}: {allocated} bytes allocated",
+                            layout.name
+                        );
                     } else {
                         // Linux (ext4, btrfs, f2fs, xfs, tmpfs), and APFS with the punch: every block not written is a hole.
-                        assert_eq!(show(&got), show(&want), "{}: the data regions are not the blocks that hold data", layout.name);
-                        assert!(allocated <= total(&want) + spare, "{}: {allocated} bytes allocated for {} of data", layout.name, total(&want));
+                        assert_eq!(
+                            show(&got),
+                            show(&want),
+                            "{}: the data regions are not the blocks that hold data",
+                            layout.name
+                        );
+                        assert!(
+                            allocated <= total(&want) + spare,
+                            "{}: {allocated} bytes allocated for {} of data",
+                            layout.name,
+                            total(&want)
+                        );
                     }
                 }
             }
@@ -540,7 +597,10 @@ mod tests {
             file.write_all_at(&vec![1u8; 2000 * block as usize], 0).unwrap();
             let start = std::time::Instant::now();
             let done = (0..1000).filter(|i| punch_hole(&file, i * 2 * block, block).is_ok()).count();
-            println!("  1000 punches of one block in written data: {done} done, {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
+            println!(
+                "  1000 punches of one block in written data: {done} done, {:.1} ms",
+                start.elapsed().as_secs_f64() * 1e3
+            );
             std::fs::remove_file(&path).unwrap();
         }
     }
@@ -568,8 +628,13 @@ mod tests {
 
         /// The allocated ranges, on pages.
         fn map(&self) -> Vec<(u64, u64)> {
-            let ranges: Vec<(u64, u64)> = self.allocated.iter().enumerate().filter(|(_, a)| **a)
-                .map(|(i, _)| ((i * Self::BLOCK) as u64, ((i + 1) * Self::BLOCK) as u64)).collect();
+            let ranges: Vec<(u64, u64)> = self
+                .allocated
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| **a)
+                .map(|(i, _)| ((i * Self::BLOCK) as u64, ((i + 1) * Self::BLOCK) as u64))
+                .collect();
             on_blocks(&ranges, Self::PAGE as u64, self.bytes.len() as u64)
         }
     }
@@ -577,7 +642,8 @@ mod tests {
     impl Sink for &mut Apfs {
         fn write_at(&mut self, bytes: &[u8], at: u64) -> io::Result<()> {
             let (at, end) = (at as usize, at as usize + bytes.len());
-            let before = self.allocated.iter().take(at / Apfs::BLOCK).rposition(|a| *a).map_or(0, |i| (i + 1) * Apfs::BLOCK);
+            let before =
+                self.allocated.iter().take(at / Apfs::BLOCK).rposition(|a| *a).map_or(0, |i| (i + 1) * Apfs::BLOCK);
             if at > before && at - before < Apfs::FILL {
                 self.allocate(before, at);
             }
@@ -619,12 +685,23 @@ mod tests {
                 assert!(fs.bytes == *stream, "{}: the file is not the stream", layout.name);
                 assert_eq!(w.punched as usize, fs.punches, "{}: a punch was refused", layout.name);
                 let got = fs.map();
-                println!("{:>13}: punch {punch}: {} punched, {} bytes allocated for {} of data", layout.name, w.punched, total(&got), total(&want));
+                println!(
+                    "{:>13}: punch {punch}: {} punched, {} bytes allocated for {} of data",
+                    layout.name,
+                    w.punched,
+                    total(&got),
+                    total(&want)
+                );
                 if punch {
                     assert_eq!(show(&got), show(&want), "{}", layout.name);
                 } else if layout.name == "runs" {
                     // the holes of 1 block, 3 MiB and 15 MiB are filled; those of 18 and 60 MiB and the end are not
-                    assert_eq!(total(&got), 19 * MIB as u64 + 16384 + (3 * MIB as u64 + 16384) + 16384, "{}", show(&got));
+                    assert_eq!(
+                        total(&got),
+                        19 * MIB as u64 + 16384 + (3 * MIB as u64 + 16384) + 16384,
+                        "{}",
+                        show(&got)
+                    );
                 }
             }
         }

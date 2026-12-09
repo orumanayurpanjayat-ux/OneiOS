@@ -65,7 +65,7 @@ void awdl_w_chanseq(struct awdl_writer *w, const struct awdl_chan seq[AWDL_SEQ_S
 struct awdl_txq_entry {
     uint64_t expires, closes, retry_after;
     uint16_t len;
-    uint8_t group, in_flight;
+    uint8_t group, in_flight, retries;
     uint8_t dst[6];
 #if DEVELOPMENT || DEBUG
     uint64_t waiting_since, handed_at;
@@ -164,6 +164,7 @@ int switch_awdl_services_clear(struct awdl_core *c);  // 1 when any were held
 void switch_awdl_write_service_bloom(struct awdl_core *c, struct awdl_writer *w);
 void switch_awdl_write_arpa(struct awdl_core *c, struct awdl_writer *w);
 void switch_awdl_write_service_responses(struct awdl_core *c, struct awdl_writer *w);
+size_t switch_awdl_pack_service_responses(struct awdl_core *c, uint8_t *out, size_t cap);
 void switch_awdl_core_service_changed(struct awdl_core *c, uint64_t now);
 #endif
 

@@ -41,9 +41,16 @@ const CLASS: &str = "IOMobileFramebufferLegacy";
 const FAMILY: &str = "com.apple.iokit.IOMobileGraphicsFamily";
 const SURFACE: &str = "com.apple.iokit.IOSurface";
 const FAMILY_BINDINGS: [&str; 2] = ["_native_legacy_vsync_notify", "_native_legacy_set_refresh_properties"];
-const SURFACE_BINDINGS: [&str; 8] = ["_native_legacy_surface_descriptor", "_native_legacy_surface_width", "_native_legacy_surface_height",
-                                     "_native_legacy_surface_stride", "_native_legacy_surface_format", "_native_legacy_surface_planes",
-                                     "_native_legacy_surface_create", "_native_legacy_surface_allocate"];
+const SURFACE_BINDINGS: [&str; 8] = [
+    "_native_legacy_surface_descriptor",
+    "_native_legacy_surface_width",
+    "_native_legacy_surface_height",
+    "_native_legacy_surface_stride",
+    "_native_legacy_surface_format",
+    "_native_legacy_surface_planes",
+    "_native_legacy_surface_create",
+    "_native_legacy_surface_allocate",
+];
 const CONSTRUCTOR: &str = "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass";
 const DESTRUCTOR: &str = "__ZN25IOMobileFramebufferLegacyD2Ev";
 const VTABLE: &str = "__ZTV25IOMobileFramebufferLegacy";
@@ -71,20 +78,32 @@ pub struct Args {
 
 /// `f'{value:#x}'` of a number that may be negative.
 fn signed_hex(value: i128) -> String {
-    if value >= 0 { format!("{value:#x}") } else { format!("-{:#x}", -value) }
+    if value >= 0 {
+        format!("{value:#x}")
+    } else {
+        format!("-{:#x}", -value)
+    }
 }
 
 fn unhex(text: &str) -> Result<Vec<u8>> {
-    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(text.get(i..i + 2).unwrap_or("?"), 16).map_err(|_| anyhow!("not hexadecimal bytes: {text}")))
+    (0..text.len())
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(text.get(i..i + 2).unwrap_or("?"), 16)
+                .map_err(|_| anyhow!("not hexadecimal bytes: {text}"))
+        })
         .collect()
 }
 
 /// `[(target, diversity)]` of the fixture's or the output's slot pairs.
 fn pairs(list: &[Value]) -> Result<Vec<(u64, u64)>> {
-    list.iter().map(|pair| {
-        let pair = pair.as_list().filter(|p| p.len() == 2).ok_or_else(|| anyhow!("a slot is not [target, diversity]"))?;
-        Ok((gen::hex(pair[0].as_str().unwrap_or(""))?, gen::hex(pair[1].as_str().unwrap_or(""))?))
-    }).collect()
+    list.iter()
+        .map(|pair| {
+            let pair =
+                pair.as_list().filter(|p| p.len() == 2).ok_or_else(|| anyhow!("a slot is not [target, diversity]"))?;
+            Ok((gen::hex(pair[0].as_str().unwrap_or(""))?, gen::hex(pair[1].as_str().unwrap_or(""))?))
+        })
+        .collect()
 }
 
 fn find(code: &[u8], pattern: &[u8], from: usize) -> Option<usize> {
@@ -97,9 +116,12 @@ fn find(code: &[u8], pattern: &[u8], from: usize) -> Option<usize> {
 pub fn main(args: Args) -> Result<()> {
     let root = layout::repo(&args.repo);
     let kernelcache = args.kernelcache.unwrap_or_else(|| root.join("out/kernel-inputs/24A446/kernelcache.macho"));
-    let fixture = args.fixture.unwrap_or_else(|| root.join("external/UniXNU-droidvm/ipados27/scripts/legacy-display-24A446.json"));
+    let fixture = args
+        .fixture
+        .unwrap_or_else(|| root.join("external/UniXNU-droidvm/ipados27/scripts/legacy-display-24A446.json"));
     let classes = args.classes.unwrap_or_else(|| root.join("kernel/prelink/classes-24A446-v54.json"));
-    let out_path = args.out.unwrap_or_else(|| root.join("kernel/patches/oneios-hosted/display/legacy-display-24A446-v54.json"));
+    let out_path =
+        args.out.unwrap_or_else(|| root.join("kernel/patches/oneios-hosted/display/legacy-display-24A446-v54.json"));
     let raw = gen::read_bytes(&kernelcache)?;
     let digest = oneios_common::hex(&Sha256::digest(&raw));
     let record = gen::read_json(&classes)?;
@@ -112,10 +134,17 @@ pub fn main(args: Args) -> Result<()> {
         _ => fail!("port-legacy-display: {} has no {CLASS}", classes.display()),
     };
     let ipad_slots = gen::key_list(&ipad, "slots")?;
-    if gen::key_str(cls, "bundle")? != FAMILY || gen::key(cls, "size")? != gen::key(&ipad, "instance_size")?
-        || gen::key_int(cls, "slots")? != ipad_slots.len() as i128 {
-        fail!("port-legacy-display: {CLASS} here is {} bytes with {} slots; the fixture describes {} and {}", gen::key_str(cls, "size")?,
-              gen::key_int(cls, "slots")?, gen::key_str(&ipad, "instance_size")?, ipad_slots.len());
+    if gen::key_str(cls, "bundle")? != FAMILY
+        || gen::key(cls, "size")? != gen::key(&ipad, "instance_size")?
+        || gen::key_int(cls, "slots")? != ipad_slots.len() as i128
+    {
+        fail!(
+            "port-legacy-display: {CLASS} here is {} bytes with {} slots; the fixture describes {} and {}",
+            gen::key_str(cls, "size")?,
+            gen::key_int(cls, "slots")?,
+            gen::key_str(&ipad, "instance_size")?,
+            ipad_slots.len()
+        );
     }
     let cache = Cache::new(&raw)?;
     let text = |bundle: &str| -> Result<(u64, u64)> {
@@ -130,31 +159,55 @@ pub fn main(args: Args) -> Result<()> {
     // ---- slots
     let mut table: Vec<&Value> = gen::key_list(cls, "slot_table")?.iter().collect();
     table.sort_by_key(|entry| entry.get("slot").and_then(Value::as_int).unwrap_or(0));
-    let here: Vec<(u64, u64)> = table.iter().map(|e| Ok((gen::key_hex(e, "original")?, gen::key_hex(e, "diversity")?))).collect::<Result<_>>()?;
+    let here: Vec<(u64, u64)> = table
+        .iter()
+        .map(|e| Ok((gen::key_hex(e, "original")?, gen::key_hex(e, "diversity")?)))
+        .collect::<Result<_>>()?;
     let there = pairs(ipad_slots)?;
-    let moves: BTreeSet<i128> = here.iter().zip(&there).filter(|(h, _)| inside(h.0 as i128, family)).map(|(h, t)| h.0 as i128 - t.0 as i128).collect();
+    let moves: BTreeSet<i128> = here
+        .iter()
+        .zip(&there)
+        .filter(|(h, _)| inside(h.0 as i128, family))
+        .map(|(h, t)| h.0 as i128 - t.0 as i128)
+        .collect();
     if moves.len() != 1 {
         let mut shown: Vec<String> = moves.iter().map(|m| format!("'{}'", signed_hex(*m))).collect();
         shown.sort();
-        fail!("port-legacy-display: the family's slots are not at one distance from the iPad's: [{}]", shown.join(", "));
+        fail!(
+            "port-legacy-display: the family's slots are not at one distance from the iPad's: [{}]",
+            shown.join(", ")
+        );
     }
     let moved = *moves.iter().next().expect("one move");
-    let pure = |slots: &[(u64, u64)]| -> BTreeSet<usize> { slots.iter().enumerate().filter(|(_, s)| s.0 == slots[214].0).map(|(i, _)| i).collect() };
+    let pure = |slots: &[(u64, u64)]| -> BTreeSet<usize> {
+        slots.iter().enumerate().filter(|(_, s)| s.0 == slots[214].0).map(|(i, _)| i).collect()
+    };
     let (pure_here, pure_there) = (pure(&here), pure(&there));
     if pure_here != pure_there {
-        fail!("port-legacy-display: the pure-virtual slots differ: {}", crate::class_record::pylist(pure_here.symmetric_difference(&pure_there)));
+        fail!(
+            "port-legacy-display: the pure-virtual slots differ: {}",
+            crate::class_record::pylist(pure_here.symmetric_difference(&pure_there))
+        );
     }
     let family_code = cache.read(family.0, family.1 - family.0)?;
-    let words: std::collections::HashSet<u32> = family_code.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().expect("4 bytes"))).collect();
+    let words: std::collections::HashSet<u32> =
+        family_code.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().expect("4 bytes"))).collect();
     // movk xN, #diversity, lsl #48
-    let authenticated = |diversity: u64| (0..31u32).any(|reg| words.contains(&(0xf2e00000 | (diversity as u32) << 5 | reg)));
+    let authenticated =
+        |diversity: u64| (0..31u32).any(|reg| words.contains(&(0xf2e00000 | (diversity as u32) << 5 | reg)));
 
     let mut slots = Value::list();
     let mut callers = Value::dict();
     for (i, (h, t)) in here.iter().zip(&there).enumerate() {
         let carried = t.0 as i128 + moved;
-        if inside(carried, family) != inside(h.0 as i128, family) || (inside(h.0 as i128, family) && h.0 as i128 != carried) {
-            fail!("port-legacy-display: slot {i}: {:#x} here, {:#x} on the iPad: not the same function of the family", h.0, t.0);
+        if inside(carried, family) != inside(h.0 as i128, family)
+            || (inside(h.0 as i128, family) && h.0 as i128 != carried)
+        {
+            fail!(
+                "port-legacy-display: slot {i}: {:#x} here, {:#x} on the iPad: not the same function of the family",
+                h.0,
+                t.0
+            );
         }
         let mut diversity = h.1;
         if pure_here.contains(&i) {
@@ -183,7 +236,8 @@ pub fn main(args: Args) -> Result<()> {
     // ---- bindings
     let ipad_bindings = gen::key(&ipad, "bindings")?;
     let ipad_at = |name: &str| -> Result<i128> { Ok(gen::key_hex(ipad_bindings, name)? as i128) };
-    let constructor: Vec<u64> = gen::key_list(cls, "stores_vtable")?.iter().map(|e| gen::key_hex(e, "original")).collect::<Result<_>>()?;
+    let constructor: Vec<u64> =
+        gen::key_list(cls, "stores_vtable")?.iter().map(|e| gen::key_hex(e, "original")).collect::<Result<_>>()?;
     if constructor.len() != 1 || constructor[0] as i128 != ipad_at(CONSTRUCTOR)? + moved {
         fail!("port-legacy-display: the constructor that stores the vtable is not the iPad's moved");
     }
@@ -191,7 +245,8 @@ pub fn main(args: Args) -> Result<()> {
         (CONSTRUCTOR.to_string(), constructor[0]),
         (DESTRUCTOR.to_string(), (ipad_at(DESTRUCTOR)? + moved) as u64),
         ("__ZN25IOMobileFramebufferLegacy10gMetaClassE".to_string(), gen::key_hex(cls, "meta_class")?),
-        (VTABLE.to_string(), gen::key_hex(cls, "vtable")? - 16)];
+        (VTABLE.to_string(), gen::key_hex(cls, "vtable")? - 16),
+    ];
     if gen::key_hex(&ipad, "vtable")? as i128 - ipad_at(VTABLE)? != 16 {
         fail!("port-legacy-display: the fixture's vtable symbol is not 16 bytes before slot 0");
     }
@@ -205,15 +260,18 @@ pub fn main(args: Args) -> Result<()> {
     // the fixture's byte checks, in its order (a dict: a later one of the same address takes the first's place)
     let mut checks: Vec<(u64, Vec<u8>)> = Vec::new();
     for check in gen::key_list(&ipad, "checks")? {
-        let check = check.as_list().filter(|c| c.len() == 2).ok_or_else(|| anyhow!("a check is not [address, bytes]"))?;
+        let check =
+            check.as_list().filter(|c| c.len() == 2).ok_or_else(|| anyhow!("a check is not [address, bytes]"))?;
         let (address, bytes) = (gen::hex(check[0].as_str().unwrap_or(""))?, unhex(check[1].as_str().unwrap_or(""))?);
         match checks.iter_mut().find(|(at, _)| *at == address) {
             Some(known) => known.1 = bytes,
             None => checks.push((address, bytes)),
         }
     }
-    let surface_addresses: BTreeSet<u64> = SURFACE_BINDINGS.iter().map(|name| Ok(ipad_at(name)? as u64)).collect::<Result<_>>()?;
-    let surface_checks: Vec<&(u64, Vec<u8>)> = checks.iter().filter(|(address, _)| surface_addresses.contains(address)).collect();
+    let surface_addresses: BTreeSet<u64> =
+        SURFACE_BINDINGS.iter().map(|name| Ok(ipad_at(name)? as u64)).collect::<Result<_>>()?;
+    let surface_checks: Vec<&(u64, Vec<u8>)> =
+        checks.iter().filter(|(address, _)| surface_addresses.contains(address)).collect();
     if surface_checks.len() != SURFACE_BINDINGS.len() {
         fail!("port-legacy-display: the fixture does not check every IOSurface binding");
     }
@@ -225,7 +283,8 @@ pub fn main(args: Args) -> Result<()> {
         let candidate = surface.0 as i128 + found as i128 - anchor as i128;
         let fits = |check: &&(u64, Vec<u8>)| {
             let address = check.0 as i128 + candidate;
-            inside(address, surface) && cache.read(address as u64, check.1.len() as u64).is_ok_and(|bytes| bytes == check.1)
+            inside(address, surface)
+                && cache.read(address as u64, check.1.len() as u64).is_ok_and(|bytes| bytes == check.1)
         };
         if found % 4 == 0 && surface_checks.iter().all(fits) {
             surface_moves.push(candidate);
@@ -233,17 +292,25 @@ pub fn main(args: Args) -> Result<()> {
         at = find(surface_code, pattern, found + 4);
     }
     if surface_moves.len() != 1 {
-        fail!("port-legacy-display: {} placements of IOSurface's eight functions fit the fixture's checks (one must)", surface_moves.len());
+        fail!(
+            "port-legacy-display: {} placements of IOSurface's eight functions fit the fixture's checks (one must)",
+            surface_moves.len()
+        );
     }
     for name in SURFACE_BINDINGS {
         bindings.push((name.to_string(), (ipad_at(name)? + surface_moves[0]) as u64));
     }
     let mut moved_checks = Value::list();
     for (address, expected) in &checks {
-        let address = (*address as i128 + if surface_addresses.contains(address) { surface_moves[0] } else { moved }) as u64;
+        let address =
+            (*address as i128 + if surface_addresses.contains(address) { surface_moves[0] } else { moved }) as u64;
         let found = cache.read(address, expected.len() as u64)?;
         if found != expected {
-            fail!("port-legacy-display: check at {address:#x}: {}, expected {}", oneios_common::hex(found), oneios_common::hex(expected));
+            fail!(
+                "port-legacy-display: check at {address:#x}: {}, expected {}",
+                oneios_common::hex(found),
+                oneios_common::hex(expected)
+            );
         }
         // the place, the length and a hash: the output carries no instruction bytes
         let mut check = Value::list();
@@ -269,7 +336,8 @@ pub fn main(args: Args) -> Result<()> {
     for (name, address) in &bindings {
         addresses.set(name.clone(), format!("{address:#x}"));
     }
-    let (slot_count, check_count, caller_count) = (here.len().min(there.len()), checks.len(), callers.as_dict().map_or(0, <[_]>::len));
+    let (slot_count, check_count, caller_count) =
+        (here.len().min(there.len()), checks.len(), callers.as_dict().map_or(0, <[_]>::len));
     let mut out = Value::dict();
     out.set("about", "The original IOMobileFramebufferLegacy of the iPhone18,2 24A446 kernelcache for the owned display backend \
                       (NativeMobileDisplay): Droid-VM's reviewed iPad fixture carried over and checked by port-legacy-display.py. \

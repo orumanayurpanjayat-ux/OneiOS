@@ -56,11 +56,22 @@ use oneios_common::json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-const REQUIRED: [&str; 4] = ["_oneios_gpu3d_start", "_droidvm_virtgpu_call", "_droidvm_virtgpu_close", "__ZN16DroidVMVirtioGpu5startEv"];
-const REQUIRED_ADRENO: [&str; 12] = ["_oneios_adreno_start", "_sheng_gpu_power_probe", "_native_adreno_publish", "_native_adreno_new_user_client",
-                                     "_native_adreno_accelerator_allocate", "__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp", "_droidvm_gpu_window_base",
-                                     "_AdrenoPM4Type7", "__ZN15IOAcceleratorESC2EPK11OSMetaClass", "__ZN15IOAcceleratorESD2Ev",
-                                     "_oneios_adreno_parent_meta_link", "__ZN14AGXAccelerator10gMetaClassE"];
+const REQUIRED: [&str; 4] =
+    ["_oneios_gpu3d_start", "_droidvm_virtgpu_call", "_droidvm_virtgpu_close", "__ZN16DroidVMVirtioGpu5startEv"];
+const REQUIRED_ADRENO: [&str; 12] = [
+    "_oneios_adreno_start",
+    "_sheng_gpu_power_probe",
+    "_native_adreno_publish",
+    "_native_adreno_new_user_client",
+    "_native_adreno_accelerator_allocate",
+    "__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp",
+    "_droidvm_gpu_window_base",
+    "_AdrenoPM4Type7",
+    "__ZN15IOAcceleratorESC2EPK11OSMetaClass",
+    "__ZN15IOAcceleratorESD2Ev",
+    "_oneios_adreno_parent_meta_link",
+    "__ZN14AGXAccelerator10gMetaClassE",
+];
 const CLASS: &str = "IOAcceleratorES";
 const META: &str = "__ZN15IOAcceleratorES10gMetaClassE";
 /// Where Droid-VM's build-droidvm-gpu.py is cut: the line that starts its accelerator step.
@@ -79,15 +90,19 @@ pub fn bindings(classes: &Path) -> Result<(String, String, BTreeSet<String>)> {
     let script = "build-oneios-gpu";
     let record = ClassRecord::load(classes, CLASS, script)?;
     if !record.is_shape("com.apple.iokit.IOGPUFamily", 136, 168)? {
-        fail!("{script}: {CLASS} is not the class OriginalAcceleratorABI.h describes (136 bytes, 168 slots, IOGPUFamily)");
+        fail!(
+            "{script}: {CLASS} is not the class OriginalAcceleratorABI.h describes (136 bytes, 168 slots, IOGPUFamily)"
+        );
     }
     let own = record.own_slots()?;
     if !own.iter().copied().eq([0, 1, 7]) {
         fail!("{script}: {CLASS} has slots of its own besides the destructors and getMetaClass ({}): it is not a plain IOService", pylist(&own));
     }
     record.check_structors(script, CLASS)?;
-    let functions = [("__ZN15IOAcceleratorESC2EPK11OSMetaClass".to_string(), record.constructor(script, CLASS)?),
-                     ("__ZN15IOAcceleratorESD2Ev".to_string(), record.base_destructor()?)];
+    let functions = [
+        ("__ZN15IOAcceleratorESC2EPK11OSMetaClass".to_string(), record.constructor(script, CLASS)?),
+        ("__ZN15IOAcceleratorESD2Ev".to_string(), record.base_destructor()?),
+    ];
     let (stubs, targets) = record.bindings("build-oneios-gpu.py", META, "_oneios_adreno", &functions);
     let bound = functions.iter().map(|(name, _)| name.clone()).chain([META.to_string()]).collect();
     Ok((stubs, targets, bound))
@@ -100,7 +115,8 @@ fn is_ptrauth_alias(name: &str) -> bool {
 }
 
 fn undefined_parent_imports(nm_output: &str) -> BTreeSet<String> {
-    nm_output.lines()
+    nm_output
+        .lines()
         .filter_map(|line| line.split_whitespace().last())
         .filter(|name| !is_ptrauth_alias(name) && name.contains(CLASS))
         .map(str::to_string)
@@ -116,13 +132,19 @@ fn accelerator(ctx: &Ctx, places: &Places, out: &Path, record: &Record) -> Resul
     // The source includes "../AdrenoMetal/OriginalAcceleratorABI.h": NativeMetal's header, beside the driver as in UniXNU's tree.
     copyfile(&places.accelerator_abi, &stage.join("AdrenoMetal/OriginalAcceleratorABI.h"))?;
     let source = stage.join("Adreno740/NativeAdrenoAccelerator.cpp"); // the same file name: the static initializer is named after it
-    // Staged with the changes of staged/gpu.rs ACCELERATOR (the A56 accelerator's open types and discovery filter).
-    gen::write_text(&source, &staged_accelerator_text(gen::read_text(&places.adreno.join("NativeAdrenoAccelerator.cpp"))?)
-        .map_err(|e| anyhow::anyhow!("build-oneios-gpu: {e}"))?)?;
+                                                                      // Staged with the changes of staged/gpu.rs ACCELERATOR (the A56 accelerator's open types and discovery filter).
+    gen::write_text(
+        &source,
+        &staged_accelerator_text(gen::read_text(&places.adreno.join("NativeAdrenoAccelerator.cpp"))?)
+            .map_err(|e| anyhow::anyhow!("build-oneios-gpu: {e}"))?,
+    )?;
     let compile = Compile { ctx, shown: 6000 };
-    let include = ["-I".to_string(), gen::s(&places.adreno), "-I".to_string(), gen::s(&ctx.tree.join(".cache/xnu-work/osfmk"))];
+    let include =
+        ["-I".to_string(), gen::s(&places.adreno), "-I".to_string(), gen::s(&ctx.tree.join(".cache/xnu-work/osfmk"))];
     let mut objects = Vec::new();
-    for (path, extra) in [(source, vec!["-Wno-overloaded-virtual".to_string()]), (places.here.join("OneiOSAdreno.cpp"), vec![])] {
+    for (path, extra) in
+        [(source, vec!["-Wno-overloaded-virtual".to_string()]), (places.here.join("OneiOSAdreno.cpp"), vec![])]
+    {
         let object = stage.join(gen::stem(&path) + ".o");
         let arguments: Vec<String> = extra.into_iter().chain(include.iter().cloned()).collect();
         objects.push(compile.object(record, &path, &object, &arguments)?);
@@ -132,14 +154,26 @@ fn accelerator(ctx: &Ctx, places: &Places, out: &Path, record: &Record) -> Resul
     let undefined = undefined_parent_imports(&nm_output);
     if undefined.difference(&bound).next().is_some() || undefined.intersection(&bound).next().is_none() {
         let unbound: Vec<String> = undefined.difference(&bound).map(|name| format!("'{name}'")).collect();
-        fail!("build-oneios-gpu: NativeAdrenoAccelerator.cpp imports {} of the original base, which are not bound", pylist(unbound));
+        fail!(
+            "build-oneios-gpu: NativeAdrenoAccelerator.cpp imports {} of the original base, which are not bound",
+            pylist(unbound)
+        );
     }
     // The static initializer registers the class: it runs when DroidVMGpu.cpp calls it, after IOGPUFamily has loaded.
     let late = stage.join("NativeAdrenoAccelerator.late.o");
-    gen::late_object(&gen::which("llvm-objcopy", "objcopy"), &objects[0], &late, &["__DATA,__mod_init_func"],
-                     "__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp")?;
+    gen::late_object(
+        &gen::which("llvm-objcopy", "objcopy"),
+        &objects[0],
+        &late,
+        &["__DATA,__mod_init_func"],
+        "__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp",
+    )?;
     objects[0] = late;
-    objects.extend(gen::assemble(record, &stage, &[("IOAcceleratorES-bindings", &stubs), ("IOAcceleratorES-originals", &targets)])?);
+    objects.extend(gen::assemble(
+        record,
+        &stage,
+        &[("IOAcceleratorES-bindings", &stubs), ("IOAcceleratorES-originals", &targets)],
+    )?);
     Ok(objects)
 }
 
@@ -157,7 +191,8 @@ fn not_compiled(why: String) -> Value {
 
 /// `target.exists()` and, for a folder, something in it.
 fn checked_out(target: &Path) -> bool {
-    target.exists() && !(target.is_dir() && std::fs::read_dir(target).map(|mut entries| entries.next().is_none()).unwrap_or(true))
+    target.exists()
+        && !(target.is_dir() && std::fs::read_dir(target).map(|mut entries| entries.next().is_none()).unwrap_or(true))
 }
 
 /// DroidVMGpu.cpp with the changes of staged/gpu.rs; Err is the anchor that is not there exactly once.
@@ -209,12 +244,19 @@ fn adreno_build(ctx: &Ctx, places: &Places, out: &Path) -> Result<Value> {
     for folder in ["drivers", "kits/droidvm", ".cache", "build", "scripts"] {
         gen::mkdirs(&root.join(folder))?;
     }
-    let links = [("drivers/Adreno740", places.adreno.clone()), ("kits/ArmSmmu4K", ctx.repo.join("external/ArmSmmu4K")),
-                 ("kits/AdrenoPM4", ctx.repo.join("external/AdrenoPM4")), (".cache/xnu-work", ctx.tree.join(".cache/xnu-work")),
-                 ("build/xnu", ctx.tree.join("build/xnu"))];
+    let links = [
+        ("drivers/Adreno740", places.adreno.clone()),
+        ("kits/ArmSmmu4K", ctx.repo.join("external/ArmSmmu4K")),
+        ("kits/AdrenoPM4", ctx.repo.join("external/AdrenoPM4")),
+        (".cache/xnu-work", ctx.tree.join(".cache/xnu-work")),
+        ("build/xnu", ctx.tree.join("build/xnu")),
+    ];
     for (name, target) in links {
         if !checked_out(&target) {
-            return Ok(not_compiled(format!("{} is not checked out (scripts/setup/get-references.sh)", target.display())));
+            return Ok(not_compiled(format!(
+                "{} is not checked out (scripts/setup/get-references.sh)",
+                target.display()
+            )));
         }
         symlink(&gen::resolve(&target), &root.join(name))?;
     }
@@ -238,9 +280,12 @@ fn adreno_build(ctx: &Ctx, places: &Places, out: &Path) -> Result<Value> {
     let result = gen::capture(&["python3".into(), "-I".into(), gen::s(&staged)], None, Some(1800))?;
     let mut objects = Value::list();
     if result.code == 0 {
-        let mut found: Vec<String> = std::fs::read_dir(root.join("build/droidvm-gpu")).context("build/droidvm-gpu")?
-            .filter_map(|entry| entry.ok().map(|e| e.path())).filter(|path| path.extension().is_some_and(|e| e == "o"))
-            .filter_map(|path| path.strip_prefix(out).ok().map(gen::s)).collect();
+        let mut found: Vec<String> = std::fs::read_dir(root.join("build/droidvm-gpu"))
+            .context("build/droidvm-gpu")?
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| path.extension().is_some_and(|e| e == "o"))
+            .filter_map(|path| path.strip_prefix(out).ok().map(gen::s))
+            .collect();
         found.sort();
         found.into_iter().for_each(|name| objects.push(name));
     }
@@ -262,15 +307,35 @@ fn symlink(target: &Path, link: &Path) -> Result<()> {
 pub fn main() -> Result<()> {
     let ctx = Ctx::new("build-oneios-gpu", "run through the kernel build")?;
     let here = ctx.repo.join("kernel/patches/oneios-hosted/gpu");
-    let places = Places { package: ctx.repo.join("external/UniXNU-droidvm/package"), adreno: ctx.repo.join("external/NativeAdreno"),
-                          classes: ctx.layout(&here, "IOAcceleratorES")?, // `prelink classes` record of the class, for this build
-                          accelerator_abi: ctx.repo.join("external/NativeMetal/OriginalAcceleratorABI.h"), here };
-    let sources = [places.here.join("OneiOSGpu.cpp"), places.package.join("DroidVMVirtioGpu.cpp"), places.package.join("DroidVMVirtioGpu3D.cpp")];
-    let mut needed = vec![ctx.repo.join("drivers/sources.txt"), places.adreno.join("DroidVMVirtgpuABI.h"),
-                          ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")];
+    let places = Places {
+        package: ctx.repo.join("external/UniXNU-droidvm/package"),
+        adreno: ctx.repo.join("external/NativeAdreno"),
+        classes: ctx.layout(&here, "IOAcceleratorES")?, // `prelink classes` record of the class, for this build
+        accelerator_abi: ctx.repo.join("external/NativeMetal/OriginalAcceleratorABI.h"),
+        here,
+    };
+    let sources = [
+        places.here.join("OneiOSGpu.cpp"),
+        places.package.join("DroidVMVirtioGpu.cpp"),
+        places.package.join("DroidVMVirtioGpu3D.cpp"),
+    ];
+    let mut needed = vec![
+        ctx.repo.join("drivers/sources.txt"),
+        places.adreno.join("DroidVMVirtgpuABI.h"),
+        ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"),
+    ];
     needed.extend(sources.iter().cloned());
-    needed.extend([places.here.join("OneiOSAdreno.cpp"), places.here.join("OneiOSGpuChoice.h"), places.classes.clone()]);
-    gen::need_files(&needed, |path| format!("build-oneios-gpu: {} missing (scripts/setup/get-references.sh UniXNU-droidvm NativeAdreno)", path.display()))?;
+    needed.extend([
+        places.here.join("OneiOSAdreno.cpp"),
+        places.here.join("OneiOSGpuChoice.h"),
+        places.classes.clone(),
+    ]);
+    gen::need_files(&needed, |path| {
+        format!(
+            "build-oneios-gpu: {} missing (scripts/setup/get-references.sh UniXNU-droidvm NativeAdreno)",
+            path.display()
+        )
+    })?;
     let out = ctx.tree.join("build/oneios-gpu");
     gen::mkdirs(&out)?;
     let record = ctx.record("iokit")?;
@@ -292,9 +357,13 @@ pub fn main() -> Result<()> {
             fail!("build-oneios-gpu: the NativeAdreno pieces did not build (ONEIOS_GPU_ADRENO=0 builds the archive without them)");
         }
         if !places.accelerator_abi.is_file() {
-            fail!("build-oneios-gpu: {} missing (scripts/setup/get-references.sh NativeMetal)", places.accelerator_abi.display());
+            fail!(
+                "build-oneios-gpu: {} missing (scripts/setup/get-references.sh NativeMetal)",
+                places.accelerator_abi.display()
+            );
         }
-        linked = gen::key_list(&status, "objects")?.iter().filter_map(Value::as_str).map(|name| adreno.join(name)).collect();
+        linked =
+            gen::key_list(&status, "objects")?.iter().filter_map(Value::as_str).map(|name| adreno.join(name)).collect();
         linked.extend(accelerator(&ctx, &places, &adreno, &record)?);
         status.set("linked", true);
         let mut names: Vec<String> = linked.iter().filter_map(|p| p.strip_prefix(&adreno).ok().map(gen::s)).collect();
@@ -307,14 +376,23 @@ pub fn main() -> Result<()> {
     let compile = Compile { ctx: &ctx, shown: 6000 };
     // DYNAMIC: the transport's queues and command buffers (about 9 MB) are allocated at start, not kernel bss: with
     // them in __DATA the kernel no longer fits the collection's stock layout (kernel/prelink, the board's Q7).
-    let extra = ["-I".to_string(), gen::s(&places.package), "-I".to_string(), gen::s(&places.adreno), "-DDROIDVM_VIRTIO_GPU_DYNAMIC=1".to_string(),
-                 format!("-DONEIOS_GPU_ADRENO={}", link as u8)];
+    let extra = [
+        "-I".to_string(),
+        gen::s(&places.package),
+        "-I".to_string(),
+        gen::s(&places.adreno),
+        "-DDROIDVM_VIRTIO_GPU_DYNAMIC=1".to_string(),
+        format!("-DONEIOS_GPU_ADRENO={}", link as u8),
+    ];
     // DroidVMVirtioGpu3D.cpp from a staged copy with the changes of staged/gpu.rs GPU3D (each blob's life to
     // OneiOSAdreno.cpp's report); the package's headers are found through -I as before.
     let staged_dir = out.join("staged");
     gen::mkdirs(&staged_dir)?;
     let staged_3d = staged_dir.join("DroidVMVirtioGpu3D.cpp");
-    gen::write_text(&staged_3d, &staged_3d_text(gen::read_text(&sources[2])?).map_err(|e| anyhow::anyhow!("build-oneios-gpu: {e}"))?)?;
+    gen::write_text(
+        &staged_3d,
+        &staged_3d_text(gen::read_text(&sources[2])?).map_err(|e| anyhow::anyhow!("build-oneios-gpu: {e}"))?,
+    )?;
     let mut objects = Vec::new();
     for source in &sources {
         let compiled = if source == &sources[2] { &staged_3d } else { source };
@@ -323,13 +401,23 @@ pub fn main() -> Result<()> {
     objects.extend(linked);
     let archive = out.join("liboneiosgpu.a");
     gen::archive(&archive, &objects)?;
-    let required: Vec<&str> = REQUIRED.iter().chain(if link { REQUIRED_ADRENO.iter() } else { [].iter() }).copied().collect();
+    let required: Vec<&str> =
+        REQUIRED.iter().chain(if link { REQUIRED_ADRENO.iter() } else { [].iter() }).copied().collect();
     gen::require_definitions(&ctx, &archive, &required)?;
     let mut listed = sources.to_vec();
     if link {
-        listed.extend([places.here.join("OneiOSAdreno.cpp"), places.here.join("OneiOSGpuChoice.h"), places.classes.clone(), places.accelerator_abi.clone(), places.package.join("DroidVMGpu.cpp"),
-                       ctx.repo.join("external/AdrenoPM4/AdrenoPM4.c")]);
-        listed.extend(["Accelerator", "Publish", "UserClient", "Submit", "Memory", "Cpu"].map(|name| places.adreno.join(format!("NativeAdreno{name}.cpp"))));
+        listed.extend([
+            places.here.join("OneiOSAdreno.cpp"),
+            places.here.join("OneiOSGpuChoice.h"),
+            places.classes.clone(),
+            places.accelerator_abi.clone(),
+            places.package.join("DroidVMGpu.cpp"),
+            ctx.repo.join("external/AdrenoPM4/AdrenoPM4.c"),
+        ]);
+        listed.extend(
+            ["Accelerator", "Publish", "UserClient", "Submit", "Memory", "Cpu"]
+                .map(|name| places.adreno.join(format!("NativeAdreno{name}.cpp"))),
+        );
     }
     gen::write_objects(&ctx, &out, Some("iokit"), &listed)?;
     let pieces = if link {
@@ -362,7 +450,10 @@ mod tests {
             "__ZN15IOAcceleratorESC2EPK11OSMetaClass",
             "__ZN15IOAcceleratorESD2Ev",
             "__ZN15IOAcceleratorES10gMetaClassE",
-        ].into_iter().map(str::to_string).collect();
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
         assert_eq!(got, want);
     }
 

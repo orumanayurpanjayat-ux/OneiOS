@@ -14,7 +14,9 @@
 #   - the session's order: the record in step 1, the watcher after the framework's stop, the watcher ended in the
 #     return's first step and the restore before One UI's zygote starts; no listing of /sys/class/udc or the gadget.
 usb_checks() {
-  local SW="$FORK/switcher/assets/oneios_switch.sh" RT="$FORK/switcher/assets/oneios_return.sh"
+  local SW="$ROOT/runtime/scripts/oneios_switch.sh" RT="$ROOT/runtime/scripts/oneios_return.sh"
+  [ -f "$SW" ] || SW="$FORK/switcher/assets/oneios_switch.sh"
+  [ -f "$RT" ] || RT="$FORK/switcher/assets/oneios_return.sh"
   local U=$W/usbphone C=$W/usbphone/data/local/tmp/oneios/control CTRL=a600000.dwc3
   rm -rf "$U"; mkdir -p "$U/bin" "$U/log" "$U/.fake" "$C/base" "$U/config/usb_gadget/g1" "$U/sys/class/udc/$CTRL" "$U/sys/class/power_supply/usb"
   cat > "$U/bin/getprop" <<'SH'
@@ -84,8 +86,9 @@ SH
   wait_for 10 polls_past $((p0 + 12))
   grep -q "UDC $CTRL not attached;.*cable 0$" "$U/usb.log" && [ ! -e "$U/log/setprop" ] && ok "usb watcher: an unplug is logged and changes nothing" ||
     bad "usb watcher: the unplug" "$(setprops) $(tail -n 2 "$U/usb.log" | tr '\n' '|')"
-  # a replug after something unbound the gadget (no framework to bind it again)
-  : > "$U/config/usb_gadget/g1/UDC"; echo 1 > "$U/sys/class/power_supply/usb/online"
+  # A replug after something unbound the gadget (no framework to bind it again).
+  # Use a value without a final newline to check the watcher's EOF-with-data behavior.
+  : > "$U/config/usb_gadget/g1/UDC"; printf 1 > "$U/sys/class/power_supply/usb/online"
   wait_for 10 grep -qx "$CTRL" "$U/config/usb_gadget/g1/UDC" && grep -q "the gadget was unbound: UDC $CTRL written" "$U/usb.log" &&
     ok "usb watcher: a replug with the gadget unbound gets One UI's UDC back" || bad "usb watcher: the UDC" "$(tail -n 2 "$U/usb.log" | tr '\n' '|')"
   echo configured > "$U/sys/class/udc/$CTRL/state"
@@ -171,6 +174,7 @@ SH
   d=$(line "$RT" 'step "[4/5]'); local e; e=$(line "$RT" 'setprop ctl.start zygote')
   [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ -n "$d" ] && [ -n "$e" ] && [ "$a" -lt "$b" ] && [ "$d" -lt "$c" ] && [ "$c" -lt "$e" ] &&
     ok "usb: the return ends the watcher in its first step and restores USB before One UI's zygote ($a < $b; $d < $c < $e)" || bad "usb: the return's order" "$a $b $c $d $e"
-  if grep -nE '(ls|find|du)[[:space:]][^#]*(udc|usb_gadget|power_supply)|/sys/class/udc/?\*|usb_gadget/g1/?\*|class/udc"?$' "$SW" "$RT"; then bad "usb: a listing of the UDCs or the gadget in the fork's scripts"
+  if grep -nHE '(^|[;|&()[:space:]])(ls|find|du)[[:space:]][^#]*(udc|usb_gadget|power_supply)|/sys/class/udc/?\*|usb_gadget/g1/?\*|class/udc"?$' "$SW" "$RT" |
+      grep -vE '^[^:]*:[0-9]+:[[:space:]]*#'; then bad "usb: a listing of the UDCs or the gadget in the fork's scripts"
   else ok "usb: the fork's scripts read the UDC by name only (no listing of /sys/class/udc or the gadget)"; fi
 }

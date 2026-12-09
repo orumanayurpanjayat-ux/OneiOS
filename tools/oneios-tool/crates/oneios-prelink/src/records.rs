@@ -8,7 +8,9 @@ use oneios_common::json::Value;
 /// `{int(k, 16): v['name'] for k, v in pairing[kind].items() if v.get('name')}`, in the file's order.
 pub fn named(pairing: &Value, kind: &str) -> Result<Vec<(u64, String)>> {
     let mut out = Vec::new();
-    for (key, value) in pairing.get(kind).and_then(Value::as_dict).ok_or_else(|| anyhow!("the pairing has no \"{kind}\""))? {
+    for (key, value) in
+        pairing.get(kind).and_then(Value::as_dict).ok_or_else(|| anyhow!("the pairing has no \"{kind}\""))?
+    {
         if let Some(name) = value.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) {
             out.push((unhex(key)?, name.to_string()));
         }
@@ -18,7 +20,13 @@ pub fn named(pairing: &Value, kind: &str) -> Result<Vec<(u64, String)>> {
 
 /// The keys of pairing[kind] as addresses.
 pub fn originals(pairing: &Value, kind: &str) -> Result<Vec<u64>> {
-    pairing.get(kind).and_then(Value::as_dict).ok_or_else(|| anyhow!("the pairing has no \"{kind}\""))?.iter().map(|(k, _)| unhex(k)).collect()
+    pairing
+        .get(kind)
+        .and_then(Value::as_dict)
+        .ok_or_else(|| anyhow!("the pairing has no \"{kind}\""))?
+        .iter()
+        .map(|(k, _)| unhex(k))
+        .collect()
 }
 
 /// `[(int(r['original'], 16), r['native_symbol']) for r in record.get(key, [])]`.

@@ -36,8 +36,12 @@ pub fn main() -> Result<()> {
     let ctx = Ctx::new("build-oneios-hosted-storage", "run through kernel/build-hosted.sh")?;
     let sources = ctx.repo.join("kernel/patches/oneios-hosted/storage");
     let storage = ctx.tree.join("refer/IOStorageFamily");
-    for path in [storage.join("IOBlockStorageDevice.cpp"), sources.join("OneiOSHostedDisk.cpp"), ctx.repo.join("drivers/sources.txt"),
-                 ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")] {
+    for path in [
+        storage.join("IOBlockStorageDevice.cpp"),
+        sources.join("OneiOSHostedDisk.cpp"),
+        ctx.repo.join("drivers/sources.txt"),
+        ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"),
+    ] {
         if !path.exists() {
             fail!("build-oneios-hosted-storage: {} missing", path.display());
         }
@@ -59,7 +63,9 @@ pub fn main() -> Result<()> {
         objects.push(target);
         // `str(source.relative_to(REPO)) if source.is_relative_to(REPO)`: the staged copy too is below the
         // repository when the build tree is (out/ of this checkout); the other text is for a tree elsewhere.
-        let path = ctx.relative(&source).unwrap_or_else(|_| "refer/IOStorageFamily/IOBlockStorageDevice.cpp (registration replaced)".into());
+        let path = ctx
+            .relative(&source)
+            .unwrap_or_else(|_| "refer/IOStorageFamily/IOBlockStorageDevice.cpp (registration replaced)".into());
         report.push(gen::source_entry(path, Some("iokit"), &source)?);
     }
     let archive = out.join("liboneioshostedstorage.a");
@@ -78,8 +84,21 @@ pub fn main() -> Result<()> {
 /// and writes the report `prepare` returns to `out`/headers.json.
 fn prepare_headers(ctx: &Ctx, storage: &Path, out: &Path) -> Result<Value> {
     let script = ctx.tree.join("scripts/prepare-storage-headers.py");
-    let result = gen::capture(&["python3".into(), "-I".into(), gen::s(&script), "--source".into(), gen::s(storage), "--revision".into(),
-                                STORAGE_REVISION.into(), "--output".into(), gen::s(out)], None, None)?;
+    let result = gen::capture(
+        &[
+            "python3".into(),
+            "-I".into(),
+            gen::s(&script),
+            "--source".into(),
+            gen::s(storage),
+            "--revision".into(),
+            STORAGE_REVISION.into(),
+            "--output".into(),
+            gen::s(out),
+        ],
+        None,
+        None,
+    )?;
     if result.code != 0 {
         eprint!("{}", result.stderr);
         fail!("build-oneios-hosted-storage: {} did not prepare the headers", script.display());
@@ -100,7 +119,13 @@ fn staged_base(storage: &Path, out: &Path) -> Result<PathBuf> {
     Ok(base)
 }
 
-fn compile(ctx: &Ctx, record: &crate::drivers_build::Record, source: &Path, out: &Path, is_base: bool) -> Result<PathBuf> {
+fn compile(
+    ctx: &Ctx,
+    record: &crate::drivers_build::Record,
+    source: &Path,
+    out: &Path,
+    is_base: bool,
+) -> Result<PathBuf> {
     let stem = gen::stem(source);
     let target = out.join(format!("{stem}.o"));
     let mut command = ctx.command(record, source, &target)?;
@@ -122,10 +147,19 @@ fn compile(ctx: &Ctx, record: &crate::drivers_build::Record, source: &Path, out:
 fn late(objcopy: &str, source: &Path, target: &Path) -> Result<PathBuf> {
     let late = target.with_extension("late.o");
     let initializer = format!("__GLOBAL__sub_I_{}", gen::name(source));
-    gen::late_object(objcopy, target, &late, &["__DATA,__mod_init_func", "__DATA_CONST,__mod_init_func"], &initializer)?;
+    gen::late_object(
+        objcopy,
+        target,
+        &late,
+        &["__DATA,__mod_init_func", "__DATA_CONST,__mod_init_func"],
+        &initializer,
+    )?;
     let nm = gen::output(&[gen::which("llvm-nm", "nm"), gen::s(&late)])?;
     let sections = gen::output(&[gen::which("llvm-objdump", "objdump"), "-h".into(), gen::s(&late)])?;
-    if !nm.contains(&format!(" T {initializer}")) || sections.contains("__mod_init_func") || sections.contains("__init_offsets") {
+    if !nm.contains(&format!(" T {initializer}"))
+        || sections.contains("__mod_init_func")
+        || sections.contains("__init_offsets")
+    {
         fail!("build-oneios-hosted-storage: {}: the static initializer was not made a late one", gen::name(source));
     }
     Ok(late)

@@ -462,17 +462,19 @@ index 0000000..4f7d650
 +}
 diff --git a/src/gallium/targets/oneios-radeonsi/oneios_radeonsi.c b/src/gallium/targets/oneios-radeonsi/oneios_radeonsi.c
 new file mode 100644
-index 0000000..6718e2b
+index 0000000..fcd70e3
 --- /dev/null
 +++ b/src/gallium/targets/oneios-radeonsi/oneios_radeonsi.c
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,283 @@
 +/*
 + * OneiOS: oneios_radeonsi_screen_create (oneios_radeonsi.h).
 + *
 + * Copyright 2026 OneiOS contributors
 + * SPDX-License-Identifier: MIT
 + */
++#ifndef HAVE_VDRM_DARWIN
 +#include <ctype.h>
++#endif
 +#include <errno.h>
 +#include <fcntl.h>
 +#include <stdarg.h>
@@ -513,9 +515,10 @@ index 0000000..6718e2b
 +#endif
 +}
 +
-+/* Capture stderr during radeonsi_screen_create() so Mesa's "amdgpu:" / "radeonsi:" failure
-+ * messages reach os_log and the caller's why buffer (and therefore oneios-gpu-text in xnuhost.log)
-+ * instead of vanishing on iOS where stderr is /dev/null. Non-blocking pipe avoids deadlocks. */
++#ifndef HAVE_VDRM_DARWIN
++/* Preserve Mesa's detailed stderr diagnostics for the Linux caller. On Darwin this code
++ * runs inside sandboxed clients such as backboardd, where dup2 can terminate the process.
++ * Darwin reports the screen result and the vdrm error directly. */
 +struct stderr_capture {
 +   int saved_fd;
 +   int read_fd;
@@ -594,7 +597,7 @@ index 0000000..6718e2b
 +          strcmp(line, "mesa: error: amdgpu: ac_query_gpu_info failed.") == 0;
 +}
 +
-+/* Forward every captured Mesa stderr line to report() and pick the most specific line for why. */
++/* Forward captured Mesa stderr and pick the most specific line for why. */
 +static void
 +forward_stderr_lines(const char *captured, bool is_error, char *picked, size_t picked_size)
 +{
@@ -638,6 +641,7 @@ index 0000000..6718e2b
 +      p = nl + 1;
 +   }
 +}
++#endif
 +
 +/* Gallium's options and radeonsi's, as the pipe loader merges them (pipe_loader.c). */
 +static const driOptionDescription oneios_radeonsi_driconf[] = {
@@ -699,8 +703,6 @@ index 0000000..6718e2b
 +      return NULL;
 +   }
 +
-+   char captured[1024] = "";
-+   struct stderr_capture cap;
 +   simple_mtx_lock(&lock);
 +   if (!option_info.info)
 +      driParseOptionInfo(&option_info, oneios_radeonsi_driconf, ARRAY_SIZE(oneios_radeonsi_driconf));
@@ -711,28 +713,31 @@ index 0000000..6718e2b
 +   /* radeonsi_screen_create parses the config files into option_cache itself (driParseConfigFiles). */
 +   if (option_cache.info)
 +      driDestroyOptionCache(&option_cache);
++#ifndef HAVE_VDRM_DARWIN
++   char captured[1024] = "";
++   struct stderr_capture cap;
 +   stderr_capture_begin(&cap);
++#endif
 +   struct pipe_screen *screen = radeonsi_screen_create(fd, &config);
++#ifndef HAVE_VDRM_DARWIN
 +   stderr_capture_end(&cap, captured, sizeof(captured));
++#endif
 +   simple_mtx_unlock(&lock);
 +
 +   /* The amdgpu winsys keeps its own duplicate of the descriptor. */
 +   close(fd);
++#ifdef HAVE_VDRM_DARWIN
++   if (!screen) {
++      const char *vdrm = vdrm_darwin_last_error();
++      say(why, why_size, "radeonsi: %s", vdrm && *vdrm ? vdrm : "screen initialization failed");
++   }
++#else
 +   char picked[256] = "";
 +   if (captured[0])
 +      forward_stderr_lines(captured, !screen, picked, sizeof(picked));
-+   if (!screen) {
-+#ifdef HAVE_VDRM_DARWIN
-+      const char *vdrm = vdrm_darwin_last_error();
-+      if (vdrm && *vdrm)
-+         say(why, why_size, "radeonsi: %s", vdrm);
-+      else
++   if (!screen)
++      say(why, why_size, "%s", picked[0] ? picked : "radeonsi: screen initialization failed");
 +#endif
-+      if (picked[0])
-+         say(why, why_size, "%s", picked);
-+      else
-+         say(why, why_size, "radeonsi: no screen (no stderr detail from amdgpu winsys)");
-+   }
 +   if (screen) {
 +      char line[256];
 +      snprintf(line, sizeof(line), "screen \"%s\" (%s, %s), %u MiB of memory, compute %u",

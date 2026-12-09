@@ -9,7 +9,9 @@ use rune_theme_opencode::icons as ic;
 use crate::commands;
 use crate::device::DevicePlatform;
 use crate::ui::pal::{Pal, UI, kit};
-use crate::ui::widgets::{actions, bar, btn, btn_if, crumbs, field, labeled, mode_badge, section, setup_card, state_badge};
+use crate::ui::widgets::{
+    actions, bar, btn, btn_if, crumbs, field, labeled, mode_badge, section, setup_card, state_badge,
+};
 use crate::ui::{Studio, Tab};
 
 pub fn page(s: &Studio, p: &Pal) -> El {
@@ -56,8 +58,14 @@ fn live(s: &Studio, p: &Pal) -> El {
         );
     };
     let (title, desc) = match (d.platform, d.xnuhost_running) {
-        (DevicePlatform::TrebleBoot, true) => ("Treble Boot: iOS is running", "Android is stopped; iOS scans out to /dev/dri/card0. Stop and restore brings Android back."),
-        (DevicePlatform::TrebleBoot, false) => ("Treble Boot GSI is up, xnuhost is not running", "Pull the last log to see why it stopped, then start again."),
+        (DevicePlatform::TrebleBoot, true) => (
+            "Treble Boot: iOS is running",
+            "Android is stopped; iOS scans out to /dev/dri/card0. Stop and restore brings Android back.",
+        ),
+        (DevicePlatform::TrebleBoot, false) => (
+            "Treble Boot GSI is up, xnuhost is not running",
+            "Pull the last log to see why it stopped, then start again.",
+        ),
         (DevicePlatform::Fastboot, _) => ("Fastboot", "Flash or switch the slot _b GSI below."),
         _ => ("Android is running", "Probe, build the table, then Start the standalone launcher."),
     };
@@ -71,7 +79,10 @@ fn live(s: &Studio, p: &Pal) -> El {
                 .center_y()
                 .flex_wrap()
                 .child(mode_badge(p, d.platform))
-                .child(state_badge(p.info, format!("slot {}", if d.active_slot.is_empty() { "-" } else { &d.active_slot })))
+                .child(state_badge(
+                    p.info,
+                    format!("slot {}", if d.active_slot.is_empty() { "-" } else { &d.active_slot }),
+                ))
                 .child(if d.xnuhost_running {
                     state_badge(p.success, format!("xnuhost PID {}", d.xnuhost_pids))
                 } else {
@@ -81,13 +92,15 @@ fn live(s: &Studio, p: &Pal) -> El {
         .child(actions(
             "treble-live-actions",
             vec![
-                btn(p, "tl-telemetry", "Live telemetry", ButtonVariant::Contrast, Some(&ic::WINDOW_ANALYTICS)).on_press(|s: &mut Studio| {
-                    let spec = commands::treble_live_telemetry(&s.paths, s.serial().as_deref());
-                    s.run_hub(spec)
-                }),
+                btn(p, "tl-telemetry", "Live telemetry", ButtonVariant::Contrast, Some(&ic::WINDOW_ANALYTICS))
+                    .on_press(|s: &mut Studio| {
+                        let spec = commands::treble_live_telemetry(&s.paths, s.serial().as_deref());
+                        s.run_hub(spec)
+                    }),
                 btn(p, "tl-follow", "Follow live xnuhost.log", ButtonVariant::Neutral, Some(&ic::TERMINAL))
                     .on_press(move |s: &mut Studio| s.follow_path(follow.clone())),
-                btn(p, "tl-pull", "Pull log", ButtonVariant::GhostMuted, Some(&ic::DOWNLOAD)).on_press(move |s: &mut Studio| s.pull_remote(pull.clone())),
+                btn(p, "tl-pull", "Pull log", ButtonVariant::GhostMuted, Some(&ic::DOWNLOAD))
+                    .on_press(move |s: &mut Studio| s.pull_remote(pull.clone())),
             ],
         ))
 }
@@ -96,14 +109,21 @@ fn probe(s: &Studio, p: &Pal) -> El {
     let body = col()
         .w_full()
         .gap(12.0)
-        .child(labeled(p, "l-hw", "Output directory", field(p, "in-hw", &s.inputs.hw_out, "out/hw-probe", |s: &mut Studio| &mut s.inputs.hw_out)))
+        .child(labeled(
+            p,
+            "l-hw",
+            "Output directory",
+            field(p, "in-hw", &s.inputs.hw_out, "out/hw-probe", |s: &mut Studio| &mut s.inputs.hw_out),
+        ))
         .child(actions(
             "probe-actions",
             vec![
-                btn(p, "pr-hw", "phone hw", ButtonVariant::Neutral, Some(&ic::MAGNIFYING_GLASS)).on_press(|s: &mut Studio| {
-                    let spec = commands::phone_hw_probe(&s.paths, s.serial().as_deref(), &s.inputs.hw_out.text);
-                    s.run_hub_res(spec)
-                }),
+                btn(p, "pr-hw", "phone hw", ButtonVariant::Neutral, Some(&ic::MAGNIFYING_GLASS)).on_press(
+                    |s: &mut Studio| {
+                        let spec = commands::phone_hw_probe(&s.paths, s.serial().as_deref(), &s.inputs.hw_out.text);
+                        s.run_hub_res(spec)
+                    },
+                ),
                 btn(p, "pr-bridge", "bridgectl treble", ButtonVariant::GhostMuted, None).on_press(|s: &mut Studio| {
                     let spec = commands::bridgectl_treble_probe(&s.paths, s.serial().as_deref());
                     s.run_hub(spec)
@@ -114,7 +134,13 @@ fn probe(s: &Studio, p: &Pal) -> El {
                 }),
             ],
         ));
-    section(p, "tr-probe", "1. Probe the hardware", "Device tree, CPU PAC and LSE features, /dev/dri/card0, backlight and the vendor HALs.", body)
+    section(
+        p,
+        "tr-probe",
+        "1. Probe the hardware",
+        "Device tree, CPU PAC and LSE features, /dev/dri/card0, backlight and the vendor HALs.",
+        body,
+    )
 }
 
 fn table(s: &Studio, p: &Pal) -> El {
@@ -123,20 +149,35 @@ fn table(s: &Studio, p: &Pal) -> El {
         .w_full()
         .gap(12.0)
         .flex_wrap()
-        .child(labeled(p, "l-dsc", "dyld_shared_cache_arm64e", field(p, "in-dsc", &s.inputs.dsc_cache, "out/ios27-cache/...", |s: &mut Studio| &mut s.inputs.dsc_cache)))
-        .child(labeled(p, "l-tbl", "Table output", field(p, "in-tbl", &s.inputs.table_out, "out/treble/a64-patch-table.bin", |s: &mut Studio| &mut s.inputs.table_out)));
+        .child(labeled(
+            p,
+            "l-dsc",
+            "dyld_shared_cache_arm64e",
+            field(p, "in-dsc", &s.inputs.dsc_cache, "out/ios27-cache/...", |s: &mut Studio| &mut s.inputs.dsc_cache),
+        ))
+        .child(labeled(
+            p,
+            "l-tbl",
+            "Table output",
+            field(p, "in-tbl", &s.inputs.table_out, "out/treble/a64-patch-table.bin", |s: &mut Studio| {
+                &mut s.inputs.table_out
+            }),
+        ));
     let body = col().w_full().gap(12.0).child(fields).child(actions(
         "table-actions",
         vec![
             btn(p, "tb-gen", "Build the table", ButtonVariant::Neutral, Some(&ic::CODE)).on_press(|s: &mut Studio| {
-                let spec = commands::a64_lower_runtime_table(&s.paths, &s.inputs.dsc_cache.text, &s.inputs.table_out.text);
+                let spec =
+                    commands::a64_lower_runtime_table(&s.paths, &s.inputs.dsc_cache.text, &s.inputs.table_out.text);
                 s.run_hub_res(spec)
             }),
-            btn(p, "tb-stage", "Stage to the phone", ButtonVariant::GhostMuted, Some(&ic::DOWNLOAD)).on_press(|s: &mut Studio| {
-                let out = s.inputs.table_out.text.clone();
-                let spec = commands::stage_a64_table(&s.paths, s.serial().as_deref(), &out);
-                s.run_hub_res(spec)
-            }),
+            btn(p, "tb-stage", "Stage to the phone", ButtonVariant::GhostMuted, Some(&ic::DOWNLOAD)).on_press(
+                |s: &mut Studio| {
+                    let out = s.inputs.table_out.text.clone();
+                    let spec = commands::stage_a64_table(&s.paths, s.serial().as_deref(), &out);
+                    s.run_hub_res(spec)
+                },
+            ),
         ],
     ));
     section(
@@ -154,20 +195,41 @@ fn standalone(s: &Studio, p: &Pal) -> El {
         .w_full()
         .gap(12.0)
         .flex_wrap()
-        .child(labeled(p, "l-cpus", "CPUs (optional)", field(p, "in-cpus", &s.inputs.cpus, "e.g. 8", |s: &mut Studio| &mut s.inputs.cpus)))
-        .child(labeled(p, "l-ram", "RAM (optional)", field(p, "in-ram", &s.inputs.ram, "e.g. 2560M", |s: &mut Studio| &mut s.inputs.ram)));
+        .child(labeled(
+            p,
+            "l-cpus",
+            "CPUs (optional)",
+            field(p, "in-cpus", &s.inputs.cpus, "e.g. 8", |s: &mut Studio| &mut s.inputs.cpus),
+        ))
+        .child(labeled(
+            p,
+            "l-ram",
+            "RAM (optional)",
+            field(p, "in-ram", &s.inputs.ram, "e.g. 2560M", |s: &mut Studio| &mut s.inputs.ram),
+        ));
     let body = col().w_full().gap(12.0).child(fields).child(actions(
         "sa-actions",
         vec![
-            btn(p, "sa-start", "Start iOS (Treble Boot)", ButtonVariant::Contrast, Some(&ic::ARROW_RIGHT)).on_press(|s: &mut Studio| {
-                let (cpus, ram) = (s.inputs.cpus.text.clone(), s.inputs.ram.text.clone());
-                let spec = commands::treble_standalone(&s.paths, s.serial().as_deref(), "start", Some(&cpus), Some(&ram), None);
-                s.run_hub_res(spec)
-            }),
-            btn(p, "sa-stop", "Stop and restore Android", ButtonVariant::Warning, Some(&ic::ARROW_LEFT)).on_press(|s: &mut Studio| {
-                let spec = commands::treble_standalone(&s.paths, s.serial().as_deref(), "stop", None, None, None);
-                s.run_hub_res(spec)
-            }),
+            btn(p, "sa-start", "Start iOS (Treble Boot)", ButtonVariant::Contrast, Some(&ic::ARROW_RIGHT)).on_press(
+                |s: &mut Studio| {
+                    let (cpus, ram) = (s.inputs.cpus.text.clone(), s.inputs.ram.text.clone());
+                    let spec = commands::treble_standalone(
+                        &s.paths,
+                        s.serial().as_deref(),
+                        "start",
+                        Some(&cpus),
+                        Some(&ram),
+                        None,
+                    );
+                    s.run_hub_res(spec)
+                },
+            ),
+            btn(p, "sa-stop", "Stop and restore Android", ButtonVariant::Warning, Some(&ic::ARROW_LEFT)).on_press(
+                |s: &mut Studio| {
+                    let spec = commands::treble_standalone(&s.paths, s.serial().as_deref(), "stop", None, None, None);
+                    s.run_hub_res(spec)
+                },
+            ),
             btn(p, "sa-status", "Status", ButtonVariant::GhostMuted, None).on_press(|s: &mut Studio| {
                 let spec = commands::treble_standalone(&s.paths, s.serial().as_deref(), "status", None, None, None);
                 s.run_hub_res(spec)
@@ -251,5 +313,11 @@ fn gsi(s: &Studio, p: &Pal) -> El {
                     s.run_hub_res(spec)
                 })),
         );
-    section(p, "tr-gsi", "4. Slot _b GSI (build-gsi.sh)", "Install iOS as a GSI on the other A/B slot and switch between them.", body)
+    section(
+        p,
+        "tr-gsi",
+        "4. Slot _b GSI (build-gsi.sh)",
+        "Install iOS as a GSI on the other A/B slot and switch between them.",
+        body,
+    )
 }

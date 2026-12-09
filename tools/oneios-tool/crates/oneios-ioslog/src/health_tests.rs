@@ -26,7 +26,10 @@ fn the_table() {
     // every text and name compiles, and the names are one word each and differ
     Counter::new(0).unwrap();
     let names: Vec<&str> = KINDS.iter().map(|k| k.name).collect();
-    assert_eq!(names, ["hangs", "watchdog", "xpc-timeouts", "jetsam", "crashes", "stuck-idle", "encode-fail", "audio"]);
+    assert_eq!(
+        names,
+        ["hangs", "watchdog", "xpc-timeouts", "jetsam", "crashes", "stuck-idle", "encode-fail", "audio", "sensors"]
+    );
     for kind in KINDS {
         assert!(!kind.texts.is_empty() && !kind.what.is_empty() && !kind.name.contains(' '), "{}", kind.name);
         // a kind filed by the name in its lines needs a way to find it; one filed by the logger that also names
@@ -88,7 +91,10 @@ fn the_fixture() {
     assert_eq!(counts(&encode.names), [("kCMBaseObjectError_UnsupportedOperation [-12782]", 2), ("-16993", 1)]);
 
     // the first and last line of a kind, and its examples (two were asked for)
-    assert_eq!((time_text(hangs.first), time_text(hangs.last)), ("2026-11-15 09:00:10.000000Z".to_string(), "2026-11-15 09:01:26.000000Z".to_string()));
+    assert_eq!(
+        (time_text(hangs.first), time_text(hangs.last)),
+        ("2026-11-15 09:00:10.000000Z".to_string(), "2026-11-15 09:01:26.000000Z".to_string())
+    );
     assert_eq!(hangs.examples.len(), 2);
     assert_eq!(hangs.examples[0], "2026-11-15 09:00:10.000000Z Preferences[512] Default [com.apple.hangtracer:] Hang detected: 0.52s (always-on hang reporting)");
 }
@@ -107,6 +113,7 @@ fn the_lines() {
             "stuck-idle         3  profiled 2, coreauthd 1",
             "encode-fail        3  chronod 2, SpringBoard 1; errors: kCMBaseObjectError_UnsupportedOperation [-12782] 2, -16993 1",
             "audio              6  started 0, webcam 1, failed at 1, failed 1, status 1, not ready 2; audiomxd 6; failures: RoutingSettings_N71.cpp:1196 1, webcamRecordingDSPList && \"Need valid DSPConfig for webcam recording\" 1",
+            "sensors            0  no accelerometer 0, no deviceMotion 0, orientation timeout 0, hid services 0, lux 0, ramps 0",
         ]
     );
     // the report: the head, a line per kind; with the details the indented lines below each
@@ -132,7 +139,7 @@ fn the_lines() {
 fn nothing_found() {
     let r = report("2026-11-15 09:00:00.000000Z SpringBoard[30] Default [com.apple.SpringBoard:Common] a quiet boot\n");
     assert_eq!(r.entries, 1);
-    assert_eq!(r.summary(TOP), ["hangs              0", "watchdog           0", "xpc-timeouts       0", "jetsam             0", "crashes            0", "stuck-idle         0", "encode-fail        0", "audio              0  started 0, webcam 0, failed at 0, failed 0, status 0, not ready 0"]);
+    assert_eq!(r.summary(TOP), ["hangs              0", "watchdog           0", "xpc-timeouts       0", "jetsam             0", "crashes            0", "stuck-idle         0", "encode-fail        0", "audio              0  started 0, webcam 0, failed at 0, failed 0, status 0, not ready 0", "sensors            0  no accelerometer 0, no deviceMotion 0, orientation timeout 0, hid services 0, lux 0, ramps 0"]);
     assert!(r.text(TOP, true).contains("hangs              0\n    counts: HangTracer's"));
     // no entry at all: the head says so, and has no times
     let r = report("not a line of ioslog show\n");
@@ -166,7 +173,10 @@ fn the_text_form() {
             ("launchd", ""),
         ]
     );
-    assert!(!head.is_match("its second line: Hang detected: 1.25s") && !head.is_match("2026-11-15 09:02:13 launchd[1] Default no Z"));
+    assert!(
+        !head.is_match("its second line: Hang detected: 1.25s")
+            && !head.is_match("2026-11-15 09:02:13 launchd[1] Default no Z")
+    );
     // the subsystem of an entry is not taken for the name in its line
     let r = report("2026-11-15 09:03:12.000000Z Preferences[512] Error [com.apple.example:client] XPC timeout\n");
     assert!(kind(&r, "xpc-timeouts").all.count == 1 && kind(&r, "xpc-timeouts").names.is_empty());
@@ -186,7 +196,10 @@ fn the_sources() {
     assert_eq!((r.entries, kind(&r, "hangs").all.count), (42, 8));
     assert!(read(text, &How::default(), "all", 0).is_ok());
     let e = read(text, &How::default(), "9A6A", 0).err().unwrap().to_string();
-    assert!(e.ends_with("a text file names no boots; choose the boot when the file is written (ioslog show --boot 9A6A)"), "{e}");
+    assert!(
+        e.ends_with("a text file names no boots; choose the boot when the file is written (ioslog show --boot 9A6A)"),
+        "{e}"
+    );
     // a file that is neither is the image reader's to refuse
     let other = dir.join("other.img");
     std::fs::write(&other, b"first block").unwrap();
@@ -195,10 +208,15 @@ fn the_sources() {
     let out = dir.join("ioslog-health.txt");
     let lines = write(text, &out).unwrap();
     assert_eq!(lines.len(), 1 + KINDS.len());
-    assert!(lines[0].ends_with("42 entries, from 2026-11-15 09:00:00.000000Z to 2026-11-15 09:10:00.000000Z (600 s)") && lines[1].starts_with("hangs              8  109.7 s in all"));
+    assert!(
+        lines[0].ends_with("42 entries, from 2026-11-15 09:00:00.000000Z to 2026-11-15 09:10:00.000000Z (600 s)")
+            && lines[1].starts_with("hangs              8  109.7 s in all")
+    );
     let saved = std::fs::read_to_string(&out).unwrap();
     assert_eq!(summary_of(&saved), lines[1..]);
-    assert!(saved.contains("\n    texts: initial call 2 (SpringBoard 2), default 1 (SpringBoard 1), timeout 1 (Preferences 1)\n"));
+    assert!(saved.contains(
+        "\n    texts: initial call 2 (SpringBoard 2), default 1 (SpringBoard 1), timeout 1 (Preferences 1)\n"
+    ));
     // without SOURCE: the stage's own store
     let stage = dir.join("stage");
     let e = staged(stage.to_str().unwrap()).err().unwrap().to_string();
@@ -218,9 +236,40 @@ fn command_line() {
     }
     let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once("health").chain(args.iter().copied()));
     let plain = parse(&[]).unwrap().args;
-    assert!(plain.source.is_none() && plain.boot == "last" && plain.top == TOP && plain.examples == EXAMPLES && !plain.detail && plain.stage == "/data/local/tmp/oneios");
-    let all = parse(&["data.img", "--boot", "all", "--top", "10", "--detail", "--examples", "0", "-o", "h.txt", "--volume", "Data", "--stage", "/tmp/s"]).unwrap().args;
-    assert!(all.source.as_deref() == Some("data.img") && all.boot == "all" && all.top == 10 && all.detail && all.examples == 0 && all.output.is_some());
+    assert!(
+        plain.source.is_none()
+            && plain.boot == "last"
+            && plain.top == TOP
+            && plain.examples == EXAMPLES
+            && !plain.detail
+            && plain.stage == "/data/local/tmp/oneios"
+    );
+    let all = parse(&[
+        "data.img",
+        "--boot",
+        "all",
+        "--top",
+        "10",
+        "--detail",
+        "--examples",
+        "0",
+        "-o",
+        "h.txt",
+        "--volume",
+        "Data",
+        "--stage",
+        "/tmp/s",
+    ])
+    .unwrap()
+    .args;
+    assert!(
+        all.source.as_deref() == Some("data.img")
+            && all.boot == "all"
+            && all.top == 10
+            && all.detail
+            && all.examples == 0
+            && all.output.is_some()
+    );
     assert!(parse(&["a", "b"]).is_err() && parse(&["--top", "x"]).is_err());
 }
 
@@ -241,12 +290,44 @@ fn audio_start() {
     let audio = kind(&r, "audio");
     assert_eq!(audio.texts, [0, 1, 1, 1, 1, 2]);
     assert_eq!(counts(&audio.loggers), [("audiomxd", 6)]);
-    assert_eq!(counts(&audio.names), [("RoutingSettings_N71.cpp:1196", 1), ("webcamRecordingDSPList && \"Need valid DSPConfig for webcam recording\"", 1)]);
+    assert_eq!(
+        counts(&audio.names),
+        [
+            ("RoutingSettings_N71.cpp:1196", 1),
+            ("webcamRecordingDSPList && \"Need valid DSPConfig for webcam recording\"", 1)
+        ]
+    );
     // a good start (s9b, 2026-11-22): `started` 1, and `VA Init Status: 0` is not a failure
     let r = report(concat!(
         "2026-11-22 17:54:43.249503Z audiomxd[103] Default [com.apple.coreaudio:va_vaplug]    VirtualAudio_PlugIn.mm:2021  ***** Beginning Deferred Initialization *****\n",
         "2026-11-22 17:54:43.274267Z audiomxd[103] Default [com.apple.coreaudio:va_vaplug]    VirtualAudio_PlugIn.mm:2197  ***** Ending Deferred Initialization *****\n",
         "2026-11-22 17:54:43.274282Z audiomxd[103] Default [com.apple.coreaudio:va_vaplug]    VirtualAudio_PlugIn.mm:2220  VA Init Status: 0\n",
     ));
-    assert_eq!(r.line(kind(&r, "audio"), TOP), "audio              1  started 1, webcam 0, failed at 0, failed 0, status 0, not ready 0; audiomxd 1");
+    assert_eq!(
+        r.line(kind(&r, "audio"), TOP),
+        "audio              1  started 1, webcam 0, failed at 0, failed 0, status 0, not ready 0; audiomxd 1"
+    );
+}
+
+#[test]
+fn sensors_in_use() {
+    // S24 Ultra Boot 15e (2026-12-06, no /product product-id): CoreMotion found the proximity service but knew no
+    // platform, so no accelerometer and no rotation; CoreBrightness took the light readings and ramped
+    let r = report(concat!(
+        "2026-12-06 17:17:18.652544Z backboardd[65] Default [com.apple.locationd.Motion:Motion] [CLIoHidInterface] Adding new Device with usage pair {32, 138}\n",
+        "2026-12-06 17:17:18.654804Z backboardd[65] Fault [com.apple.locationd.Motion:Orientation] No accelerometer; not detecting orientation!\n",
+        "2026-12-06 17:17:19.660712Z backboardd[65] Error [com.apple.locationd.Motion:Orientation] Orientation blocking: timeout exceeded!\n",
+        "2026-12-06 17:17:20.100000Z backboardd[65] Error [com.apple.LightSourceSupport:MotionBasedLightService] no deviceMotion available on this device\n",
+        "2026-12-06 17:17:22.893657Z SpringBoard[31] Fault [com.apple.locationd.Motion:Orientation] No accelerometer; not detecting orientation!\n",
+        "2026-12-06 17:17:22.905169Z SpringBoard[31] Default [com.apple.locationd.Motion:Motion] [CLIoHidInterface] Service ref with usage pair {65280, 8} is <private> with matching properties <private>\n",
+        "2026-12-06 17:17:46.144707Z backboardd[65] Default [com.apple.CoreBrightness.AABC.1:default] trusted Lux: 4.000000, trusted capped Lux: 4.000000\n",
+        "2026-12-06 17:17:46.145125Z backboardd[65] Default [com.apple.CoreBrightness.AABC.1:default] [BRT update: ALS]: Begin ramp: L_target=94.6065 Lmax=500.000000 Lmin=0.038986 timeConstant=1.0000 _Esensor_trusted=4.0000\n",
+    ));
+    let sensors = kind(&r, "sensors");
+    assert_eq!(sensors.texts, [2, 1, 1, 1, 1, 1]);
+    assert_eq!(counts(&sensors.names), [("{65280, 8}", 1)]);
+    assert_eq!(
+        r.line(sensors, TOP),
+        "sensors            7  no accelerometer 2, no deviceMotion 1, orientation timeout 1, hid services 1, lux 1, ramps 1; backboardd 5, SpringBoard 2; usage pairs: {65280, 8} 1"
+    );
 }

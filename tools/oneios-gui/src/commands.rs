@@ -29,11 +29,14 @@ pub fn phone_status(paths: &RepoPaths, serial: Option<&str>) -> CommandSpec {
     oneios_tool_cmd(paths, args, "Phone Status")
 }
 
-pub fn phone_switch(
-    paths: &RepoPaths,
-    serial: Option<&str>,
-    version_code: Option<&str>,
-) -> CommandSpec {
+pub fn phone_system_apps(paths: &RepoPaths, serial: Option<&str>, action: &str, label: &str) -> CommandSpec {
+    let mut args = vec!["phone".to_owned()];
+    push_serial_flag(&mut args, serial);
+    args.extend(["system-apps".to_owned(), action.to_owned()]);
+    oneios_tool_cmd(paths, args, label)
+}
+
+pub fn phone_switch(paths: &RepoPaths, serial: Option<&str>, version_code: Option<&str>) -> CommandSpec {
     let mut args = vec!["phone".to_string()];
     push_serial_flag(&mut args, serial);
     args.push("switch".to_string());
@@ -72,12 +75,7 @@ pub fn phone_display_restart(paths: &RepoPaths, serial: Option<&str>) -> Command
     oneios_tool_cmd(paths, args, "Restart Display Helper")
 }
 
-pub fn phone_stage(
-    paths: &RepoPaths,
-    serial: Option<&str>,
-    kind: &str,
-    dir: &str,
-) -> Result<CommandSpec, String> {
+pub fn phone_stage(paths: &RepoPaths, serial: Option<&str>, kind: &str, dir: &str) -> Result<CommandSpec, String> {
     let trimmed = dir.trim();
     if trimmed.is_empty() {
         return Err("Staging directory path cannot be empty.".to_string());
@@ -93,11 +91,7 @@ pub fn phone_stage(
     Ok(oneios_tool_cmd(paths, args, format!("Stage {kind}")))
 }
 
-pub fn phone_manifest_stage(
-    paths: &RepoPaths,
-    serial: Option<&str>,
-    dir: &str,
-) -> Result<CommandSpec, String> {
+pub fn phone_manifest_stage(paths: &RepoPaths, serial: Option<&str>, dir: &str) -> Result<CommandSpec, String> {
     let trimmed = dir.trim();
     if trimmed.is_empty() {
         return Err("Image/kernel directory path cannot be empty.".to_string());
@@ -110,11 +104,7 @@ pub fn phone_manifest_stage(
     Ok(oneios_tool_cmd(paths, args, "Stage & Update Manifest"))
 }
 
-pub fn phone_pull_log(
-    paths: &RepoPaths,
-    serial: Option<&str>,
-    out_dir: &str,
-) -> Result<CommandSpec, String> {
+pub fn phone_pull_log(paths: &RepoPaths, serial: Option<&str>, out_dir: &str) -> Result<CommandSpec, String> {
     let trimmed = out_dir.trim();
     if trimmed.is_empty() {
         return Err("Output directory for pulled iOS logs cannot be empty.".to_string());
@@ -133,12 +123,7 @@ pub fn phone_conf_show(paths: &RepoPaths, serial: Option<&str>) -> CommandSpec {
     oneios_tool_cmd(paths, args, "Read xnuhost.conf")
 }
 
-pub fn phone_conf_set(
-    paths: &RepoPaths,
-    serial: Option<&str>,
-    key: &str,
-    value: &str,
-) -> Result<CommandSpec, String> {
+pub fn phone_conf_set(paths: &RepoPaths, serial: Option<&str>, key: &str, value: &str) -> Result<CommandSpec, String> {
     let k = key.trim();
     let v = value.trim();
     if k.is_empty() || k.contains('=') || k.contains(char::is_whitespace) {
@@ -150,11 +135,7 @@ pub fn phone_conf_set(
     Ok(oneios_tool_cmd(paths, args, format!("Set {k}={v}")))
 }
 
-pub fn phone_conf_unset(
-    paths: &RepoPaths,
-    serial: Option<&str>,
-    key: &str,
-) -> Result<CommandSpec, String> {
+pub fn phone_conf_unset(paths: &RepoPaths, serial: Option<&str>, key: &str) -> Result<CommandSpec, String> {
     let k = key.trim();
     if k.is_empty() {
         return Err("Config key cannot be empty.".to_string());
@@ -173,11 +154,7 @@ pub fn phone_conf_clear(paths: &RepoPaths, serial: Option<&str>) -> CommandSpec 
 }
 
 pub fn switches_json(paths: &RepoPaths) -> CommandSpec {
-    oneios_tool_cmd(
-        paths,
-        vec!["switches".to_string(), "--json".to_string()],
-        "Load Switch Catalog",
-    )
+    oneios_tool_cmd(paths, vec!["switches".to_string(), "--json".to_string()], "Load Switch Catalog")
 }
 
 pub fn app_cmd(paths: &RepoPaths, serial: Option<&str>, sub: &str, extra: Option<&str>) -> CommandSpec {
@@ -194,11 +171,7 @@ pub fn app_cmd(paths: &RepoPaths, serial: Option<&str>, sub: &str, extra: Option
 // Project Treble / Android One commands
 // ============================================================================
 
-pub fn phone_hw_probe(
-    paths: &RepoPaths,
-    serial: Option<&str>,
-    out_dir: &str,
-) -> Result<CommandSpec, String> {
+pub fn phone_hw_probe(paths: &RepoPaths, serial: Option<&str>, out_dir: &str) -> Result<CommandSpec, String> {
     let trimmed = out_dir.trim();
     if trimmed.is_empty() {
         return Err("Hardware probe output directory cannot be empty.".to_string());
@@ -216,8 +189,7 @@ pub fn bridgectl_treble_probe(paths: &RepoPaths, serial: Option<&str>) -> Comman
     args.push(
         "if [ \"$(id -u)\" = 0 ]; then /data/local/tmp/oneios/runtime/bin/bridgectl treble; else su -c '/data/local/tmp/oneios/runtime/bin/bridgectl treble'; fi".to_string(),
     );
-    CommandSpec::new("adb", args, "Treble HAL Probe (bridgectl treble)")
-        .with_cwd(paths.root.clone())
+    CommandSpec::new("adb", args, "Treble HAL Probe (bridgectl treble)").with_cwd(paths.root.clone())
 }
 
 pub fn treble_live_telemetry(paths: &RepoPaths, serial: Option<&str>) -> CommandSpec {
@@ -240,18 +212,10 @@ pub fn treble_live_telemetry(paths: &RepoPaths, serial: Option<&str>) -> Command
 }
 
 pub fn a64_selftest(paths: &RepoPaths) -> CommandSpec {
-    oneios_tool_cmd(
-        paths,
-        vec!["a64".to_string(), "selftest".to_string()],
-        "A64 Non-PAC Lowering Selftest",
-    )
+    oneios_tool_cmd(paths, vec!["a64".to_string(), "selftest".to_string()], "A64 Non-PAC Lowering Selftest")
 }
 
-pub fn a64_lower_runtime_table(
-    paths: &RepoPaths,
-    cache_path: &str,
-    table_out: &str,
-) -> Result<CommandSpec, String> {
+pub fn a64_lower_runtime_table(paths: &RepoPaths, cache_path: &str, table_out: &str) -> Result<CommandSpec, String> {
     let cache = cache_path.trim();
     let out = table_out.trim();
     if cache.is_empty() {
@@ -274,11 +238,7 @@ pub fn a64_lower_runtime_table(
     ))
 }
 
-pub fn stage_a64_table(
-    paths: &RepoPaths,
-    serial: Option<&str>,
-    local_table: &str,
-) -> Result<CommandSpec, String> {
+pub fn stage_a64_table(paths: &RepoPaths, serial: Option<&str>, local_table: &str) -> Result<CommandSpec, String> {
     let table = local_table.trim();
     if table.is_empty() {
         return Err("Local a64-patch-table.bin path cannot be empty.".to_string());
@@ -325,8 +285,7 @@ pub fn treble_standalone(
             args.push(t.trim().to_string());
         }
     }
-    Ok(CommandSpec::new("sh", args, format!("Treble Standalone: {action}"))
-        .with_cwd(paths.root.clone()))
+    Ok(CommandSpec::new("sh", args, format!("Treble Standalone: {action}")).with_cwd(paths.root.clone()))
 }
 
 pub fn treble_gsi(
@@ -336,10 +295,7 @@ pub fn treble_gsi(
     reboot: bool,
     export_out: Option<&str>,
 ) -> Result<CommandSpec, String> {
-    if !matches!(
-        action,
-        "install-slot-b" | "switch-ios" | "switch-android" | "mark-good" | "export-img"
-    ) {
+    if !matches!(action, "install-slot-b" | "switch-ios" | "switch-android" | "mark-good" | "export-img") {
         return Err(format!("Unknown GSI action: {action}"));
     }
     let script = paths.script("scripts/treble/build-gsi.sh");
@@ -359,8 +315,7 @@ pub fn treble_gsi(
             .ok_or_else(|| "export-img requires an output .img path.".to_string())?;
         args.push(out.to_string());
     }
-    Ok(CommandSpec::new("sh", args, format!("Treble GSI: {action}"))
-        .with_cwd(paths.root.clone()))
+    Ok(CommandSpec::new("sh", args, format!("Treble GSI: {action}")).with_cwd(paths.root.clone()))
 }
 
 // ============================================================================
@@ -381,18 +336,25 @@ pub fn build_oneios_tool(paths: &RepoPaths) -> CommandSpec {
     .with_cwd(paths.root.clone())
 }
 
+/// Build every hosted-iOS dependency and the final image with one progress stream.
+pub fn build_everything(paths: &RepoPaths) -> CommandSpec {
+    oneios_tool_cmd(
+        paths,
+        ["build", "--progress", "json", "all", "--profile", "24B156"].map(str::to_owned).to_vec(),
+        "Build Complete iOS 27.2.1 Runtime and Image",
+    )
+}
+
 pub fn build_runtime(paths: &RepoPaths, stage_dir: &str) -> Result<CommandSpec, String> {
     let stage = stage_dir.trim();
     if stage.is_empty() {
         return Err("Runtime stage directory cannot be empty.".to_string());
     }
-    let script = paths.script("runtime/build.sh");
-    Ok(CommandSpec::new(
-        "sh",
-        vec![script.display().to_string(), stage.to_string()],
-        "Build Runtime (runtime/build.sh)",
-    )
-    .with_cwd(paths.root.clone()))
+    Ok(oneios_tool_cmd(
+        paths,
+        ["build", "--progress", "json", "runtime", stage].map(str::to_owned).to_vec(),
+        "Build Android Runtime",
+    ))
 }
 
 /// Validates `HOSTED_OUT` so `kernel/build-hosted.sh` NEVER uses the default shared build tree.
@@ -402,31 +364,21 @@ pub fn validate_hosted_out(name: &str) -> Result<String, String> {
         return Err("HOSTED_OUT is required (never build into the default kernel tree).".to_string());
     }
     if matches!(trimmed, "default" | "current-hosted" | "." | "..") {
-        return Err(format!(
-            "HOSTED_OUT='{trimmed}' is reserved; choose a distinct build name (e.g. 'gui-test')."
-        ));
+        return Err(format!("HOSTED_OUT='{trimmed}' is reserved; choose a distinct build name (e.g. 'gui-test')."));
     }
-    if !trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-    {
-        return Err(
-            "HOSTED_OUT must contain only ASCII letters, digits, '-', '_', or '.'.".to_string(),
-        );
+    if !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
+        return Err("HOSTED_OUT must contain only ASCII letters, digits, '-', '_', or '.'.".to_string());
     }
     Ok(trimmed.to_string())
 }
 
 pub fn build_hosted_kernel(paths: &RepoPaths, hosted_out: &str) -> Result<CommandSpec, String> {
     let valid_out = validate_hosted_out(hosted_out)?;
-    let script = paths.script("kernel/build-hosted.sh");
-    Ok(CommandSpec::new(
-        "sh",
-        vec![script.display().to_string()],
-        format!("Build Hosted Kernel (HOSTED_OUT={valid_out})"),
-    )
-    .with_cwd(paths.root.clone())
-    .with_env("HOSTED_OUT", valid_out))
+    Ok(oneios_tool_cmd(
+        paths,
+        ["build", "--progress", "json", "kernel", "--no-prelink", "--out", &valid_out].map(str::to_owned).to_vec(),
+        "Build Hosted XNU",
+    ))
 }
 
 pub fn build_prelink(paths: &RepoPaths, kernel_macho: &str) -> Result<CommandSpec, String> {
@@ -434,55 +386,56 @@ pub fn build_prelink(paths: &RepoPaths, kernel_macho: &str) -> Result<CommandSpe
     if kernel.is_empty() {
         return Err("Path to hosted xnu.macho is required for prelink.".to_string());
     }
-    let script = paths.script("kernel/prelink/build.sh");
-    Ok(CommandSpec::new(
-        "sh",
-        vec![script.display().to_string()],
+    let record = paths.root.join(format!("{kernel}.build.json"));
+    let profile = match std::fs::read(&record) {
+        Ok(bytes) => {
+            let metadata: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", record.display()))?;
+            metadata
+                .get("profile")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| format!("{} is missing its kernel profile", record.display()))?
+                .to_owned()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "24B156".to_owned(),
+        Err(e) => return Err(format!("{}: {e}", record.display())),
+    };
+    Ok(oneios_tool_cmd(
+        paths,
+        ["build", "--progress", "json", "kernel", "--kernel", kernel, "--profile", &profile, "--out", "gui-prelink"]
+            .map(str::to_owned)
+            .to_vec(),
         "Build Prelinked Kernel (kernel.kc)",
-    )
-    .with_cwd(paths.root.clone())
-    .with_env("KERNEL", kernel))
+    ))
 }
 
-pub fn build_image(
-    paths: &RepoPaths,
-    profile: &str,
-    kernel_kc: &str,
-) -> Result<CommandSpec, String> {
+pub fn build_image(paths: &RepoPaths, profile: &str, kernel_kc: &str) -> Result<CommandSpec, String> {
     let prof = profile.trim();
     if prof.is_empty() {
         return Err("Image profile TOML path is required.".to_string());
     }
-    let script = paths.script("scripts/image/build.sh");
-    let mut args = vec![script.display().to_string(), prof.to_string()];
+    let mut args = ["build", "--progress", "json", "image", prof, "--repo", ".", "--no-fetch", "--pack"]
+        .map(str::to_owned)
+        .to_vec();
     let kc = kernel_kc.trim();
     if kc.is_empty() {
         args.push("--no-kernel".to_string());
     } else {
-        args.push("--kernel".to_string());
+        args.push("--kernel-kc".to_string());
         args.push(kc.to_string());
     }
-    Ok(CommandSpec::new("sh", args, "Build iOS Image Set").with_cwd(paths.root.clone()))
+    Ok(oneios_tool_cmd(paths, args, "Build iOS Image Set"))
 }
 
 pub fn test_runtime_host(paths: &RepoPaths) -> CommandSpec {
     let script = paths.script("runtime/host-tests.sh");
-    CommandSpec::new(
-        "sh",
-        vec![script.display().to_string()],
-        "Runtime Fast Host Tests (no QEMU)",
-    )
-    .with_cwd(paths.root.clone())
+    CommandSpec::new("sh", vec![script.display().to_string()], "Runtime Fast Host Tests (no QEMU)")
+        .with_cwd(paths.root.clone())
 }
 
 pub fn test_kernel_host(paths: &RepoPaths) -> CommandSpec {
     let script = paths.script("kernel/tests/host.sh");
-    CommandSpec::new(
-        "sh",
-        vec![script.display().to_string()],
-        "Kernel Fast Host Tests",
-    )
-    .with_cwd(paths.root.clone())
+    CommandSpec::new("sh", vec![script.display().to_string()], "Kernel Fast Host Tests").with_cwd(paths.root.clone())
 }
 
 pub fn test_oneios_tool(paths: &RepoPaths) -> CommandSpec {
@@ -516,10 +469,7 @@ pub fn phone_log_follow_path(
         "if [ ! -f {q} ]; then echo \"oneios-gui: log file not found on phone: {remote_path}\" >&2; exit 2; fi; \
          tail -n {tail_lines} -F {q}"
     );
-    let shell_cmd = format!(
-        "if [ \"$(id -u)\" = 0 ]; then {inner}; else su -c {}; fi",
-        shell_single_quote(&inner)
-    );
+    let shell_cmd = format!("if [ \"$(id -u)\" = 0 ]; then {inner}; else su -c {}; fi", shell_single_quote(&inner));
     let mut args = Vec::new();
     push_serial_flag(&mut args, serial);
     args.push("shell".to_string());
@@ -532,12 +482,7 @@ pub fn phone_log_follow_path(
 /// through `oneios-tool phone log --follow` (which resolves both OneOS `session/` and Treble `logs/`
 /// and automatically reconnects across adb drops / log rotations), while supporting direct absolute
 /// remote paths and live `dmesg`.
-pub fn phone_log_follow(
-    paths: &RepoPaths,
-    serial: Option<&str>,
-    file_name: &str,
-    tail_lines: usize,
-) -> CommandSpec {
+pub fn phone_log_follow(paths: &RepoPaths, serial: Option<&str>, file_name: &str, tail_lines: usize) -> CommandSpec {
     if file_name == "dmesg" {
         return phone_dmesg_follow(paths, serial, tail_lines);
     }
@@ -545,9 +490,12 @@ pub fn phone_log_follow(
         && matches!(
             rel,
             "session/xnuhost.log"
+                | "session/ioslog.log"
                 | "logs/xnuhost.log"
                 | "logs/xnuhost.prev.log"
                 | "logs/xnuhost-prev.log"
+                | "logs/ioslog.log"
+                | "logs/ioslog.prev.log"
                 | "logs/treble-init.log"
                 | "logs/display.log"
                 | "logs/display-prev.log"
@@ -558,6 +506,7 @@ pub fn phone_log_follow(
     {
         let file_arg = match rel {
             "session/xnuhost.log" => "xnuhost",
+            "session/ioslog.log" => "ioslog",
             "logs/treble-init.log" => "treble-init",
             "control/display.log" => "display",
             "switch.log" => "switch",
@@ -596,16 +545,9 @@ pub fn phone_log_follow(
 }
 
 /// Stream Linux kernel `dmesg` live from the connected device.
-pub fn phone_dmesg_follow(
-    paths: &RepoPaths,
-    serial: Option<&str>,
-    tail_lines: usize,
-) -> CommandSpec {
+pub fn phone_dmesg_follow(paths: &RepoPaths, serial: Option<&str>, tail_lines: usize) -> CommandSpec {
     let inner = format!("dmesg | tail -n {tail_lines}; dmesg -w 2>/dev/null || true");
-    let shell_cmd = format!(
-        "if [ \"$(id -u)\" = 0 ]; then {inner}; else su -c {}; fi",
-        shell_single_quote(&inner)
-    );
+    let shell_cmd = format!("if [ \"$(id -u)\" = 0 ]; then {inner}; else su -c {}; fi", shell_single_quote(&inner));
     let mut args = Vec::new();
     push_serial_flag(&mut args, serial);
     args.push("shell".to_string());
@@ -613,15 +555,8 @@ pub fn phone_dmesg_follow(
     CommandSpec::new("adb", args, "Follow Kernel dmesg").with_cwd(paths.root.clone())
 }
 
-pub fn log_analyze(
-    paths: &RepoPaths,
-    subcommand: &str,
-    log_path: &str,
-) -> Result<CommandSpec, String> {
-    if !matches!(
-        subcommand,
-        "summary" | "timeline" | "gpu" | "cpu" | "display" | "perf" | "stacks" | "panic" | "pen"
-    ) {
+pub fn log_analyze(paths: &RepoPaths, subcommand: &str, log_path: &str) -> Result<CommandSpec, String> {
+    if !matches!(subcommand, "summary" | "timeline" | "gpu" | "cpu" | "display" | "perf" | "stacks" | "panic" | "pen") {
         return Err(format!("Unsupported log analyzer: {subcommand}"));
     }
     let path = log_path.trim();
@@ -635,11 +570,7 @@ pub fn log_analyze(
     ))
 }
 
-pub fn ioslog_analyze(
-    paths: &RepoPaths,
-    subcommand: &str,
-    source_path: &str,
-) -> Result<CommandSpec, String> {
+pub fn ioslog_analyze(paths: &RepoPaths, subcommand: &str, source_path: &str) -> Result<CommandSpec, String> {
     if !matches!(subcommand, "health" | "keyboard" | "haptics" | "boots") {
         return Err(format!("Unsupported ioslog subcommand: {subcommand}"));
     }
@@ -649,11 +580,7 @@ pub fn ioslog_analyze(
     }
     Ok(oneios_tool_cmd(
         paths,
-        vec![
-            "ioslog".to_string(),
-            subcommand.to_string(),
-            path.to_string(),
-        ],
+        vec!["ioslog".to_string(), subcommand.to_string(), path.to_string()],
         format!("iOS Unified Log: {subcommand}"),
     ))
 }
@@ -671,6 +598,12 @@ mod tests {
     }
 
     #[test]
+    fn complete_build_uses_one_progress_stream() {
+        let command = build_everything(&dummy_paths());
+        assert_eq!(command.args, ["build", "--progress", "json", "all", "--profile", "24B156"]);
+    }
+
+    #[test]
     fn enforces_non_empty_non_default_hosted_out() {
         let paths = dummy_paths();
         assert!(build_hosted_kernel(&paths, "").is_err());
@@ -680,22 +613,14 @@ mod tests {
         assert!(build_hosted_kernel(&paths, "bad/name").is_err());
 
         let ok = build_hosted_kernel(&paths, "gui-24A446").unwrap();
-        assert_eq!(ok.env, vec![("HOSTED_OUT".to_string(), "gui-24A446".to_string())]);
+        assert_eq!(ok.args, ["build", "--progress", "json", "kernel", "--no-prelink", "--out", "gui-24A446"]);
     }
 
     #[test]
     fn builds_treble_gsi_and_standalone_commands() {
         let paths = dummy_paths();
         let gsi = treble_gsi(&paths, Some("abc123"), "install-slot-b", false, None).unwrap();
-        assert_eq!(
-            gsi.args,
-            vec![
-                "/repo/scripts/treble/build-gsi.sh",
-                "--serial",
-                "abc123",
-                "install-slot-b"
-            ]
-        );
+        assert_eq!(gsi.args, vec!["/repo/scripts/treble/build-gsi.sh", "--serial", "abc123", "install-slot-b"]);
 
         let gsi_reboot = treble_gsi(&paths, Some("abc123"), "switch-ios", true, None).unwrap();
         assert!(gsi_reboot.args.contains(&"--reboot".to_string()));
@@ -718,10 +643,7 @@ mod tests {
     fn builds_samsung_and_conf_commands() {
         let paths = dummy_paths();
         let sw = phone_switch(&paths, Some("R5C1"), Some("580"));
-        assert_eq!(
-            sw.args,
-            vec!["phone", "-s", "R5C1", "switch", "--version-code", "580"]
-        );
+        assert_eq!(sw.args, vec!["phone", "-s", "R5C1", "switch", "--version-code", "580"]);
 
         let set = phone_conf_set(&paths, Some("R5C1"), "wifi", "auto").unwrap();
         assert_eq!(set.args, vec!["phone", "-s", "R5C1", "conf", "set", "wifi=auto"]);
@@ -735,35 +657,40 @@ mod tests {
         assert_eq!(follow.program, "/repo/bin/oneios-tool");
         assert_eq!(
             follow.args,
-            vec![
-                "phone",
-                "-s",
-                "514dc63dc64d",
-                "log",
-                "--file",
-                "xnuhost",
-                "--tail",
-                "400",
-                "--follow"
-            ]
+            vec!["phone", "-s", "514dc63dc64d", "log", "--file", "xnuhost", "--tail", "400", "--follow"]
         );
 
-        let treble_init = phone_log_follow(
-            &paths,
-            Some("514dc63dc64d"),
-            "/data/local/tmp/oneios/logs/treble-init.log",
-            200,
-        );
+        let treble_init =
+            phone_log_follow(&paths, Some("514dc63dc64d"), "/data/local/tmp/oneios/logs/treble-init.log", 200);
         assert_eq!(treble_init.program, "/repo/bin/oneios-tool");
         assert!(treble_init.args.contains(&"treble-init".to_string()));
         assert!(treble_init.args.contains(&"--follow".to_string()));
 
-        let arbitrary = phone_log_follow(
-            &paths,
-            Some("514dc63dc64d"),
-            "/data/local/tmp/custom.log",
-            100,
+        let ioslog_session = phone_log_follow(&paths, Some("R5C1"), "/data/local/tmp/oneios/session/ioslog.log", 300);
+        assert_eq!(ioslog_session.program, "/repo/bin/oneios-tool");
+        assert_eq!(
+            ioslog_session.args,
+            vec!["phone", "-s", "R5C1", "log", "--file", "ioslog", "--tail", "300", "--follow"]
         );
+
+        let ioslog_treble =
+            phone_log_follow(&paths, Some("514dc63dc64d"), "/data/local/tmp/oneios/logs/ioslog.log", 250);
+        assert_eq!(ioslog_treble.program, "/repo/bin/oneios-tool");
+        assert!(ioslog_treble.args.contains(&"logs/ioslog.log".to_string()));
+        assert!(ioslog_treble.args.contains(&"--follow".to_string()));
+
+        let ioslog_prev =
+            phone_log_follow(&paths, Some("514dc63dc64d"), "/data/local/tmp/oneios/logs/ioslog.prev.log", 250);
+        assert_eq!(ioslog_prev.program, "/repo/bin/oneios-tool");
+        assert!(ioslog_prev.args.contains(&"logs/ioslog.prev.log".to_string()));
+
+        let ioslog_kind = phone_log_follow(&paths, Some("R5C1"), "ioslog", 400);
+        assert_eq!(
+            ioslog_kind.args,
+            vec!["phone", "-s", "R5C1", "log", "--file", "ioslog", "--tail", "400", "--follow"]
+        );
+
+        let arbitrary = phone_log_follow(&paths, Some("514dc63dc64d"), "/data/local/tmp/custom.log", 100);
         assert_eq!(arbitrary.program, "adb");
         assert!(arbitrary.args[3].contains("/data/local/tmp/custom.log"));
         assert!(arbitrary.args[3].contains("tail -n 100 -F"));

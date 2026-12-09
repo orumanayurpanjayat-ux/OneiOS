@@ -141,11 +141,7 @@ fn build(dark: bool) -> Pal {
         warning: state("warning"),
         danger: state("danger"),
         info: state("info"),
-        treble: State {
-            bg: purple.alpha(if dark { 0.14 } else { 0.10 }),
-            border: purple.alpha(0.45),
-            fg: purple,
-        },
+        treble: State { bg: purple.alpha(if dark { 0.14 } else { 0.10 }), border: purple.alpha(0.45), fg: purple },
         cyan: c(if dark { "cyan-500" } else { "cyan-800" }),
         purple,
     }

@@ -23,19 +23,17 @@ pub const LC_BUILD_VERSION: u32 = 0x32;
 pub const LC_DYLD_EXPORTS_TRIE: u32 = 0x8000_0033;
 
 pub fn u32_at(d: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(d.get(at..at.checked_add(4)?)?.try_into().ok()?))
+    oneios_common::bytes::u32_le(d, at)
 }
 pub fn u64_at(d: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(d.get(at..at.checked_add(8)?)?.try_into().ok()?))
+    oneios_common::bytes::u64_le(d, at)
 }
 pub fn be32(d: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(d.get(at..at.checked_add(4)?)?.try_into().ok()?))
+    oneios_common::bytes::u32_be(d, at)
 }
 /// The NUL-ended string at `at` (to the end when there is no NUL).
 pub fn cstr(d: &[u8], at: usize) -> String {
-    let tail = d.get(at..).unwrap_or(&[]);
-    let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-    String::from_utf8_lossy(&tail[..end]).into_owned()
+    String::from_utf8_lossy(oneios_common::bytes::cstr_at(d, at)).into_owned()
 }
 
 /// The load command's string at the offset its field `field` holds (a dylib's name, an umbrella's).
@@ -100,12 +98,15 @@ impl<'a> MachO<'a> {
             bail!("not a thin 64-bit Mach-O");
         }
         let field = |i: usize| u32_at(data, 4 * i).unwrap_or(0);
-        let (cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags) = (field(1), field(2), field(3), field(4), field(5), field(6));
+        let (cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags) =
+            (field(1), field(2), field(3), field(4), field(5), field(6));
         let end = 32usize.saturating_add(sizeofcmds as usize).min(data.len());
         let mut at = 32usize;
         let mut commands = Vec::new();
         for _ in 0..ncmds {
-            let (Some(cmd), Some(size)) = (u32_at(data, at), u32_at(data, at + 4)) else { bail!("the load commands are cut") };
+            let (Some(cmd), Some(size)) = (u32_at(data, at), u32_at(data, at + 4)) else {
+                bail!("the load commands are cut")
+            };
             if size < 8 || at + size as usize > end {
                 bail!("a load command is out of range");
             }
@@ -160,7 +161,12 @@ impl<'a> MachO<'a> {
     pub fn dylibs(&self) -> Vec<(u32, String)> {
         self.commands
             .iter()
-            .filter(|(c, _)| matches!(*c, LC_LOAD_DYLIB | LC_LOAD_WEAK_DYLIB | LC_REEXPORT_DYLIB | LC_LOAD_UPWARD_DYLIB | LC_LAZY_LOAD_DYLIB))
+            .filter(|(c, _)| {
+                matches!(
+                    *c,
+                    LC_LOAD_DYLIB | LC_LOAD_WEAK_DYLIB | LC_REEXPORT_DYLIB | LC_LOAD_UPWARD_DYLIB | LC_LAZY_LOAD_DYLIB
+                )
+            })
             .map(|(c, b)| (*c, lc_str(b, 8)))
             .collect()
     }
@@ -175,7 +181,11 @@ impl<'a> MachO<'a> {
             let at = symoff + 16 * i;
             let Some(entry) = self.data.get(at..at + 16) else { bail!("the symbol table is cut") };
             let strx = u32_at(entry, 0).unwrap_or(0) as usize;
-            out.push(Nlist { name: cstr(strings, strx), n_type: entry[4], n_desc: u16::from_le_bytes([entry[6], entry[7]]) });
+            out.push(Nlist {
+                name: cstr(strings, strx),
+                n_type: entry[4],
+                n_desc: u16::from_le_bytes([entry[6], entry[7]]),
+            });
         }
         Ok(out)
     }

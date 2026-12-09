@@ -48,11 +48,9 @@ impl Adb {
     /// The phone to work on. `serial`: the `--serial` option.
     pub fn connect(serial: Option<&str>) -> Result<Adb> {
         let program = std::env::var("ADB").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| "adb".into());
-        let listed = Command::new(&program)
-            .arg("devices")
-            .stdin(Stdio::null())
-            .output()
-            .with_context(|| format!("cannot start {program} (install Android's platform-tools, or name it with ADB=)"))?;
+        let listed = Command::new(&program).arg("devices").stdin(Stdio::null()).output().with_context(|| {
+            format!("cannot start {program} (install Android's platform-tools, or name it with ADB=)")
+        })?;
         if !listed.status.success() {
             bail!("{program} devices failed: {}", text(&listed.stderr).trim());
         }
@@ -64,7 +62,8 @@ impl Adb {
                 Some((words.next()?.to_string(), words.next()?.to_string()))
             })
             .collect();
-        let wanted = serial.map(str::to_string).or_else(|| std::env::var("ANDROID_SERIAL").ok().filter(|s| !s.is_empty()));
+        let wanted =
+            serial.map(str::to_string).or_else(|| std::env::var("ANDROID_SERIAL").ok().filter(|s| !s.is_empty()));
         let (name, state) = match wanted {
             Some(want) => phones
                 .iter()
@@ -90,7 +89,9 @@ impl Adb {
     }
 
     fn ran(&self, mut c: Command, stdin: Option<&str>) -> Result<Ran> {
-        c.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+        c.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut child = c.spawn().with_context(|| format!("cannot start {}", self.program))?;
         if let Some(script) = stdin {
             // the script is small: it fits the pipe before the phone's shell reads it
@@ -127,7 +128,11 @@ impl Adb {
     pub fn root_ok(&self, script: &str, what: &str) -> Result<String> {
         let r = self.root(script)?;
         if !r.ok() {
-            bail!("{what} failed on the phone (status {}): {}", r.status, last_lines(&format!("{}{}", r.out, r.err), 5));
+            bail!(
+                "{what} failed on the phone (status {}): {}",
+                r.status,
+                last_lines(&format!("{}{}", r.out, r.err), 5)
+            );
         }
         Ok(r.out)
     }
@@ -223,7 +228,10 @@ pub fn last_lines(text: &str, n: usize) -> String {
 
 /// A word that goes into a script for root's shell: only what cannot be read as shell syntax.
 pub fn plain(word: &str, what: &str) -> Result<()> {
-    let ok = !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-/,".contains(&b)) && !word.starts_with('-') && !word.split('/').any(|part| part == ".." || part.is_empty());
+    let ok = !word.is_empty()
+        && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-/,".contains(&b))
+        && !word.starts_with('-')
+        && !word.split('/').any(|part| part == ".." || part.is_empty());
     if !ok {
         bail!("{what} \"{word}\" has characters this tool does not put into a root shell (letters, digits and ._+-/ only)");
     }

@@ -52,10 +52,7 @@ pub fn parse_xnuhost_conf(text: &str) -> Vec<ConfEntry> {
             let key = k.trim();
             let value = v.trim();
             if !key.is_empty() && !key.contains(char::is_whitespace) {
-                entries.push(ConfEntry {
-                    key: key.to_string(),
-                    value: value.to_string(),
-                });
+                entries.push(ConfEntry { key: key.to_string(), value: value.to_string() });
             }
         }
     }
@@ -82,8 +79,7 @@ pub fn curated_default_switches() -> Vec<SwitchSpec> {
             default: Some("hosted".into()),
             group: "Session".into(),
             title: "Session mode".into(),
-            help: "hosted: iOS runs beside One UI. takeover: opt-in Android takeover for more RAM."
-                .into(),
+            help: "hosted: iOS runs beside One UI. takeover: opt-in Android takeover for more RAM.".into(),
             phone: "tested".into(),
             warning: None,
         },
@@ -94,21 +90,14 @@ pub fn curated_default_switches() -> Vec<SwitchSpec> {
             default: Some("auto".into()),
             group: "CPU".into(),
             title: "Software PAC/LSE/RCpc emulation".into(),
-            help: "auto: emulate ARMv8.3 PAC/LSE/RCpc only on non-PAC hosts (zero overhead on S24 Ultra)."
-                .into(),
+            help: "auto: emulate ARMv8.3 PAC/LSE/RCpc only on non-PAC hosts (zero overhead on S24 Ultra).".into(),
             phone: "not booted".into(),
             warning: None,
         },
         SwitchSpec {
             name: "wifi".into(),
             kind: "choice".into(),
-            values: Some(vec![
-                "auto".into(),
-                "off".into(),
-                "tap".into(),
-                "cell".into(),
-                "sim".into(),
-            ]),
+            values: Some(vec!["auto".into(), "off".into(), "tap".into(), "cell".into(), "sim".into()]),
             default: Some("auto".into()),
             group: "Hardware".into(),
             title: "Wi-Fi bridge".into(),
@@ -119,12 +108,7 @@ pub fn curated_default_switches() -> Vec<SwitchSpec> {
         SwitchSpec {
             name: "bluetooth".into(),
             kind: "choice".into(),
-            values: Some(vec![
-                "auto".into(),
-                "virtual".into(),
-                "hidl".into(),
-                "sim".into(),
-            ]),
+            values: Some(vec!["auto".into(), "virtual".into(), "hidl".into(), "sim".into()]),
             default: Some("auto".into()),
             group: "Hardware".into(),
             title: "Bluetooth bridge".into(),

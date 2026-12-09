@@ -41,29 +41,15 @@ impl Map {
         let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let len = file.metadata()?.len() as usize;
         if len == 0 {
-            return Ok(Map {
-                ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),
-                len: 0,
-            });
+            return Ok(Map { ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(), len: 0 });
         }
         // SAFETY: PROT_READ + MAP_PRIVATE of an open file; the Map owns the mapping until drop.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            )
-        };
+        let ptr =
+            unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), 0) };
         if ptr == libc::MAP_FAILED {
             bail!("mmap {}", path.display());
         }
-        Ok(Map {
-            ptr: ptr as *const u8,
-            len,
-        })
+        Ok(Map { ptr: ptr as *const u8, len })
     }
     pub fn bytes(&self) -> &[u8] {
         // SAFETY: ptr/len describe the live mapping made in open().
@@ -80,15 +66,11 @@ impl Drop for Map {
 }
 
 pub fn u32_at(b: &[u8], at: usize) -> Result<u32> {
-    let s = b
-        .get(at..at + 4)
-        .ok_or_else(|| anyhow!("read u32 at {at:#x} out of range"))?;
+    let s = b.get(at..at + 4).ok_or_else(|| anyhow!("read u32 at {at:#x} out of range"))?;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 pub fn u64_at(b: &[u8], at: usize) -> Result<u64> {
-    let s = b
-        .get(at..at + 8)
-        .ok_or_else(|| anyhow!("read u64 at {at:#x} out of range"))?;
+    let s = b.get(at..at + 8).ok_or_else(|| anyhow!("read u64 at {at:#x} out of range"))?;
     Ok(u64::from_le_bytes(s.try_into().unwrap()))
 }
 fn cstr(b: &[u8]) -> String {
@@ -135,10 +117,7 @@ impl CacheFile {
         if d.len() < 0x200 || !d.starts_with(b"dyld_v1") {
             bail!("{}: not a dyld cache file", path.display());
         }
-        let (off, count) = (
-            u32_at(d, HEADER_MAPPINGS)? as usize,
-            u32_at(d, HEADER_MAPPINGS + 4)? as usize,
-        );
+        let (off, count) = (u32_at(d, HEADER_MAPPINGS)? as usize, u32_at(d, HEADER_MAPPINGS + 4)? as usize);
         let mut mappings = Vec::new();
         for i in 0..count {
             let a = off + 32 * i;
@@ -150,10 +129,7 @@ impl CacheFile {
                 initprot: u32_at(d, a + 28)?,
             });
         }
-        let (off, count) = (
-            u32_at(d, HEADER_MAPPING_SLIDE)? as usize,
-            u32_at(d, HEADER_MAPPING_SLIDE + 4)? as usize,
-        );
+        let (off, count) = (u32_at(d, HEADER_MAPPING_SLIDE)? as usize, u32_at(d, HEADER_MAPPING_SLIDE + 4)? as usize);
         let mut slid = Vec::new();
         for i in 0..count {
             let a = off + 56 * i;
@@ -168,20 +144,8 @@ impl CacheFile {
                 initprot: u32_at(d, a + 52)?,
             });
         }
-        let (sig_offset, sig_size) = (
-            u64_at(d, HEADER_SIGNATURE)?,
-            u64_at(d, HEADER_SIGNATURE + 8)?,
-        );
-        Ok(CacheFile {
-            path: path.to_path_buf(),
-            map,
-            mappings,
-            slid,
-            sig_offset,
-            sig_size,
-            vm_offset,
-            suffix,
-        })
+        let (sig_offset, sig_size) = (u64_at(d, HEADER_SIGNATURE)?, u64_at(d, HEADER_SIGNATURE + 8)?);
+        Ok(CacheFile { path: path.to_path_buf(), map, mappings, slid, sig_offset, sig_size, vm_offset, suffix })
     }
     pub fn data(&self) -> &[u8] {
         self.map.bytes()
@@ -189,14 +153,9 @@ impl CacheFile {
     /// File offset where the header and its two mapping tables end. All of it is in the first r-x mapping.
     pub fn header_end(&self) -> Result<u64> {
         let d = self.data();
-        let (off, count) = (
-            u32_at(d, HEADER_MAPPINGS)? as u64,
-            u32_at(d, HEADER_MAPPINGS + 4)? as u64,
-        );
-        let (slide_off, slide_count) = (
-            u32_at(d, HEADER_MAPPING_SLIDE)? as u64,
-            u32_at(d, HEADER_MAPPING_SLIDE + 4)? as u64,
-        );
+        let (off, count) = (u32_at(d, HEADER_MAPPINGS)? as u64, u32_at(d, HEADER_MAPPINGS + 4)? as u64);
+        let (slide_off, slide_count) =
+            (u32_at(d, HEADER_MAPPING_SLIDE)? as u64, u32_at(d, HEADER_MAPPING_SLIDE + 4)? as u64);
         Ok((off + 32 * count).max(slide_off + 56 * slide_count))
     }
 }
@@ -229,10 +188,7 @@ impl Cache {
         let header_size = u32_at(first.data(), HEADER_MAPPINGS)? as usize; // the first mapping follows the header
         let (off, count) = if header_size > HEADER_SUBCACHES {
             let h = first.data();
-            (
-                u32_at(h, HEADER_SUBCACHES)? as usize,
-                u32_at(h, HEADER_SUBCACHES + 4)? as usize,
-            )
+            (u32_at(h, HEADER_SUBCACHES)? as usize, u32_at(h, HEADER_SUBCACHES + 4)? as usize)
         } else {
             (0, 0)
         };
@@ -245,10 +201,7 @@ impl Cache {
                 if wide {
                     let e = off + SUBCACHE_ENTRY * i;
                     let vm = u64_at(h, e + 16)?;
-                    let suffix = cstr(
-                        h.get(e + 24..e + 56)
-                            .ok_or_else(|| anyhow!("subcache entry out of range"))?,
-                    );
+                    let suffix = cstr(h.get(e + 24..e + 56).ok_or_else(|| anyhow!("subcache entry out of range"))?);
                     entries.push((vm, suffix));
                 } else {
                     let e = off + 24 * i;
@@ -259,10 +212,7 @@ impl Cache {
         let (img_off, img_count) = {
             let h = first.data();
             if header_size > HEADER_IMAGES {
-                (
-                    u32_at(h, HEADER_IMAGES)? as usize,
-                    u32_at(h, HEADER_IMAGES + 4)? as usize,
-                )
+                (u32_at(h, HEADER_IMAGES)? as usize, u32_at(h, HEADER_IMAGES + 4)? as usize)
             } else {
                 (u32_at(h, 0x18)? as usize, u32_at(h, 0x1c)? as usize)
             }
@@ -273,13 +223,7 @@ impl Cache {
             for i in 0..img_count {
                 let a = img_off + 32 * i;
                 let po = u32_at(h, a + 24)? as usize;
-                images.push((
-                    u64_at(h, a)?,
-                    cstr(
-                        h.get(po..)
-                            .ok_or_else(|| anyhow!("image path out of range"))?,
-                    ),
-                ));
+                images.push((u64_at(h, a)?, cstr(h.get(po..).ok_or_else(|| anyhow!("image path out of range"))?)));
             }
         }
         let mut files = vec![first];
@@ -300,14 +244,7 @@ impl Cache {
             }
         }
         regions.sort_by_key(|r| r.start);
-        Ok(Cache {
-            files,
-            regions,
-            images,
-            shared_region_start,
-            shared_region_size,
-            max_slide,
-        })
+        Ok(Cache { files, regions, images, shared_region_start, shared_region_size, max_slide })
     }
 
     /// `(file index, file offset, bytes left in the mapping)` of an unslid address.
@@ -318,27 +255,18 @@ impl Cache {
         }
         let r = self.regions[i - 1];
         if addr < r.start + r.size {
-            Some((
-                r.file,
-                (r.fileoff + addr - r.start) as usize,
-                r.start + r.size - addr,
-            ))
+            Some((r.file, (r.fileoff + addr - r.start) as usize, r.start + r.size - addr))
         } else {
             None
         }
     }
 
     pub fn read(&self, addr: u64, len: usize) -> Result<&[u8]> {
-        let (f, off, room) = self
-            .locate(addr)
-            .ok_or_else(|| anyhow!("{addr:#x} not mapped"))?;
+        let (f, off, room) = self.locate(addr).ok_or_else(|| anyhow!("{addr:#x} not mapped"))?;
         if room < len as u64 {
             bail!("{addr:#x}+{len:#x} crosses a mapping");
         }
-        self.files[f]
-            .data()
-            .get(off..off + len)
-            .ok_or_else(|| anyhow!("{addr:#x} past end of file"))
+        self.files[f].data().get(off..off + len).ok_or_else(|| anyhow!("{addr:#x} past end of file"))
     }
 
     /// Unslid ranges inside r-x mappings that no section owns and that are not free: each file's header and mapping tables, and
@@ -351,24 +279,14 @@ impl Cache {
             };
             let end = m.address + m.size;
             let no_image = !self.images.iter().any(|(a, _)| *a >= m.address && *a < end);
-            out.push((
-                m.address,
-                if i == 0 && no_image {
-                    end
-                } else {
-                    m.address + f.header_end()?.min(m.size)
-                },
-            ));
+            out.push((m.address, if i == 0 && no_image { end } else { m.address + f.header_end()?.min(m.size) }));
         }
         Ok(out)
     }
 
     /// `(start, size, file index, fileoff, maxprot)`, sorted by address.
     pub fn all_regions(&self) -> Vec<(u64, u64, usize, u64, u32)> {
-        self.regions
-            .iter()
-            .map(|r| (r.start, r.size, r.file, r.fileoff, r.maxprot))
-            .collect()
+        self.regions.iter().map(|r| (r.start, r.size, r.file, r.fileoff, r.maxprot)).collect()
     }
     pub fn executable_regions(&self) -> Vec<(u64, u64, usize, u64)> {
         self.regions
@@ -437,10 +355,7 @@ impl Macho {
             }
             match cmd {
                 LC_SEGMENT_64 => {
-                    let name = cstr(
-                        head.get(at + 8..at + 24)
-                            .ok_or_else(|| anyhow!("segment out of range"))?,
-                    );
+                    let name = cstr(head.get(at + 8..at + 24).ok_or_else(|| anyhow!("segment out of range"))?);
                     m.segments.push(Segment {
                         name: name.clone(),
                         vmaddr: u64_at(head, at + 24)?,
@@ -453,10 +368,7 @@ impl Macho {
                         let b = at + 72 + 80 * s;
                         m.sections.push(Section {
                             segment: name.clone(),
-                            name: cstr(
-                                head.get(b..b + 16)
-                                    .ok_or_else(|| anyhow!("section out of range"))?,
-                            ),
+                            name: cstr(head.get(b..b + 16).ok_or_else(|| anyhow!("section out of range"))?),
                             addr: u64_at(head, b + 32)?,
                             size: u64_at(head, b + 40)?,
                             fileoff: u32_at(head, b + 48)?,
@@ -465,9 +377,7 @@ impl Macho {
                         });
                     }
                 }
-                LC_FUNCTION_STARTS => {
-                    m.function_starts = Some((u32_at(head, at + 8)?, u32_at(head, at + 12)?))
-                }
+                LC_FUNCTION_STARTS => m.function_starts = Some((u32_at(head, at + 8)?, u32_at(head, at + 12)?)),
                 LC_SYMTAB => {
                     m.symtab = Some((
                         u32_at(head, at + 8)?,
@@ -476,12 +386,8 @@ impl Macho {
                         u32_at(head, at + 20)?,
                     ))
                 }
-                LC_CODE_SIGNATURE => {
-                    m.code_signature = Some((u32_at(head, at + 8)?, u32_at(head, at + 12)?))
-                }
-                LC_DYLD_CHAINED_FIXUPS => {
-                    m.chained_fixups = Some((u32_at(head, at + 8)?, u32_at(head, at + 12)?))
-                }
+                LC_CODE_SIGNATURE => m.code_signature = Some((u32_at(head, at + 8)?, u32_at(head, at + 12)?)),
+                LC_DYLD_CHAINED_FIXUPS => m.chained_fixups = Some((u32_at(head, at + 8)?, u32_at(head, at + 12)?)),
                 _ => {}
             }
             at += size;
@@ -498,9 +404,7 @@ impl Macho {
     }
 
     pub fn instruction_sections(&self) -> impl Iterator<Item = &Section> {
-        self.sections
-            .iter()
-            .filter(|s| s.flags & SECTION_INSTRUCTIONS != 0 && s.size != 0)
+        self.sections.iter().filter(|s| s.flags & SECTION_INSTRUCTIONS != 0 && s.size != 0)
     }
 }
 
@@ -550,8 +454,7 @@ pub fn image_function_starts(cache: &Cache, m: &Macho) -> Vec<u64> {
 
 /// Defined symbols of a cache image: `(address, name)`. The cache keeps exported names; local names are in the `.symbols` file.
 pub fn image_symbols(cache: &Cache, m: &Macho) -> Vec<(u64, String)> {
-    let (Some((symoff, nsyms, stroff, strsize)), Some(le)) = (m.symtab, m.segment("__LINKEDIT"))
-    else {
+    let (Some((symoff, nsyms, stroff, strsize)), Some(le)) = (m.symtab, m.segment("__LINKEDIT")) else {
         return Vec::new();
     };
     let base = le.vmaddr.wrapping_sub(le.fileoff);
@@ -563,10 +466,7 @@ pub fn image_symbols(cache: &Cache, m: &Macho) -> Vec<(u64, String)> {
     };
     let mut out = Vec::new();
     for s in syms.as_chunks::<16>().0 {
-        let (strx, ntype) = (
-            u32::from_le_bytes(s[0..4].try_into().unwrap()) as usize,
-            s[4],
-        );
+        let (strx, ntype) = (u32::from_le_bytes(s[0..4].try_into().unwrap()) as usize, s[4]);
         let value = u64::from_le_bytes(s[8..16].try_into().unwrap());
         if ntype & 0xe0 != 0 || ntype & 0x0e != 0x0e || value == 0 || strx >= strs.len() {
             continue;
@@ -710,30 +610,19 @@ pub struct SlideCounts {
 }
 
 /// Walk one slid mapping's slide info v5. `f` gets `(file offset of the pointer, entry)`.
-pub fn walk_slide_v5(
-    file: &CacheFile,
-    s: &SlidMapping,
-    mut f: impl FnMut(usize, SlideV5),
-) -> Result<SlideCounts> {
+pub fn walk_slide_v5(file: &CacheFile, s: &SlidMapping, mut f: impl FnMut(usize, SlideV5)) -> Result<SlideCounts> {
     let d = file.data();
     let info = s.slide_offset as usize;
     let version = u32_at(d, info)?;
     if version != 5 {
-        bail!(
-            "{}: slide info version {version}, expected 5",
-            file.path.display()
-        );
+        bail!("{}: slide info version {version}, expected 5", file.path.display());
     }
     let page_size = u32_at(d, info + 4)? as usize;
     let count = u32_at(d, info + 8)? as usize;
-    let mut c = SlideCounts {
-        pages: count as u64,
-        ..Default::default()
-    };
+    let mut c = SlideCounts { pages: count as u64, ..Default::default() };
     for page in 0..count {
-        let raw = d
-            .get(info + 24 + page * 2..info + 26 + page * 2)
-            .ok_or_else(|| anyhow!("page start out of range"))?;
+        let raw =
+            d.get(info + 24 + page * 2..info + 26 + page * 2).ok_or_else(|| anyhow!("page start out of range"))?;
         let delta = u16::from_le_bytes(raw.try_into().unwrap());
         if delta == SLIDE_V5_NO_REBASE {
             continue;
@@ -741,9 +630,7 @@ pub fn walk_slide_v5(
         c.pages_with_rebases += 1;
         let mut at = s.fileoff as usize + page * page_size + delta as usize;
         loop {
-            let e = SlideV5 {
-                raw: u64_at(d, at)?,
-            };
+            let e = SlideV5 { raw: u64_at(d, at)? };
             if e.auth() {
                 c.auth += 1;
                 if e.key_is_data() {

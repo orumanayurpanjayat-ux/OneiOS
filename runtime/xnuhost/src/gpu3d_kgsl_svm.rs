@@ -28,12 +28,10 @@ use std::thread::JoinHandle;
 use xh_core::bytes::le;
 use xh_core::thread::lock;
 
-use crate::gpu3d::{self, Entry, Errno, Gpu3d, LogFn, Retire};
+use crate::gpu3d::{self, Entry, Errno, Gpu3d, LogFn, Pool, Retire, POOL_GUARD};
 use fences::{WaitJob, Waiter};
 use uapi::*;
 
-/// First 2 MiB of `drm-host-pool` left unused (matches `drm2kgsl` and `gpu3d_amdgpu`).
-const POOL_GUARD: u64 = 2 << 20;
 const PAGE_SIZE: u64 = 4096;
 const HDR: usize = 16; // sizeof(struct vdrm_ccmd_req)
 const PENDING_MAX: usize = 1 << 16;
@@ -112,44 +110,6 @@ macro_rules! err {
             ($s.log)(0, &format!($($arg)*));
         }
     }};
-}
-
-// ---- drm-host-pool allocator -----------------------------------------------------------------------------------------
-/// First-fit page-granular allocator over `drm-host-pool` past `POOL_GUARD`.
-struct Pool {
-    free: Vec<(u64, u64)>,
-}
-
-impl Pool {
-    fn new(size: u64) -> Pool {
-        Pool { free: if size > POOL_GUARD { vec![(POOL_GUARD, size - POOL_GUARD)] } else { Vec::new() } }
-    }
-
-    fn alloc(&mut self, size: u64) -> Option<u64> {
-        let size = align_up_page(size)?;
-        let i = self.free.iter().position(|&(_, s)| s >= size)?;
-        let (off, s) = self.free[i];
-        if s == size {
-            self.free.remove(i);
-        } else {
-            self.free[i] = (off + size, s - size);
-        }
-        Some(off)
-    }
-
-    fn release(&mut self, off: u64, size: u64) {
-        let Some(size) = align_up_page(size) else { return };
-        let i = self.free.partition_point(|&(o, _)| o < off);
-        self.free.insert(i, (off, size));
-        if i + 1 < self.free.len() && self.free[i].0 + self.free[i].1 == self.free[i + 1].0 {
-            self.free[i].1 += self.free[i + 1].1;
-            self.free.remove(i + 1);
-        }
-        if i > 0 && self.free[i - 1].0 + self.free[i - 1].1 == self.free[i].0 {
-            self.free[i - 1].1 += self.free[i].1;
-            self.free.remove(i);
-        }
-    }
 }
 
 // ---- SVM mapping & guest RAM sync ------------------------------------------------------------------------------------
@@ -251,6 +211,52 @@ unsafe fn page_hash(p: *const u8, len: usize) -> u64 {
     for j in words * 8..len {
         // SAFETY: `j < len`.
         h[1] = (h[1] ^ u64::from(unsafe { *p.add(j) })).wrapping_mul(K).rotate_left(29);
+    }
+    let mut x = h[0] ^ h[1].rotate_left(17) ^ h[2].rotate_left(31) ^ h[3].rotate_left(47) ^ len as u64;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x | 1
+}
+
+/// Copies `len` bytes from `src` to `dst` while computing the exact same 64-bit fingerprint as [`page_hash`].
+/// Reading each word from `src` once avoids a slow WC/uncached readback from SVM memory after the copy.
+///
+/// # Safety
+/// `src` must be valid for reads of `len` bytes, `dst` must be valid for writes of `len` bytes, and the two ranges
+/// must not overlap.
+#[inline]
+unsafe fn copy_and_hash(src: *const u8, dst: *mut u8, len: usize) -> u64 {
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut h = [K, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9, 0x27d4_eb2f_1656_67c5];
+    let words = len / 8;
+    let mut i = 0usize;
+    while i + 4 <= words {
+        for (l, lane) in h.iter_mut().enumerate() {
+            let off = (i + l) * 8;
+            // SAFETY: `off + 8 <= words * 8 <= len`; `src` and `dst` are valid and non-overlapping.
+            let w = unsafe { std::ptr::read_unaligned(src.add(off).cast::<u64>()) };
+            // SAFETY: as for the read: `off + 8 <= len` bytes of `dst`.
+            unsafe { std::ptr::write_unaligned(dst.add(off).cast::<u64>(), w) };
+            *lane = (*lane ^ w).wrapping_mul(K).rotate_left(29);
+        }
+        i += 4;
+    }
+    while i < words {
+        let off = i * 8;
+        // SAFETY: `off + 8 <= words * 8 <= len`; `src` and `dst` are valid and non-overlapping.
+        let w = unsafe { std::ptr::read_unaligned(src.add(off).cast::<u64>()) };
+        // SAFETY: as for the read: `off + 8 <= len` bytes of `dst`.
+        unsafe { std::ptr::write_unaligned(dst.add(off).cast::<u64>(), w) };
+        h[0] = (h[0] ^ w).wrapping_mul(K).rotate_left(29);
+        i += 1;
+    }
+    for j in words * 8..len {
+        // SAFETY: `j < len`; `src` and `dst` are valid and non-overlapping.
+        let b = unsafe { *src.add(j) };
+        // SAFETY: `j < len` bytes of `dst`.
+        unsafe { *dst.add(j) = b };
+        h[1] = (h[1] ^ u64::from(b)).wrapping_mul(K).rotate_left(29);
     }
     let mut x = h[0] ^ h[1].rotate_left(17) ^ h[2].rotate_left(31) ^ h[3].rotate_left(47) ^ len as u64;
     x ^= x >> 33;
@@ -384,10 +390,25 @@ fn sync_guest_to_svm_range(
             };
 
             if let Some(off) = copy_off {
-                // SAFETY: `off <= step`; guest RAM and KGSL SVM occupy disjoint virtual address ranges.
-                unsafe { std::ptr::copy_nonoverlapping(g_ptr.add(off), s_ptr.add(off), step - off) };
-            }
-            if let Some(i) = slot.filter(|_| copy_off.is_some() || known == 0) {
+                if off == 0 {
+                    if let Some(i) = slot {
+                        // Single-pass copy + fingerprint from cached guest RAM (avoids WC/uncached SVM readback).
+                        // SAFETY: guest RAM and KGSL SVM occupy disjoint virtual address ranges.
+                        let h = unsafe { copy_and_hash(g_ptr, s_ptr, step) };
+                        svm.hashes[i].store(h, Ordering::Relaxed);
+                    } else {
+                        // SAFETY: guest RAM and KGSL SVM occupy disjoint virtual address ranges.
+                        unsafe { std::ptr::copy_nonoverlapping(g_ptr, s_ptr, step) };
+                    }
+                } else {
+                    // SAFETY: `off <= step`; guest RAM and KGSL SVM occupy disjoint virtual address ranges.
+                    unsafe { std::ptr::copy_nonoverlapping(g_ptr.add(off), s_ptr.add(off), step - off) };
+                    if let Some(i) = slot {
+                        // SAFETY: `s_ptr..s_ptr+step` lies within `svm.size`.
+                        svm.hashes[i].store(unsafe { page_hash(s_ptr, step) }, Ordering::Relaxed);
+                    }
+                }
+            } else if let Some(i) = slot.filter(|_| known == 0) {
                 // The fingerprint of what the GPU will see (the copy, not the guest page, which may change).
                 // SAFETY: `s_ptr..s_ptr+step` lies within `svm.size`.
                 svm.hashes[i].store(unsafe { page_hash(s_ptr, step) }, Ordering::Relaxed);
@@ -865,6 +886,11 @@ impl SyncPool {
         lives.dedup_by(|a, b| Arc::ptr_eq(a, b));
         let guards: Vec<_> =
             lives.iter().map(|l| l.0.read().unwrap_or_else(std::sync::PoisonError::into_inner)).collect();
+        if guards.iter().all(|g| **g) {
+            let stats = self.download_owned(bos, ram);
+            drop(guards);
+            return stats;
+        }
         let gone: HashSet<usize> =
             lives.iter().zip(&guards).filter(|(_, g)| !***g).map(|(l, _)| Arc::as_ptr(l) as usize).collect();
         let (live, dropped): (Vec<DownloadBo>, Vec<DownloadBo>) =
@@ -2366,7 +2392,9 @@ impl KgslSvm {
             }
 
             let mut kcmds = Vec::with_capacity(nr_cmds);
-            let mut cmd_bo_res_ids = HashSet::new();
+            let mut cmd_bo_inline = [0u32; 8];
+            let mut cmd_bo_len = 0usize;
+            let mut cmd_bo_overflow: Option<HashSet<u32>> = None;
             for i in 0..nr_cmds {
                 let off = cmds_off + i * 32;
                 let cmd_type = le::u32(req, off);
@@ -2399,7 +2427,19 @@ impl KgslSvm {
                     );
                     return Err(Errno(libc::EINVAL));
                 }
-                cmd_bo_res_ids.insert(res_id);
+                if let Some(set) = cmd_bo_overflow.as_mut() {
+                    set.insert(res_id);
+                } else if !cmd_bo_inline[..cmd_bo_len].contains(&res_id) {
+                    if cmd_bo_len < cmd_bo_inline.len() {
+                        cmd_bo_inline[cmd_bo_len] = res_id;
+                        cmd_bo_len += 1;
+                    } else {
+                        let mut set = HashSet::with_capacity(nr_cmds);
+                        set.extend(cmd_bo_inline.iter().copied());
+                        set.insert(res_id);
+                        cmd_bo_overflow = Some(set);
+                    }
+                }
                 kcmds.push(CmdIb {
                     id: svm.id,
                     gpuaddr: bo.iova + u64::from(submit_offset),
@@ -2425,7 +2465,10 @@ impl KgslSvm {
                 let Some(svm) = bo.svm.clone() else { continue };
                 keep_alive.push(svm.clone());
 
-                let is_cmd_bo = cmd_bo_res_ids.contains(&res_id);
+                let is_cmd_bo = match &cmd_bo_overflow {
+                    Some(set) => set.contains(&res_id),
+                    None => cmd_bo_inline[..cmd_bo_len].contains(&res_id),
+                };
                 if is_cmd_bo {
                     bo.cache_idle = false;
                 }
@@ -4629,6 +4672,23 @@ mod tests {
         assert_ne!(unsafe { page_hash(page.as_ptr(), page.len()) }, a);
     }
 
+    #[test]
+    fn copy_and_hash_matches_copy_plus_page_hash() {
+        for &len in &[0usize, 1, 7, 8, 15, 31, 32, 33, 63, 64, 100, PAGE_SIZE as usize] {
+            let src: Vec<u8> = (0..len).map(|i| ((i as u32).wrapping_mul(131).wrapping_add(17) & 0xff) as u8).collect();
+            let mut dst1 = vec![0xaau8; len];
+            let mut dst2 = vec![0x55u8; len];
+            // SAFETY: non-overlapping slices of length `len`.
+            let h1 = unsafe { copy_and_hash(src.as_ptr(), dst1.as_mut_ptr(), len) };
+            dst2.copy_from_slice(&src);
+            // SAFETY: `dst2` is readable for `len` bytes.
+            let h2 = unsafe { page_hash(dst2.as_ptr(), len) };
+            assert_eq!(dst1, dst2, "copied bytes mismatch at len={len}");
+            assert_eq!(h1, h2, "hash mismatch at len={len}");
+            assert_ne!(h1, 0);
+        }
+    }
+
     /// Context 1 with a cmd BO (res 11) and a mappable 2-page BO (res 12) at guest RAM 0x20000.
     fn ctx_with_target(h: &mut Harness) -> (u64, u32, u32) {
         let (_sh, va, q) = ctx_with_cmd_bo(h);
@@ -4798,5 +4858,69 @@ mod tests {
         assert!(ranges_overlap(got.0, got.1, va + 0x11800, 1));
         // Outside the SVM window: no guard.
         assert!(guards.map(&mut h.gpu.st(), 0x1000).is_none());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_sync_guest_to_svm() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const SIZE: u64 = 4 << 20; // 4 MiB = 1,024 pages
+        const ITERS: usize = 100;
+
+        let mut guest = vec![0u8; SIZE as usize];
+        for (i, b) in guest.iter_mut().enumerate() {
+            *b = ((i as u32).wrapping_mul(2654435761) >> 24) as u8;
+        }
+
+        let dev = MockKgsl::new();
+        let alloc = dev.alloc_svm(SIZE, 0).expect("alloc_svm");
+        let svm_ptr = dev.mmap_svm(alloc.id, TEST_VA_START, alloc.mmapsize).expect("mmap_svm");
+        let live = Arc::new(AtomicU64::new(alloc.mmapsize));
+        let svm = SvmMapping {
+            id: alloc.id,
+            iova: TEST_VA_START,
+            ptr: svm_ptr as usize,
+            mmapsize: alloc.mmapsize,
+            size: SIZE,
+            use_writeback: false,
+            use_iocoherent: false,
+            dev: dev.clone(),
+            live,
+            hashes: (0..(SIZE / PAGE_SIZE)).map(|_| AtomicU64::new(0)).collect(),
+        };
+        let ram = GuestRam { host: guest.as_ptr() as usize, phys: TEST_RAM_PHYS, size: SIZE };
+        let entries = [Entry::new(TEST_RAM_PHYS, SIZE as u32)];
+        let slice = SyncSlice { svm_off: 0, len: SIZE, entry_idx: 0, entry_pos: 0 };
+
+        // Warmup
+        for _ in 0..5 {
+            let res = sync_guest_to_svm_range(black_box(&entries), ram, black_box(&svm), true, slice);
+            black_box(res);
+        }
+
+        let t0 = Instant::now();
+        let mut copied_total = 0u64;
+        let mut scanned_total = 0u64;
+        for _ in 0..ITERS {
+            let (c, s) = sync_guest_to_svm_range(black_box(&entries), ram, black_box(&svm), true, slice);
+            copied_total += c;
+            scanned_total += s;
+        }
+        let elapsed = t0.elapsed();
+        black_box((copied_total, scanned_total));
+        assert_eq!(copied_total, ITERS as u64 * SIZE);
+        assert_eq!(scanned_total, ITERS as u64 * SIZE);
+
+        let ms = elapsed.as_secs_f64() * 1e3;
+        let total_gb = (ITERS as f64 * SIZE as f64) / 1e9;
+        let gb_s = total_gb / elapsed.as_secs_f64();
+        let ms_per_iter = ms / ITERS as f64;
+        println!(
+            "BENCH bench_sync_guest_to_svm: {ITERS} x 4 MiB ({:.1} MiB) in {ms:.2} ms \
+             ({gb_s:.2} GB/s, {ms_per_iter:.2} ms/iter)",
+            (ITERS as u64 * SIZE) as f64 / (1024.0 * 1024.0)
+        );
     }
 }

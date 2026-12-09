@@ -57,7 +57,12 @@ impl Lead {
     pub fn nm(&self, args: &[&str]) -> Result<Vec<(u64, String, String)>> {
         let mut command = Command::new("llvm-nm");
         // llvm-nm: keg-only on a Mac
-        let mut path: Vec<PathBuf> = ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"].iter().map(PathBuf::from).filter(|d| d.is_dir()).rev().collect();
+        let mut path: Vec<PathBuf> = ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"]
+            .iter()
+            .map(PathBuf::from)
+            .filter(|d| d.is_dir())
+            .rev()
+            .collect();
         path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
         command.env("PATH", std::env::join_paths(path)?).args(args).arg(&self.native);
         let out = command.output().context("llvm-nm")?;
@@ -65,7 +70,11 @@ impl Lead {
         for line in String::from_utf8_lossy(&out.stdout).lines() {
             let p: Vec<&str> = line.split_whitespace().collect();
             if let [address, kind, name] = p[..] {
-                rows.push((u64::from_str_radix(address, 16).with_context(|| format!("llvm-nm: {line}"))?, kind.to_string(), name.to_string()));
+                rows.push((
+                    u64::from_str_radix(address, 16).with_context(|| format!("llvm-nm: {line}"))?,
+                    kind.to_string(),
+                    name.to_string(),
+                ));
             }
         }
         Ok(rows)
@@ -77,7 +86,8 @@ impl Lead {
     }
 
     pub fn save(&self) -> Result<()> {
-        std::fs::write(&self.lead_path, json::dumps(&self.lead, Some(1), false) + "\n").with_context(|| self.lead_path.display().to_string())
+        std::fs::write(&self.lead_path, json::dumps(&self.lead, Some(1), false) + "\n")
+            .with_context(|| self.lead_path.display().to_string())
     }
 }
 

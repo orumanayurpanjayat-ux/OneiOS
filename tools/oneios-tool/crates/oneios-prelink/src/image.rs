@@ -112,7 +112,8 @@ impl<'a> Image<'a> {
             bail!("Expected a 64-bit ARM Mach-O header");
         }
         let (kind, count) = (u32_at(data, at + 12), u32_at(data, at + 16));
-        let (mut segments, mut sections, mut commands, mut entries) = (Vec::new(), Vec::new(), Vec::new(), IndexMap::new());
+        let (mut segments, mut sections, mut commands, mut entries) =
+            (Vec::new(), Vec::new(), Vec::new(), IndexMap::new());
         let mut offset = at + 32;
         for _ in 0..count {
             let (command, length) = (u32_at(data, offset), u32_at(data, offset + 4) as usize);
@@ -138,7 +139,8 @@ impl<'a> Image<'a> {
                     });
                 }
             } else if command == LC_FILESET_ENTRY {
-                let (va, fileoff, name_at) = (u64_at(data, offset + 8), u64_at(data, offset + 16), u32_at(data, offset + 24) as usize);
+                let (va, fileoff, name_at) =
+                    (u64_at(data, offset + 8), u64_at(data, offset + 16), u32_at(data, offset + 24) as usize);
                 entries.insert(cstr_at(data, offset + name_at)?, (va, fileoff));
             }
             offset += length;
@@ -168,7 +170,11 @@ impl<'a> Image<'a> {
 
     /// (begin, end) of every mapped segment but __LINKEDIT.
     pub fn mapped(&self) -> Vec<(u64, u64)> {
-        self.segments.iter().filter(|s| s.size != 0 && s.name != "__LINKEDIT").map(|s| (s.va, s.va.wrapping_add(s.size))).collect()
+        self.segments
+            .iter()
+            .filter(|s| s.size != 0 && s.name != "__LINKEDIT")
+            .map(|s| (s.va, s.va.wrapping_add(s.size)))
+            .collect()
     }
 
     /// The file offset of `va`; None is Python's ValueError "Unbacked address".
@@ -204,7 +210,9 @@ impl<'a> Image<'a> {
     pub fn cstring(&self, va: u64) -> Result<Option<&'a str>> {
         let Some(section) = self.section(va) else { return Ok(None) };
         if !(section.segment == "__TEXT" || section.segment == "__DATA_CONST")
-            || !(section.name.starts_with("__cstring") || section.name.starts_with("__const") || section.name.starts_with("__os_log"))
+            || !(section.name.starts_with("__cstring")
+                || section.name.starts_with("__const")
+                || section.name.starts_with("__os_log"))
         {
             return Ok(None);
         }
@@ -225,11 +233,16 @@ impl<'a> Image<'a> {
     /// The symbol table's rows: (name, type byte, section ordinal, value).
     pub fn symtab(&self) -> Result<Vec<(String, u8, u8, u64)>> {
         let Some((at, _)) = self.command(LC_SYMTAB) else { return Ok(Vec::new()) };
-        let (symoff, count, stroff) = (u32_at(self.data, at + 8) as usize, u32_at(self.data, at + 12) as usize, u32_at(self.data, at + 16) as usize);
+        let (symoff, count, stroff) = (
+            u32_at(self.data, at + 8) as usize,
+            u32_at(self.data, at + 12) as usize,
+            u32_at(self.data, at + 16) as usize,
+        );
         let mut out = Vec::with_capacity(count);
         for index in 0..count {
             let row = symoff + 16 * index;
-            let (strx, kind, sect, value) = (u32_at(self.data, row) as usize, self.data[row + 4], self.data[row + 5], u64_at(self.data, row + 8));
+            let (strx, kind, sect, value) =
+                (u32_at(self.data, row) as usize, self.data[row + 4], self.data[row + 5], u64_at(self.data, row + 8));
             if kind & 0xe0 != 0 || !matches!(kind & 0x0e, 0x0e | 0x02) {
                 continue;
             }
@@ -332,7 +345,12 @@ impl<'a> Image<'a> {
                 continue;
             }
             let at = table + relative;
-            let (page_size, fmt, segment_offset, pages) = (u16_at(data, at + 4) as u64, u16_at(data, at + 6), u64_at(data, at + 8), u16_at(data, at + 20) as usize);
+            let (page_size, fmt, segment_offset, pages) = (
+                u16_at(data, at + 4) as u64,
+                u16_at(data, at + 6),
+                u64_at(data, at + 8),
+                u16_at(data, at + 20) as usize,
+            );
             if fmt != PTR_ARM64E_KERNEL && fmt != PTR_64_KERNEL_CACHE {
                 bail!("Unsupported chained pointer format {fmt}");
             }
@@ -360,12 +378,25 @@ impl<'a> Image<'a> {
                         if (value >> 62) & 1 != 0 {
                             bail!("Chained binds are not supported");
                         }
-                        let offset = if auth { value & 0xffff_ffff } else { (value & 0x7ff_ffff_ffff) | ((value >> 43) & 0xff) << 56 };
-                        target = self.base.checked_add(offset).ok_or_else(|| anyhow!("a fixup target at {site:#x} is past 64 bits"))?;
+                        let offset = if auth {
+                            value & 0xffff_ffff
+                        } else {
+                            (value & 0x7ff_ffff_ffff) | ((value >> 43) & 0xff) << 56
+                        };
+                        target = self
+                            .base
+                            .checked_add(offset)
+                            .ok_or_else(|| anyhow!("a fixup target at {site:#x} is past 64 bits"))?;
                         step = (value >> 51) & 0x7ff;
                     }
                     let fix = if auth {
-                        Fix { target, auth, key: ((value >> 49) & 3) as u8, diversity: ((value >> 32) & 0xffff) as u16, addr_div: (value >> 48) & 1 != 0 }
+                        Fix {
+                            target,
+                            auth,
+                            key: ((value >> 49) & 3) as u8,
+                            diversity: ((value >> 32) & 0xffff) as u16,
+                            addr_div: (value >> 48) & 1 != 0,
+                        }
                     } else {
                         Fix { target, auth, key: 0, diversity: 0, addr_div: false }
                     };
@@ -441,7 +472,13 @@ pub fn scan(code: &[u8], pc: u64) -> Scan {
         }
         if word & 0x9f00_0000 == 0x1000_0000 {
             let immediate = signed((((word >> 5) & 0x7ffff) << 2 | ((word >> 29) & 3)) as u64, 21);
-            refs.push(Ref { site: here, target: here.wrapping_add(immediate as u64), kind: RefKind::Adr, producer: None, scale: 0 });
+            refs.push(Ref {
+                site: here,
+                target: here.wrapping_add(immediate as u64),
+                kind: RefKind::Adr,
+                producer: None,
+                scale: 0,
+            });
             shape.push(word & 0x9f00_001f);
             pages[rd] = None;
             continue;
@@ -450,7 +487,13 @@ pub fn scan(code: &[u8], pc: u64) -> Scan {
         if word & 0xff80_0000 == 0x9100_0000 {
             if let Some((page, producer)) = pages[base] {
                 let shift = if word & 0x40_0000 != 0 { 12 } else { 0 };
-                refs.push(Ref { site: here, target: page.wrapping_add((((word >> 10) & 0xfff) as u64) << shift), kind: RefKind::Add, producer: Some(producer), scale: shift });
+                refs.push(Ref {
+                    site: here,
+                    target: page.wrapping_add((((word >> 10) & 0xfff) as u64) << shift),
+                    kind: RefKind::Add,
+                    producer: Some(producer),
+                    scale: shift,
+                });
                 shape.push(word & 0xffc0_03ff);
                 pages[rd] = None;
                 continue;
@@ -462,7 +505,13 @@ pub fn scan(code: &[u8], pc: u64) -> Scan {
                 if word & 0x0480_0000 == 0x0480_0000 {
                     size = 4;
                 }
-                refs.push(Ref { site: here, target: page.wrapping_add((((word >> 10) & 0xfff) as u64) << size), kind: RefKind::Ldst, producer: Some(producer), scale: size });
+                refs.push(Ref {
+                    site: here,
+                    target: page.wrapping_add((((word >> 10) & 0xfff) as u64) << size),
+                    kind: RefKind::Ldst,
+                    producer: Some(producer),
+                    scale: size,
+                });
                 shape.push(word & 0xffc0_03ff);
                 // A load can replace the register that held the page; dropping a store's source is conservative.
                 pages[rd] = None;
@@ -485,14 +534,18 @@ pub fn checked_shape(code: &[u8], scanned: &Scan) -> (Vec<u32>, Vec<Option<u32>>
     for i in 0..n {
         if i + 5 <= n {
             let block = &words[i..i + 5];
-            if (block == [0xaa10_03f1, 0xdac1_47f1, 0xeb11_021f, 0x5400_0040, 0xd438_8e40] || block == [0xaa10_03f1, 0xdac1_43f1, 0xeb11_021f, 0x5400_0040, 0xd438_8e00])
+            if (block == [0xaa10_03f1, 0xdac1_47f1, 0xeb11_021f, 0x5400_0040, 0xd438_8e40]
+                || block == [0xaa10_03f1, 0xdac1_43f1, 0xeb11_021f, 0x5400_0040, 0xd438_8e00])
                 && i > 0
                 && (words[i - 1] == 0xdac1_1230 || words[i - 1] == 0xdac1_1a30)
             {
                 removed[i..i + 5].fill(true);
             }
         }
-        if i + 3 < n && words[i..i + 3] == [0xca1e_07d0, 0xb6f0_0050, 0xd438_8e20] && words[i + 3] & 0xfc00_0000 == 0x1400_0000 {
+        if i + 3 < n
+            && words[i..i + 3] == [0xca1e_07d0, 0xb6f0_0050, 0xd438_8e20]
+            && words[i + 3] & 0xfc00_0000 == 0x1400_0000
+        {
             removed[i..i + 3].fill(true);
         }
     }

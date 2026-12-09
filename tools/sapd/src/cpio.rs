@@ -29,10 +29,7 @@ impl<R: Read> Reader<R> {
     pub fn next(&mut self) -> io::Result<Option<(String, usize)>> {
         if let Some(remaining) = self.current.take() {
             if remaining != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "cpio entry body was not consumed",
-                ));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "cpio entry body was not consumed"));
             }
         }
 
@@ -45,10 +42,7 @@ impl<R: Read> Reader<R> {
             }
         })?;
         if &header[..6] != HEADER_MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid cpio magic {:?}", &header[..6]),
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid cpio magic {:?}", &header[..6])));
         }
 
         let name_size = parse_octal(&header[NAME_SIZE_OFFSET..FILE_SIZE_OFFSET])?;
@@ -74,9 +68,8 @@ impl<R: Read> Reader<R> {
 
     /// Read up to `buf.len()` bytes of the current entry's body.
     pub fn read_body(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let remaining = self.current.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "read_body before next()")
-        })?;
+        let remaining =
+            self.current.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "read_body before next()"))?;
         if remaining == 0 {
             return Ok(0);
         }

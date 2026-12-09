@@ -75,7 +75,9 @@ impl Kernel<'_> {
 
     fn words(&self, start: u64, end: u64, seg: &Seg) -> Vec<u32> {
         let off = (seg.fileoff + (start - seg.vmaddr)) as usize;
-        (0..((end - start) / 4) as usize).map(|i| u32::from_le_bytes(self.data[off + 4 * i..off + 4 * i + 4].try_into().unwrap())).collect()
+        (0..((end - start) / 4) as usize)
+            .map(|i| u32::from_le_bytes(self.data[off + 4 * i..off + 4 * i + 4].try_into().unwrap()))
+            .collect()
     }
 
     fn to_kc(&self, addr: u64, seg: &Seg) -> u64 {
@@ -88,7 +90,8 @@ impl Kernel<'_> {
         let (start, end, seg) = self.extent(name)?;
         let code = self.words(start, end, seg);
         let after = |i: usize| start + 4 * i as u64 + 4;
-        let calls: Vec<u64> = code.iter().enumerate().filter(|&(i, &w)| is_call(w) && after(i) < end).map(|(i, _)| after(i)).collect();
+        let calls: Vec<u64> =
+            code.iter().enumerate().filter(|&(i, &w)| is_call(w) && after(i) < end).map(|(i, _)| after(i)).collect();
         let mut addr = if calls.is_empty() { start + 8 } else { calls[calls.len() / 2] };
         if let Some(target) = callee.and_then(|c| self.table.get(&format!("_{c}"))) {
             for (i, &w) in code.iter().enumerate() {
@@ -136,16 +139,23 @@ pub fn run(kc_path: &str, kernel_path: &str, expect_path: Option<&str>) -> Resul
     for (name, _atos) in FRAMES {
         // The panic's first frame line is the fault's pc itself (0xfffffff00b54c094 on the Mac, running 0x200454c094).
         // tcp_input's frame is the fault's own: the function above it is the one the lr is in.
-        let got = if name == PC { Some((pc, pc_kc)) } else { kernel.return_address(name, if name == "tcp_input" { Some(lr_name) } else { above }) };
+        let got = if name == PC {
+            Some((pc, pc_kc))
+        } else {
+            kernel.return_address(name, if name == "tcp_input" { Some(lr_name) } else { above })
+        };
         let Some((addr, addr_kc)) = got else {
-            notes.push(format!("# make-log: {name} is not a symbol of this kernel (inlined in this build): no frame for it"));
+            notes.push(format!(
+                "# make-log: {name} is not a symbol of this kernel (inlined in this build): no frame for it"
+            ));
             continue;
         };
         above = Some(name);
         frames.push(addr_kc);
         expect.push(("frame", addr_kc, addr, name));
     }
-    let caller = kernel.return_address(CALLER, None).with_context(|| format!("{CALLER} is not a symbol of this kernel"))?;
+    let caller =
+        kernel.return_address(CALLER, None).with_context(|| format!("{CALLER} is not a symbol of this kernel"))?;
     let lr = kernel.return_address(lr_name, Some(PC)).context("the lr's function")?;
     let (run_pc, run_lr) = (pc_kc.wrapping_add(slide), lr.1.wrapping_add(slide));
     expect.insert(0, ("lr", run_lr, lr.0, lr_name));
@@ -155,14 +165,18 @@ pub fn run(kc_path: &str, kernel_path: &str, expect_path: Option<&str>) -> Resul
     let mut out = String::new();
     writeln!(out, "[    0.011] xnuhost I kernel: /data/local/tmp/oneios/stage/kernel.kc, collection arm64e, link base {link_base:#x}, {} segments, {} members", kc_top.len(), kcmap::members(&kc)?.len())?;
     writeln!(out, "[    0.019] xnuhost I memory: 9728 MiB at {RAM:#x}, physical = virtual (slide {slide:#x}); I/O aperture 0x8000000")?;
-    writeln!(out, "[    0.250] guest     Darwin Kernel Version 27.0.0: stand-in line of oneios-tool debug ksym-make-log")?;
+    writeln!(
+        out,
+        "[    0.250] guest     Darwin Kernel Version 27.0.0: stand-in line of oneios-tool debug ksym-make-log"
+    )?;
     for note in &notes {
         writeln!(out, "{note}")?;
     }
     writeln!(out, "[ 4120.730] guest     oneios-net: stand-in line before the panic")?;
     writeln!(out, "[ 4120.731] guest     panic(cpu 4 caller {:#x}): Unexpected fault in kernel physical aperture at pc 0x{run_pc:016x}, lr 0x{run_lr:016x} (saved state: 0x00000020178a3690)", caller.1)?;
     for row in (0..28).step_by(4) {
-        let regs: Vec<String> = (row..row + 4).map(|r| format!("x{r}:{} 0x{:016x}", if r < 10 { " " } else { "" }, 0x1000 + r)).collect();
+        let regs: Vec<String> =
+            (row..row + 4).map(|r| format!("x{r}:{} 0x{:016x}", if r < 10 { " " } else { "" }, 0x1000 + r)).collect();
         writeln!(out, "[ 4120.731] guest     \t  {}", regs.join("  "))?;
     }
     writeln!(out, "[ 4120.731] guest     \t  x28: 0x0000000000000000 fp:  0x00000020178a3a10  lr:  0x{run_lr:016x}  sp:  0x00000020178a39f0")?;
@@ -174,7 +188,8 @@ pub fn run(kc_path: &str, kernel_path: &str, expect_path: Option<&str>) -> Resul
     writeln!(out, "[ 4120.912] xnuhost I exit 3")?;
     print!("{out}");
     if let Some(path) = expect_path {
-        let lines: String = expect.iter().map(|(kind, shown, addr, name)| format!("{kind} {shown:#x} {addr:#x} {name}\n")).collect();
+        let lines: String =
+            expect.iter().map(|(kind, shown, addr, name)| format!("{kind} {shown:#x} {addr:#x} {name}\n")).collect();
         std::fs::write(path, lines).with_context(|| path.to_string())?;
     }
     Ok(0)

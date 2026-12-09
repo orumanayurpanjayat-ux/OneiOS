@@ -99,28 +99,13 @@ pub enum Command {
 
 fn run(command: Command) -> Result<()> {
     match command {
-        Command::Census {
-            cache,
-            root,
-            out,
-            sample,
-            all_slices,
-        } => {
+        Command::Census { cache, root, out, sample, all_slices } => {
             if cache.is_none() && root.is_empty() {
                 bail!("pass --cache FILE and/or --root DIR");
             }
             census::run(cache.as_deref(), &root, &out, sample, all_slices)
         }
-        Command::Lower {
-            cache,
-            macho,
-            out,
-            rules,
-            page_shift,
-            dead_image,
-            plan,
-            runtime_table,
-        } => {
+        Command::Lower { cache, macho, out, rules, page_shift, dead_image, plan, runtime_table } => {
             if cache.is_none() && macho.is_empty() {
                 bail!("pass --cache FILE and/or --macho PATH");
             }
@@ -137,27 +122,14 @@ fn run(command: Command) -> Result<()> {
                 Ok(())
             } else {
                 let out = out.expect("clap requires --out unless --runtime-table is set");
-                lower::run(
-                    cache.as_deref(),
-                    &macho,
-                    &out,
-                    &rules,
-                    page_shift,
-                    &dead_image,
-                    plan,
-                )
+                lower::run(cache.as_deref(), &macho, &out, &rules, page_shift, &dead_image, plan)
             }
         }
-        Command::Verify {
-            orig,
-            lowered,
-            dead_image,
-            macho_orig,
-        } => lower::verify(&orig, &lowered, &dead_image, macho_orig.as_deref()),
+        Command::Verify { orig, lowered, dead_image, macho_orig } => {
+            lower::verify(&orig, &lowered, &dead_image, macho_orig.as_deref())
+        }
         Command::Preflight { cache, path } => {
-            let target = cache
-                .or(path)
-                .expect("clap ensures one of --cache or CACHE");
+            let target = cache.or(path).expect("clap ensures one of --cache or CACHE");
             lower::preflight(&target)
         }
         Command::Selftest { words, out } => match out {
@@ -192,65 +164,31 @@ mod tests {
     fn cli_parses_all_subcommands() {
         assert!(matches!(
             TestCli::try_parse_from(["a64", "selftest"]).unwrap().cmd,
-            Command::Selftest {
-                words: None,
-                out: None
-            }
+            Command::Selftest { words: None, out: None }
         ));
         assert!(matches!(
-            TestCli::try_parse_from(["a64", "preflight", "--cache", "/tmp/dsc"])
-                .unwrap()
-                .cmd,
-            Command::Preflight {
-                cache: Some(_),
-                path: None
-            }
+            TestCli::try_parse_from(["a64", "preflight", "--cache", "/tmp/dsc"]).unwrap().cmd,
+            Command::Preflight { cache: Some(_), path: None }
         ));
         assert!(matches!(
-            TestCli::try_parse_from(["a64", "preflight", "/tmp/dsc"])
-                .unwrap()
-                .cmd,
-            Command::Preflight {
-                cache: None,
-                path: Some(_)
-            }
+            TestCli::try_parse_from(["a64", "preflight", "/tmp/dsc"]).unwrap().cmd,
+            Command::Preflight { cache: None, path: Some(_) }
         ));
         assert!(matches!(
-            TestCli::try_parse_from(["a64", "census", "--cache", "/tmp/dsc", "--out", "/tmp/out"])
-                .unwrap()
-                .cmd,
+            TestCli::try_parse_from(["a64", "census", "--cache", "/tmp/dsc", "--out", "/tmp/out"]).unwrap().cmd,
             Command::Census { cache: Some(_), .. }
         ));
         assert!(matches!(
-            TestCli::try_parse_from([
-                "a64", "lower", "--macho", "/tmp/bin", "--out", "/tmp/out", "--plan"
-            ])
-            .unwrap()
-            .cmd,
-            Command::Lower {
-                out: Some(_),
-                plan: true,
-                runtime_table: None,
-                ..
-            }
+            TestCli::try_parse_from(["a64", "lower", "--macho", "/tmp/bin", "--out", "/tmp/out", "--plan"])
+                .unwrap()
+                .cmd,
+            Command::Lower { out: Some(_), plan: true, runtime_table: None, .. }
         ));
         assert!(matches!(
-            TestCli::try_parse_from([
-                "a64",
-                "lower",
-                "--cache",
-                "/tmp/dsc",
-                "--runtime-table",
-                "/tmp/a64.table"
-            ])
-            .unwrap()
-            .cmd,
-            Command::Lower {
-                cache: Some(_),
-                out: None,
-                runtime_table: Some(_),
-                ..
-            }
+            TestCli::try_parse_from(["a64", "lower", "--cache", "/tmp/dsc", "--runtime-table", "/tmp/a64.table"])
+                .unwrap()
+                .cmd,
+            Command::Lower { cache: Some(_), out: None, runtime_table: Some(_), .. }
         ));
         assert!(matches!(
             TestCli::try_parse_from([
@@ -267,25 +205,11 @@ mod tests {
             ])
             .unwrap()
             .cmd,
-            Command::Lower {
-                cache: Some(_),
-                out: Some(_),
-                runtime_table: Some(_),
-                ..
-            }
+            Command::Lower { cache: Some(_), out: Some(_), runtime_table: Some(_), .. }
         ));
         assert!(TestCli::try_parse_from(["a64", "lower", "--cache", "/tmp/dsc"]).is_err());
         assert!(matches!(
-            TestCli::try_parse_from([
-                "a64",
-                "verify",
-                "--orig",
-                "/tmp/dsc",
-                "--lowered",
-                "/tmp/out"
-            ])
-            .unwrap()
-            .cmd,
+            TestCli::try_parse_from(["a64", "verify", "--orig", "/tmp/dsc", "--lowered", "/tmp/out"]).unwrap().cmd,
             Command::Verify { .. }
         ));
     }

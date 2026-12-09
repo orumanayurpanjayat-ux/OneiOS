@@ -17,7 +17,9 @@
 //! import table is emptied. Nothing else changes; a bind with another ordinal, or with no definition, stops the step.
 //! ```
 
-use crate::image::{cstr_at, hex, put32, put64, u16_at, u32_at, u64_at, LC_DYLD_CHAINED_FIXUPS, LC_SEGMENT_64, LC_SYMTAB};
+use crate::image::{
+    cstr_at, hex, put32, put64, u16_at, u32_at, u64_at, LC_DYLD_CHAINED_FIXUPS, LC_SEGMENT_64, LC_SYMTAB,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use oneios_common::json::{self, Value};
 use std::collections::{HashMap, HashSet};
@@ -34,11 +36,20 @@ pub fn run(src: &str, dst: &str, record: &str) -> Result<()> {
         let (cmd, length) = (u32_at(&data, off), u32_at(&data, off + 4) as usize);
         if cmd == LC_SEGMENT_64 {
             // (va, vmsize, fileoff, filesize)
-            segs.push((u64_at(&data, off + 24), u64_at(&data, off + 32), u64_at(&data, off + 40), u64_at(&data, off + 48)));
+            segs.push((
+                u64_at(&data, off + 24),
+                u64_at(&data, off + 32),
+                u64_at(&data, off + 40),
+                u64_at(&data, off + 48),
+            ));
         } else if cmd == LC_DYLD_CHAINED_FIXUPS {
             fixups = Some(u32_at(&data, off + 8) as usize);
         } else if cmd == LC_SYMTAB {
-            symtab = Some((u32_at(&data, off + 8) as usize, u32_at(&data, off + 12) as usize, u32_at(&data, off + 16) as usize));
+            symtab = Some((
+                u32_at(&data, off + 8) as usize,
+                u32_at(&data, off + 12) as usize,
+                u32_at(&data, off + 16) as usize,
+            ));
         }
         off += length;
     }
@@ -53,8 +64,13 @@ pub fn run(src: &str, dst: &str, record: &str) -> Result<()> {
         }
     }
     let dataoff = fixups.ok_or_else(|| anyhow!("the kernel has no chained fixups"))?;
-    let (starts_offset, imports_offset, symbols_offset, count, imports_format) =
-        (u32_at(&data, dataoff + 4) as usize, u32_at(&data, dataoff + 8) as usize, u32_at(&data, dataoff + 12) as usize, u32_at(&data, dataoff + 16) as usize, u32_at(&data, dataoff + 20));
+    let (starts_offset, imports_offset, symbols_offset, count, imports_format) = (
+        u32_at(&data, dataoff + 4) as usize,
+        u32_at(&data, dataoff + 8) as usize,
+        u32_at(&data, dataoff + 12) as usize,
+        u32_at(&data, dataoff + 16) as usize,
+        u32_at(&data, dataoff + 20),
+    );
     if imports_format != 1 {
         bail!("imports format {imports_format}, expected DYLD_CHAINED_IMPORT (1)");
     }
@@ -79,7 +95,12 @@ pub fn run(src: &str, dst: &str, record: &str) -> Result<()> {
             continue;
         }
         let at = starts + info;
-        let (page_size, pointer_format, segment_offset, page_count) = (u16_at(&data, at + 4) as u64, u16_at(&data, at + 6), u64_at(&data, at + 8), u16_at(&data, at + 20) as usize);
+        let (page_size, pointer_format, segment_offset, page_count) = (
+            u16_at(&data, at + 4) as u64,
+            u16_at(&data, at + 6),
+            u64_at(&data, at + 8),
+            u16_at(&data, at + 20) as usize,
+        );
         if pointer_format != PTR_ARM64E_KERNEL {
             bail!("pointer format {pointer_format} in segment {s}");
         }
@@ -90,13 +111,17 @@ pub fn run(src: &str, dst: &str, record: &str) -> Result<()> {
             }
             let seg_va = base + segment_offset;
             // not an empty segment at the same address (__LAST)
-            let seg = *segs.iter().find(|x| x.1 != 0 && x.0 <= seg_va && seg_va < x.0 + x.1).ok_or_else(|| anyhow!("a chain starts outside every segment"))?;
+            let seg = *segs
+                .iter()
+                .find(|x| x.1 != 0 && x.0 <= seg_va && seg_va < x.0 + x.1)
+                .ok_or_else(|| anyhow!("a chain starts outside every segment"))?;
             let mut loc = (seg.2 + (seg_va - seg.0) + page as u64 * page_size + start as u64) as usize;
             loop {
                 let mut raw = u64_at(&data, loc);
                 if raw >> 62 & 1 != 0 {
                     let ordinal = (raw & 0xffff) as usize;
-                    let (name, target) = imports.get(ordinal).ok_or_else(|| anyhow!("a bind names import {ordinal}, past the table"))?;
+                    let (name, target) =
+                        imports.get(ordinal).ok_or_else(|| anyhow!("a bind names import {ordinal}, past the table"))?;
                     let site = seg.0 + loc as u64 - seg.2;
                     let mut row = Value::dict();
                     row.set("site", hex(site));

@@ -208,6 +208,77 @@ fn wonder_vendor_data() {
             && set_bssid_filter(31, &AWDL_BSSID).is_none()
             && set_fixed_tx_rate(39).is_none()
     );
+    // GET_MAC_TSF (subcmd 7) reply: u32 MAC_TSF + u64 SYS_TIME_BEFORE + u64 SYS_TIME_AFTER
+    let mut tsf_raw = Vec::new();
+    tsf_raw.extend_from_slice(&[8, 0, 1, 0]);
+    tsf_raw.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+    tsf_raw.extend_from_slice(&[12, 0, 2, 0]);
+    tsf_raw.extend_from_slice(&1_000_000_000u64.to_le_bytes());
+    tsf_raw.extend_from_slice(&[12, 0, 3, 0]);
+    tsf_raw.extend_from_slice(&1_000_050_000u64.to_le_bytes());
+    assert_eq!(
+        mac_tsf_reply(&tsf_raw),
+        Some(WonderMacTsf {
+            mac_tsf_us: 0x1234_5678,
+            sys_time_before_ns: 1_000_000_000,
+            sys_time_after_ns: 1_000_050_000,
+        })
+    );
+    assert_eq!(mac_tsf_reply(&[]), None);
+    // SET_CHANNEL_SCHEDULE_REQ (subcmd 6) with TSF_OFFSET and nested entry { FREQ=5745, BW=0, ROLE=0 }
+    let sched_entries = [WonderScheduleEntry::nop_20mhz(5745)];
+    let sched = set_channel_schedule(
+        128,
+        &ChannelScheduleReq {
+            next_idx: 0,
+            dwell_time_tu: 64,
+            switch_time_tsf: None,
+            tsf_offset_us: Some(0),
+            entries: &sched_entries,
+        },
+    )
+    .expect("schedule fits");
+    let top: Vec<(u16, Vec<u8>)> = nl::attrs(&sched).map(|(k, v)| (k, v.to_vec())).collect();
+    assert_eq!(top.len(), 5);
+    assert_eq!(top[0], (1, vec![1])); // LIST_LEN = 1
+    assert_eq!(top[1], (2, 0u32.to_le_bytes().to_vec())); // NEXT_IDX = 0
+    assert_eq!(top[2], (3, 64u32.to_le_bytes().to_vec())); // DWELL_TIME = 64 TU
+    assert_eq!(top[3], (6, 0u32.to_le_bytes().to_vec())); // TSF_OFFSET = 0
+    assert_eq!(top[4].0, 5); // LIST
+    let items: Vec<(u16, &[u8])> = nl::attrs(&top[4].1).collect();
+    assert_eq!(items.len(), 1);
+    let fields: Vec<(u16, Vec<u8>)> = nl::attrs(items[0].1).map(|(k, v)| (k, v.to_vec())).collect();
+    assert_eq!(
+        fields,
+        vec![
+            (1, 5745u32.to_le_bytes().to_vec()),
+            (2, WONDER_BW_20.to_le_bytes().to_vec()),
+            (3, WONDER_ROLE_NOP.to_le_bytes().to_vec()),
+        ]
+    );
+    // Missing switch_time/tsf_offset or undersized buffer returns None.
+    assert!(set_channel_schedule(
+        128,
+        &ChannelScheduleReq {
+            next_idx: 0,
+            dwell_time_tu: 64,
+            switch_time_tsf: None,
+            tsf_offset_us: None,
+            entries: &sched_entries,
+        }
+    )
+    .is_none());
+    assert!(set_channel_schedule(
+        32,
+        &ChannelScheduleReq {
+            next_idx: 0,
+            dwell_time_tu: 64,
+            switch_time_tsf: Some(10_000),
+            tsf_offset_us: None,
+            entries: &sched_entries,
+        }
+    )
+    .is_none());
     // GET_IF_MAC_ADDR's reply; after another attribute; cut; absent.
     assert_eq!(mac_reply(b"\x0a\x00\x01\x00\x02\x11\x22\x33\x44\x55\x00\x00"), Some(*b"\x02\x11\x22\x33\x44\x55"));
     assert_eq!(

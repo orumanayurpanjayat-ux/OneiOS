@@ -22,10 +22,14 @@ pub fn main() -> Result<()> {
     let ctx = Ctx::new("build-oneios-board", "run through the kernel build")?;
     let list = ctx.repo.join("drivers/sources.txt");
     let cpufreq = ctx.repo.join("external/UniXNU-droidvm/package/DroidVMCpufreq.c");
-    println!("oneios-board: drivers/ of {}{}", ctx.repo.display(),
-             if ctx.repo_from_env { "" } else { " (found from the device directory: ONEIOS_REPO is not set)" });
-    gen::need_files(&[list, cpufreq.clone(), ctx.records.join("osfmk/DEVELOPMENT/startup.o.json")],
-                    |path| format!("build-oneios-board: {} missing", path.display()))?;
+    println!(
+        "oneios-board: drivers/ of {}{}",
+        ctx.repo.display(),
+        if ctx.repo_from_env { "" } else { " (found from the device directory: ONEIOS_REPO is not set)" }
+    );
+    gen::need_files(&[list, cpufreq.clone(), ctx.records.join("osfmk/DEVELOPMENT/startup.o.json")], |path| {
+        format!("build-oneios-board: {} missing", path.display())
+    })?;
     drivers_archive(&ctx)?;
     let archive = cpufreq_archive(&ctx, &cpufreq)?;
     println!("build-oneios-board: {}", archive.display());
@@ -35,7 +39,12 @@ pub fn main() -> Result<()> {
 /// 1. drivers/: its own list of sources, with this tree's records and output place (the script ran
 /// `drivers/build.py --records RECORDS --out TREE/build/oneios-drivers`).
 fn drivers_archive(ctx: &Ctx) -> Result<()> {
-    crate::drivers_build::build(&crate::drivers_build::here(&ctx.repo)?, &ctx.records, &ctx.tree.join("build/oneios-drivers"), false)
+    crate::drivers_build::build(
+        &crate::drivers_build::here(&ctx.repo)?,
+        &ctx.records,
+        &ctx.tree.join("build/oneios-drivers"),
+        false,
+    )
 }
 
 /// 2. DroidVMCpufreq.c, with the rewrite of a recorded compile command that drivers/ is built with.

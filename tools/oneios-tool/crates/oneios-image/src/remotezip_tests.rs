@@ -18,7 +18,18 @@ fn zip_of(members: &[(&str, &[u8], bool)]) -> Vec<u8> {
         };
         // version, flags, method, time, date, crc, packed size, size, name length, extra length
         let mut fields = Vec::new();
-        for (value, width) in [(20u32, 2), (0, 2), (if *deflated { 8 } else { 0 }, 2), (0, 2), (0x21, 2), (crc32fast::hash(data), 4), (packed.len() as u32, 4), (data.len() as u32, 4), (name.len() as u32, 2), (0, 2)] {
+        for (value, width) in [
+            (20u32, 2),
+            (0, 2),
+            (if *deflated { 8 } else { 0 }, 2),
+            (0, 2),
+            (0x21, 2),
+            (crc32fast::hash(data), 4),
+            (packed.len() as u32, 4),
+            (data.len() as u32, 4),
+            (name.len() as u32, 2),
+            (0, 2),
+        ] {
             fields.extend_from_slice(&value.to_le_bytes()[..width]);
         }
         let offset = out.len() as u32;
@@ -55,14 +66,20 @@ fn list_and_get() {
     let tmp = Tmp::new("remotezip");
     let (zip, stored, packed) = make(&tmp);
     let z = RemoteZip::open(&zip).unwrap();
-    assert_eq!(z.infos().iter().map(|i| i.filename.as_str()).collect::<Vec<_>>(), ["big.dmg.aea", "Firmware/x.trustcache"]);
+    assert_eq!(
+        z.infos().iter().map(|i| i.filename.as_str()).collect::<Vec<_>>(),
+        ["big.dmg.aea", "Firmware/x.trustcache"]
+    );
     let log = Mutex::new(Vec::new());
     let say = |line: String| log.lock().unwrap().push(line);
     assert_eq!(z.get("big.dmg.aea", &tmp.path("big"), 3, 4096, &say).unwrap(), (20000, crc32fast::hash(&stored)));
     z.get("x.trustcache", &tmp.path("x"), 2, 1000, &say).unwrap(); // found by its base name
     assert_eq!(std::fs::read(tmp.path("big")).unwrap(), stored);
     assert_eq!(std::fs::read(tmp.path("x")).unwrap(), packed);
-    let mut left: Vec<String> = std::fs::read_dir(tmp.path("")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    let mut left: Vec<String> = std::fs::read_dir(tmp.path(""))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
     left.sort();
     assert_eq!(left, ["a.zip", "big", "x"]); // no .part left
     z.get("big.dmg.aea", &tmp.path("big"), 8, CHUNK, &say).unwrap();
@@ -70,7 +87,10 @@ fn list_and_get() {
     assert_eq!(z.head("big.dmg.aea", 16).unwrap(), &stored[..16]);
     assert_eq!(z.read("x.trustcache").unwrap(), packed);
     assert_eq!(z.find("missing").unwrap_err(), "missing: not in the archive");
-    assert_eq!(z.head("x.trustcache", 4).unwrap_err(), "Firmware/x.trustcache: not stored, cannot read its first bytes alone");
+    assert_eq!(
+        z.head("x.trustcache", 4).unwrap_err(),
+        "Firmware/x.trustcache: not stored, cannot read its first bytes alone"
+    );
 }
 
 #[test]
@@ -90,15 +110,27 @@ fn resume() {
     z.get("big.dmg.aea", &tmp.path("big"), 1, chunk as u64, &|line| log.lock().unwrap().push(line)).unwrap();
     let fetched = log.lock().unwrap().iter().filter(|line| line.contains('%')).count();
     assert_eq!(fetched, stored.len().div_ceil(chunk) - 2);
-    assert!(log.lock().unwrap().contains(&"big.dmg.aea: going on from 8192 of 20000 bytes".to_string()), "{:?}", log.lock().unwrap());
+    assert!(
+        log.lock().unwrap().contains(&"big.dmg.aea: going on from 8192 of 20000 bytes".to_string()),
+        "{:?}",
+        log.lock().unwrap()
+    );
     assert_eq!(std::fs::read(tmp.path("big")).unwrap(), stored);
-    assert!(!std::path::Path::new(&tmp.path("big.part.state")).exists(), "the state file goes when the member has its name");
+    assert!(
+        !std::path::Path::new(&tmp.path("big.part.state")).exists(),
+        "the state file goes when the member has its name"
+    );
 }
 
 /// The state file an interrupted `get` of `member` leaves, with these ranges done.
 fn state_of(z: &RemoteZip, member: &str, done: &[(u64, u64)]) -> String {
     let info = z.find(member).unwrap();
-    z.source.state_line(&format!("member {:08x} {}", info.crc, info.filename), z.data_start(info).unwrap(), info.compress_size, done)
+    z.source.state_line(
+        &format!("member {:08x} {}", info.crc, info.filename),
+        z.data_start(info).unwrap(),
+        info.compress_size,
+        done,
+    )
 }
 
 #[test]
@@ -107,7 +139,13 @@ fn a_part_of_another_member_or_without_its_state_starts_again() {
     let (zip, stored, _) = make(&tmp);
     let z = RemoteZip::open(&zip).unwrap();
     // a part whose state says another member, then one with no state at all, then the list of the tool before
-    for (state, why) in [(Some(state_of(&z, "big.dmg.aea", &[(0, 4096)]).replace("big.dmg.aea", "other.aea")), "its part is of another download"), (None, "its part has no state file")] {
+    for (state, why) in [
+        (
+            Some(state_of(&z, "big.dmg.aea", &[(0, 4096)]).replace("big.dmg.aea", "other.aea")),
+            "its part is of another download",
+        ),
+        (None, "its part has no state file"),
+    ] {
         tmp.write("big.part", &vec![0u8; stored.len()]);
         match &state {
             Some(state) => drop(tmp.write("big.part.state", state.as_bytes())),

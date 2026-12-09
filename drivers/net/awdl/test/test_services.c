@@ -590,11 +590,44 @@ static void test_worst_case_frame(void)
     SCHECK(s_build(AWDL_SUBTYPE_PSF, frame) != 0);
 }
 
+static void test_pack_airdrop_priority(void)
+{
+    s_reset();
+    offer_txt("_filler1._tcp.local", 400, 0);
+    offer_txt("_filler2._tcp.local", 400, 0);
+    offer_txt("_asquic._udp.local", 20, 0);
+    SCHECK(offer_hex(kPtr, 0) == 0 && offer_hex(kSrv, 0) == 0 && offer_hex(kTxt, 0) == 0);
+    uint8_t packed[600];
+    const size_t n = switch_awdl_core_pack_fullmac(s_core, NULL, 0, NULL, NULL, NULL, packed, sizeof packed, NULL);
+    SCHECK(n > 0 && n <= sizeof packed);
+    const uint8_t *recs[8];
+    size_t rec_len[8];
+    unsigned count = 0;
+    for (size_t at = 0; at + 3 <= n && count < 8;) {
+        const size_t len = 3u + (size_t)(packed[at + 1] | (packed[at + 2] << 8));
+        SCHECK(at + len <= n);
+        recs[count] = packed + at;
+        rec_len[count++] = len;
+        at += len;
+    }
+    uint8_t air_ptr[64], air_srv[128], air_txt[64];
+    const size_t ptr_n = unhex(kAirPtr, air_ptr);
+    const size_t srv_n = unhex(kAirSrv, air_srv);
+    const size_t txt_n = unhex(kAirTxt, air_txt);
+    SCHECK(count == 5);
+    SCHECK(rec_len[0] == ptr_n && !memcmp(recs[0], air_ptr, ptr_n));
+    SCHECK(rec_len[1] == srv_n && !memcmp(recs[1], air_srv, srv_n));
+    SCHECK(rec_len[2] == txt_n && !memcmp(recs[2], air_txt, txt_n));
+    SCHECK(rec_len[3] >= 13 && !memcmp(recs[3] + 5, "\x07_asquic", 8));
+    SCHECK(rec_len[4] >= 400);
+}
+
 void test_services_main(void)
 {
     test_dictionary();
     test_refusals();
     test_worst_case_frame();
+    test_pack_airdrop_priority();
     test_daemon_records();
     test_against_ios26();
     test_record_lifecycle();

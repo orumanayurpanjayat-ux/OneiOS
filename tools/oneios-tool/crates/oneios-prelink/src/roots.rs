@@ -27,27 +27,97 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Provider classes that only exist on Apple hardware absent under xnuhost.
 const HARDWARE_PROVIDERS: &[&str] = &[
-    "AppleARMIODevice", "AppleARMIICDevice", "AppleARMIISDevice", "AppleARMSPIDevice", "AppleARMSPMIDevice",
-    "AppleARMNORFlashDevice", "AppleARMPWMDevice", "AppleA7IOPNub", "AppleSEPIntelIOPNub", "AppleSEPDeviceService",
-    "AppleSEPManager", "RTBuddy", "RTBuddyService", "RTBuddyEndpointService", "AFKEndpointInterface",
-    "AFKMailboxEndpointInterface", "AFKTightbeamEndpoint", "AppleAOP2KextTightbeamEndpoint", "AppleSPUAppInterface",
-    "AppleSPUAppDriver", "AppleSPUFastpathInterface", "AppleSPUHIDInterface", "AppleSPUInterface",
-    "AppleAOPAudioDeviceNode", "AppleAOPAudioDeviceProvider", "IOPAudioNode", "ApplePMGRNub", "AppleSMC",
-    "AppleSMCInterface", "AppleDialogSPMIPMU", "AppleDockChannelDevice", "AppleSmartIODMANub", "AppleNANDConfigAccess",
-    "AppleBaseband", "AppleBasebandPCIMHIInterface", "AppleC26DeviceStream", "AppleCSI2CController",
-    "AppleCallbackPowerSourceProvider", "AppleDisplayCrossbar", "AppleHIDTransportInterface", "AppleHPMBusDevice",
-    "AppleHPMDevice", "AppleHPMDeviceHAL", "AppleTMP103", "AppleAuthCPRelayInterface", "AppleOnboardSerialSync",
-    "AppleUVDMEndpoint", "AppleEmbeddedUSBDevice", "AppleT8101USB20XHCILightningPort", "AppleUSBADCAudioNub",
-    "AppleUSBDeviceAudioNub", "AppleUSBNCM11Control", "AppleUSBNCMControl", "IOPCIDevice", "IOThunderboltPort",
-    "IOThunderboltLocalNode", "IOThunderboltXDomainService", "IOUSBHostDevice", "IOUSBHostInterface", "IOUSBDevice",
-    "IOUSBInterface", "IOUSBDeviceController", "IOUSBDeviceInterface", "IOUSBMassStorageDriverNub",
-    "IOUSBMassStorageInterfaceNub", "com_apple_driver_AppleUSBCardReaderInterfaceNub", "IOSCSIPeripheralDeviceNub",
-    "IOSCSILogicalUnitNub", "IOAccessoryBulkDataEndpoint", "IOAccessoryDock9Pin", "IOAccessoryIDBusBulkDataEndpoint",
-    "IOAccessoryIDBusTransport", "IOAccessoryManager", "IOAccessoryManagerAID", "IOAccessoryManagerHSAID",
-    "IOAccessoryManagerOrion", "IOPortTransportAIDBus", "IOPortTransportComponentCC", "IOMikeyBusDevice",
-    "IOMikeyBusFunctionGroup", "IODPController", "IODPDevice", "IOAVDevice", "IOAVAudioInterface",
-    "IOAVSliceVideoInterface", "DCPAVAudioInterfaceProxy", "DCPAVCECInterfaceProxy", "IODARTMapperNub",
-    "IONVMeEffaceableDevice", "PSVR2SenseDevice", "IOSerialStreamSync",
+    "AppleARMIODevice",
+    "AppleARMIICDevice",
+    "AppleARMIISDevice",
+    "AppleARMSPIDevice",
+    "AppleARMSPMIDevice",
+    "AppleARMNORFlashDevice",
+    "AppleARMPWMDevice",
+    "AppleA7IOPNub",
+    "AppleSEPIntelIOPNub",
+    "AppleSEPDeviceService",
+    "AppleSEPManager",
+    "RTBuddy",
+    "RTBuddyService",
+    "RTBuddyEndpointService",
+    "AFKEndpointInterface",
+    "AFKMailboxEndpointInterface",
+    "AFKTightbeamEndpoint",
+    "AppleAOP2KextTightbeamEndpoint",
+    "AppleSPUAppInterface",
+    "AppleSPUAppDriver",
+    "AppleSPUFastpathInterface",
+    "AppleSPUHIDInterface",
+    "AppleSPUInterface",
+    "AppleAOPAudioDeviceNode",
+    "AppleAOPAudioDeviceProvider",
+    "IOPAudioNode",
+    "ApplePMGRNub",
+    "AppleSMC",
+    "AppleSMCInterface",
+    "AppleDialogSPMIPMU",
+    "AppleDockChannelDevice",
+    "AppleSmartIODMANub",
+    "AppleNANDConfigAccess",
+    "AppleBaseband",
+    "AppleBasebandPCIMHIInterface",
+    "AppleC26DeviceStream",
+    "AppleCSI2CController",
+    "AppleCallbackPowerSourceProvider",
+    "AppleDisplayCrossbar",
+    "AppleHIDTransportInterface",
+    "AppleHPMBusDevice",
+    "AppleHPMDevice",
+    "AppleHPMDeviceHAL",
+    "AppleTMP103",
+    "AppleAuthCPRelayInterface",
+    "AppleOnboardSerialSync",
+    "AppleUVDMEndpoint",
+    "AppleEmbeddedUSBDevice",
+    "AppleT8101USB20XHCILightningPort",
+    "AppleUSBADCAudioNub",
+    "AppleUSBDeviceAudioNub",
+    "AppleUSBNCM11Control",
+    "AppleUSBNCMControl",
+    "IOPCIDevice",
+    "IOThunderboltPort",
+    "IOThunderboltLocalNode",
+    "IOThunderboltXDomainService",
+    "IOUSBHostDevice",
+    "IOUSBHostInterface",
+    "IOUSBDevice",
+    "IOUSBInterface",
+    "IOUSBDeviceController",
+    "IOUSBDeviceInterface",
+    "IOUSBMassStorageDriverNub",
+    "IOUSBMassStorageInterfaceNub",
+    "com_apple_driver_AppleUSBCardReaderInterfaceNub",
+    "IOSCSIPeripheralDeviceNub",
+    "IOSCSILogicalUnitNub",
+    "IOAccessoryBulkDataEndpoint",
+    "IOAccessoryDock9Pin",
+    "IOAccessoryIDBusBulkDataEndpoint",
+    "IOAccessoryIDBusTransport",
+    "IOAccessoryManager",
+    "IOAccessoryManagerAID",
+    "IOAccessoryManagerHSAID",
+    "IOAccessoryManagerOrion",
+    "IOPortTransportAIDBus",
+    "IOPortTransportComponentCC",
+    "IOMikeyBusDevice",
+    "IOMikeyBusFunctionGroup",
+    "IODPController",
+    "IODPDevice",
+    "IOAVDevice",
+    "IOAVAudioInterface",
+    "IOAVSliceVideoInterface",
+    "DCPAVAudioInterfaceProxy",
+    "DCPAVCECInterfaceProxy",
+    "IODARTMapperNub",
+    "IONVMeEffaceableDevice",
+    "PSVR2SenseDevice",
+    "IOSerialStreamSync",
 ];
 
 /// A name-matched IOService or IOPlatformDevice personality attaches to a device-tree node. xnuhost's ADT presents
@@ -82,10 +152,14 @@ const FORCE_OUT: &[(&str, &str)] = &[
 /// The `__PRELINK_INFO` plist of a kernelcache: its `_PrelinkInfoDictionary` entries.
 pub fn prelink_entries(data: &[u8]) -> Result<Vec<Dictionary>> {
     let word = |at: usize| -> Result<u32> {
-        data.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).ok_or_else(|| anyhow!("the kernelcache ends inside its load commands"))
+        data.get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .ok_or_else(|| anyhow!("the kernelcache ends inside its load commands"))
     };
     let quad = |at: usize| -> Result<u64> {
-        data.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).ok_or_else(|| anyhow!("the kernelcache ends inside its load commands"))
+        data.get(at..at + 8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+            .ok_or_else(|| anyhow!("the kernelcache ends inside its load commands"))
     };
     let count = word(16)?;
     let mut off = 32usize;
@@ -97,9 +171,14 @@ pub fn prelink_entries(data: &[u8]) -> Result<Vec<Dictionary>> {
             let name = &name[..name.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1)];
             if name == b"__PRELINK_INFO" {
                 let (fileoff, filesize) = (quad(off + 40)? as usize, quad(off + 48)? as usize);
-                let raw = data.get(fileoff..fileoff + filesize).ok_or_else(|| anyhow!("__PRELINK_INFO is outside the file"))?;
+                let raw = data
+                    .get(fileoff..fileoff + filesize)
+                    .ok_or_else(|| anyhow!("__PRELINK_INFO is outside the file"))?;
                 let raw = &raw[..raw.iter().position(|b| *b == 0).unwrap_or(raw.len())];
-                info = Some(Plist::from_reader_xml(std::io::Cursor::new(raw)).context("__PRELINK_INFO is not a property list")?);
+                info = Some(
+                    Plist::from_reader_xml(std::io::Cursor::new(raw))
+                        .context("__PRELINK_INFO is not a property list")?,
+                );
             }
         }
         off += length;
@@ -110,7 +189,12 @@ pub fn prelink_entries(data: &[u8]) -> Result<Vec<Dictionary>> {
         .and_then(|d| d.get("_PrelinkInfoDictionary"))
         .and_then(Plist::as_array)
         .ok_or_else(|| anyhow!("__PRELINK_INFO has no _PrelinkInfoDictionary"))?;
-    entries.iter().map(|e| e.as_dictionary().cloned().ok_or_else(|| anyhow!("a _PrelinkInfoDictionary entry is not a dictionary"))).collect()
+    entries
+        .iter()
+        .map(|e| {
+            e.as_dictionary().cloned().ok_or_else(|| anyhow!("a _PrelinkInfoDictionary entry is not a dictionary"))
+        })
+        .collect()
 }
 
 /// `entry.get(key) or {}` for a dictionary of dictionaries.
@@ -156,7 +240,8 @@ fn personalities_hardware_only(entry: &Dictionary) -> (bool, String) {
         if HARDWARE_PROVIDERS.contains(&provider) {
             continue;
         }
-        if let (true, Some(names)) = (provider == "IOService" || provider == "IOPlatformDevice", names_of(personality)) {
+        if let (true, Some(names)) = (provider == "IOService" || provider == "IOPlatformDevice", names_of(personality))
+        {
             if !names.iter().any(|n| PRESENTED_NODE_NAMES.contains(&n.as_str())) {
                 continue;
             }
@@ -198,14 +283,18 @@ pub fn run(cache_path: &str, out_path: &str, profile: Option<&str>) -> Result<()
     if let Some(profile) = profile {
         let text = std::fs::read_to_string(profile).with_context(|| profile.to_string())?;
         let table: toml::Table = text.parse().with_context(|| profile.to_string())?;
-        let roots = table.get("kernel").and_then(|k| k.get("prelink")).and_then(|p| p.get("roots")).and_then(|r| r.as_array());
+        let roots =
+            table.get("kernel").and_then(|k| k.get("prelink")).and_then(|p| p.get("roots")).and_then(|r| r.as_array());
         let roots = roots.ok_or_else(|| anyhow!("{profile}: no [kernel.prelink] roots"))?;
         roots_profile = roots.iter().filter_map(|r| r.as_str().map(str::to_string)).collect();
     }
     let data = oneios_common::Map::open(cache_path)?;
     let entries = prelink_entries(&data)?;
     let ident = |e: &Dictionary| -> Result<String> {
-        e.get("CFBundleIdentifier").and_then(Plist::as_string).map(str::to_string).ok_or_else(|| anyhow!("an entry has no CFBundleIdentifier"))
+        e.get("CFBundleIdentifier")
+            .and_then(Plist::as_string)
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("an entry has no CFBundleIdentifier"))
     };
     let mut by_id: HashMap<String, &Dictionary> = HashMap::new();
     for e in &entries {
@@ -249,14 +338,17 @@ pub fn run(cache_path: &str, out_path: &str, profile: Option<&str>) -> Result<()
         if closure.contains(&id) {
             continue;
         }
-        let entry = by_id.get(id.as_str()).ok_or_else(|| anyhow!("{id}: linked against, but not an entry of the kernelcache"))?;
+        let entry = by_id
+            .get(id.as_str())
+            .ok_or_else(|| anyhow!("{id}: linked against, but not an entry of the kernelcache"))?;
         pending.extend(libraries(entry).into_iter().map(str::to_string));
         closure.insert(id);
     }
     let back: Vec<&String> = closure.iter().filter(|i| out.contains_key(*i)).collect();
     let mut returns: HashMap<&str, Vec<String>> = HashMap::new();
     for i in &back {
-        let mut users: Vec<String> = roots.iter().filter(|r| libraries(by_id[r.as_str()]).contains(&i.as_str())).cloned().collect();
+        let mut users: Vec<String> =
+            roots.iter().filter(|r| libraries(by_id[r.as_str()]).contains(&i.as_str())).cloned().collect();
         users.sort();
         returns.insert(i.as_str(), users);
     }

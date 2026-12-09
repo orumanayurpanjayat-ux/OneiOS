@@ -15,7 +15,7 @@
 #if ONEIOS_AWDL_IOS27
 #define ONEIOS_A80211_AWDL_ROLE               "AirLink"
 #define ONEIOS_A80211_AWDL_VIRTUAL_ROLE       "AirLink"
-#define ONEIOS_A80211_AWDL_CLIENT_PROCESS     "wifip2pd"
+#define ONEIOS_A80211_AWDL_CLIENT_PROCESS     "wifip2pd,wifid"
 #define ONEIOS_A80211_AWDL_CLIENT_ENTITLEMENT "com.apple.wifi_awdl.event_monitor"
 #else
 #define ONEIOS_A80211_AWDL_ROLE         "AWDL"
@@ -242,7 +242,7 @@ struct a80211_awdl {
     uint32_t sync_flags, strategy, strategy_param, oper_mode, social_time_slots;
     uint16_t preferred, master_channel, secondary_preferred;
     uint64_t userspace_p2p_flags;
-    uint32_t traffic_registrations;
+    uint32_t traffic_registrations, peer_traffic_registrations;
     uint8_t enabled, published_ready;
 #if ONEIOS_AWDL_IOS27
     uint8_t switch_activation_explicit;

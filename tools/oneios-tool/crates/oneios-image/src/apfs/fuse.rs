@@ -69,10 +69,13 @@ pub struct Mount {
 impl Mount {
     pub fn new(image: &str, volume: usize) -> Result<Mount, Fail> {
         if !cfg!(target_os = "linux") {
-            return Err(err!("--apfs fuse: apfs-fuse is used on Linux only (macOS mounts APFS itself; our reader needs no mount)"));
+            return Err(err!(
+                "--apfs fuse: apfs-fuse is used on Linux only (macOS mounts APFS itself; our reader needs no mount)"
+            ));
         }
         let fuse = program(&["apfs-fuse"]).ok_or_else(|| err!("--apfs fuse: no apfs-fuse on PATH (github.com/sgan81/apfs-fuse; optional, docs/building.md section 10)"))?;
-        let unmount = program(&["fusermount3", "fusermount"]).ok_or_else(|| err!("--apfs fuse: no fusermount3 or fusermount on PATH (the fuse3 package)"))?;
+        let unmount = program(&["fusermount3", "fusermount"])
+            .ok_or_else(|| err!("--apfs fuse: no fusermount3 or fusermount on PATH (the fuse3 package)"))?;
         let dir = std::env::temp_dir().join(format!("oneios-apfs-{}-{volume}", std::process::id()));
         std::fs::create_dir_all(&dir).map_err(|e| err!("{}: {e}", dir.display()))?;
         // the handler first, so that a Ctrl-C between the mount and the next line still unmounts
@@ -88,11 +91,20 @@ impl Mount {
             libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
             libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
         }
-        let out = Command::new(&fuse).arg("-o").arg(format!("ro,vol={volume}")).arg(image).arg(&dir).output().map_err(|e| err!("{}: {e}", fuse.display()));
+        let out = Command::new(&fuse)
+            .arg("-o")
+            .arg(format!("ro,vol={volume}"))
+            .arg(image)
+            .arg(&dir)
+            .output()
+            .map_err(|e| err!("{}: {e}", fuse.display()));
         let mount = Mount { dir, unmount };
         match out {
             Ok(out) if out.status.success() && mount.root().is_dir() => Ok(mount),
-            Ok(out) => Err(err!("{image}: apfs-fuse did not mount volume {volume}: {}", String::from_utf8_lossy(&out.stderr).trim().lines().last().unwrap_or("no message"))),
+            Ok(out) => Err(err!(
+                "{image}: apfs-fuse did not mount volume {volume}: {}",
+                String::from_utf8_lossy(&out.stderr).trim().lines().last().unwrap_or("no message")
+            )),
             Err(e) => Err(e),
         }
         // (a `mount` that failed is dropped here: it unmounts what may be half up and removes the folder)
@@ -109,7 +121,12 @@ impl Drop for Mount {
         let plain = Command::new(&self.unmount).arg("-u").arg(&self.dir).stderr(std::process::Stdio::null()).status();
         if !plain.map(|s| s.success()).unwrap_or(false) && mounted(&self.dir) {
             // busy (a file of it is still open somewhere): detach it now, the kernel lets go when it can
-            let _ = Command::new(&self.unmount).arg("-u").arg("-z").arg(&self.dir).stderr(std::process::Stdio::null()).status();
+            let _ = Command::new(&self.unmount)
+                .arg("-u")
+                .arg("-z")
+                .arg(&self.dir)
+                .stderr(std::process::Stdio::null())
+                .status();
         }
         // the handler has nothing to unmount any more (the strings stay: it may be running)
         UNMOUNT.store(std::ptr::null_mut(), Ordering::SeqCst);
@@ -119,5 +136,7 @@ impl Drop for Mount {
 
 /// Is `path` below a mounted file system of apfs-fuse (for the tests: nothing may stay mounted).
 pub fn mounted(path: &Path) -> bool {
-    std::fs::read_to_string("/proc/mounts").map(|m| m.lines().any(|l| l.split_whitespace().nth(1) == Some(&path.display().to_string()))).unwrap_or(false)
+    std::fs::read_to_string("/proc/mounts")
+        .map(|m| m.lines().any(|l| l.split_whitespace().nth(1) == Some(&path.display().to_string())))
+        .unwrap_or(false)
 }

@@ -87,7 +87,9 @@ pub fn read(path: &Path) -> Result<ElfDyn> {
     if bytes.len() < 64 {
         bail!("not an ELF file");
     }
-    if bytes[4] != 2 /* ELFCLASS64 */ || bytes[5] != 1 /* ELFDATA2LSB */ {
+    if bytes[4] != 2 /* ELFCLASS64 */ || bytes[5] != 1
+    /* ELFDATA2LSB */
+    {
         bail!("not a 64-bit little-endian ELF");
     }
     let machine = u16::from_le_bytes([bytes[18], bytes[19]]);
@@ -150,9 +152,7 @@ pub fn read(path: &Path) -> Result<ElfDyn> {
             break;
         }
     }
-    let dt = |tag: u64| -> u64 {
-        tags.iter().find(|(t, _)| *t == tag).map(|(_, v)| *v).unwrap_or(0)
-    };
+    let dt = |tag: u64| -> u64 { tags.iter().find(|(t, _)| *t == tag).map(|(_, v)| *v).unwrap_or(0) };
     let symtab_v = dt(DT_SYMTAB);
     let strtab_v = dt(DT_STRTAB);
     let strsz = dt(DT_STRSZ);
@@ -169,11 +169,7 @@ pub fn read(path: &Path) -> Result<ElfDyn> {
             return Ok(String::new());
         }
         let start = name_off as usize;
-        let end = dynstr[start..]
-            .iter()
-            .position(|c| *c == 0)
-            .map(|i| start + i)
-            .unwrap_or(dynstr.len());
+        let end = dynstr[start..].iter().position(|c| *c == 0).map(|i| start + i).unwrap_or(dynstr.len());
         Ok(String::from_utf8_lossy(&dynstr[start..end]).into_owned())
     };
     /* the symbol table ends where the version tables start (DT_VERSYM), else at
@@ -190,13 +186,7 @@ pub fn read(path: &Path) -> Result<ElfDyn> {
     let sym_from = |i: u64| -> (u32, u8, u16, u64, u64) {
         /* (st_name, st_info, st_shndx, st_value, st_size) */
         let o = symtab_off + i as usize * 24;
-        (
-            u32at(bytes, o),
-            bytes[o + 4],
-            u16at(bytes, o + 6),
-            u64at(bytes, o + 8),
-            u64at(bytes, o + 16),
-        )
+        (u32at(bytes, o), bytes[o + 4], u16at(bytes, o + 6), u64at(bytes, o + 8), u64at(bytes, o + 16))
     };
     let plain = |raw: String| -> (String, Option<String>) {
         if let Some(at) = raw.find('@') {
@@ -238,11 +228,7 @@ pub fn read(path: &Path) -> Result<ElfDyn> {
         .map(|(_, v)| str_at(*v).unwrap_or_default())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
-    let soname = if dt(DT_SONAME) != 0 {
-        Some(str_at(dt(DT_SONAME)).unwrap_or_default())
-    } else {
-        None
-    };
+    let soname = if dt(DT_SONAME) != 0 { Some(str_at(dt(DT_SONAME)).unwrap_or_default()) } else { None };
     /* relocations */
     let rela_v = dt(DT_RELA);
     let relasz = dt(DT_RELASZ);
@@ -291,13 +277,5 @@ pub fn read(path: &Path) -> Result<ElfDyn> {
     if flags.is_empty() {
         flags.push("none".into());
     }
-    Ok(ElfDyn {
-        soname,
-        needed,
-        machine,
-        flags,
-        imports,
-        exports,
-        relocs,
-    })
+    Ok(ElfDyn { soname, needed, machine, flags, imports, exports, relocs })
 }

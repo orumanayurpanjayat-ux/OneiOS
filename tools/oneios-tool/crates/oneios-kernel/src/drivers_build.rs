@@ -105,7 +105,11 @@ pub fn build(here: &Path, records: &Path, out: &Path, check: bool) -> Result<()>
     value.set("records", s(records));
     value.set("sources", listing);
     gen::write_json(&out.join("objects.json"), &value, 2)?;
-    println!("drivers: {} ({} bytes)", archive.display(), std::fs::metadata(&archive).with_context(|| s(&archive))?.len());
+    println!(
+        "drivers: {} ({} bytes)",
+        archive.display(),
+        std::fs::metadata(&archive).with_context(|| s(&archive))?.len()
+    );
     Ok(())
 }
 
@@ -138,8 +142,12 @@ pub fn parse_record(text: &str) -> Result<Record> {
     let text_of = |k: &str| -> Result<String> {
         Ok(value.get(k).and_then(Value::as_str).ok_or_else(|| anyhow!("the record has no {k}"))?.to_string())
     };
-    let arguments = value.get("arguments").and_then(Value::as_list).ok_or_else(|| anyhow!("the record has no arguments"))?
-        .iter().map(|a| a.as_str().map(str::to_string).ok_or_else(|| anyhow!("an argument is not a string")))
+    let arguments = value
+        .get("arguments")
+        .and_then(Value::as_list)
+        .ok_or_else(|| anyhow!("the record has no arguments"))?
+        .iter()
+        .map(|a| a.as_str().map(str::to_string).ok_or_else(|| anyhow!("an argument is not a string")))
         .collect::<Result<Vec<_>>>()?;
     Ok(Record { directory: text_of("directory")?, file: text_of("file")?, arguments })
 }
@@ -177,8 +185,16 @@ pub fn command(here: &Path, rec: &Record, src: &Path, dst: &Path) -> Vec<String>
     cmd.extend(["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"].map(String::from));
     // Path(src).suffix != '.c'
     if src.extension().and_then(|e| e.to_str()) != Some("c") {
-        cmd.extend(["-Wno-c99-designator", "-Wno-reorder-init-list", "-Wno-deprecated-enum-enum-conversion",
-                    "-Wno-unnecessary-virtual-specifier", "-Wno-macro-redefined"].map(String::from));
+        cmd.extend(
+            [
+                "-Wno-c99-designator",
+                "-Wno-reorder-init-list",
+                "-Wno-deprecated-enum-enum-conversion",
+                "-Wno-unnecessary-virtual-specifier",
+                "-Wno-macro-redefined",
+            ]
+            .map(String::from),
+        );
     }
     for folder in ["bridge", "bluetooth", "camera"] {
         cmd.extend(["-I".to_string(), s(&here.join(folder))]);
@@ -192,14 +208,38 @@ mod tests {
 
     #[test]
     fn the_command_keeps_the_record_and_takes_the_boards_warnings() {
-        let rec = parse_record(r#" {"directory": "/t/obj", "file": "/t/src/a.c", "output": "a.o", "arguments":
+        let rec = parse_record(
+            r#" {"directory": "/t/obj", "file": "/t/src/a.c", "output": "a.o", "arguments":
             ["/usr/bin/clang-23", "-xc", "/t/src/a.c", "-o", "a.o", "-MD", "-MF", "a.d", "-Wall", "-Wa,-x", "-Xclang",
              "-Wno-x", "-Xclang", "-keep", "-DX=1", "-MT", "a.o", "-MP"]},
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         let c = command(Path::new("/r/drivers"), &rec, Path::new("/s/b.c"), Path::new("/o/b.o"));
-        assert_eq!(c, ["/usr/bin/clang-23", "-xc", "/s/b.c", "-o", "/o/b.o", "-Wa,-x", "-Xclang", "-keep", "-DX=1", "-Wall",
-                       "-Wextra", "-Werror", "-Wno-unused-parameter", "-I", "/r/drivers/bridge", "-I", "/r/drivers/bluetooth",
-                       "-I", "/r/drivers/camera"]);
+        assert_eq!(
+            c,
+            [
+                "/usr/bin/clang-23",
+                "-xc",
+                "/s/b.c",
+                "-o",
+                "/o/b.o",
+                "-Wa,-x",
+                "-Xclang",
+                "-keep",
+                "-DX=1",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wno-unused-parameter",
+                "-I",
+                "/r/drivers/bridge",
+                "-I",
+                "/r/drivers/bluetooth",
+                "-I",
+                "/r/drivers/camera"
+            ]
+        );
         let cpp = command(Path::new("/r/drivers"), &rec, Path::new("/s/b.cpp"), Path::new("/o/b.o"));
         assert!(cpp.contains(&"-Wno-macro-redefined".to_string()));
     }

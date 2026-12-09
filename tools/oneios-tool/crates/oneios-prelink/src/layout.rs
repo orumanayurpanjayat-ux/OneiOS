@@ -18,9 +18,14 @@ pub fn align(value: u64, alignment: u64) -> u64 {
 
 /// The linker's split-segment v2 records: (kind, source section, source offset, target section, target offset).
 fn split_references(image: &Image) -> Result<Vec<(u64, u64, u64, u64, u64)>> {
-    let (found, _) = image.command(0x1e).ok_or_else(|| anyhow!("Native image has no split-segment relocation information"))?;
+    let (found, _) =
+        image.command(0x1e).ok_or_else(|| anyhow!("Native image has no split-segment relocation information"))?;
     let (offset, size) = (u32_at(image.data, found + 8) as usize, u32_at(image.data, found + 12) as usize);
-    let blob = image.data.get(offset..offset + size).filter(|b| !b.is_empty() && b[0] == 0x7f).ok_or_else(|| anyhow!("Expected complete split-segment v2 information"))?;
+    let blob = image
+        .data
+        .get(offset..offset + size)
+        .filter(|b| !b.is_empty() && b[0] == 0x7f)
+        .ok_or_else(|| anyhow!("Expected complete split-segment v2 information"))?;
     let mut at = 1usize;
     let mut uleb = || -> Result<u64> {
         let mut result: u128 = 0;
@@ -90,7 +95,13 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn new(cache: &Image, native: &Image, closure: Option<&HashSet<String>>, fixup_count: usize, function_starts: usize) -> Result<Layout> {
+    pub fn new(
+        cache: &Image,
+        native: &Image,
+        closure: Option<&HashSet<String>>,
+        fixup_count: usize,
+        function_starts: usize,
+    ) -> Result<Layout> {
         let roots: IndexMap<String, Segment> = cache.segments.iter().map(|s| (s.name.clone(), s.clone())).collect();
         let (mut occupied, mut retained_code) = (Vec::new(), Vec::new());
         for (name, (_, offset)) in &cache.entries {
@@ -122,7 +133,8 @@ impl Layout {
             size: 0,
             moved: None,
         };
-        let root = |l: &Layout, name: &str| l.roots.get(name).cloned().ok_or_else(|| anyhow!("the collection has no {name}"));
+        let root =
+            |l: &Layout, name: &str| l.roots.get(name).cloned().ok_or_else(|| anyhow!("the collection has no {name}"));
         let text = l.hole("__PRELINK_TEXT", l.segment("__TEXT")?.size)?;
         l.reserve("__TEXT", text);
         l.reserve("__DATA_CONST", root(&l, "__DATA_CONST")?.va);
@@ -130,7 +142,14 @@ impl Layout {
         // All native code follows selected kext code; XNU derives the kext-code range from the start of native
         // __TEXT_EXEC.
         let code = root(&l, "__TEXT_EXEC")?;
-        let end_kept = l.occupied.iter().filter(|(begin, _)| code.va <= *begin && *begin < code.va + code.size).map(|r| r.1).chain([code.va]).max().unwrap();
+        let end_kept = l
+            .occupied
+            .iter()
+            .filter(|(begin, _)| code.va <= *begin && *begin < code.va + code.size)
+            .map(|r| r.1)
+            .chain([code.va])
+            .max()
+            .unwrap();
         l.reserve("__TEXT_EXEC", align(end_kept, PAGE));
         l.reserve("__KLD", align(l.end("__TEXT_EXEC")?, PAGE));
         l.reserve("__LAST", l.end("__KLD")?);
@@ -245,17 +264,24 @@ impl Layout {
             }
             return Ok(((if new { self.placed("__TEXT")? } else { self.native_base }) as i128 + offset) as u64);
         }
-        let section = self.native_sections.get(ordinal as usize - 1).ok_or_else(|| anyhow!("no section {ordinal} in the kernel"))?;
+        let section = self
+            .native_sections
+            .get(ordinal as usize - 1)
+            .ok_or_else(|| anyhow!("no section {ordinal} in the kernel"))?;
         if offset > section.size as i128 {
             bail!("Split-segment offset exceeds section {ordinal}");
         }
-        let delta = if new { self.placed(&section.segment)? as i128 - self.segment(&section.segment)?.va as i128 } else { 0 };
+        let delta =
+            if new { self.placed(&section.segment)? as i128 - self.segment(&section.segment)?.va as i128 } else { 0 };
         Ok((section.va as i128 + offset + delta) as u64)
     }
 
     /// The file offset in the collection of a file offset of the kernel.
     pub fn file(&self, old_offset: u64, length: u64) -> Result<u64> {
-        let mut matches = self.native_segments.iter().filter(|s| s.filesize != 0 && s.fileoff <= old_offset && old_offset + length <= s.fileoff + s.filesize);
+        let mut matches = self
+            .native_segments
+            .iter()
+            .filter(|s| s.filesize != 0 && s.fileoff <= old_offset && old_offset + length <= s.fileoff + s.filesize);
         match (matches.next(), matches.next()) {
             (Some(segment), None) => Ok(self.placed(&segment.name)? - self.base + old_offset - segment.fileoff),
             _ => bail!("Native file offset has no unique segment: {old_offset:#x}"),
@@ -267,13 +293,21 @@ impl Layout {
         let data = self.segment("__DATA")?.clone();
         let begin = self.placed("__DATA")?;
         if self.occupied.iter().any(|(b, e)| begin < *e && *b < begin + data.size) {
-            let room = self.occupied.iter().filter(|(b, _)| *b >= begin).map(|r| r.0).min().ok_or_else(|| anyhow!("no kext data follows the kernel's"))? - begin;
+            let room = self
+                .occupied
+                .iter()
+                .filter(|(b, _)| *b >= begin)
+                .map(|r| r.0)
+                .min()
+                .ok_or_else(|| anyhow!("no kext data follows the kernel's"))?
+                - begin;
             let address = self.allocate(data.size);
             self.reserve("__DATA", address);
             let marker = self.roots["__DATA"].va;
             self.reserve("__PRELINK_DATA", marker);
             let mut root = data.clone();
-            (root.name, root.va, root.fileoff, root.filesize) = ("__DATA_KERNEL".to_string(), address, address - self.base, data.size);
+            (root.name, root.va, root.fileoff, root.filesize) =
+                ("__DATA_KERNEL".to_string(), address, address - self.base, data.size);
             self.roots.insert("__DATA_KERNEL".to_string(), root);
             self.size = self.cursor;
             self.moved = Some((data.size, room, address));
@@ -295,13 +329,20 @@ impl Layout {
             }
             placed.push((begin, end));
         }
-        let mut ordered: Vec<(u64, u64)> = self.roots.values().filter(|s| s.size != 0).map(|s| (s.va, s.va + s.size)).collect();
+        let mut ordered: Vec<(u64, u64)> =
+            self.roots.values().filter(|s| s.size != 0).map(|s| (s.va, s.va + s.size)).collect();
         ordered.sort_unstable();
         if ordered.windows(2).any(|w| w[0].1 > w[1].0) {
             bail!("Root mappings overlap");
         }
         let constants = &self.roots["__DATA_CONST"];
-        let first = self.occupied.iter().filter(|(b, _)| constants.va <= *b && *b < constants.va + constants.size).map(|r| r.0).min().ok_or_else(|| anyhow!("no kept kext has constants"))?;
+        let first = self
+            .occupied
+            .iter()
+            .filter(|(b, _)| constants.va <= *b && *b < constants.va + constants.size)
+            .map(|r| r.0)
+            .min()
+            .ok_or_else(|| anyhow!("no kept kext has constants"))?;
         if self.end("__LASTDATA_CONST")? > first {
             bail!("Native constants follow retained kext constants");
         }
@@ -344,7 +385,12 @@ pub fn relocate_original_stubs(data: &mut [u8], layout: &Layout, native: &Image)
         if (stub + 4).wrapping_add((signed((branch & 0x3ff_ffff) as u64, 26) * 4) as u64) != target {
             bail!("Original stub disagrees with absolute symbol: {name}");
         }
-        let owners: Vec<&String> = layout.retained_code.iter().filter(|(begin, end, _)| *begin <= target && target < *end).map(|r| &r.2).collect();
+        let owners: Vec<&String> = layout
+            .retained_code
+            .iter()
+            .filter(|(begin, end, _)| *begin <= target && target < *end)
+            .map(|r| &r.2)
+            .collect();
         if owners.len() != 1 {
             bail!("Original target is not retained executable code: {name} -> {target:#x}; rebuild adapters without native-slide compensation");
         }
@@ -366,9 +412,15 @@ pub fn relocate_original_stubs(data: &mut [u8], layout: &Layout, native: &Image)
 
 /// Apply the linker's exact records to the kernel's copy in the collection; the pointers (site -> fixup, at their
 /// new addresses) go to the root chain writer.
-pub fn relocate_native(data: &mut [u8], layout: &Layout, native: &Image, fixups: &Fixups) -> Result<(BTreeMap<u64, Fix>, Counter)> {
+pub fn relocate_native(
+    data: &mut [u8],
+    layout: &Layout,
+    native: &Image,
+    fixups: &Fixups,
+) -> Result<(BTreeMap<u64, Fix>, Counter)> {
     let base = layout.base;
-    let (mut pointers, mut counts, mut written): (BTreeMap<u64, Fix>, Counter, HashSet<u64>) = (BTreeMap::new(), Counter::default(), HashSet::new());
+    let (mut pointers, mut counts, mut written): (BTreeMap<u64, Fix>, Counter, HashSet<u64>) =
+        (BTreeMap::new(), Counter::default(), HashSet::new());
     for (kind, si, so, ti, to) in split_references(native)? {
         let source = layout.section_address(si, so as i128, false)?;
         let target = layout.section_address(ti, to as i128, false)?;
@@ -377,7 +429,8 @@ pub fn relocate_native(data: &mut [u8], layout: &Layout, native: &Image, fixups:
         let width: u64 = if matches!(kind, 2 | 4 | 13) { 8 } else { 4 };
         let at = (new_source - base) as usize;
         let raw = native.read_of(source, width)?;
-        let original: u64 = if width == 8 { u64::from_le_bytes(raw.try_into().unwrap()) } else { u32_at(raw, 0) as u64 };
+        let original: u64 =
+            if width == 8 { u64::from_le_bytes(raw.try_into().unwrap()) } else { u32_at(raw, 0) as u64 };
         if !written.insert(source) {
             bail!("Duplicate split-segment site {source:#x}");
         }
@@ -405,7 +458,8 @@ pub fn relocate_native(data: &mut [u8], layout: &Layout, native: &Image, fixups:
                 if original & 0x9f00_0000 != 0x9000_0000 {
                     bail!("Expected ADRP at {source:#x}");
                 }
-                let previous = (source & !4095).wrapping_add((signed(((original >> 5) & 0x7ffff) << 2 | ((original >> 29) & 3), 21) << 12) as u64);
+                let previous = (source & !4095)
+                    .wrapping_add((signed(((original >> 5) & 0x7ffff) << 2 | ((original >> 29) & 3), 21) << 12) as u64);
                 if previous != target & !4095 {
                     bail!("ADRP target disagrees with linker at {source:#x}");
                 }
@@ -420,7 +474,11 @@ pub fn relocate_native(data: &mut [u8], layout: &Layout, native: &Image, fixups:
                 let scale = if original & 0xffc0_0000 == 0x9100_0000 {
                     0
                 } else if original & 0x3b00_0000 == 0x3900_0000 {
-                    if original & 0x0480_0000 == 0x0480_0000 { 4 } else { original >> 30 }
+                    if original & 0x0480_0000 == 0x0480_0000 {
+                        4
+                    } else {
+                        original >> 30
+                    }
                 } else {
                     bail!("Expected ADD or load/store at {source:#x}")
                 };
@@ -435,7 +493,9 @@ pub fn relocate_native(data: &mut [u8], layout: &Layout, native: &Image, fixups:
                 original
             }
             7 => {
-                if original & 0x7c00_0000 != 0x1400_0000 || source.wrapping_add((signed(original & 0x3ff_ffff, 26) * 4) as u64) != target {
+                if original & 0x7c00_0000 != 0x1400_0000
+                    || source.wrapping_add((signed(original & 0x3ff_ffff, 26) * 4) as u64) != target
+                {
                     bail!("Branch disagrees with linker at {source:#x}");
                 }
                 let displacement = new_target as i128 - new_source as i128;

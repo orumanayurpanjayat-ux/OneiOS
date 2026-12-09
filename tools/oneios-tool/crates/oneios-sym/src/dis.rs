@@ -67,7 +67,10 @@ pub fn cond_target(word: u32, pc: u64) -> Option<u64> {
 /// llvm-mc's text of each word (None for a word it does not decode).
 fn texts(words: &[u32]) -> Result<Vec<Option<String>>> {
     use std::io::Write;
-    let input: String = words.iter().map(|w| format!("0x{:02x} 0x{:02x} 0x{:02x} 0x{:02x}\n", w & 0xff, (w >> 8) & 0xff, (w >> 16) & 0xff, w >> 24)).collect();
+    let input: String = words
+        .iter()
+        .map(|w| format!("0x{:02x} 0x{:02x} 0x{:02x} 0x{:02x}\n", w & 0xff, (w >> 8) & 0xff, (w >> 16) & 0xff, w >> 24))
+        .collect();
     let mut child = std::process::Command::new(std::env::var("LLVM_MC").unwrap_or_else(|_| "llvm-mc".into()))
         .args(["--disassemble", "-triple=arm64e", "-mattr=+v8.5a,+pauth,+bti"])
         .stdin(std::process::Stdio::piped())
@@ -136,7 +139,8 @@ pub fn lines(
         } else if let Some(t) = cond_target(w, pc) {
             note = Some(t);
         }
-        let mut line = format!("{pc:#x}  {w:08x}  {}", text.unwrap_or_else(|| "(not an instruction llvm-mc knows)".into()));
+        let mut line =
+            format!("{pc:#x}  {w:08x}  {}", text.unwrap_or_else(|| "(not an instruction llvm-mc knows)".into()));
         if let Some(t) = note {
             line.push_str(&format!("    ; {t:#x}"));
             if let Some(n) = name(t).or_else(|| if is_data { data(t) } else { None }) {

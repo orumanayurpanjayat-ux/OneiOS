@@ -13,7 +13,7 @@ pub mod policy;
 
 use std::collections::HashMap;
 use std::os::fd::{AsFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use xh_core::bytes::le;
 
@@ -52,7 +52,42 @@ struct MidSysfs {
 static MID_SYSFS: Mutex<Option<MidSysfs>> = Mutex::new(None);
 static TOUCH_WAKE_OK: AtomicBool = AtomicBool::new(false);
 static LAST_TOUCH_WAKE_NS: AtomicU64 = AtomicU64::new(0);
-static MID_WATCH: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+struct MidWatch {
+    generation: Mutex<u64>,
+    wake: Condvar,
+}
+
+impl MidWatch {
+    const fn new() -> Self {
+        Self { generation: Mutex::new(0), wake: Condvar::new() }
+    }
+
+    fn generation(&self) -> u64 {
+        *self.generation.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn notify(&self) {
+        let mut generation = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        *generation = generation.wrapping_add(1);
+        self.wake.notify_one();
+    }
+
+    /// The deadline comes from policy state protected by a different mutex.
+    /// If a boost was armed between that read and this wait, recompute it instead.
+    fn wait_if_current(&self, observed: u64, duration: Option<std::time::Duration>) -> bool {
+        let guard = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != observed {
+            return false;
+        }
+        match duration {
+            None => drop(self.wake.wait(guard).unwrap_or_else(|e| e.into_inner())),
+            Some(duration) => drop(self.wake.wait_timeout(guard, duration).unwrap_or_else(|e| e.into_inner())),
+        }
+        true
+    }
+}
+
+static MID_WATCH: MidWatch = MidWatch::new();
 
 fn set_mid_floor(on: bool) {
     let mut g = MID_SYSFS.lock().unwrap_or_else(|e| e.into_inner());
@@ -67,8 +102,7 @@ fn set_mid_floor(on: bool) {
 }
 
 fn wake_mid_watchdog() {
-    let _g = MID_WATCH.0.lock().unwrap_or_else(|e| e.into_inner());
-    MID_WATCH.1.notify_one();
+    MID_WATCH.notify();
 }
 
 /// Applies a [`Policy`] [`Action`] to KGSL (`min_pwrlevel` floor + `drm2kgsl` L3/PWR_MAX/uclamp tier) without holding
@@ -97,6 +131,7 @@ fn apply_action(action: Action) {
 /// to 0 after a tap/gesture settles idle.
 fn mid_watchdog_main() {
     loop {
+        let observed = MID_WATCH.generation();
         let deadline_ns = {
             let mut g = st();
             match g.as_mut() {
@@ -112,24 +147,17 @@ fn mid_watchdog_main() {
                 None => None,
             }
         };
-        let guard = MID_WATCH.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *guard {
-            return;
-        }
-        match deadline_ns {
-            None => {
-                drop(MID_WATCH.1.wait(guard).unwrap_or_else(|e| e.into_inner()));
-            }
+        let duration = match deadline_ns {
+            None => None,
             Some(dl) => {
                 let now_ns = xh_core::time::monotonic_ns();
-                if dl > now_ns {
-                    let wait = std::time::Duration::from_nanos(dl - now_ns);
-                    drop(MID_WATCH.1.wait_timeout(guard, wait).unwrap_or_else(|e| e.into_inner()));
-                } else {
-                    drop(guard);
+                if dl <= now_ns {
+                    continue;
                 }
+                Some(std::time::Duration::from_nanos(dl - now_ns))
             }
-        }
+        };
+        MID_WATCH.wait_if_current(observed, duration);
     }
 }
 
@@ -254,7 +282,7 @@ impl StatCtx {
         pending: [[Pending {
             fence: 0,
             at: 0,
-            frame: Frame { level: policy::Level::Governor, cold: false, budget_us: 0 },
+            frame: Frame { level: policy::Level::Governor, cold: false, render: false, budget_us: 0 },
             bg: false,
         }; STAT_PENDING]; STAT_RINGS],
         name: [0; 40],
@@ -268,7 +296,7 @@ impl StatCtx {
         shared: false,
         slow: 0,
         slow_max: 0,
-        next: Frame { level: policy::Level::Governor, cold: false, budget_us: 0 },
+        next: Frame { level: policy::Level::Governor, cold: false, render: false, budget_us: 0 },
         last_retire: [0; STAT_RINGS],
     };
 
@@ -636,13 +664,15 @@ impl Kgsl {
         blob_id: u64,
         size: u64,
         entries: &[Entry],
+        prepared: Option<Vec<Chunk>>,
     ) -> Result<(), Errno> {
         if res == 0 || d2k::resource_exists(res) {
             return Err(Errno(libc::EINVAL));
         }
         // The guest's pages; with more than one chunk the list stays ours (chunked).
-        let mut chunks = Vec::new();
-        if !entries.is_empty() {
+        let already_prepared = prepared.is_some();
+        let mut chunks = prepared.unwrap_or_default();
+        if !already_prepared && !entries.is_empty() {
             let u0 = now_us();
             let made = gpu3d::udmabufs(self.ram_fd, self.ram_phys, self.ram_size, entries);
             let u1 = now_us();
@@ -1042,7 +1072,7 @@ impl Gpu3d for Kgsl {
         entries: &[Entry],
     ) -> Result<(), Errno> {
         let start = now_us();
-        let r = self.create_blob_now(id, res, blob_mem, flags, blob_id, size, entries);
+        let r = self.create_blob_now(id, res, blob_mem, flags, blob_id, size, entries, None);
         let took = now_us() - start;
         if let Some(s) = st().as_mut() {
             s.t.blob_n += 1;
@@ -1056,6 +1086,39 @@ impl Gpu3d for Kgsl {
             }
         }
         r
+    }
+
+    fn prepare_guest_blob(&self, entries: &[Entry]) -> Option<Vec<Chunk>> {
+        // No renderer resource or context calls here. Owned FDs close on refusal or reset.
+        gpu3d::udmabufs(self.ram_fd, self.ram_phys, self.ram_size, entries).ok()
+    }
+
+    fn commit_guest_blob(
+        &self,
+        id: u32,
+        res: u32,
+        mem: u32,
+        flags: u32,
+        blob_id: u64,
+        size: u64,
+        entries: &[Entry],
+        chunks: Vec<Chunk>,
+    ) -> Result<(), Errno> {
+        let start = now_us();
+        let result = self.create_blob_now(id, res, mem, flags, blob_id, size, entries, Some(chunks));
+        let took = now_us() - start;
+        if let Some(s) = st().as_mut() {
+            s.t.blob_n += 1;
+            s.t.blob_sum += took;
+            s.t.blob_max = s.t.blob_max.max(took);
+            s.report(start + took);
+        }
+        if result.is_ok() && id != 0 {
+            if let Some(first) = entries.first() {
+                self.note_pages(id, res, first.addr);
+            }
+        }
+        result
     }
 
     fn map_blob(&self, res: u32) -> Result<(u64, u32), Errno> {
@@ -1127,6 +1190,12 @@ fn probe_touch_wake() -> bool {
 /// variables): the mode, the name lists, the interactive mid-tier clock (~63% of top, e.g. 629 MHz / pwrlevel 7 on
 /// S24 Ultra) when KGSL's `min_pwrlevel` sysfs is writable, KGSL `touch_wake`, and the ratio of KGSL's top clock to
 /// its lowest (read once; 4.0 when it cannot be read).
+static REFRESH_BUDGET: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_refresh_budget(hz: u32) {
+    REFRESH_BUDGET.store(hz, Ordering::Relaxed);
+}
+
 fn level_start(s: &mut St) {
     let mode = std::env::var("ONEIOS_GPU_LEVEL").ok();
     let m = match mode.as_deref() {
@@ -1147,6 +1216,10 @@ fn level_start(s: &mut St) {
         }
     }
     s.pol = Policy::new(m);
+    let hz = REFRESH_BUDGET.load(Ordering::Relaxed);
+    if m == Mode::Deadline && s.pol.set_refresh_budget(hz) {
+        say!(1, "gpu: guest refresh {} Hz, default deadline {} us", hz, s.pol.budget_us);
+    }
     s.pol.down_at_bottom = DOWN_AT_BOTTOM.load(Ordering::Relaxed);
     let anim_hold_ms = std::env::var("ONEIOS_GPU_ANIM_HOLD_MS")
         .ok()
@@ -1333,3 +1406,19 @@ pub fn open(
 // mallinfo2 for the leak check): host builds only. On the phone the renderer meets the real KGSL (gpuctl).
 #[cfg(all(test, not(target_os = "android")))]
 mod tests;
+
+#[cfg(test)]
+mod mid_watch_tests {
+    use super::MidWatch;
+    use std::time::Duration;
+
+    #[test]
+    fn boost_notification_before_wait_invalidates_the_idle_snapshot() {
+        let watch = MidWatch::new();
+        let before_policy_read = watch.generation();
+        // A submit enters Mid while the watchdog still thinks it can wait.
+        watch.notify();
+        assert!(!watch.wait_if_current(before_policy_read, Some(Duration::ZERO)));
+        assert!(watch.wait_if_current(watch.generation(), Some(Duration::ZERO)));
+    }
+}

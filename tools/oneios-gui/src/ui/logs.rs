@@ -29,13 +29,22 @@ pub fn page(s: &Studio, p: &Pal) -> El {
 fn files(s: &Studio, p: &Pal) -> El {
     let following = s.logs.live.is_some();
     let phone = s.active_device().map(|d| d.phone_logs.clone()).unwrap_or_default();
-    let quick = ["xnuhost", "dmesg", "display", "treble-init"].iter().fold(row().key("quick").w_full().px(8.0).gap(4.0).flex_wrap(), |r, k| {
-        let on = following && s.logs.remote.is_none() && s.logs.live_kind == *k;
-        r.child(
-            btn(p, &format!("quick-{k}"), *k, if on { ButtonVariant::Contrast } else { ButtonVariant::GhostMuted }, None)
+    let quick = ["xnuhost", "ioslog", "dmesg", "display", "treble-init"].iter().fold(
+        row().key("quick").w_full().px(8.0).gap(4.0).flex_wrap(),
+        |r, k| {
+            let on = following && s.logs.remote.is_none() && s.logs.live_kind == *k;
+            r.child(
+                btn(
+                    p,
+                    &format!("quick-{k}"),
+                    *k,
+                    if on { ButtonVariant::Contrast } else { ButtonVariant::GhostMuted },
+                    None,
+                )
                 .on_press(move |s: &mut Studio| s.follow_kind(k)),
-        )
-    });
+            )
+        },
+    );
     let phone_rows = phone.iter().fold(col().key("phone-files").w_full().gap(2.0), |c, f| {
         let selected = following && s.logs.remote.as_deref() == Some(f.remote_path.as_str());
         let (follow, pull) = (f.remote_path.clone(), f.remote_path.clone());
@@ -62,9 +71,15 @@ fn files(s: &Studio, p: &Pal) -> El {
         let selected = s.logs.file.as_ref() == Some(&f.full_path);
         let path = f.full_path.clone();
         c.child(
-            tree_row(p, &format!("sf-{}", f.rel_path), icon(&ic::FILE_DOCUMENT, 16.0).color(if selected { p.icon } else { p.icon_muted }), &f.name, selected)
-                .child(text(f.group.clone()).font(UI_SMALL).color(p.faint).shrink().truncate())
-                .on_press(move |s: &mut Studio| s.open_log_file(path.clone())),
+            tree_row(
+                p,
+                &format!("sf-{}", f.rel_path),
+                icon(&ic::FILE_DOCUMENT, 16.0).color(if selected { p.icon } else { p.icon_muted }),
+                &f.name,
+                selected,
+            )
+            .child(text(f.group.clone()).font(UI_SMALL).color(p.faint).shrink().truncate())
+            .on_press(move |s: &mut Studio| s.open_log_file(path.clone())),
         )
     });
     let refresh = el()
@@ -83,7 +98,11 @@ fn files(s: &Studio, p: &Pal) -> El {
         .px(8.0)
         .gap(6.0)
         .center_y()
-        .child(field(p, "in-logpath", &s.inputs.log_path, "Open a .log path...", |s: &mut Studio| &mut s.inputs.log_path).grow(1.0).min_w(0.0))
+        .child(
+            field(p, "in-logpath", &s.inputs.log_path, "Open a .log path...", |s: &mut Studio| &mut s.inputs.log_path)
+                .grow(1.0)
+                .min_w(0.0),
+        )
         .child(btn(p, "open-path", "Open", ButtonVariant::GhostMuted, None).on_press(|s: &mut Studio| {
             let raw = s.inputs.log_path.text.trim().to_string();
             if raw.is_empty() {
@@ -152,43 +171,68 @@ fn viewer(s: &Studio, p: &Pal) -> El {
         .min_w(0.0)
         .child(state_badge(st, state))
         .child(text(l.source.clone()).font(UI_MED.mono()).color(p.text).shrink().min_w(0.0).truncate())
-        .child(text(if shown == total { format!("{total} lines") } else { format!("{shown} of {total} lines") }).font(COUNT).color(p.faint));
+        .child(
+            text(if shown == total { format!("{total} lines") } else { format!("{shown} of {total} lines") })
+                .font(COUNT)
+                .color(p.faint),
+        );
     let mut end = row().key("viewer-actions").gap(6.0).center_y();
     if l.live.is_some() {
-        end = end.child(btn(p, "live-stop", "Stop", ButtonVariant::GhostMuted, Some(&ic::STOP)).on_press(|s: &mut Studio| s.stop_live()));
+        end = end.child(
+            btn(p, "live-stop", "Stop", ButtonVariant::GhostMuted, Some(&ic::STOP))
+                .on_press(|s: &mut Studio| s.stop_live()),
+        );
     }
     if can_snapshot {
-        end = end.child(btn(p, "snapshot", "Save snapshot", ButtonVariant::GhostMuted, Some(&ic::DOWNLOAD)).on_press(|s: &mut Studio| s.save_snapshot()));
+        end = end.child(
+            btn(p, "snapshot", "Save snapshot", ButtonVariant::GhostMuted, Some(&ic::DOWNLOAD))
+                .on_press(|s: &mut Studio| s.save_snapshot()),
+        );
     }
     end = end
         .child(
-            btn_if(p, "copy-sel", if selected == 0 { "Copy selected".to_string() } else { format!("Copy {selected}") }, ButtonVariant::GhostMuted, Some(&ic::COPY), selected > 0)
-                .on_press_tx(|s: &mut Studio, tx: &mut Tx| {
-                    let t = s.selected_text();
-                    s.copy(t, "selected lines", tx)
-                }),
+            btn_if(
+                p,
+                "copy-sel",
+                if selected == 0 { "Copy selected".to_string() } else { format!("Copy {selected}") },
+                ButtonVariant::GhostMuted,
+                Some(&ic::COPY),
+                selected > 0,
+            )
+            .on_press_tx(|s: &mut Studio, tx: &mut Tx| {
+                let t = s.selected_text();
+                s.copy(t, "selected lines", tx)
+            }),
         )
-        .child(btn(p, "copy-shown", "Copy shown", ButtonVariant::GhostMuted, None).on_press_tx(|s: &mut Studio, tx: &mut Tx| {
-            let t = s.shown_text();
-            s.copy(t, "shown lines", tx)
-        }))
-        .child(btn(p, "copy-all", "Copy all", ButtonVariant::GhostMuted, None).on_press_tx(|s: &mut Studio, tx: &mut Tx| {
-            let t = s.full_text();
-            s.copy(t, "full log", tx)
-        }))
-        .child(btn(p, "bug-report", "Bug report", ButtonVariant::Contrast, Some(&ic::FILE_DOCUMENT)).on_press_tx(|s: &mut Studio, tx: &mut Tx| {
-            let analyzer = s.analyzer.text();
-            let q = s.logs.view.query_lower().to_string();
-            let md = format_bug_report(&BugReportContext {
-                device: s.active_device(),
-                log_source: &s.logs.source,
-                active_filter: s.logs.filter,
-                search_query: &q,
-                entries: &s.logs.entries,
-                analyzer_summary: (!analyzer.is_empty()).then_some(analyzer.as_str()),
-            });
-            s.copy(md, "Markdown bug report", tx)
-        }));
+        .child(btn(p, "copy-shown", "Copy shown", ButtonVariant::GhostMuted, None).on_press_tx(
+            |s: &mut Studio, tx: &mut Tx| {
+                let t = s.shown_text();
+                s.copy(t, "shown lines", tx)
+            },
+        ))
+        .child(btn(p, "copy-all", "Copy all", ButtonVariant::GhostMuted, None).on_press_tx(
+            |s: &mut Studio, tx: &mut Tx| {
+                let t = s.full_text();
+                s.copy(t, "full log", tx)
+            },
+        ))
+        .child(btn(p, "bug-report", "Bug report", ButtonVariant::Contrast, Some(&ic::FILE_DOCUMENT)).on_press_tx(
+            |s: &mut Studio, tx: &mut Tx| {
+                let analyzer = s.analyzer.text();
+                let q = s.logs.view.query_lower().to_string();
+                let device = s.active_device().cloned();
+                let entries = s.logs.entries.make_contiguous();
+                let md = format_bug_report(&BugReportContext {
+                    device: device.as_ref(),
+                    log_source: &s.logs.source,
+                    active_filter: s.logs.filter,
+                    search_query: &q,
+                    entries,
+                    analyzer_summary: (!analyzer.is_empty()).then_some(analyzer.as_str()),
+                });
+                s.copy(md, "Markdown bug report", tx)
+            },
+        ));
     col()
         .key("viewer")
         .grow(1.0)
@@ -203,15 +247,21 @@ fn viewer(s: &Studio, p: &Pal) -> El {
 
 fn filters(s: &Studio, p: &Pal) -> El {
     let counts = s.logs.view.counts;
-    let chips = LogFilter::ALL_CHIPS.iter().enumerate().fold(row().key("chips").gap(4.0).flex_wrap().shrink().min_w(0.0), |r, (i, &f)| {
-        let on = s.logs.filter == f;
-        let variant = match (on, f) {
-            (true, LogFilter::ErrorsFaults) => ButtonVariant::Danger,
-            (true, _) => ButtonVariant::Contrast,
-            _ => ButtonVariant::GhostMuted,
-        };
-        r.child(btn(p, &format!("chip-{i}"), format!("{} {}", f.label(), counts[i]), variant, None).on_press(move |s: &mut Studio| s.set_log_filter(f)))
-    });
+    let chips = LogFilter::ALL_CHIPS.iter().enumerate().fold(
+        row().key("chips").gap(4.0).flex_wrap().shrink().min_w(0.0),
+        |r, (i, &f)| {
+            let on = s.logs.filter == f;
+            let variant = match (on, f) {
+                (true, LogFilter::ErrorsFaults) => ButtonVariant::Danger,
+                (true, _) => ButtonVariant::Contrast,
+                _ => ButtonVariant::GhostMuted,
+            };
+            r.child(
+                btn(p, &format!("chip-{i}"), format!("{} {}", f.label(), counts[i]), variant, None)
+                    .on_press(move |s: &mut Studio| s.set_log_filter(f)),
+            )
+        },
+    );
     let mut right = row().key("filter-right").gap(12.0).center_y().child(
         Switch::new(s.logs.follow)
             .label("Follow")
@@ -225,12 +275,17 @@ fn filters(s: &Studio, p: &Pal) -> El {
             .key("follow"),
     );
     if !s.logs.selected.is_empty() {
-        right = right.child(btn(p, "clear-sel", "Clear selection", ButtonVariant::GhostMuted, None).on_press(|s: &mut Studio| {
-            s.logs.selected.clear();
-            s.logs.anchor = None;
-        }));
+        right = right.child(btn(p, "clear-sel", "Clear selection", ButtonVariant::GhostMuted, None).on_press(
+            |s: &mut Studio| {
+                s.logs.selected.clear();
+                s.logs.anchor = None;
+            },
+        ));
     }
-    right = right.child(btn(p, "clear-buf", "Clear", ButtonVariant::GhostMuted, Some(&ic::TRASH)).on_press(|s: &mut Studio| s.clear_log()));
+    right = right.child(
+        btn(p, "clear-buf", "Clear", ButtonVariant::GhostMuted, Some(&ic::TRASH))
+            .on_press(|s: &mut Studio| s.clear_log()),
+    );
     row()
         .key("filters")
         .w_full()
@@ -240,11 +295,14 @@ fn filters(s: &Studio, p: &Pal) -> El {
         .center_y()
         .flex_wrap()
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border_muted)
-        .child(
-            el().key("search-box").w(280.0).child(filter_field(p, "log-search", &s.inputs.log_search, "Search lines", |s: &mut Studio| &mut s.inputs.log_search, |s: &mut Studio, _| {
-                s.inputs.log_search = rune::TextEdit::new("")
-            })),
-        )
+        .child(el().key("search-box").w(280.0).child(filter_field(
+            p,
+            "log-search",
+            &s.inputs.log_search,
+            "Search lines",
+            |s: &mut Studio| &mut s.inputs.log_search,
+            |s: &mut Studio, _| s.inputs.log_search = rune::TextEdit::new(""),
+        )))
         .child(chips)
         .child(el().grow(1.0))
         .child(right)
@@ -263,22 +321,39 @@ fn analyzers(s: &Studio, p: &Pal) -> El {
         ("panic", "Panic"),
     ];
     let strip = SUBS.iter().fold(
-        row().key("analyze").w_full().px(12.0).py(6.0).gap(4.0).center_y().flex_wrap().child(text("Analyze").font(UI_SMALL).color(p.faint).mr(4.0)),
+        row()
+            .key("analyze")
+            .w_full()
+            .px(12.0)
+            .py(6.0)
+            .gap(4.0)
+            .center_y()
+            .flex_wrap()
+            .child(text("Analyze").font(UI_SMALL).color(p.faint).mr(4.0)),
         |r, (sub, label)| {
-            r.child(btn_if(p, &format!("an-{sub}"), *label, ButtonVariant::GhostMuted, None, has_file).on_press(move |s: &mut Studio| {
-                let Some(path) = s.logs.file.clone() else {
-                    s.toast("Pull a phone log or save a snapshot first: analyzers read a file.", true);
-                    return;
-                };
-                let spec = commands::log_analyze(&s.paths, sub, &path.display().to_string());
-                s.run_analyzer(spec)
-            }))
+            r.child(btn_if(p, &format!("an-{sub}"), *label, ButtonVariant::GhostMuted, None, has_file).on_press(
+                move |s: &mut Studio| {
+                    let Some(path) = s.logs.file.clone() else {
+                        s.toast("Pull a phone log or save a snapshot first: analyzers read a file.", true);
+                        return;
+                    };
+                    let spec = commands::log_analyze(&s.paths, sub, &path.display().to_string());
+                    s.run_analyzer(spec)
+                },
+            ))
         },
     );
     let strip = strip.child(el().grow(1.0)).child(
-        btn(p, "ioslog-toggle", "iOS log", if s.logs.show_ioslog { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted }, Some(&ic::CHEVRON_DOWN))
-            .on_press(|s: &mut Studio| s.logs.show_ioslog = !s.logs.show_ioslog),
+        btn(
+            p,
+            "ioslog-toggle",
+            "iOS log",
+            if s.logs.show_ioslog { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted },
+            Some(&ic::CHEVRON_DOWN),
+        )
+        .on_press(|s: &mut Studio| s.logs.show_ioslog = !s.logs.show_ioslog),
     );
+    let live_ioslog = s.logs.live.is_some() && s.logs.remote.is_none() && s.logs.live_kind == "ioslog";
     let ioslog = s.logs.show_ioslog.then(|| {
         ["health", "keyboard", "haptics"].iter().fold(
             row()
@@ -289,18 +364,42 @@ fn analyzers(s: &Studio, p: &Pal) -> El {
                 .gap(6.0)
                 .center_y()
                 .flex_wrap()
-                .child(field(p, "in-ioslog", &s.inputs.ioslog_target, "data.img, .logarchive or a pulled dir", |s: &mut Studio| &mut s.inputs.ioslog_target).w(300.0))
-                .child(btn(p, "ioslog-pull", "phone pull-log", ButtonVariant::Neutral, Some(&ic::DOWNLOAD)).on_press(|s: &mut Studio| {
-                    let out = s.inputs.ioslog_target.text.clone();
-                    let spec = commands::phone_pull_log(&s.paths, s.serial().as_deref(), &out);
-                    s.run_analyzer(spec)
-                })),
+                .child(
+                    field(
+                        p,
+                        "in-ioslog",
+                        &s.inputs.ioslog_target,
+                        "data.img, .logarchive or a pulled dir",
+                        |s: &mut Studio| &mut s.inputs.ioslog_target,
+                    )
+                    .w(300.0),
+                )
+                .child(btn(p, "ioslog-pull", "phone pull-log", ButtonVariant::Neutral, Some(&ic::DOWNLOAD)).on_press(
+                    |s: &mut Studio| {
+                        let out = s.inputs.ioslog_target.text.clone();
+                        let spec = commands::phone_pull_log(&s.paths, s.serial().as_deref(), &out);
+                        s.run_analyzer(spec)
+                    },
+                ))
+                .child(
+                    btn(
+                        p,
+                        "ioslog-live",
+                        "Live iOS log",
+                        if live_ioslog { ButtonVariant::Contrast } else { ButtonVariant::Neutral },
+                        None,
+                    )
+                    .on_press(|s: &mut Studio| s.follow_kind("ioslog")),
+                ),
             |r, sub| {
-                r.child(btn(p, &format!("ioslog-{sub}"), format!("ioslog {sub}"), ButtonVariant::GhostMuted, None).on_press(move |s: &mut Studio| {
-                    let target = s.inputs.ioslog_target.text.clone();
-                    let spec = commands::ioslog_analyze(&s.paths, sub, &target);
-                    s.run_analyzer(spec)
-                }))
+                r.child(
+                    btn(p, &format!("ioslog-{sub}"), format!("ioslog {sub}"), ButtonVariant::GhostMuted, None)
+                        .on_press(move |s: &mut Studio| {
+                            let target = s.inputs.ioslog_target.text.clone();
+                            let spec = commands::ioslog_analyze(&s.paths, sub, &target);
+                            s.run_analyzer(spec)
+                        }),
+                )
             },
         )
     });
@@ -314,7 +413,10 @@ fn viewport(s: &Studio, p: &Pal) -> El {
         let (title, desc) = if l.loading {
             ("Loading the log...", "Reading and classifying it off the UI thread.")
         } else if l.entries.is_empty() {
-            ("Pick a log on the left", "A phone log streams live; a saved one opens. Click a line to select it, Shift+click for a range.")
+            (
+                "Pick a log on the left",
+                "A phone log streams live; a saved one opens. Click a line to select it, Shift+click for a range.",
+            )
         } else {
             ("No line matches", "Change the filter or clear the search.")
         };
@@ -328,7 +430,7 @@ fn viewport(s: &Studio, p: &Pal) -> El {
             l.view.indices.len(),
             CODE_ROW_H,
             |s: &Studio, i| {
-                let no = s.logs.view.indices.get(i).and_then(|&e| s.logs.entries.get(e)).map_or(0, |e| e.line_no);
+                let no = s.logs.view.entry_index(i).and_then(|e| s.logs.entries.get(e)).map_or(0, |e| e.line_no);
                 Cow::Owned(no.to_string())
             },
             log_row,
@@ -343,7 +445,7 @@ fn viewport(s: &Studio, p: &Pal) -> El {
 /// One visible log line: a 2 pt severity bar (a diff's changed-line bar), its number and its text.
 fn log_row(s: &Studio, i: usize) -> El {
     let p = s.pal();
-    let Some(e) = s.logs.view.indices.get(i).and_then(|&idx| s.logs.entries.get(idx)) else { return row() };
+    let Some(e) = s.logs.view.entry_index(i).and_then(|idx| s.logs.entries.get(idx)) else { return row() };
     let no = e.line_no;
     let selected = s.logs.selected.contains(&no);
     let (ink, bar_c, fill) = match e.severity {
@@ -392,12 +494,25 @@ fn analyzer_panel(s: &Studio, p: &Pal) -> El {
         .child(console::status_badge(p, c.status))
         .child(el().grow(1.0))
         .children((c.status == crate::ui::RunStatus::Running).then(|| {
-            btn(p, "an-stop", "Stop", ButtonVariant::Danger, Some(&ic::STOP)).on_press(|s: &mut Studio| s.cancel(ConsoleId::Analyzer))
+            btn(p, "an-stop", "Stop", ButtonVariant::Danger, Some(&ic::STOP))
+                .on_press(|s: &mut Studio| s.cancel(ConsoleId::Analyzer))
         }))
-        .child(btn(p, "an-copy", "Copy", ButtonVariant::GhostMuted, Some(&ic::COPY)).on_press_tx(|s: &mut Studio, tx: &mut Tx| {
-            let t = s.analyzer.text();
-            s.copy(t, "analyzer report", tx)
-        }))
-        .child(btn(p, "an-close", "Close", ButtonVariant::GhostMuted, None).on_press(|s: &mut Studio| s.logs.show_analyzer = false));
-    col().key("an-panel").w_full().child(head).child(console::body(s, p, ConsoleId::Analyzer, "an-lines", 200.0, "Running the analyzer..."))
+        .child(btn(p, "an-copy", "Copy", ButtonVariant::GhostMuted, Some(&ic::COPY)).on_press_tx(
+            |s: &mut Studio, tx: &mut Tx| {
+                let t = s.analyzer.text();
+                s.copy(t, "analyzer report", tx)
+            },
+        ))
+        .child(
+            btn(p, "an-close", "Close", ButtonVariant::GhostMuted, None)
+                .on_press(|s: &mut Studio| s.logs.show_analyzer = false),
+        );
+    col().key("an-panel").w_full().child(head).child(console::body(
+        s,
+        p,
+        ConsoleId::Analyzer,
+        "an-lines",
+        200.0,
+        "Running the analyzer...",
+    ))
 }

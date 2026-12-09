@@ -43,8 +43,25 @@ use oneios_common::pyrepr::{repr_str, repr_value, str_value, truthy};
 
 /// The firmware names (fnmatch patterns over the lower-case file name; `*` is the only wildcard in them).
 const APPLE_NAMES: [&str; 19] = [
-    "kernelcache*", "*cryptex*", "*.ipsw", "*.dmg", "*.aea", "*.img", "*.simg", "*.erofs", "*.im4p", "*.img4", "*.im4m", "*.kc", "*.trustcache",
-    "buildmanifest.plist", "restore.plist", "*.shsh*", "dyld_shared_cache*", "*.kext", "*.dext",
+    "kernelcache*",
+    "*cryptex*",
+    "*.ipsw",
+    "*.dmg",
+    "*.aea",
+    "*.img",
+    "*.simg",
+    "*.erofs",
+    "*.im4p",
+    "*.img4",
+    "*.im4m",
+    "*.kc",
+    "*.trustcache",
+    "buildmanifest.plist",
+    "restore.plist",
+    "*.shsh*",
+    "dyld_shared_cache*",
+    "*.kext",
+    "*.dext",
 ];
 /// Linux kernel modules (e.g. GPL out-of-tree Gunyah host modules) never belong in the MIT runtime package.
 const KERNEL_MODULE_NAMES: [&str; 4] = ["*.ko", "*.ko.gz", "*.ko.xz", "*.ko.zst"];
@@ -52,8 +69,14 @@ const KERNEL_MODULE_NAMES: [&str; 4] = ["*.ko", "*.ko.gz", "*.ko.xz", "*.ko.zst"
 pub const GUNYAH_RUNNER: &str = "bin/oneios-gunyah";
 /// Thin (both widths, both byte orders) and fat (both widths, both byte orders).
 const MACHO_MAGICS: [[u8; 4]; 8] = [
-    [0xcf, 0xfa, 0xed, 0xfe], [0xce, 0xfa, 0xed, 0xfe], [0xfe, 0xed, 0xfa, 0xcf], [0xfe, 0xed, 0xfa, 0xce],
-    [0xca, 0xfe, 0xba, 0xbe], [0xbe, 0xba, 0xfe, 0xca], [0xca, 0xfe, 0xba, 0xbf], [0xbf, 0xba, 0xfe, 0xca],
+    [0xcf, 0xfa, 0xed, 0xfe],
+    [0xce, 0xfa, 0xed, 0xfe],
+    [0xfe, 0xed, 0xfa, 0xcf],
+    [0xfe, 0xed, 0xfa, 0xce],
+    [0xca, 0xfe, 0xba, 0xbe],
+    [0xbe, 0xba, 0xfe, 0xca],
+    [0xca, 0xfe, 0xba, 0xbf],
+    [0xbf, 0xba, 0xfe, 0xca],
 ];
 const MH_EXECUTE: u32 = 2;
 const MH_FILESET: u32 = 12;
@@ -80,16 +103,7 @@ fn io<T>(result: std::io::Result<T>, path: &Path) -> Result<T> {
 }
 
 pub fn sha256(path: &Path) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    let mut file = io(File::open(path), path)?;
-    let (mut digest, mut block) = (Sha256::new(), vec![0u8; 1 << 20]);
-    loop {
-        let n = io(file.read(&mut block), path)?;
-        if n == 0 {
-            return Ok(oneios_common::hex(&digest.finalize()));
-        }
-        digest.update(&block[..n]);
-    }
+    oneios_common::sha256_file(path).map(|(_, hash)| hash).map_err(|e| Stop::Failed(format!("{e:#}")))
 }
 
 /// `SEGMENT.match(segment)` for `^[A-Za-z0-9_][A-Za-z0-9._+-]*$`. Python's `$` also matches before a newline that
@@ -97,7 +111,8 @@ pub fn sha256(path: &Path) -> Result<String> {
 fn segment_ok(segment: &str) -> bool {
     let body = segment.strip_suffix('\n').unwrap_or(segment);
     let mut bytes = body.bytes();
-    bytes.next().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_') && bytes.all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+    bytes.next().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
 }
 
 /// Relative paths of every regular file below stage, in `os.walk`'s order with the names sorted (a folder's own
@@ -127,7 +142,10 @@ fn walk(stage: &Path, below: &str, result: &mut Vec<String>) -> Result<()> {
             return refused(format!("{relative}: not a regular file or directory"));
         }
         if let Some(segment) = relative.split('/').find(|s| !segment_ok(s)) {
-            return refused(format!("{relative}: path segment {} is outside [A-Za-z0-9_][A-Za-z0-9._+-]*", repr_str(segment)));
+            return refused(format!(
+                "{relative}: path segment {} is outside [A-Za-z0-9_][A-Za-z0-9._+-]*",
+                repr_str(segment)
+            ));
         }
         if kind.is_file() {
             result.push(relative);
@@ -182,7 +200,9 @@ fn own_kernel(path: &Path, relative: &str) -> Result<Value> {
     let word = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
     let (cputype, filetype) = (word(4), word(12));
     if filetype == MH_FILESET {
-        return refused(format!("{relative}: a kernel collection (MH_FILESET) holds Apple's kexts; it belongs to the image set"));
+        return refused(format!(
+            "{relative}: a kernel collection (MH_FILESET) holds Apple's kexts; it belongs to the image set"
+        ));
     }
     if cputype != 0x0100_000c || filetype != MH_EXECUTE {
         return refused(format!("{relative}: a Mach-O that is not an arm64 kernel executable"));
@@ -203,7 +223,10 @@ fn own_kernel(path: &Path, relative: &str) -> Result<Value> {
     let get = |key: &str| record.get(key);
     let shown = |key: &str| get(key).map_or("None".to_string(), str_value);
     if get("builder").and_then(Value::as_str) != Some(BUILDER) {
-        return refused(format!("{relative}: the build record is not from kernel/ (builder {})", get("builder").map_or("None".to_string(), repr_value)));
+        return refused(format!(
+            "{relative}: the build record is not from kernel/ (builder {})",
+            get("builder").map_or("None".to_string(), repr_value)
+        ));
     }
     if get("sha256").and_then(Value::as_str) != Some(sha256(path)?.as_str()) {
         return refused(format!("{relative}: the build record is for another file (SHA-256 differs)"));
@@ -214,10 +237,16 @@ fn own_kernel(path: &Path, relative: &str) -> Result<Value> {
     }
     let empty_list = |key: &str| get(key).and_then(Value::as_list).is_some_and(<[Value]>::is_empty);
     if !empty_list("apple_binary_inputs") {
-        return refused(format!("{relative}: the build record lists Apple binary inputs: {}", shown("apple_binary_inputs")));
+        return refused(format!(
+            "{relative}: the build record lists Apple binary inputs: {}",
+            shown("apple_binary_inputs")
+        ));
     }
     if !empty_list("restricted_sources") {
-        return refused(format!("{relative}: the kernel links sources that may not be redistributed: {}", shown("restricted_sources")));
+        return refused(format!(
+            "{relative}: the kernel links sources that may not be redistributed: {}",
+            shown("restricted_sources")
+        ));
     }
     if !truthy(get("build_id")) {
         return refused(format!("{relative}: the build record has no build_id"));
@@ -278,10 +307,14 @@ fn own_guest_code(stage: &Path, relative: &str) -> Result<oneios_tweaks::macho::
     let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
     let (cputype, filetype) = (word(4), word(12));
     if filetype == MH_FILESET {
-        return refused(format!("{relative}: a kernel collection (MH_FILESET) holds Apple's kexts; it belongs to the image set"));
+        return refused(format!(
+            "{relative}: a kernel collection (MH_FILESET) holds Apple's kexts; it belongs to the image set"
+        ));
     }
     if cputype != 0x0100_000c || !(filetype == MH_DYLIB || filetype == MH_BUNDLE) {
-        return refused(format!("{relative}: a Mach-O under {GUEST} that is not an arm64 library or bundle (filetype {filetype})"));
+        return refused(format!(
+            "{relative}: a Mach-O under {GUEST} that is not an arm64 library or bundle (filetype {filetype})"
+        ));
     }
     let slices = match oneios_tweaks::macho::describe(&data) {
         Ok(slices) => slices,
@@ -291,17 +324,24 @@ fn own_guest_code(stage: &Path, relative: &str) -> Result<oneios_tweaks::macho::
         return refused(format!("{relative}: a guest Mach-O with {} architectures, not one", slices.len()));
     };
     if !slice.adhoc {
-        return refused(format!("{relative}: not signed ad hoc ({}): our builds sign ad hoc, Apple's code never is", slice.identifier));
+        return refused(format!(
+            "{relative}: not signed ad hoc ({}): our builds sign ad hoc, Apple's code never is",
+            slice.identifier
+        ));
     }
     if slice.identifier.starts_with("com.apple.") || slice.identifier.is_empty() {
         return refused(format!("{relative}: signed as {}, not as our own code", repr_str(&slice.identifier)));
     }
     if slice.platform.as_deref() != Some("ios") {
-        return refused(format!("{relative}: built for {}, not iOS", slice.platform.as_deref().unwrap_or("no platform")));
+        return refused(format!(
+            "{relative}: built for {}, not iOS",
+            slice.platform.as_deref().unwrap_or("no platform")
+        ));
     }
     if let Some((record_path, file)) = bundle_record(relative) {
         let record = load_record(stage, &record_path, relative)?;
-        let listed = record.get("files").and_then(|f| f.get(&file)).and_then(|f| f.get("cdhash")).and_then(Value::as_str);
+        let listed =
+            record.get("files").and_then(|f| f.get(&file)).and_then(|f| f.get("cdhash")).and_then(Value::as_str);
         if listed != Some(slice.cdhash.as_str()) {
             return refused(format!(
                 "{relative}: CDHash {} is not the one its build record {record_path} lists ({})",
@@ -331,9 +371,14 @@ fn guest_slot(stage: &Path, guest: &[(String, oneios_tweaks::macho::Slice)], pre
         let target = io(std::fs::read_to_string(&target_path), &target_path)?.trim().to_string();
         let record = load_record(stage, &record_path, &bundle)?;
         if record.get("target").and_then(Value::as_str) != Some(target.as_str()) {
-            return refused(format!("{bundle}: oneios-target says {}, its record {record_path} {}", repr_str(&target), record.get("target").map_or("None".to_string(), repr_value)));
+            return refused(format!(
+                "{bundle}: oneios-target says {}, its record {record_path} {}",
+                repr_str(&target),
+                record.get("target").map_or("None".to_string(), repr_value)
+            ));
         }
-        let mut cdhashes: Vec<String> = guest.iter().filter(|(r, _)| r.starts_with(&format!("{bundle}/"))).map(|(_, s)| s.cdhash.clone()).collect();
+        let mut cdhashes: Vec<String> =
+            guest.iter().filter(|(r, _)| r.starts_with(&format!("{bundle}/"))).map(|(_, s)| s.cdhash.clone()).collect();
         cdhashes.sort();
         let mut entry = Value::dict();
         entry.set("bundle", bundle.as_str());
@@ -362,7 +407,9 @@ fn guest_slot(stage: &Path, guest: &[(String, oneios_tweaks::macho::Slice)], pre
 fn a56_entry(stage: &Path, guest: &[(String, oneios_tweaks::macho::Slice)]) -> Result<Value> {
     if !stage.join(A56_METAL_BUNDLE).exists() {
         if stage.join(A56_GL_BUNDLE).exists() {
-            return refused(format!("{A56_GL_BUNDLE}: the A56's OpenGL ES without its Metal plug-in ({A56_METAL_BUNDLE})"));
+            return refused(format!(
+                "{A56_GL_BUNDLE}: the A56's OpenGL ES without its Metal plug-in ({A56_METAL_BUNDLE})"
+            ));
         }
         return Ok(Value::Null);
     }
@@ -389,7 +436,11 @@ fn a56_entry(stage: &Path, guest: &[(String, oneios_tweaks::macho::Slice)]) -> R
     let gl = if stage.join(A56_GL_BUNDLE).exists() {
         let (gl_target, gl) = one(A56_GL_BUNDLE, A56_GL_RECORD, "OneiOSRadeonGL")?;
         if gl_target != target {
-            return refused(format!("{A56_GL_BUNDLE}: for {}, the Metal plug-in for {}", repr_str(&gl_target), repr_str(&target)));
+            return refused(format!(
+                "{A56_GL_BUNDLE}: for {}, the Metal plug-in for {}",
+                repr_str(&gl_target),
+                repr_str(&target)
+            ));
         }
         gl
     } else {
@@ -430,14 +481,21 @@ fn more_guest_folders(stage: &Path) -> Result<Vec<String>> {
 /// `lib/guest/<build>/` (another iOS build of the same device: 24B156 beside 24A446), each camera entry with the target
 /// of the Metal bundle beside it. A folder must be named after its bundle's build, no two bundles may have one target,
 /// and another target's folder needs the default's bundle (an older reader sees that one only).
-fn guest_entries(stage: &Path, guest: &[(String, oneios_tweaks::macho::Slice)]) -> Result<(Value, Value, Value, Value)> {
+fn guest_entries(
+    stage: &Path,
+    guest: &[(String, oneios_tweaks::macho::Slice)],
+) -> Result<(Value, Value, Value, Value)> {
     let (metal, camera) = guest_slot(stage, guest, GUEST)?;
     let (mut metals, mut cameras) = (Value::list(), Value::list());
     let mut targets: Vec<String> = Vec::new();
     let mut add = |m: &Value, c: &Value, metals: &mut Value, cameras: &mut Value| -> Result<()> {
         let target = m.get("target").map(str_value).unwrap_or_default();
         if targets.contains(&target) {
-            return refused(format!("{}: a second Metal bundle for {}", m.get("bundle").map(str_value).unwrap_or_default(), repr_str(&target)));
+            return refused(format!(
+                "{}: a second Metal bundle for {}",
+                m.get("bundle").map(str_value).unwrap_or_default(),
+                repr_str(&target)
+            ));
         }
         targets.push(target.clone());
         metals.push(m.clone());
@@ -462,7 +520,10 @@ fn guest_entries(stage: &Path, guest: &[(String, oneios_tweaks::macho::Slice)]) 
         }
         let target = m.get("target").map(str_value).unwrap_or_default();
         if target.split(' ').nth(1) != Some(folder.as_str()) {
-            return refused(format!("{prefix}NativeAdrenoMetal.bundle: oneios-target says {}, its folder names build {folder}", repr_str(&target)));
+            return refused(format!(
+                "{prefix}NativeAdrenoMetal.bundle: oneios-target says {}, its folder names build {folder}",
+                repr_str(&target)
+            ));
         }
         if metal.is_null() {
             return refused(format!("{prefix}: another target's plug-ins without the default's ({METAL_BUNDLE}), which runtime.json \"metal\" names"));
@@ -494,12 +555,81 @@ pub fn check(stage: &Path) -> Result<Option<Value>> {
     checked(stage).map(|c| c.kernel)
 }
 
+/// runtime.json's "kbs": every build packed under `lib/kb/<build>/kb.json` (sorted by build), each verified against its
+/// own `files` SHA-256 table so the app and `oneios-tool serve` can trust the staged runtime's pairing files directly.
+fn kb_entries(stage: &Path) -> Result<Value> {
+    let dir = stage.join("lib/kb");
+    let mut out = Value::dict();
+    if !dir.is_dir() {
+        return Ok(out);
+    }
+    let mut builds = Vec::new();
+    for entry in io(std::fs::read_dir(&dir), &dir)? {
+        let entry = io(entry, &dir)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if io(entry.file_type(), &entry.path())?.is_dir() {
+            builds.push(name);
+        }
+    }
+    builds.sort();
+    for build in builds {
+        let rel_dir = format!("lib/kb/{build}");
+        let kb_path = stage.join(&rel_dir).join("kb.json");
+        if !kb_path.is_file() {
+            return refused(format!("{rel_dir}: missing kb.json"));
+        }
+        let parsed = json::load(&kb_path).map_err(|e| Stop::Refused(format!("{rel_dir}/kb.json: {e}")))?;
+        if !matches!(parsed.get("kb"), Some(Value::Int(2))) {
+            return refused(format!("{rel_dir}/kb.json: unsupported kb format (expected 2)"));
+        }
+        if parsed.get("build").and_then(Value::as_str) != Some(build.as_str()) {
+            return refused(format!("{rel_dir}/kb.json: build does not match folder {build}"));
+        }
+        let device = parsed
+            .get("device")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Stop::Refused(format!("{rel_dir}/kb.json: missing device")))?;
+        let kc_sha = parsed
+            .get("kernelcache_sha256")
+            .and_then(Value::as_str)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .ok_or_else(|| Stop::Refused(format!("{rel_dir}/kb.json: malformed kernelcache_sha256")))?;
+        let files = match parsed.get("files") {
+            Some(Value::Dict(map)) if !map.is_empty() => map,
+            _ => return refused(format!("{rel_dir}/kb.json: missing files map")),
+        };
+        for (name, sum) in files {
+            let Some(want) = sum.as_str() else {
+                return refused(format!("{rel_dir}/kb.json: file {name} has no sha256 string"));
+            };
+            let file_path = stage.join(&rel_dir).join(name);
+            if !file_path.is_file() {
+                return refused(format!("{rel_dir}/{name}: listed in kb.json but missing"));
+            }
+            let got = sha256(&file_path)?;
+            if got != want {
+                return refused(format!("{rel_dir}/{name}: sha256 {got} does not match kb.json ({want})"));
+            }
+        }
+        let mut entry = Value::dict();
+        entry.set("path", rel_dir.as_str());
+        entry.set("build", build.as_str());
+        entry.set("device", device);
+        entry.set("kernelcache_sha256", kc_sha);
+        out.set(&build, entry);
+    }
+    Ok(out)
+}
+
 /// What the check found: the kernel's build record (with "path" set to the kernel's), and runtime.json's "metal"
 /// and "camera" (lib/guest/; null without them).
 struct Checked {
     kernel: Option<Value>,
     /// Another iOS build's kernels (kernel/<build>/xnu.macho: iOS 27.2.1's 24B156 beside 24A446's), their records.
     kernels: Vec<Value>,
+    /// runtime.json "kbs": prelink pairing folders packed under `lib/kb/<build>/` (empty dict when absent)
+    kbs: Value,
     metal: Value,
     camera: Value,
     metals: Value,
@@ -525,12 +655,22 @@ fn checked(stage: &Path) -> Result<Checked> {
                 let mut record = own_kernel(&path, &relative)?;
                 record.set("path", relative.as_str());
                 // kernel/<build>/xnu.macho: another iOS build's kernel, the build its record's profile names
-                if let Some(build) = relative.strip_prefix("kernel/").and_then(|r| r.strip_suffix("/xnu.macho")).filter(|b| !b.contains('/')) {
+                if let Some(build) = relative
+                    .strip_prefix("kernel/")
+                    .and_then(|r| r.strip_suffix("/xnu.macho"))
+                    .filter(|b| !b.contains('/'))
+                {
                     let profile = record.get("profile").and_then(Value::as_str).unwrap_or_default().to_string();
                     if profile.rsplit('-').next() != Some(build) {
-                        return refused(format!("{relative}: its record's profile is {}, its folder names build {build}", repr_str(&profile)));
+                        return refused(format!(
+                            "{relative}: its record's profile is {}, its folder names build {build}",
+                            repr_str(&profile)
+                        ));
                     }
-                    if kernels.iter().any(|k: &Value| k.get("profile").and_then(Value::as_str) == Some(profile.as_str())) {
+                    if kernels
+                        .iter()
+                        .any(|k: &Value| k.get("profile").and_then(Value::as_str) == Some(profile.as_str()))
+                    {
                         return refused(format!("{relative}: a second kernel for {profile}"));
                     }
                     kernels.push(record);
@@ -549,25 +689,38 @@ fn checked(stage: &Path) -> Result<Checked> {
             return refused(format!("{relative}: the name matches {pattern} (Apple firmware)"));
         }
         if let Some(pattern) = KERNEL_MODULE_NAMES.iter().find(|pattern| name_matches(&name, pattern)) {
-            return refused(format!("{relative}: the name matches {pattern} (Linux kernel module; not permitted in runtime package)"));
+            return refused(format!(
+                "{relative}: the name matches {pattern} (Linux kernel module; not permitted in runtime package)"
+            ));
         }
     }
     let (metal, camera, metals, cameras) = guest_entries(stage, &guest)?;
     let metal_a56 = a56_entry(stage, &guest)?;
+    let kbs = kb_entries(stage)?;
     if let Some(other) = kernels.first() {
         let Some(default) = &kernel else {
             return refused(format!("{}: another build's kernel without the default one (kernel/xnu.macho), which runtime.json \"kernel\" names", other.get("path").and_then(Value::as_str).unwrap_or_default()));
         };
         if kernels.iter().any(|k| k.get("profile") == default.get("profile")) {
-            return refused(format!("kernel/: two kernels for {}", default.get("profile").and_then(Value::as_str).unwrap_or_default()));
+            return refused(format!(
+                "kernel/: two kernels for {}",
+                default.get("profile").and_then(Value::as_str).unwrap_or_default()
+            ));
         }
     }
-    Ok(Checked { kernel, kernels, metal, camera, metals, cameras, metal_a56 })
+    Ok(Checked { kernel, kernels, kbs, metal, camera, metals, cameras, metal_a56 })
 }
 
 /// STAGE/runtime.json: every file with its size, SHA-256 and mode (which is set to 0755 or 0644 on the way).
-pub fn manifest(stage: &Path, version: &str, commit: &str, dirty: &str, min_fork: &str, placeholder: &str) -> Result<()> {
-    let Checked { kernel, kernels, metal, camera, metals, cameras, metal_a56 } = checked(stage)?;
+pub fn manifest(
+    stage: &Path,
+    version: &str,
+    commit: &str,
+    dirty: &str,
+    min_fork: &str,
+    placeholder: &str,
+) -> Result<()> {
+    let Checked { kernel, kernels, kbs, metal, camera, metals, cameras, metal_a56 } = checked(stage)?;
     let mut entries = Value::list();
     let mut has_xnuhost = false;
     let mut has_gunyah_runner = false;
@@ -615,11 +768,17 @@ pub fn manifest(stage: &Path, version: &str, commit: &str, dirty: &str, min_fork
     let mut all = Value::list();
     for record in kernel.iter().chain(kernels.iter()) {
         let mut entry = kernel_entry(record);
-        entry.set("build", record.get("profile").and_then(Value::as_str).and_then(|p| p.rsplit('-').next()).unwrap_or_default());
+        entry.set(
+            "build",
+            record.get("profile").and_then(Value::as_str).and_then(|p| p.rsplit('-').next()).unwrap_or_default(),
+        );
         all.push(entry);
     }
     document.set("kernel", kernel.map(|record| kernel_entry(&record)));
     document.set("kernels", all);
+    if !matches!(&kbs, Value::Dict(map) if map.is_empty()) {
+        document.set("kbs", kbs);
+    }
     document.set("metal", metal);
     document.set("camera", camera);
     document.set("metals", metals);
@@ -650,7 +809,10 @@ fn kernel_entry(record: &Value) -> Value {
 pub fn archive(stage: &Path, members: &Path, mtime: &str, out: &Path) -> Result<()> {
     let mtime: u64 = mtime.trim().parse().map_err(|_| Stop::Failed(format!("the time {mtime} is not a number")))?;
     let list = io(std::fs::read_to_string(members), members)?;
-    let names = list.split_inclusive('\n').filter(|line| !line.trim().is_empty()).map(|line| line.strip_suffix('\n').unwrap_or(line));
+    let names = list
+        .split_inclusive('\n')
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.strip_suffix('\n').unwrap_or(line));
     let mut tar = ::tar::Builder::new(std::io::BufWriter::new(io(File::create(out), out)?));
     let mut seen = std::collections::HashMap::new();
     for name in names {
@@ -658,7 +820,8 @@ pub fn archive(stage: &Path, members: &Path, mtime: &str, out: &Path) -> Result<
         let meta = io(std::fs::symlink_metadata(&path), &path)?;
         // (tarfile makes another name of a file it has already written a hard link entry: not a regular file either)
         let stored = name.trim_start_matches('/');
-        let again = meta.nlink() > 1 && seen.get(&(meta.dev(), meta.ino())).is_some_and(|first: &String| first != stored);
+        let again =
+            meta.nlink() > 1 && seen.get(&(meta.dev(), meta.ino())).is_some_and(|first: &String| first != stored);
         if !meta.file_type().is_file() || again {
             return refused(format!("{name}: not a regular file"));
         }

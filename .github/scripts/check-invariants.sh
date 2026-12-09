@@ -86,6 +86,13 @@ grep -qF 'conf("ram-ondemand", BOOL, "0", None)' runtime/switches/src/lib.rs \
 grep -qF '*.py|*.pyc)' .github/scripts/check-tracked-files.sh \
   || fail ".github/scripts/check-tracked-files.sh must refuse tracked Python files"
 
+# M-2: Prelink pairing tables are packed into the OneiOS runtime package (lib/kb/<build>/) rather than bundled in the OneOS APK.
+grep -qF 'oneios_phone::kb::stage_to(' tools/oneios-tool/crates/oneios-tool/src/build_package.rs \
+  || fail "tools/oneios-tool/crates/oneios-tool/src/build_package.rs must stage lib/kb/<build>/ into the runtime package"
+if [ -d app/app-android/app/src/full/assets/kb ] || ls -d app/app-android/app/src/full/assets/kb-* >/dev/null 2>&1; then
+  fail "app/app-android/app/src/full/assets/kb* must not be bundled in the OneOS APK (prelink kb lives in runtime lib/kb/)"
+fi
+
 if [ "$bad" = 0 ]; then
   echo "invariants: ok"
 fi

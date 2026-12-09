@@ -19,7 +19,7 @@ pub mod a13;
 pub mod table;
 
 use crate::config::NonPacEmu;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static PAC_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -100,7 +100,13 @@ static PATCH_EXCL_HI: [AtomicU64; MAX_PATCH_EXCLUDES] = [const { AtomicU64::new(
 // physical pages back to Apple's exact original bytes (also preserving XNU's `0025-text-fixup-once` CS validation),
 // and keep those pages unpatched so `cc_fips_test` passes while 99.9% of the shared cache stays 1:1 patched.
 const MAX_USER_FIPS: usize = 8;
+const MAX_EARLY_MAPPED: usize = 16384;
+/// Cap on `UserFipsState::non_pac_originals` (matching `MAX_SIGNED_HEADS` / `MAX_PA_TO_UNSLID`) so long non-PAC
+/// sessions cannot grow unboundedly.
+const MAX_NON_PAC_ORIGINALS: usize = 8192;
 static USER_FIPS_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Atomic mirror of `UserFipsState::early_mapped.len()` so `on_user_task_map` skips `USER_FIPS` once capped.
+static EARLY_MAPPED_LEN: AtomicUsize = AtomicUsize::new(0);
 static USER_FIPS_LO: [AtomicU64; MAX_USER_FIPS] = [const { AtomicU64::new(0) }; MAX_USER_FIPS];
 static USER_FIPS_HI: [AtomicU64; MAX_USER_FIPS] = [const { AtomicU64::new(0) }; MAX_USER_FIPS];
 
@@ -121,6 +127,8 @@ fn va_in_user_fips(va: u64) -> bool {
 struct UserFipsState {
     /// Physical page address -> list of `(word_index, original_word)` changed by `non_pac_one_word` or table edits.
     non_pac_originals: std::collections::HashMap<u64, Vec<(u16, u32)>>,
+    /// Insertion order for bounded FIFO eviction of `non_pac_originals` at [`MAX_NON_PAC_ORIGINALS`].
+    non_pac_originals_order: std::collections::VecDeque<u64>,
     /// Pages mapped before the FIPS Mach-O header was seen: `(page_va, page_pa)` for modified pages only.
     early_mapped: Vec<(u64, u64)>,
     /// Physical pages belonging to FIPS `__TEXT,__text` or a standalone executable's signed header run that must stay
@@ -138,6 +146,24 @@ struct UserFipsState {
     /// Physical page address -> unique dyld shared cache unslid VA (from `FLAG_UNIQUE_DSC_VA` table matches), used as
     /// Method 2 fallback for DSC slide detection and cleared once `DSC_SLIDE` is found.
     pa_to_unslid: std::collections::HashMap<u64, u64>,
+}
+
+impl UserFipsState {
+    /// Inserts or replaces saved original words for `aligned_pa`, evicting the oldest entries FIFO when the table
+    /// reaches [`MAX_NON_PAC_ORIGINALS`] so long non-PAC sessions cannot leak memory unboundedly.
+    fn insert_non_pac_original(&mut self, aligned_pa: u64, saved: Vec<(u16, u32)>) {
+        if !self.non_pac_originals.contains_key(&aligned_pa) {
+            while self.non_pac_originals.len() >= MAX_NON_PAC_ORIGINALS {
+                let Some(oldest) = self.non_pac_originals_order.pop_front() else { break };
+                self.non_pac_originals.remove(&oldest);
+            }
+            if self.non_pac_originals_order.len() > MAX_NON_PAC_ORIGINALS * 2 {
+                self.non_pac_originals_order.retain(|pa| self.non_pac_originals.contains_key(pa));
+            }
+            self.non_pac_originals_order.push_back(aligned_pa);
+        }
+        self.non_pac_originals.insert(aligned_pa, saved);
+    }
 }
 
 static USER_FIPS: std::sync::OnceLock<std::sync::Mutex<UserFipsState>> = std::sync::OnceLock::new();
@@ -516,7 +542,7 @@ pub fn user_text_fixup(page_pa: u64, words: &mut [u32]) -> u32 {
             }
             return 0;
         }
-        st.non_pac_originals.insert(aligned_pa, saved);
+        st.insert_non_pac_original(aligned_pa, saved);
     }
     if table_edits_applied > 0 {
         TABLE_PAGES_LOWERED.fetch_add(1, Ordering::Relaxed);
@@ -788,6 +814,7 @@ pub fn on_user_task_map(task_handle: u64, va: u64, phys: u64, size: u64, prot: u
                             }
                         }
                         st.early_mapped = kept;
+                        EARLY_MAPPED_LEN.store(st.early_mapped.len(), Ordering::Relaxed);
                         if p_va >= lo && p_va < hi && restore_fips_page_locked(&mut st, p_pa, None) {
                             restored += 1;
                         }
@@ -811,10 +838,14 @@ pub fn on_user_task_map(task_handle: u64, va: u64, phys: u64, size: u64, prot: u
             let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
             restore_fips_page_locked(&mut st, p_pa, None);
         } else {
-            if USER_FIPS_COUNT.load(Ordering::Acquire) < MAX_USER_FIPS as u64 {
+            if exec_map
+                && EARLY_MAPPED_LEN.load(Ordering::Relaxed) < MAX_EARLY_MAPPED
+                && USER_FIPS_COUNT.load(Ordering::Acquire) < MAX_USER_FIPS as u64
+            {
                 let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
-                if st.non_pac_originals.contains_key(&(p_pa & !0xfff)) && st.early_mapped.len() < 16384 {
+                if st.non_pac_originals.contains_key(&(p_pa & !0xfff)) && st.early_mapped.len() < MAX_EARLY_MAPPED {
                     st.early_mapped.push((p_va, p_pa));
+                    EARLY_MAPPED_LEN.store(st.early_mapped.len(), Ordering::Relaxed);
                 }
             }
             // Zero-slack trampoline page population for executable shared-cache mappings.
@@ -4045,6 +4076,20 @@ mod tests {
         assert_eq!(after2.table_words, before2.table_words);
 
         clear_patch_table();
+    }
+
+    #[test]
+    fn non_pac_originals_is_bounded_fifo() {
+        let mut st = UserFipsState::default();
+        for i in 0..(MAX_NON_PAC_ORIGINALS as u64 + 64) {
+            st.insert_non_pac_original(i << 12, vec![(0, i as u32)]);
+        }
+        assert_eq!(st.non_pac_originals.len(), MAX_NON_PAC_ORIGINALS);
+        // Oldest 64 evicted, newest retained.
+        assert!(!st.non_pac_originals.contains_key(&0));
+        assert!(!st.non_pac_originals.contains_key(&(63 << 12)));
+        assert!(st.non_pac_originals.contains_key(&(64 << 12)));
+        assert!(st.non_pac_originals.contains_key(&((MAX_NON_PAC_ORIGINALS as u64 + 63) << 12)));
     }
 
     #[test]

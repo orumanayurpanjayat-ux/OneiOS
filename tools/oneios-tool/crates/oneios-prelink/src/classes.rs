@@ -89,7 +89,8 @@ struct Found<'a> {
 fn name_strings(raw: &[u8], image: &Image, name: &str) -> HashSet<u64> {
     let needle = [name.as_bytes(), b"\0"].concat();
     let mut strings = HashSet::new();
-    for segment in image.segments.iter().filter(|s| (s.name == "__TEXT" || s.name == "__DATA_CONST") && s.filesize != 0) {
+    for segment in image.segments.iter().filter(|s| (s.name == "__TEXT" || s.name == "__DATA_CONST") && s.filesize != 0)
+    {
         let blob = &raw[segment.fileoff as usize..(segment.fileoff + segment.filesize) as usize];
         for at in memchr::memmem::find_iter(blob, &needle) {
             if at == 0 || blob[at - 1] == 0 {
@@ -149,7 +150,8 @@ impl Cache<'_> {
             }
             if let (Some(&(target, how)), 2) = (sites.get(&forward), instruction & 31) {
                 // through the kext's GOT when it is a load
-                parent = if how == RefKind::Ldst { self.fixups.get(&target).map(|fix| fix.target) } else { Some(target) };
+                parent =
+                    if how == RefKind::Ldst { self.fixups.get(&target).map(|fix| fix.target) } else { Some(target) };
             }
             if instruction & 0xffe0_001f == 0x5280_0003 {
                 // mov w3, #size
@@ -169,7 +171,9 @@ impl Cache<'_> {
             if !bundle.is_empty() && bundle_id != bundle {
                 continue;
             }
-            let Some(code) = image.segments.iter().find(|s| s.name == "__TEXT_EXEC" && s.filesize != 0) else { continue };
+            let Some(code) = image.segments.iter().find(|s| s.name == "__TEXT_EXEC" && s.filesize != 0) else {
+                continue;
+            };
             let strings = name_strings(self.raw, image, name);
             if strings.is_empty() {
                 continue;
@@ -192,7 +196,11 @@ impl Cache<'_> {
     /// getMetaClass: the function that returns the metaclass object (adrp/add x0; ret), `bti c` first where it has one.
     fn getter(&self, found: &Found) -> Result<Option<u64>> {
         for r in &found.refs {
-            if r.target == found.meta && r.kind == RefKind::Add && self.word(r.site)? & 31 == 0 && self.word(r.site + 4)? == RET {
+            if r.target == found.meta
+                && r.kind == RefKind::Add
+                && self.word(r.site)? & 31 == 0
+                && self.word(r.site + 4)? == RET
+            {
                 let getter = r.site - 4;
                 return Ok(Some(if self.word(getter - 4)? == BTI_C { getter - 4 } else { getter }));
             }
@@ -229,12 +237,16 @@ impl Cache<'_> {
     /// The functions that store vtable + 16 (`add xN, xN, #16` after the adrp/add of the vtable).
     fn stores_vtable(&self, found: &Found, vtable: u64) -> Result<Vec<u64>> {
         let (low, high) = (found.code.va, found.code.va + found.code.size);
-        let mut starts: Vec<u64> = found.image.function_starts()?.into_iter().filter(|s| low <= *s && *s < high).collect();
+        let mut starts: Vec<u64> =
+            found.image.function_starts()?.into_iter().filter(|s| low <= *s && *s < high).collect();
         starts.sort_unstable();
         let mut constructors: Vec<u64> = Vec::new();
         for r in &found.refs {
             let register = self.word(r.site)? & 31;
-            if r.target == vtable && r.kind == RefKind::Add && self.word(r.site + 4)? == 0x9100_4000 | register << 5 | register {
+            if r.target == vtable
+                && r.kind == RefKind::Add
+                && self.word(r.site + 4)? == 0x9100_4000 | register << 5 | register
+            {
                 let start = starts[..starts.partition_point(|s| *s <= r.site)].last().copied();
                 if let Some(start) = start.filter(|s| *s != 0 && !constructors.contains(s)) {
                     constructors.push(start);
@@ -294,17 +306,28 @@ pub fn record(raw: &[u8], prelink_report: Option<&str>, classes: &[String]) -> R
     // One class per argument. A list in one argument (zsh does not split an unquoted $LIST) was looked up as one
     // name and recorded as "no static initializer" under the first class's name (2026-11-25).
     if let Some(item) = classes.iter().find(|c| c.chars().any(char::is_whitespace)) {
-        anyhow::bail!("classes: {item:?} is several words: give each class as its own argument (in zsh, ${{=LIST}} or an array)");
+        anyhow::bail!(
+            "classes: {item:?} is several words: give each class as its own argument (in zsh, ${{=LIST}} or an array)"
+        );
     }
     let cache = Image::new(raw, 0)?;
     let slide = match prelink_report {
         Some(path) => {
             let report = json::load(path)?;
-            Some(crate::image::unhex(report.get("collection_slide").and_then(Value::as_str).with_context(|| format!("{path}: no collection_slide"))?)?)
+            Some(crate::image::unhex(
+                report
+                    .get("collection_slide")
+                    .and_then(Value::as_str)
+                    .with_context(|| format!("{path}: no collection_slide"))?,
+            )?)
         }
         None => None,
     };
-    let entries = cache.entries.iter().map(|(name, (_, at))| Ok((name.clone(), Image::new(raw, *at as usize)?))).collect::<Result<_>>()?;
+    let entries = cache
+        .entries
+        .iter()
+        .map(|(name, (_, at))| Ok((name.clone(), Image::new(raw, *at as usize)?)))
+        .collect::<Result<_>>()?;
     let reader = Cache { raw, fixups: cache.fixups()?, cache, entries, slide };
     let mut result = Value::dict();
     for item in classes {
@@ -313,7 +336,9 @@ pub fn record(raw: &[u8], prelink_report: Option<&str>, classes: &[String]) -> R
     }
     let mut output = Value::dict();
     output.set("kernelcache_sha256", oneios_common::sha256_hex(raw));
-    let linked = slide.map_or(String::new(), |s| format!("; \"linked\" = as placed in kernel.kc (original + collection slide {})", hex(s)));
+    let linked = slide.map_or(String::new(), |s| {
+        format!("; \"linked\" = as placed in kernel.kc (original + collection slide {})", hex(s))
+    });
     output.set("addresses", format!("original kernelcache VAs{linked}"));
     output.set("classes", result);
     Ok(output)

@@ -3,8 +3,8 @@
 //! (MIT). The plist envelope keys are Apple's (`sign-sap-setup-cert`,
 //! `sign-sap-setup-buffer`).
 
-use plist::Value;
 use anyhow::{bail, Context};
+use plist::Value;
 
 const SETUP_CERTIFICATE_KEY: &str = "sign-sap-setup-cert";
 const SETUP_BUFFER_KEY: &str = "sign-sap-setup-buffer";

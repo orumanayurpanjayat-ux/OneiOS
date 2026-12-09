@@ -19,6 +19,96 @@
 use xh_core::bytes::le;
 use xh_core::{loge, logi};
 
+/// Guest activation shim path inside the NGPUADD2 boot addon (mounted into `/System/Library/Extensions/` by hosted
+/// 0031 and injected into `mobileactivationd` by hosted 0124).
+pub const ACTIVATION_DYLIB: &str = "addons/liboneios-activation.dylib";
+/// Boot-arg token checked in the kernel collection bytes to prove hosted 0124 (`oneios-appleid-compat`) is present.
+pub const APPLEID_COMPAT_BOOT_ARG: &[u8] = b"oneios-appleid-compat";
+
+/// Whether `addon` is a valid NGPUADD2 boot addon carrying a non-empty entry at `wanted`.
+///
+/// Validates the header (`NGPUADD2`, reserved == 0, total length == `blob.len()`) and walks every record with checked
+/// bounds so truncated or corrupt blobs return `false` even if `wanted` appeared earlier.
+pub fn addon_has_file(addon: Option<&[u8]>, wanted: &str) -> bool {
+    let Some(blob) = addon else {
+        return false;
+    };
+    if blob.len() < 24 || blob.get(..8) != Some(b"NGPUADD2".as_slice()) {
+        return false;
+    }
+    let Some(count) = le::try_u32(blob, 8).map(|n| n as usize) else {
+        return false;
+    };
+    let Some(reserved) = le::try_u32(blob, 12) else {
+        return false;
+    };
+    let Some(total) = le::try_u64(blob, 16) else {
+        return false;
+    };
+    if reserved != 0 || total != blob.len() as u64 {
+        return false;
+    }
+    let wanted = wanted.as_bytes();
+    let mut at = 24usize;
+    let mut found = false;
+    for _ in 0..count {
+        let Some(nlen) = le::try_u32(blob, at).map(|n| n as usize) else {
+            return false;
+        };
+        let Some(size) = at.checked_add(8).and_then(|o| le::try_u64(blob, o)) else {
+            return false;
+        };
+        let Some(plen_u64) = at.checked_add(16).and_then(|o| le::try_u64(blob, o)) else {
+            return false;
+        };
+        let Ok(plen) = usize::try_from(plen_u64) else {
+            return false;
+        };
+        let Some(name_start) = at.checked_add(24) else {
+            return false;
+        };
+        if nlen == 0 {
+            return false;
+        }
+        let Some(name_end) = name_start.checked_add(nlen) else {
+            return false;
+        };
+        let Some(name_bytes) = blob.get(name_start..name_end) else {
+            return false;
+        };
+        if name_bytes[nlen - 1] != 0 {
+            return false;
+        }
+        let name = &name_bytes[..nlen - 1];
+        let Some(name_padded) = nlen.checked_add(7).map(|n| n & !7) else {
+            return false;
+        };
+        let Some(data_start) = name_start.checked_add(name_padded) else {
+            return false;
+        };
+        let Some(data_end) = data_start.checked_add(plen) else {
+            return false;
+        };
+        if data_end > blob.len() {
+            return false;
+        }
+        let Some(data_padded) = plen.checked_add(7).map(|n| n & !7) else {
+            return false;
+        };
+        let Some(next) = data_start.checked_add(data_padded) else {
+            return false;
+        };
+        if next > blob.len() {
+            return false;
+        }
+        if name == wanted && size > 0 && plen > 0 {
+            found = true;
+        }
+        at = next;
+    }
+    at == blob.len() && found
+}
+
 /// A boot addon and the CDHashes its code needs in this boot's trust cache.
 pub struct Addon {
     pub blob: Vec<u8>,
@@ -284,5 +374,52 @@ mod tests {
         fs::write(rt.join("kernel/gpuaddon"), &cut).unwrap();
         assert!(runtime_addon(root, Some("24A446")).is_none());
         let _ = fs::remove_dir_all(rt);
+    }
+
+    #[test]
+    fn addon_has_file_checks_activation_dylib() {
+        // Present and non-empty -> true.
+        let with_shim = sidecar(&[
+            ("addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"\xcf\xfa\xed\xfe"),
+            (ACTIVATION_DYLIB, b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"),
+        ]);
+        assert!(addon_has_file(Some(&with_shim), ACTIVATION_DYLIB));
+        assert!(!addon_has_file(Some(&with_shim), "addons/liboneios-appleid.dylib"));
+
+        // Absent -> false.
+        let without_shim = sidecar(&[("addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"\xcf\xfa\xed\xfe")]);
+        assert!(!addon_has_file(Some(&without_shim), ACTIVATION_DYLIB));
+
+        // Present but empty (0 bytes) -> false.
+        let empty_shim = sidecar(&[(ACTIVATION_DYLIB, b"")]);
+        assert!(!addon_has_file(Some(&empty_shim), ACTIVATION_DYLIB));
+
+        // None or empty addon -> false.
+        assert!(!addon_has_file(None, ACTIVATION_DYLIB));
+        assert!(!addon_has_file(Some(&addon()), ACTIVATION_DYLIB));
+
+        // Bad magic, truncated, trailing bytes, or corrupt record -> false.
+        assert!(!addon_has_file(Some(b"not an addon at all 0000"), ACTIVATION_DYLIB));
+        assert!(!addon_has_file(Some(&with_shim[..20]), ACTIVATION_DYLIB));
+        assert!(!addon_has_file(Some(&with_shim[..with_shim.len() - 4]), ACTIVATION_DYLIB));
+
+        // Truncated with patched header total -> still false (record walk catches it).
+        let mut cut = with_shim.clone();
+        cut.truncate(cut.len() - 8);
+        let new_total = cut.len() as u64;
+        cut[16..24].copy_from_slice(&new_total.to_le_bytes());
+        assert!(!addon_has_file(Some(&cut), ACTIVATION_DYLIB));
+
+        // Trailing garbage with patched header total -> false.
+        let mut padded = with_shim.clone();
+        padded.extend_from_slice(&[0u8; 8]);
+        let padded_total = padded.len() as u64;
+        padded[16..24].copy_from_slice(&padded_total.to_le_bytes());
+        assert!(!addon_has_file(Some(&padded), ACTIVATION_DYLIB));
+
+        // Non-zero reserved field -> false.
+        let mut bad_reserved = with_shim.clone();
+        bad_reserved[12..16].copy_from_slice(&1u32.to_le_bytes());
+        assert!(!addon_has_file(Some(&bad_reserved), ACTIVATION_DYLIB));
     }
 }

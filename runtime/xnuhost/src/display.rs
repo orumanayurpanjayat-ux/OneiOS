@@ -279,6 +279,14 @@ struct Chain {
     stale: [Rect; DRM_BUFFERS],
     /// ready frames written over before they were flipped, for the 10 s line
     replaced: u64,
+    /// Frames handed to the mailbox, successful KMS commits, and confirmed completions (the fence or
+    /// `DRM_EVENT_FLIP_COMPLETE` retired them). Queued is never reported as completed.
+    queued: u64,
+    committed: u64,
+    completed: u64,
+    /// Flip events for a different sequence (stale) or received with no tracked commit (unexpected).
+    stale_events: u64,
+    unexpected_events: u64,
 }
 
 impl Chain {
@@ -297,6 +305,11 @@ impl Chain {
             ready: None,
             stale: [(0, 0, w, h); DRM_BUFFERS],
             replaced: 0,
+            queued: 0,
+            committed: 0,
+            completed: 0,
+            stale_events: 0,
+            unexpected_events: 0,
         }
     }
 
@@ -347,6 +360,7 @@ impl Chain {
             self.replaced += 1;
         }
         self.ready = Some(b);
+        self.queued += 1;
         self.can_submit()
     }
 
@@ -370,6 +384,7 @@ impl Chain {
     fn finish_submit_ok(&mut self, b: usize, seq: u64, since_us: i64, fence: Option<Arc<OwnedFd>>) {
         debug_assert_eq!(self.submitting, Some(b));
         self.submitting = None;
+        self.committed += 1;
         self.flipped_commit(b, seq, since_us, fence);
     }
 
@@ -378,6 +393,7 @@ impl Chain {
     fn finish_submit_sync(&mut self, b: usize) {
         debug_assert_eq!(self.submitting, Some(b));
         self.submitting = None;
+        self.committed += 1;
         self.front = b;
         self.pending_busy = false;
         self.busy_since_us = 0;
@@ -480,7 +496,7 @@ impl Chain {
             self.inflight[i - 1] = self.inflight[i].take();
         }
         self.inflight_len -= 1;
-        if let Some(ref d) = done {
+        if let Some(d) = &done {
             self.front = d.buf;
         }
         self.pending_busy = false;
@@ -488,13 +504,27 @@ impl Chain {
         done
     }
 
+    /// Retires the oldest commit only when the driver confirmed it (a signalled fence or its flip event), not when
+    /// `FLIP_WAIT_MS` gave up on it. `completed` is the only counter a presentation FPS may use.
+    fn retire_oldest_confirmed(&mut self) -> Option<InFlight> {
+        let done = self.retire_oldest();
+        if done.is_some() {
+            self.completed += 1;
+        }
+        done
+    }
+
     /// Retires the oldest in-flight commit if its sequence is `<= seq` (FIFO order on a single CRTC).
-    fn retire_up_to_seq(&mut self, seq: u64) -> Option<InFlight> {
+    /// Poll errors/HUP can release the buffers as before but cannot confirm a presentation.
+    fn retire_up_to_seq(&mut self, seq: u64, signalled_seqs: &[u64]) -> Option<InFlight> {
         let oldest_seq = self.inflight[0].as_ref()?.seq;
-        if oldest_seq <= seq {
-            self.retire_oldest()
+        if oldest_seq > seq {
+            return None;
+        }
+        if signalled_seqs.contains(&oldest_seq) {
+            self.retire_oldest_confirmed()
         } else {
-            None
+            self.retire_oldest()
         }
     }
 
@@ -592,9 +622,8 @@ struct Drm {
     panel_vrr: Option<panel_vrr::PanelVrr>,
     /// Set by `close()` before `DROP_MASTER` so background flip/copy threads never issue KMS ioctls after hand-back.
     closed: bool,
-    /// Frames put on the panel, flips that were not done within FLIP_WAIT_MS, frames flipped by the flip thread at
+    /// Flips that were not done within FLIP_WAIT_MS, frames flipped by the flip thread at
     /// the vblank after their copy, and the frames whose copy waited for a buffer (all for the 10 s line).
-    shown: u64,
     late: u64,
     flipped_later: u64,
     waited: u64,
@@ -802,7 +831,7 @@ pub fn direct() -> bool {
 /// (or it was given up on). false: not posted (no direct helper, a segment not RAM): the caller copies it.
 #[allow(clippy::too_many_arguments)]
 pub fn post(
-    entries: &[Entry],
+    entries: &crate::virtio_gpu::BlobEntries,
     offset: u64,
     stride: u32,
     width: u32,
@@ -821,7 +850,7 @@ pub fn post(
     }
     let mut over = Taken::new();
     let mut dropped_helper = false;
-    let posted = post_locked(
+    let (posted, acked_now) = post_locked(
         d,
         &mut client(d),
         entries,
@@ -836,6 +865,9 @@ pub fn post(
         &mut dropped_helper,
     );
     over.answer();
+    if acked_now {
+        done(seq);
+    }
     if dropped_helper {
         crate::gpu3d_kgsl::quiesce();
     }
@@ -862,12 +894,12 @@ fn post_locked(
     done: &Done,
     over: &mut Taken,
     dropped_helper: &mut bool,
-) -> bool {
+) -> (bool, bool) {
     if d.backend != DisplayBackend::Shm || c.fd.is_none() || !c.direct || !c.memory {
-        return false;
+        return (false, false);
     }
     let (ram_phys, ram_size) = (c.ram_phys, c.ram_size);
-    let Some(table) = c.table.as_mut() else { return false };
+    let Some(table) = c.table.as_mut() else { return (false, false) };
     let at = (seq % DIRECT_SLOTS as u64) as usize * DIRECT_SLOT_BYTES;
     let slot_bytes = &mut table.map.bytes_mut()[at..at + DIRECT_SLOT_BYTES];
     let (head, segs) = slot_bytes.split_at_mut(Slot::BYTES);
@@ -876,7 +908,7 @@ fn post_locked(
     for e in entries {
         let (pa, len) = (e.addr, e.length as u64);
         if pa < ram_phys || len > ram_size || pa - ram_phys > ram_size - len {
-            return false; // not RAM: the copy here instead
+            return (false, false); // not RAM: the copy here instead
         }
         let at = pa - ram_phys;
         if let Some(l) = last.as_mut().filter(|l| l.offset + l.length == at) {
@@ -885,7 +917,7 @@ fn post_locked(
             continue;
         }
         if count == DIRECT_SEGS {
-            return false;
+            return (false, false);
         }
         let s = Seg { offset: at, length: len };
         segs[count * Seg::BYTES..(count + 1) * Seg::BYTES].copy_from_slice(&s.encode());
@@ -915,7 +947,7 @@ fn post_locked(
             d.headless.store(true, Ordering::Release);
             *dropped_helper = true;
         }
-        return false;
+        return (false, false);
     }
     // display-ack=send: while the helper is at most `DIRECT_SLOTS - 1` frames behind (the slot table's recycle
     // distance: this frame's slot is rewritten by the one `DIRECT_SLOTS` seqs later), the guest's flush is answered
@@ -925,11 +957,10 @@ fn post_locked(
     if d.ack_send && c.out.len() < DIRECT_SLOTS as usize - 1 {
         crate::frame_path::answered((now_us() - sent) as u64);
         c.stats.acks += 1;
-        done(seq);
         acked = true;
     }
     c.out.push(Outstanding { seq, posted_us: sent, acked, done: done.clone() });
-    true
+    (true, acked)
 }
 
 /// One per helper: reads its messages (the late panel report that says it is direct, the frames it has shown),
@@ -945,8 +976,8 @@ fn reader_main(fd: OwnedFd, gen: u64) {
         if !current {
             break;
         }
-        let ready = match dsys::poll(&[(fd.as_fd(), libc::POLLIN)], if waiting { 10 } else { 200 }, false) {
-            Ok((n, _)) => n,
+        let ready = match dsys::poll_one(fd.as_fd(), libc::POLLIN, if waiting { 10 } else { 200 }, false) {
+            Ok(r) => usize::from(r != 0),
             Err(Errno(libc::EINTR)) => 0,
             Err(_) => break,
         };
@@ -1106,7 +1137,7 @@ fn accept_main() {
 }
 
 fn wait_readable(fd: BorrowedFd<'_>, timeout_ms: i32) -> usize {
-    dsys::poll(&[(fd, libc::POLLIN)], timeout_ms, true).map_or(0, |(n, _)| n)
+    dsys::poll_one(fd, libc::POLLIN, timeout_ms, true).map_or(0, |r| usize::from(r != 0))
 }
 
 // The mode surfaceflinger runs the panel in, from the helper the fork's switch starts beside xnuhost. Bounded: a
@@ -1116,7 +1147,15 @@ const HELPER_CONNECT_MS: i32 = 10000;
 const HELPER_REPORT_MS: i32 = 8000; // under the 10 s a helper waits for the hello
 
 /// The helper's report: the panel's mode and flags, and its connection (kept even without a report).
-fn helper_report(listen: Option<&OwnedFd>, first: &mut Option<OwnedFd>) -> Option<(PanelMode, u32)> {
+/// A well-formed hello keeps its capabilities even when the helper does not know the panel size.
+fn helper_panel_packet(packet: &[u8]) -> Option<(Option<PanelMode>, u32)> {
+    if packet.len() != config::PANEL_REPORT_SIZE || !packet.starts_with(b"XHDP") {
+        return None;
+    }
+    Some((config::panel_report(packet), le::u32(packet, 16)))
+}
+
+fn helper_report(listen: Option<&OwnedFd>, first: &mut Option<OwnedFd>) -> Option<(Option<PanelMode>, u32)> {
     let listen = listen?;
     if wait_readable(listen.as_fd(), HELPER_CONNECT_MS) == 0 {
         logi!("display: no helper connected within {} s", HELPER_CONNECT_MS / 1000);
@@ -1131,9 +1170,9 @@ fn helper_report(listen: Option<&OwnedFd>, first: &mut Option<OwnedFd>) -> Optio
     let mut packet = [0u8; Message::BYTES];
     let report = dsys::recv_packet(client.as_fd(), &mut packet, libc::MSG_DONTWAIT)
         .ok()
-        .and_then(|r| config::panel_report(&packet[..r.length.min(Message::BYTES)]).map(|p| (p, r.length)));
+        .and_then(|r| helper_panel_packet(packet.get(..r.length)?));
     match report {
-        Some((panel, _)) => Some((panel, le::u32(&packet, 16))),
+        Some((panel, flags)) => Some((panel, flags)),
         None => {
             logi!("display: the helper's report of the panel's mode was not usable");
             None
@@ -3187,7 +3226,6 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             stride: pitch,
             panel_vrr,
             closed: false,
-            shown: 0,
             late: 0,
             flipped_later: 0,
             waited: 0,
@@ -3507,9 +3545,8 @@ fn drm_sync_frame(d: &Display, m: &Mutex<Drm>, damage: Rect, write: &mut dyn FnM
     ok
 }
 
-/// A frame shown; the 10 s line.
+/// A frame submitted to the display path; report the telemetry window when due.
 fn drm_note(drm: &mut Drm) {
-    drm.shown += 1;
     let t = now_us();
     if t - drm.last_note_us >= 10_000_000 {
         let commit_ms = if drm.commit_hist.n > 0 {
@@ -3525,9 +3562,10 @@ fn drm_note(drm: &mut Drm) {
         let flip_ms = if drm.flip_hist.n > 0 {
             let interval_ms = if drm.interval_hist.n > 0 {
                 format!(
-                    ", interval p50/p95 {:.1}/{:.1} ms",
+                    ", interval p50/p95/p99 {:.1}/{:.1}/{:.1} ms",
                     drm.interval_hist.quantile(0.5) as f64 / 1e6,
                     drm.interval_hist.quantile(0.95) as f64 / 1e6,
+                    drm.interval_hist.quantile(0.99) as f64 / 1e6,
                 )
             } else {
                 String::new()
@@ -3543,25 +3581,43 @@ fn drm_note(drm: &mut Drm) {
         } else {
             String::new()
         };
+        let window_s = ((t - drm.last_note_us).max(1) as f64) / 1e6;
         logi!(
-            "display: 10 s: KMS {} frames by {}, {} flipped by the flip thread at a later vblank, {} replaced before \
-             their flip, {} copies waited for a buffer, {} flips later than {} ms{}{}",
-            drm.shown,
+            "display: 10 s: KMS {} queued, {} committed, {} completed, {} replaced before completion, {} stale, {} \
+             unexpected events, {} copies waited for a buffer, {} late (> {} ms), {} flipped later over {:.1} s; by \
+             {}{}{}",
+            drm.chain.queued,
+            drm.chain.committed,
+            drm.chain.completed,
+            drm.chain.replaced,
+            drm.chain.stale_events,
+            drm.chain.unexpected_events,
+            drm.waited,
+            drm.late,
+            FLIP_WAIT_MS,
+            drm.flipped_later,
+            window_s,
             match drm.present {
                 Present::Atomic => "atomic",
                 Present::Flip => "page flip",
                 Present::SetCrtc => "mode set",
                 Present::Dirty => "DIRTYFB",
             },
-            drm.flipped_later,
-            drm.chain.replaced,
-            drm.waited,
-            drm.late,
-            FLIP_WAIT_MS,
             commit_ms,
             flip_ms
         );
-        (drm.shown, drm.late, drm.flipped_later, drm.waited, drm.chain.replaced, drm.last_note_us) = (0, 0, 0, 0, 0, t);
+        (
+            drm.late,
+            drm.flipped_later,
+            drm.waited,
+            drm.chain.replaced,
+            drm.chain.queued,
+            drm.chain.committed,
+            drm.chain.completed,
+            drm.chain.stale_events,
+            drm.chain.unexpected_events,
+            drm.last_note_us,
+        ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, t);
         drm.commit_hist = crate::perf::Hist::default();
         drm.flip_hist = crate::perf::Hist::default();
         drm.interval_hist = crate::perf::Hist::default();
@@ -3669,11 +3725,16 @@ fn drm_events_main() {
             }
         }
         let mut fence_seq: Option<u64> = None;
+        let mut signalled_seqs = [0; MAX_INFLIGHT];
         if uses_fences {
             for (i, entry) in polled_fences.iter().enumerate() {
                 if let Some((seq, _)) = entry {
-                    if p[2 + i].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+                    let revents = p[2 + i].revents;
+                    if revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
                         fence_seq = Some(fence_seq.map_or(*seq, |prev| prev.max(*seq)));
+                        if revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) == libc::POLLIN {
+                            signalled_seqs[i] = *seq;
+                        }
                     }
                 }
             }
@@ -3691,8 +3752,10 @@ fn drm_events_main() {
             let still_events = drm.present == Present::Flip || (drm.present == Present::Atomic && !still_fences);
             if still_fences {
                 if let Some(seq) = fence_seq {
-                    while let Some(inf) = drm.chain.retire_up_to_seq(seq) {
-                        drm_record_retire(&mut drm, inf.since_us, now);
+                    while let Some(inf) = drm.chain.retire_up_to_seq(seq, &signalled_seqs) {
+                        if signalled_seqs.contains(&inf.seq) {
+                            drm_record_retire(&mut drm, inf.since_us, now);
+                        }
                         retired = true;
                     }
                     if !retired && drm.chain.pending_busy {
@@ -3712,14 +3775,31 @@ fn drm_events_main() {
                     retired = true;
                 }
             } else if still_events {
-                let done = event_seq.is_some_and(|seq| drm.chain.accept_flip_event(seq));
-                if done {
-                    if let Some(inf) = drm.chain.retire_oldest() {
-                        drm_record_retire(&mut drm, inf.since_us, now);
-                    } else {
+                let mut done = false;
+                if let Some(seq) = event_seq {
+                    done = drm.chain.accept_flip_event(seq);
+                    let tracked = drm.chain.inflight[0].as_ref().map(|f| f.seq);
+                    if let Some(oldest) = tracked {
+                        if seq == oldest {
+                            if let Some(inf) = drm.chain.retire_oldest_confirmed() {
+                                drm_record_retire(&mut drm, inf.since_us, now);
+                            }
+                        } else {
+                            drm.chain.stale_events += 1;
+                            // Preserve the existing retirement behavior for a later event, without treating it
+                            // as confirmation for a different sequence.
+                            if done {
+                                drm.chain.retire_oldest();
+                            }
+                        }
+                    } else if done {
                         drm.chain.pending_busy = false;
                         drm.chain.busy_since_us = 0;
+                    } else {
+                        drm.chain.unexpected_events += 1;
                     }
+                }
+                if done {
                     retired = true;
                 } else if drm.chain.oldest_inflight_overdue(now) {
                     drm.late += 1;
@@ -3765,6 +3845,20 @@ fn copy_frame(src: &Frame, dst: &Frame, (x, y, w, h): Rect) -> bool {
     let (from, to) = unsafe {
         (std::slice::from_raw_parts(src.as_ptr(), src.len), std::slice::from_raw_parts_mut(dst.as_ptr(), dst.len))
     };
+    // Full-width packed BGRX8 span: no padding or color conversion, so a single bulk copy replaces one call per row.
+    // Native 1440-wide shadows typically qualify. Crops, padded pitches and HDR retain their per-row paths.
+    if x == 0 && src.format != pixels::RGBA16F && src.bpp == 4 {
+        let row_bytes = u64::from(w) * 4;
+        if w == src.width && w == dst.width && row_bytes == u64::from(src.stride) && src.stride == dst.stride {
+            let from_offset = y as usize * src.stride as usize;
+            let end = from_offset + h as usize * src.stride as usize;
+            let (Some(a), Some(b)) = (from.get(from_offset..end), to.get_mut(from_offset..end)) else {
+                return false;
+            };
+            b.copy_from_slice(a);
+            return true;
+        }
+    }
     for row in y..y + h {
         let s = row as usize * src.stride as usize + x as usize * src.bpp as usize;
         let t = row as usize * dst.stride as usize + x as usize * 4;
@@ -3794,7 +3888,8 @@ pub fn scanout_write(damage: Rect, write: &mut dyn FnMut(&Frame, Rect) -> bool) 
 /// A blob scanout's frame for the DRM copy thread: the guest's segments (rows of `stride` bytes from byte `offset`, the
 /// scanout `size`), the changed rectangle, and the answer that releases the guest's flush.
 struct DrmJob {
-    entries: Vec<Entry>,
+    // Keep the validated segment metadata alive across the asynchronous handoff without copying it each frame.
+    entries: crate::virtio_gpu::BlobEntries,
     offset: u64,
     stride: u32,
     size: (u32, u32),
@@ -3865,7 +3960,7 @@ impl DrmQueue {
 #[allow(clippy::too_many_arguments)]
 fn drm_post(
     d: &Display,
-    entries: &[Entry],
+    entries: &crate::virtio_gpu::BlobEntries,
     offset: u64,
     stride: u32,
     size: (u32, u32),
@@ -3881,7 +3976,7 @@ fn drm_post(
         let mut q = d.drm_job.lock().unwrap_or_else(|e| e.into_inner());
         let Some((_, acked)) = q.post(
             DrmJob {
-                entries: entries.to_vec(),
+                entries: entries.clone(),
                 offset,
                 stride,
                 size,
@@ -3905,6 +4000,56 @@ fn drm_post(
     true
 }
 
+/// Worker-local timings for the async DRM path. The interval before the write closure includes the writer mutex and
+/// KMS buffer wait; only the closure body measures pixel DMA-memory copies (including parallel worker synchronization).
+/// Neither a prepared buffer nor an ACK is a completed KMS flip. The KMS report separately measures presentation.
+#[derive(Default)]
+struct DrmCopyStages {
+    mailbox: crate::perf::Hist,
+    before_copy: crate::perf::Hist,
+    pixel_copy: crate::perf::Hist,
+    post_to_prepare: crate::perf::Hist,
+}
+
+impl DrmCopyStages {
+    fn add(h: &mut crate::perf::Hist, start: i64, end: i64) {
+        h.add((end.saturating_sub(start).max(0) as u64).saturating_mul(1000));
+    }
+
+    fn dequeued(&mut self, posted: i64, dequeued: i64) {
+        Self::add(&mut self.mailbox, posted, dequeued);
+    }
+
+    fn prepared(&mut self, posted: i64, dequeued: i64, copy_begin: i64, copy_end: i64, prepared: i64) {
+        Self::add(&mut self.before_copy, dequeued, copy_begin);
+        Self::add(&mut self.pixel_copy, copy_begin, copy_end);
+        Self::add(&mut self.post_to_prepare, posted, prepared);
+    }
+
+    fn note(&self) {
+        let fmt = |h: &crate::perf::Hist| {
+            if h.n == 0 {
+                return "- (0)".to_string();
+            }
+            format!(
+                "{:.2}/{:.2}/{:.2} ({})",
+                h.quantile(0.5) as f64 / 1e6,
+                h.quantile(0.95) as f64 / 1e6,
+                h.max_ns as f64 / 1e6,
+                h.n
+            )
+        };
+        logi!(
+            "display: DRM stages ms p50/p95/max (samples): post->dequeue {}, dequeue->copy {}, pixel copy {}, \
+               post->prepared {}",
+            fmt(&self.mailbox),
+            fmt(&self.before_copy),
+            fmt(&self.pixel_copy),
+            fmt(&self.post_to_prepare)
+        );
+    }
+}
+
 /// The DRM copy thread: takes the posted frame (asleep on drm_job_posted while there is none), copies it into the
 /// panel's next buffer (fanning large rectangles across a persistent 4-strip copy pool: `xh-drm-copy` + `xh-drm-cp1..3`,
 /// all non-realtime `SCHED_OTHER` with UI `uclamp.min`) and puts that on the panel (drm_frame_locked), then answers
@@ -3915,6 +4060,9 @@ fn drm_copy_main() {
     let Some(m) = d.drm.as_ref() else { return };
     crate::virtio_gpu::drm_copy_init();
     let mut note = crate::virtio_gpu::FlushNote::default();
+    let mut damage_note_at = now_us();
+    let mut stages = DrmCopyStages::default();
+    let (mut jobs, mut superseded, mut queued_bytes, mut copied_bytes, mut prepared) = (0u64, 0u64, 0u64, 0u64, 0u64);
     loop {
         let (gen, job) = {
             let mut q = d.drm_job.lock().unwrap_or_else(|e| e.into_inner());
@@ -3929,12 +4077,29 @@ fn drm_copy_main() {
             }
         };
         let t0 = now_us();
+        if t0.saturating_sub(damage_note_at) >= 10_000_000 {
+            if jobs != 0 {
+                logi!(
+                    "display: drm damage: {jobs} copy jobs ({superseded} superseded after dequeue), \
+                     queued damage {queued_bytes} bytes, copied {copied_bytes} bytes, {prepared} frames prepared"
+                );
+                stages.note();
+            }
+            stages = DrmCopyStages::default();
+            damage_note_at = t0;
+            (jobs, superseded, queued_bytes, copied_bytes, prepared) = (0, 0, 0, 0, 0);
+        }
+        jobs += 1;
+        stages.dequeued(job.posted_us, t0);
+        let (_, _, w, h) = clip_to(&d.frame, job.rect);
+        queued_bytes += u64::from(w) * u64::from(h) * 4;
         let writer = d.drm_write.lock().unwrap_or_else(|e| e.into_inner());
         let current = d.drm_job.lock().unwrap_or_else(|e| e.into_inner()).is_current(gen);
         if !current {
             // A newer frame superseded this popped job before we acquired drm_write: keep its damage for subsequent
             // buffers, never draw stale pixels over the newer frame, and retire its flush cleanly.
             lock_drm(m).chain.damage(job.rect);
+            superseded += 1;
             drop(writer);
             if !job.acked {
                 crate::frame_path::answered((now_us() - job.posted_us).max(0) as u64);
@@ -3943,12 +4108,24 @@ fn drm_copy_main() {
             continue;
         }
         let mut bytes = 0u64;
-        drm_frame_locked(d, m, &writer, job.rect, &mut |view, (x, y, w, h)| {
-            bytes = w as u64 * h as u64 * 4;
-            crate::virtio_gpu::blob_rows_bgrx(&job.entries, job.offset, job.stride, job.size, [x, y, w, h], view)
+        let mut copy_time = None;
+        let ok = drm_frame_locked(d, m, &writer, job.rect, &mut |view, (x, y, w, h)| {
+            let begin = now_us();
+            let ok =
+                crate::virtio_gpu::blob_rows_bgrx(&job.entries, job.offset, job.stride, job.size, [x, y, w, h], view);
+            copy_time = Some((begin, now_us()));
+            if ok {
+                bytes = u64::from(w) * u64::from(h) * 4;
+            }
+            ok
         });
+        copied_bytes += bytes;
+        prepared += u64::from(ok);
         drop(writer);
         let done_us = now_us();
+        if let (true, Some((copy_begin, copy_end))) = (ok, copy_time) {
+            stages.prepared(job.posted_us, t0, copy_begin, copy_end, done_us);
+        }
         note.note((done_us - t0).max(0) as u64, bytes);
         if !job.acked {
             crate::frame_path::answered((done_us - job.posted_us).max(0) as u64);
@@ -4013,15 +4190,28 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
     let mut first_flags = 0;
     let (panel, reported, known) = if let Some(d) = drm.as_ref() {
         (Some(PanelMode { width: d.w, height: d.h, hz: kms::mode_hz(&d.mode) }), false, true)
+    } else if session && pinned && backend == DisplayBackend::Shm {
+        // The configured mode needs no panel, but the session still waits for the helper (bounded, as below): that wait
+        // is the time Android takes to free what the switch stopped, and session.rs refreshes ram=auto right after
+        // this. Without it the refresh came 0.5 s too early on the S25 Ultra's 832x1802 row (0.1.53-s25u.19: the
+        // guest kept 3584 MiB, where every session that waited got 5376-5632 MiB) and iOS ran out of memory.
+        if let Some((_, flags)) = helper_report(listen.as_ref(), &mut first_client) {
+            first_flags = flags;
+        }
+        (None, false, false)
     } else if session && !pinned {
         let report =
             if backend == DisplayBackend::Shm { helper_report(listen.as_ref(), &mut first_client) } else { None };
         match report {
-            Some((p, flags)) => {
+            Some((Some(p), flags)) => {
                 first_flags = flags;
                 (Some(p), true, true)
             }
-            None => {
+            unknown => {
+                if let Some((None, flags)) = unknown {
+                    first_flags = flags;
+                    logi!("display: helper did not know the panel dimensions; checking DRM");
+                }
                 let treble = c.hw.backend(onebridges::hw::Bridge::Display, onebridges::hw::Backend::Unset)
                     == onebridges::hw::Backend::Treble;
                 let native = panel_native(treble);

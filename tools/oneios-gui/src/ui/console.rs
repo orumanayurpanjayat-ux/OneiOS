@@ -40,7 +40,9 @@ pub fn body(s: &Studio, p: &Pal, id: ConsoleId, key: &str, height: f32, empty: &
         )
         .virtual_rows_version(c.version)
         .virtual_rows_append_only();
-    frame.child(col().key(format!("{key}-scroll")).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::stick_bottom()).child(rows))
+    frame.child(
+        col().key(format!("{key}-scroll")).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::stick_bottom()).child(rows),
+    )
 }
 
 fn line(s: &Studio, id: ConsoleId, i: usize) -> El {
@@ -53,5 +55,13 @@ fn line(s: &Studio, id: ConsoleId, i: usize) -> El {
         .gap(12.0)
         .center_y()
         .child(text(no.to_string()).font(TOOL_CODE).color(p.faint).w(40.0))
-        .child(text(t.clone()).font(TOOL_CODE).color(if *is_err { p.danger.fg } else { p.text }).grow(1.0).shrink().min_w(0.0).truncate())
+        .child(
+            text(t.clone())
+                .font(TOOL_CODE)
+                .color(if *is_err { p.danger.fg } else { p.text })
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
 }

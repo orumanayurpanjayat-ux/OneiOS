@@ -42,7 +42,7 @@
 +      .sizebytes = sizeof(constraint),
 +   };
 +   if (kgsl_ioctl(fd, IOCTL_KGSL_SETPROPERTY, &prop)) {
-+      if (errno == EINVAL || errno == ENOTSUP || errno == ENOSYS || errno == EOPNOTSUPP)
++      if (errno == EINVAL || errno == ENOTSUP || errno == ENOSYS || errno == EOPNOTSUPP || errno == ENODEV)
 +         __atomic_store_n(&unsupported, true, __ATOMIC_RELEASE);
 +      else
 +         drm_err("L3_PWR_CONSTRAINT on context %u failed: %s", drawctxt_id, strerror(errno));

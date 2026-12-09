@@ -45,6 +45,13 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > without an A/B phone boot comparing `frame:`, `touch:`, and `thermal:` lines. Passing host tests does not justify
 > flipping a hardware default unbooted.
 
+> **Performance and reliability improvements ship enabled on update (2026-12-08).** Put improvements and fixes
+> in the applicable shipping device/backend defaults rather than leaving them opt-in indefinitely. Existing installs
+> should pick up the new behavior with the runtime update, without a new setting or image rebuild unless the change
+> actually requires one. Preserve explicit user settings; keep an off switch or documented rollback for higher-risk
+> changes, and report the devices and validation level. Scope device-specific changes to the appropriate profile.
+> Keep the S24 Ultra phone-validation rule above and do not relax thermal or recovery safeguards.
+
 > **Owner approval before disabling capabilities or downgrading backends (2026-11-29).** Never disable a working
 > capability flag (`supportsExtendedXR10Formats`, etc.) or revert a release backend (`metal2vulkan-rt` -> legacy
 > `624bab3`) as a stopgap without asking the owner first. `scripts/release/release.sh` defaults to `metal2vulkan-rt` and
@@ -55,6 +62,15 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > clickable links to the corresponding commits and PRs whenever possible (and an explicit note on what was phone-booted
 > vs host-tested only).
 
+> **Run `cargo fmt` after every Rust edit (2026-12-08).** Immediately after modifying any Rust code, run
+> `cargo fmt --all` on each touched workspace (`runtime`, `tools/oneios-tool`, `tools/oneios-gui`, `tools/sapd`) using
+> the repo's `rustfmt.toml` (`max_width = 120`, `use_small_heuristics = "Max"`), and verify `cargo fmt --all --check`
+> passes before committing so `runtime/host-tests.sh` (`lint`) and CI never fail on formatting drift.
+
+> **No emojis in `README.md` or docs (2026-12-08).** Never put emojis in `README.md`, `scripts/tracker/sync-readme.sh`,
+> or project documentation. Keep status tables concise, professional, and plain text (`Works`, `In progress`,
+> `Not working`, etc.).
+
 - **Guard XNU diagnostic hooks before any dereference (2026-11-29).** In `kernel/patches/oneios-hosted/`, every
   diagnostic or optional hook must check its boot-arg/enabled gate *before* evaluating caller arguments or casting or
   dereferencing any IOKit/XNU pointer (never pass `((IODataQueueInternal *) ...)->...` or `OSDynamicCast(...)` inside
@@ -64,11 +80,20 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
   chains concisely—avoid large verbatim disassembly dumps and EL2/RKP bypass framing so automated safety classifiers do
   not interrupt the session.
 
+- **One Rust build interface (2026-12-04).** Every new build step and its orchestration belongs in the Rust
+  `tools/oneios-tool` crates. Do not add a Bash, Python, or second-language build entry point, and do not leave two
+  competing ways to build the same component. Each component must work both as a standalone
+  `oneios-tool build <component> ...` and through `oneios-tool build all` (included by default or with a documented
+  opt-out); the GUI's one-click build uses that same `build all` path. Share artifacts and caches, stream the common
+  phase/speed/ETA progress records, use all available CPUs by default (`JOBS`/`--jobs` can limit them), and never build
+  a component twice in one run. Pinned third-party build internals may remain in their upstream checkout, but OneiOS's
+  invocation, validation, staging and packaging belong to Rust. A compatibility launcher is temporary: migrate its
+  callers and retire it in the same change, with `docs/building.md` and `tools/oneios-tool/README.md` updated.
 - **No Python.** Retired 2026-11-21: no `.py` file, no `python3` in a script, CI or a doc's commands. Tools are
   `oneios-tool` (Rust) or plain POSIX shell; JSON in a script is `oneios-tool json`. Only other projects' pinned code
   (UniXNU, Droid-VM, Mesa) still runs Python inside the kernel and Metal builds (`tools/oneios-tool/todo_rust.md` 7).
 - **No Apple files in git or in releases.** IPSWs, cryptexes, kernelcaches, `kernel.kc`, the image set, device trees
-  and anything built from them stay in `out/` and `inputs/` (git-ignored). `runtime/package.sh` refuses them.
+  and anything built from them stay in `out/` and `inputs/` (git-ignored). `oneios-tool build package` refuses them.
 - **The way back to One UI must always work.** xnuhost and its helpers never grab the side keys (event0, event2,
   event4), run realtime threads, leave their namespace or cgroup, lower their OOM score, write under `/sys/power`, or
   reboot (`oneos/interface.md`). Phone tools run as root beside One UI and restore what they change.
@@ -108,12 +133,21 @@ not; mark guesses as guesses.
 - The Mac (`/Users/akshaycm/Documents/GitRepos/OneiOS`) edits, commits and pushes, and drives the phone (adb,
   `oneios-tool phone`); copy back only what the phone needs. Its own build path (Xcode, the NDK, Apple's `container`
   for `runtime/host-tests.sh`) still works, but do not run builds or tests there.
-- Builds: `runtime/build.sh STAGE` (runtime), `kernel/build-hosted.sh` with your own `HOSTED_OUT=<name>` (never the
-  default tree), then the prelink (`kernel/prelink/README.md`). `scripts/bg.sh NAME CMD` runs a job in tmux if it must
-  outlive the session.
+- Builds: `oneios-tool build all --profile 24B156` for the complete flow, or standalone stages such as
+  `oneios-tool build kernel --profile 24B156 --out <name>` (never the default tree), `build runtime`, `build guest`,
+  `build image`, and `build package` (`docs/building.md`, `kernel/prelink/README.md`). `scripts/bg.sh NAME CMD` runs a
+  job in tmux if it must outlive the session.
 - Never end your turn while one of your builds, copies or boots runs: wait for its notice, read the result, commit.
 - **Disk:** check `df -h /System/Volumes/Data` before a kernel build or a copy. Do not keep copies of `data.img` (a
   32 GiB sparse file): read iOS's log with `phone pull-log`. Remove a worktree and its branch once it is merged.
+- **Clean out old builds and logs regularly (owner's rule, 2026-12-06).** At the end of a work block, and before a
+  kernel build when less than 100 GiB is free, run `./clean.sh` (a dry run), then `./clean.sh --yes kernel tests
+  release logs worktrees` (`build` only when no other agent builds or tests). Also remove what `clean.sh` does not
+  know: the dated per-boot folders and logs in `out/` (`out/bootN-*`, `out/*-YYYYMMDD*`) once their findings are in
+  the docs, a superseded `out/kernel-hosted-*` or Metal tree, and worktrees under `~/.t3/worktrees/OneiOS` whose
+  branch is pushed and unused for 2 days. Keep what the phone runs now and the one you can stage back (`phone sums`),
+  the latest boot's logs, `out/dsc-*`, `out/dsc-index`, `inputs/` and `secrets/`. Archive uncommitted work
+  (`git diff`, the untracked files) to `out/worktree-archive-DATE/` before removing a worktree that has any.
 
 ## The phone
 

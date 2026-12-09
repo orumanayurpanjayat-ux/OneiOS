@@ -40,8 +40,11 @@ fn names(lead: &Lead) -> Result<IndexMap<u64, String>> {
         name_of.insert(original(f)?, text(f, "native_symbol")?.to_string());
     }
     for (_, group) in lead.report.get("reviewed_applied").and_then(Value::as_dict).unwrap_or(&[]) {
-        for f in group.as_list().unwrap_or(&[]).iter().filter(|f| f.as_dict().is_some() && f.get("original").is_some()) {
-            let name = ["native_symbol", "name"].iter().find_map(|k| f.get(k).and_then(Value::as_str).filter(|n| !n.is_empty()));
+        for f in group.as_list().unwrap_or(&[]).iter().filter(|f| f.as_dict().is_some() && f.get("original").is_some())
+        {
+            let name = ["native_symbol", "name"]
+                .iter()
+                .find_map(|k| f.get(k).and_then(Value::as_str).filter(|n| !n.is_empty()));
             if let Some(name) = name {
                 name_of.entry(original(f)?).or_insert_with(|| name.to_string());
             }
@@ -54,7 +57,11 @@ fn names(lead: &Lead) -> Result<IndexMap<u64, String>> {
 fn stubbed(report: &Value) -> Result<HashSet<u64>> {
     let mut stub = HashSet::new();
     for x in report.get("stubbed_functions").and_then(Value::as_list).unwrap_or(&[]) {
-        let address = if x.as_dict().is_some() { text(x, "original")? } else { x.as_str().context("stubbed_functions: not an address")? };
+        let address = if x.as_dict().is_some() {
+            text(x, "original")?
+        } else {
+            x.as_str().context("stubbed_functions: not an address")?
+        };
         stub.insert(crate::image::unhex(address)?);
     }
     Ok(stub)
@@ -63,7 +70,12 @@ fn stubbed(report: &Value) -> Result<HashSet<u64>> {
 /// The first ten words of a function's first `size` bytes.
 fn words(kernel: &Image, address: u64, size: u64) -> Result<String> {
     let bytes = kernel.read_of(address, size)?;
-    Ok(bytes.chunks_exact(4).take(10).map(|w| format!("{:08x}", u32::from_le_bytes(w.try_into().unwrap()))).collect::<Vec<_>>().join(" "))
+    Ok(bytes
+        .chunks_exact(4)
+        .take(10)
+        .map(|w| format!("{:08x}", u32::from_le_bytes(w.try_into().unwrap())))
+        .collect::<Vec<_>>()
+        .join(" "))
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -71,7 +83,14 @@ pub fn run(args: Args) -> Result<()> {
     let (a, b) = (&args.name_a, &args.name_b);
     let name_of = names(&lead)?;
     // (of two originals with one name, the later one of that order)
-    let orig_of = |name: &str| name_of.iter().rev().find(|(_, n)| *n == name).map(|(o, _)| *o).ok_or_else(|| anyhow!("{name} is not the name of a paired original function"));
+    let orig_of = |name: &str| {
+        name_of
+            .iter()
+            .rev()
+            .find(|(_, n)| *n == name)
+            .map(|(o, _)| *o)
+            .ok_or_else(|| anyhow!("{name} is not the name of a paired original function"))
+    };
     let stub = stubbed(&lead.report)?;
     let raw = oneios_common::Map::open(&lead.kernelcache)?;
     let kernel = Image::new(&raw, 0)?.entry(text(&lead.reviewed, "entry")?)?;
@@ -82,10 +101,19 @@ pub fn run(args: Args) -> Result<()> {
     let native: Vec<(u64, String)> = lead
         .nm(&["-n"])?
         .into_iter()
-        .filter(|(_, kind, name)| "tTsS".contains(kind.as_str()) && !["ltmp", "l_", "L"].iter().any(|p| name.starts_with(p)) && !name.ends_with(".original"))
+        .filter(|(_, kind, name)| {
+            "tTsS".contains(kind.as_str())
+                && !["ltmp", "l_", "L"].iter().any(|p| name.starts_with(p))
+                && !name.ends_with(".original")
+        })
         .map(|(address, _, name)| (address, name))
         .collect();
-    let place = |name: &str| native.iter().position(|(_, n)| n == name).ok_or_else(|| anyhow!("{name} is not a function symbol of the native kernel"));
+    let place = |name: &str| {
+        native
+            .iter()
+            .position(|(_, n)| n == name)
+            .ok_or_else(|| anyhow!("{name} is not a function symbol of the native kernel"))
+    };
     let (na, nb) = (place(a)?, place(b)?);
     println!("original: {} functions between; native: {}", j as i64 - i as i64 - 1, nb as i64 - na as i64 - 1);
     let orig_rows: Vec<(u64, u64)> = (i..=j).map(|k| (starts[k], starts[k + 1] - starts[k])).collect();
@@ -111,12 +139,20 @@ pub fn run(args: Args) -> Result<()> {
     }
     let rows = || orig_rows.iter().zip(&nat_rows);
     // a locked update is 100 bytes or more in the original and 44 or more in ours; a short leaf is under both
-    let bad: Vec<String> = rows().filter(|(o, n)| (o.1 >= 100) != (n.1 >= 44) && !name_of.contains_key(&o.0)).map(|(o, n)| format!("{:#x}/{} vs {}/{}", o.0, o.1, n.0, n.1)).collect();
+    let bad: Vec<String> = rows()
+        .filter(|(o, n)| (o.1 >= 100) != (n.1 >= 44) && !name_of.contains_key(&o.0))
+        .map(|(o, n)| format!("{:#x}/{} vs {}/{}", o.0, o.1, n.0, n.1))
+        .collect();
     if !bad.is_empty() {
         return stop(format!("pairblock: shapes disagree: {}", bad.join(", ")));
     }
     let wrong: Vec<String> = rows()
-        .filter_map(|(o, n)| name_of.get(&o.0).filter(|name| *name != n.0).map(|name| format!("{:#x} is {name}, position says {}", o.0, n.0)))
+        .filter_map(|(o, n)| {
+            name_of
+                .get(&o.0)
+                .filter(|name| *name != n.0)
+                .map(|name| format!("{:#x} is {name}, position says {}", o.0, n.0))
+        })
         .collect();
     if !wrong.is_empty() {
         return stop(format!("pairblock: existing pairs disagree with the position: {}", wrong.join(", ")));

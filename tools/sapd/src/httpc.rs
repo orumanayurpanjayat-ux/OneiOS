@@ -7,11 +7,11 @@
 //! ranger`'s `HTTPRanger` — each read issues a `Range` request, so only the
 //! bytes the SAP engine needs are downloaded.
 
+use anyhow::{bail, Context};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
-use anyhow::{bail, Context};
 
 const USER_AGENT: &str = crate::DEFAULT_USER_AGENT;
 /// How much of a ranged resource to pull per request (the payload's bzip2
@@ -22,26 +22,26 @@ const MAX_ATTEMPTS: usize = 3;
 fn root_store() -> rustls::RootCertStore {
     let mut root = rustls::RootCertStore::empty();
     for ta in webpki_roots::TLS_SERVER_ROOTS.0.iter() {
-        let anchor = rustls::OwnedTrustAnchor::from_subject_spki_name_constraints(
-            ta.subject,
-            ta.spki,
-            ta.name_constraints,
-        );
+        let anchor =
+            rustls::OwnedTrustAnchor::from_subject_spki_name_constraints(ta.subject, ta.spki, ta.name_constraints);
         root.add_server_trust_anchors(std::iter::once(anchor));
     }
     root
 }
 
 fn client_config() -> Arc<rustls::ClientConfig> {
-    Arc::new(
-        rustls::ClientConfig::builder()
-            .with_safe_default_cipher_suites()
-            .with_safe_default_kx_groups()
-            .with_safe_default_protocol_versions()
-            .expect("rustls protocol versions")
-            .with_root_certificates(root_store())
-            .with_no_client_auth(),
-    )
+    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    Arc::clone(CONFIG.get_or_init(|| {
+        Arc::new(
+            rustls::ClientConfig::builder()
+                .with_safe_default_cipher_suites()
+                .with_safe_default_kx_groups()
+                .with_safe_default_protocol_versions()
+                .expect("rustls protocol versions")
+                .with_root_certificates(root_store())
+                .with_no_client_auth(),
+        )
+    }))
 }
 
 /// Connect to `host:port`, preferring IPv4 (the host's IPv6 is unreachable and
@@ -79,20 +79,14 @@ struct Response {
 
 impl Response {
     fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 }
 
 /// One HTTPS request (HTTP/1.1, `Connection: close`); returns status + body.
 fn request(method: &str, url: &str, extra: &[(&str, &str)], body: &[u8]) -> crate::Result<Response> {
     let parsed = url::Url::parse(url).context("parse URL")?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("{url}: no host"))?
-        .to_string();
+    let host = parsed.host_str().ok_or_else(|| anyhow::anyhow!("{url}: no host"))?.to_string();
     let port = parsed.port().unwrap_or(443);
     if parsed.scheme() != "https" {
         bail!("{url}: only https is supported");
@@ -100,22 +94,20 @@ fn request(method: &str, url: &str, extra: &[(&str, &str)], body: &[u8]) -> crat
     let path = if parsed.path().is_empty() { "/".to_string() } else { parsed.path().to_string() };
     let query = parsed.query().map(|q| format!("?{q}")).unwrap_or_default();
 
-    let server_name = rustls::ServerName::try_from(host.as_str())
-        .map_err(|_| anyhow::anyhow!("{url}: invalid server name"))?;
+    let server_name =
+        rustls::ServerName::try_from(host.as_str()).map_err(|_| anyhow::anyhow!("{url}: invalid server name"))?;
     let mut tcp = connect(&host, port)?;
-    let mut conn = rustls::ClientConnection::new(client_config(), server_name)
-        .map_err(|e| anyhow::anyhow!("TLS config: {e}"))?;
+    let mut conn =
+        rustls::ClientConnection::new(client_config(), server_name).map_err(|e| anyhow::anyhow!("TLS config: {e}"))?;
     let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
 
-    let mut head = format!(
-        "{method} {path}{query} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {USER_AGENT}\r\nConnection: close\r\n"
-    );
+    let mut head =
+        format!("{method} {path}{query} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {USER_AGENT}\r\nConnection: close\r\n");
     for (k, v) in extra {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
-    tls.write_all(head.as_bytes())
-        .map_err(|e| anyhow::anyhow!("send request: {e}"))?;
+    tls.write_all(head.as_bytes()).map_err(|e| anyhow::anyhow!("send request: {e}"))?;
     if !body.is_empty() {
         tls.write_all(body).map_err(|e| anyhow::anyhow!("send body: {e}"))?;
     }
@@ -127,9 +119,7 @@ fn request(method: &str, url: &str, extra: &[(&str, &str)], body: &[u8]) -> crat
     let mut buf = [0u8; 16384];
     let mut header_end: Option<usize> = None;
     while header_end.is_none() {
-        let n = tls
-            .read(&mut buf)
-            .map_err(|e| anyhow::anyhow!("read response headers: {e}"))?;
+        let n = tls.read(&mut buf).map_err(|e| anyhow::anyhow!("read response headers: {e}"))?;
         if n == 0 {
             break;
         }
@@ -149,16 +139,11 @@ fn request(method: &str, url: &str, extra: &[(&str, &str)], body: &[u8]) -> crat
         .nth(1)
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| anyhow::anyhow!("{url}: bad status line {status_line:?}"))?;
-    let headers: Vec<(String, String)> = lines
-        .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
-        .collect();
+    let headers: Vec<(String, String)> =
+        lines.filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect();
     let mut resp = Response { status, headers, body: Vec::new() };
 
-    if resp
-        .header("transfer-encoding")
-        .map(|v| v.eq_ignore_ascii_case("chunked"))
-        .unwrap_or(false)
-    {
+    if resp.header("transfer-encoding").map(|v| v.eq_ignore_ascii_case("chunked")).unwrap_or(false) {
         bail!("{url}: chunked responses are not supported (Apple answers with Content-Length)");
     }
     let mut body_bytes = raw[end + 4..].to_vec();
@@ -253,9 +238,7 @@ impl RangedFile {
 
     /// Make sure the buffer covers [position, position+want).
     fn fill(&mut self, want: u64) -> std::io::Result<()> {
-        if self.position >= self.buffer_start
-            && self.position + want <= self.buffer_start + self.buffer.len() as u64
-        {
+        if self.position >= self.buffer_start && self.position + want <= self.buffer_start + self.buffer.len() as u64 {
             return Ok(());
         }
         let chunk = READ_AHEAD.min(self.length.saturating_sub(self.position)).max(1);
@@ -336,5 +319,24 @@ mod tests {
             }
             Err(e) => eprintln!("ERR: {e:#}"),
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_httpc_client_config() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ITERS: u64 = 100;
+        let t0 = Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..ITERS {
+            let cfg = client_config();
+            acc = acc.wrapping_add(Arc::strong_count(&cfg));
+            black_box(&cfg);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        black_box(acc);
+        println!("BENCH sapd_httpc_client_config_100: {:.2} ms ({:.0} calls/s)", ms, (ITERS as f64) / (ms / 1000.0));
     }
 }

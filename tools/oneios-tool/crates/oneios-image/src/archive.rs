@@ -14,7 +14,8 @@ use sha2::{Digest, Sha256};
 use crate::{crash, err, hashes, manifest, profile, py, Fail};
 
 fn need_zstd() -> Result<(), Fail> {
-    let found = std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("zstd").is_file()));
+    let found =
+        std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("zstd").is_file()));
     if found {
         Ok(())
     } else {
@@ -45,7 +46,8 @@ fn write_set(setdir: &str, files: &[String], out: &mut impl Write) -> Result<(),
     for rel in files {
         for dir in parents(rel) {
             if dirs.insert(dir.to_string()) {
-                tar.append_data(&mut header(::tar::EntryType::Directory, 0o755, 0), dir, std::io::empty()).map_err(io)?;
+                tar.append_data(&mut header(::tar::EntryType::Directory, 0o755, 0), dir, std::io::empty())
+                    .map_err(io)?;
             }
         }
         let full = py::join(setdir, rel);
@@ -73,7 +75,12 @@ pub fn pack(setdir: &str, out: &str) -> Result<String, Fail> {
     }
     let tmp = format!("{out}.part");
     let raw = std::fs::File::create(&tmp).map_err(|e| crash!("{}", py::os_error(&e, &tmp)))?;
-    let mut zstd = Command::new("zstd").args(["-q", "-T0", "-10", "--long=27", "-c"]).stdin(Stdio::piped()).stdout(raw).spawn().map_err(|e| crash!("zstd: {e}"))?;
+    let mut zstd = Command::new("zstd")
+        .args(["-q", "-T0", "-10", "--long=27", "-c"])
+        .stdin(Stdio::piped())
+        .stdout(raw)
+        .spawn()
+        .map_err(|e| crash!("zstd: {e}"))?;
     let mut stdin = std::io::BufWriter::with_capacity(1 << 20, zstd.stdin.take().expect("piped"));
     let written = write_set(setdir, &files, &mut stdin).and_then(|()| stdin.flush().map_err(|e| crash!("{e}")));
     drop(stdin);
@@ -85,7 +92,8 @@ pub fn pack(setdir: &str, out: &str) -> Result<String, Fail> {
     std::fs::rename(&tmp, out).map_err(|e| crash!("{}", py::os_error(&e, out)))?;
     let digest = hashes::sha256_file(out)?;
     let side = format!("{out}.sha256");
-    std::fs::write(&side, format!("{digest}  {}\n", py::basename(out))).map_err(|e| crash!("{}", py::os_error(&e, &side)))?;
+    std::fs::write(&side, format!("{digest}  {}\n", py::basename(out)))
+        .map_err(|e| crash!("{}", py::os_error(&e, &side)))?;
     Ok(digest)
 }
 
@@ -132,7 +140,8 @@ impl Seen {
             }
             return Ok(());
         }
-        let Some((_, size, sha256)) = self.listed.iter().find(|f| f.0 == name).filter(|_| !self.seen.contains(&name)) else {
+        let Some((_, size, sha256)) = self.listed.iter().find(|f| f.0 == name).filter(|_| !self.seen.contains(&name))
+        else {
             return Err(err!("{path}: {name} is not in the manifest, or is there twice"));
         };
         let (mut digest, mut n, mut block) = (Sha256::new(), 0i128, vec![0u8; 1 << 22]);
@@ -157,7 +166,11 @@ impl Seen {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let mut text = Vec::new();
         entry.take(16 << 20).read_to_end(&mut text).map_err(|e| crash!("{e}"))?;
-        let tmp = std::env::temp_dir().join(format!("oneios-manifest.{}.{}.json", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let tmp = std::env::temp_dir().join(format!(
+            "oneios-manifest.{}.{}.json",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         let tmp_path = tmp.to_string_lossy().into_owned();
         std::fs::write(&tmp, &text).map_err(|e| crash!("{}", py::os_error(&e, &tmp_path)))?;
         let loaded = manifest::load_manifest(&tmp_path);
@@ -183,7 +196,11 @@ pub fn verify_archive(path: &str) -> Result<Value, Fail> {
             return Err(err!("{path}: SHA-256 differs from {}", py::basename(&side)));
         }
     }
-    let mut zstd = Command::new("zstd").args(["-q", "-d", "--long=31", "-c", path]).stdout(Stdio::piped()).spawn().map_err(|e| crash!("zstd: {e}"))?;
+    let mut zstd = Command::new("zstd")
+        .args(["-q", "-d", "--long=31", "-c", path])
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| crash!("zstd: {e}"))?;
     let mut seen = Seen::default();
     let mut stdout = zstd.stdout.take().expect("piped");
     let checked = stream(path, &mut stdout, &mut seen);

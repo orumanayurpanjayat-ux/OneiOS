@@ -104,10 +104,7 @@ fn parse(args: &[String]) -> Option<Opts> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::Digest;
-    let mut h = sha2::Sha256::new();
-    h.update(bytes);
-    h.finalize().iter().map(|b| format!("{:02x}", b)).collect::<String>()
+    oneios_common::sha256_hex(bytes)
 }
 
 /// Find the local materials: --libs (an extracted dir, or an APK/XAPK to unpack
@@ -139,10 +136,7 @@ fn materials(libs: Option<&Path>) -> Result<PathBuf> {
 }
 
 fn epoch() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// The fairplay kernel: verify `kernel.kc` + its `.hashes` sibling exist (local materials), copy
@@ -160,7 +154,11 @@ fn stage_kernel(o: &Opts) -> Result<()> {
         bail!("--kernel {} is not a file (build the fairplay kernel first: kernel/build-hosted.sh with the fairplay archive, series 0118)", kc.display());
     }
     if !hashes.is_file() {
-        bail!("--kernel {} has no sibling {} (a kernel.kc without its hashes cannot be staged)", kc.display(), hashes.display());
+        bail!(
+            "--kernel {} has no sibling {} (a kernel.kc without its hashes cannot be staged)",
+            kc.display(),
+            hashes.display()
+        );
     }
     std::fs::create_dir_all(&o.kernel_out).with_context(|| format!("create {}", o.kernel_out.display()))?;
     let out_kc = o.kernel_out.join("kernel.kc");
@@ -208,11 +206,7 @@ pub fn main(args: &[String]) -> i32 {
             return 1;
         }
     };
-    println!(
-        "oneios-tool image fairplay-patch: {} (materials {})",
-        o.set.display(),
-        src.display()
-    );
+    println!("oneios-tool image fairplay-patch: {} (materials {})", o.set.display(), src.display());
     let overlay = o.overlay.clone().unwrap_or_else(|| o.set.join("overlay"));
     let ok = patch_impl(&o, &src, &overlay, o.seed_tree.as_deref());
     match ok {
@@ -284,8 +278,7 @@ security boundary; not a release default; the boot check is: oneios-tool corefp 
         std::fs::create_dir_all(&sd).with_context(|| format!("create {}", sd.display()))?;
         for so in &sos {
             let name = so.file_name().unwrap();
-            std::fs::copy(so, sd.join(name))
-                .with_context(|| format!("copy {} into the seed tree", so.display()))?;
+            std::fs::copy(so, sd.join(name)).with_context(|| format!("copy {} into the seed tree", so.display()))?;
         }
         if rec.is_some() {
             std::fs::copy(stage.join("corefp.json"), d.join("oneios/corefp/corefp.json"))
@@ -297,28 +290,22 @@ security boundary; not a release default; the boot check is: oneios-tool corefp 
     /* verify: every import bindable, and the record's libCoreFP SHA-256 matches */
     let staged = stage.join(CORE_FP);
     let dyn_ = read(&staged).with_context(|| format!("read staged {}", staged.display()))?;
-    let missing = dyn_
-        .imports
-        .iter()
-        .filter(|s| bindable(&s.name).is_none())
-        .map(|s| s.name.clone())
-        .collect::<Vec<_>>();
+    let missing =
+        dyn_.imports.iter().filter(|s| bindable(&s.name).is_none()).map(|s| s.name.clone()).collect::<Vec<_>>();
     if !missing.is_empty() {
         bail!("staged {} imports without a binding: {}", staged.display(), missing.join(", "));
     }
     if let Some(rec_path) = rec.as_ref() {
         let got = sha256_hex(&std::fs::read(&staged).unwrap_or_default());
         let text = std::fs::read_to_string(&rec_path).unwrap_or_default();
-        let want = text
-            .lines()
-            .find_map(|l| {
-                let t = l.trim();
-                if t.starts_with("\"libCoreFP\": \"") {
-                    Some(t.trim_start_matches("\"libCoreFP\": \"").trim_end_matches(',').trim_end_matches('"').to_string())
-                } else {
-                    None
-                }
-            });
+        let want = text.lines().find_map(|l| {
+            let t = l.trim();
+            if t.starts_with("\"libCoreFP\": \"") {
+                Some(t.trim_start_matches("\"libCoreFP\": \"").trim_end_matches(',').trim_end_matches('"').to_string())
+            } else {
+                None
+            }
+        });
         if let Some(w) = want {
             if got != w {
                 bail!("sha256 mismatch for {}: staged {} != record {}", staged.display(), got, w);

@@ -4,60 +4,15 @@
 
 use crate::adb::{Adb, STAGE};
 use anyhow::{anyhow, bail, Context, Result};
+pub use oneios_common::logs::{rel_path_of, treble_alt_rel, EXTRA_TREBLE_LOGS, FILES};
 use regex::Regex;
 use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-/// The stage's log files (oneos/interface.md section 3, plus Treble standalone logs/), by the name `--file` takes.
-pub const FILES: [(&str, &str, &str); 8] = [
-    ("xnuhost", "session/xnuhost.log", "this session's log, or the last one's (OneOS: session/xnuhost.log; Treble: logs/xnuhost.log)"),
-    ("treble-init", "logs/treble-init.log", "standalone Project Treble GSI init script log"),
-    ("switch", "switch.log", "the switch"),
-    ("return", "return.log", "the return, with the watcher and the key readers"),
-    ("outcome", "return.outcome", "how the last return ended"),
-    ("display", "control/display.log", "the display helper's output (OneOS: control/display.log; Treble: logs/display.log)"),
-    ("watchdog", "control/watchdog_feeder.log", "the watchdog feeder"),
-    ("usb", "control/usb.log", "the session's USB watcher: the gadget and adbd, its repairs"),
-];
-
-/// Alternate Treble/standalone paths checked when the primary OneOS path is missing or older.
-fn treble_alt_rel(name: &str) -> Option<&'static str> {
-    match name {
-        "xnuhost" => Some("logs/xnuhost.log"),
-        "display" => Some("logs/display.log"),
-        _ => None,
-    }
-}
-
-/// Named previous-boot / Treble logs accepted explicitly under `logs/`.
-const EXTRA_TREBLE_LOGS: [&str; 6] = [
-    "logs/xnuhost.log",
-    "logs/xnuhost.prev.log",
-    "logs/xnuhost-prev.log",
-    "logs/display.log",
-    "logs/display-prev.log",
-    "logs/treble-init.log",
-];
-
 /// The file on the phone for `--file NAME`: one of FILES, a named Treble `logs/*.log`, or `logs/xnuhost-<epoch>.log`.
 pub fn path_of(name: &str) -> Result<String> {
     Ok(format!("{STAGE}/{}", rel_path_of(name)?))
-}
-
-/// The same, as the path below the stage (the local form reads it under the stage it was given: `local.rs`).
-pub fn rel_path_of(name: &str) -> Result<String> {
-    if let Some((_, path, _)) = FILES.iter().find(|(n, _, _)| *n == name) {
-        return Ok(path.to_string());
-    }
-    if EXTRA_TREBLE_LOGS.contains(&name) {
-        return Ok(name.to_string());
-    }
-    let earlier = name.strip_prefix("logs/xnuhost-").and_then(|r| r.strip_suffix(".log")).is_some_and(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit()));
-    if earlier {
-        return Ok(name.to_string());
-    }
-    bail!("--file {name}: one of {} or logs/xnuhost-<epoch>.log (phone log --list)", FILES.map(|f| f.0).join(", "))
 }
 
 /// Pick between a primary OneOS path and a Treble fallback path given their `(exists, mtime)` pairs.
@@ -82,11 +37,7 @@ pub fn resolve_path(adb: &Adb, name: &str) -> Result<String> {
          printf 'A %s\\n' \"$(stat -c '%Y' {STAGE}/{alt} 2>/dev/null || echo missing)\"\n"
     );
     let out = adb.root_ok(&script, "locating the log file")?;
-    let parse_mt = |tag: &str| {
-        out.lines()
-            .find_map(|l| l.strip_prefix(tag))
-            .and_then(|v| v.trim().parse::<u64>().ok())
-    };
+    let parse_mt = |tag: &str| out.lines().find_map(|l| l.strip_prefix(tag)).and_then(|v| v.trim().parse::<u64>().ok());
     let chosen = pick_newer_rel(&primary, parse_mt("P "), alt, parse_mt("A "));
     Ok(format!("{STAGE}/{chosen}"))
 }
@@ -138,12 +89,21 @@ pub fn sleep_or_stop(time: Duration) -> bool {
 
 /// The named filters: the prefixes of docs/booter.md, docs/hardware.md, docs/gpu.md and the hosted patches' README.
 pub const NAMED: [(&str, &str); 7] = [
-    ("panic", r"panic\(|\] guest +(anic|nic|ic|c)?\(cpu [0-9]+ caller 0x|guest panic: |xnuhost !!|xnuhost E |kernel fault|sheng-exc|sheng-exit|crashed: |killed\] exiting|stopping: |xnuhost I exit "),
+    (
+        "panic",
+        r"panic\(|\] guest +(anic|nic|ic|c)?\(cpu [0-9]+ caller 0x|guest panic: |xnuhost !!|xnuhost E |kernel fault|sheng-exc|sheng-exit|crashed: |killed\] exiting|stopping: |xnuhost I exit ",
+    ),
     ("display", r"oneios-display|sheng-vsync|ONEIOS BACKLIGHT|oneios-swap|ONEIOS ALS|displayctl|brightctl"),
     ("gpu", r"oneios-gpu|sheng-gpu|oneios-adreno|kgsl"),
     ("wifi", r"ONEIOS WIFI|oneios-wifi|sheng-wifi|oneios-net|wifictl"),
-    ("hid", r"oneios-hid|ONEIOS HAPTIC|oneios-haptic|ONEIOS VIBRATOR|oneios-actuator|xnuhost . haptics: |DroidVMAudio: "),
-    ("mem", r"oneios-swap|oneios-fault-around|oneios-gpu-memory|memorystatus|jetsam|vm_pageout|low swap|Too many corpses"),
+    (
+        "hid",
+        r"oneios-hid|ONEIOS HAPTIC|oneios-haptic|ONEIOS VIBRATOR|oneios-actuator|xnuhost . haptics: |DroidVMAudio: ",
+    ),
+    (
+        "mem",
+        r"oneios-swap|oneios-fault-around|oneios-gpu-memory|memorystatus|jetsam|vm_pageout|low swap|Too many corpses",
+    ),
     // The S Pen (docs/hardware.md 7f): xnuhost's `pen:` lines, the guest's pen device and HID service, the virtio-input count.
     ("pen", r"xnuhost . pen: |oneios-hid: pen: |droidvm input /arm-io/input-1|oneios-hid: virtio-input: "),
 ];
@@ -182,10 +142,17 @@ impl Markers {
     pub fn line(&mut self, line: &str) -> Option<Mark> {
         let mark = if line.contains("panic(cpu") || guest_panic(line) {
             Some(Mark::Panic)
-        } else if line.contains("xnuhost I stopping: ") || line.contains("xnuhost I exit ") || line.contains("the guest asked for a restart") || line.contains("xnuhost !! ") || line.contains("without getting ready") {
+        } else if line.contains("xnuhost I stopping: ")
+            || line.contains("xnuhost I exit ")
+            || line.contains("the guest asked for a restart")
+            || line.contains("xnuhost !! ")
+            || line.contains("without getting ready")
+        {
             Some(Mark::End)
         } else {
-            let at = STAGES.iter().position(|(_, text)| line.contains(text) || (*text == "SpringBoard[" && line.contains("crashed: SpringBoard.")))?;
+            let at = STAGES.iter().position(|(_, text)| {
+                line.contains(text) || (*text == "SpringBoard[" && line.contains("crashed: SpringBoard."))
+            })?;
             if at == 0 {
                 // a new boot (also after a restart in place): every stage counts again
                 self.seen = [false; 9];
@@ -211,10 +178,31 @@ fn stamp(line: &str) -> Option<f64> {
     line.strip_prefix('[')?.split_once(']')?.0.trim().parse().ok()
 }
 
+/// The UTC timestamp prefix (`YYYY-MM-DD HH:MM:SS[.ffffff]`) at the start of an `ioslog` line.
+fn utc_stamp(line: &str) -> Option<&str> {
+    let b = line.as_bytes();
+    if b.len() < 19 {
+        return None;
+    }
+    let ok = b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b' '
+        && b[13] == b':'
+        && b[16] == b':'
+        && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18].iter().all(|&i| b[i].is_ascii_digit());
+    if !ok {
+        return None;
+    }
+    let rest = &line[19..];
+    let frac_end = rest.find(|c: char| c != '.' && !c.is_ascii_digit()).unwrap_or(rest.len());
+    Some(&line[..19 + frac_end])
+}
+
 pub struct Filter {
     any: Vec<Regex>,
     markers: Option<Markers>,
     since: Option<f64>,
+    since_utc: Option<String>,
     /// whether the last stamped line was at or after `since` (lines without a stamp follow it)
     after: bool,
 }
@@ -229,12 +217,35 @@ impl Filter {
             let (_, pattern) = NAMED.iter().find(|(n, _)| n == name).expect("a named filter");
             any.push(Regex::new(pattern).expect("a fixed pattern"));
         }
-        Ok(Filter { any, markers: markers.then(Markers::default), since, after: since.is_none() })
+        Ok(Filter { any, markers: markers.then(Markers::default), since, since_utc: None, after: since.is_none() })
     }
+
+    /// Filter lines by a UTC timestamp (`"YYYY-MM-DD HH:MM:SS"` or RFC 3339 `2026-12-06T03:15:00Z`) for `ioslog`.
+    pub fn with_since_utc(mut self, since: Option<&str>) -> Result<Filter> {
+        let Some(raw) = since else { return Ok(self) };
+        let norm = raw.trim().replace('T', " ");
+        let norm = norm.strip_suffix('Z').or_else(|| norm.strip_suffix('z')).unwrap_or(&norm);
+        let b = norm.as_bytes();
+        let valid = b.len() >= 16
+            && b[4] == b'-'
+            && b[7] == b'-'
+            && b[10] == b' '
+            && b[13] == b':'
+            && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15].iter().all(|&i| b[i].is_ascii_digit());
+        if !valid {
+            bail!("--since {raw}: expected SECONDS or UTC time (\"2026-12-06 03:15:00\" or 2026-12-06T03:15:00Z)");
+        }
+        self.since_utc = Some(norm.to_string());
+        self.after = false;
+        Ok(self)
+    }
+
     /// Is this line printed: after `--since`, and matching any filter given (every line when none is).
     pub fn takes(&mut self, line: &str) -> bool {
         if let (Some(since), Some(t)) = (self.since, stamp(line)) {
             self.after = t >= since;
+        } else if let (Some(since_utc), Some(ts)) = (&self.since_utc, utc_stamp(line)) {
+            self.after = ts >= since_utc.as_str();
         }
         // the markers see every line, so that a stage counts once even when its first line is before --since
         let marked = self.markers.as_mut().is_some_and(|m| m.line(line).is_some());
@@ -281,7 +292,7 @@ pub fn list(adb: &Adb) -> Result<()> {
             );
         }
     }
-    for extra in ["logs/xnuhost.prev.log", "logs/xnuhost-prev.log", "logs/display-prev.log"] {
+    for extra in ["logs/xnuhost.prev.log", "logs/xnuhost-prev.log", "logs/ioslog.prev.log", "logs/display-prev.log"] {
         script += &format!(
             "if [ -f {STAGE}/{extra} ]; then echo \"@@EXTRA {extra} $(stat -c '%s %Y' {STAGE}/{extra} 2>/dev/null || echo 0 0)\"; fi\n"
         );
@@ -306,9 +317,8 @@ pub fn list(adb: &Adb) -> Result<()> {
             println!("{path:23} {size:>10} bytes  changed {time}  previous Treble/standalone log");
         }
     }
-    let r = adb.root(&format!(
-        "if [ -f {STAGE}/bin/oneios_root.sh ]; then sh {STAGE}/bin/oneios_root.sh logs; fi\n"
-    ))?;
+    let r =
+        adb.root(&format!("if [ -f {STAGE}/bin/oneios_root.sh ]; then sh {STAGE}/bin/oneios_root.sh logs; fi\n"))?;
     for line in r.out.lines().filter(|l| l.starts_with("@@RESULT log ")) {
         println!("{line}");
     }
@@ -419,7 +429,9 @@ fn parse_look(out: &str) -> (Option<Seen>, Option<u64>) {
 /// once both have one, and not fewer lines than were read. A session's log is replaced, not truncated: another
 /// inode is another file even when its first line reads the same (a new log's first line often does).
 fn same_file(was: &Seen, now: &Seen, read: u64) -> bool {
-    was.inode == now.inode && (was.first.is_empty() || now.first.is_empty() || was.first == now.first) && now.lines >= read
+    was.inode == now.inode
+        && (was.first.is_empty() || now.first.is_empty() || was.first == now.first)
+        && now.lines >= read
 }
 
 /// After a switch only a log changed at or after it counts: the switch replaces session/xnuhost.log only about
@@ -433,9 +445,10 @@ fn before_switch(now: &Seen, switch: Option<u64>) -> bool {
 /// or the stream ends, it carries on after the last whole line read when the file is the same one; a new file is
 /// read from its start; a session's log older than the last switch is waited out.
 fn follow(adb: &Adb, name: &str, path: &str, tail: Option<u64>, sink: &mut Sink) -> Result<()> {
-    // Only apply OneOS switch.log epoch gating when following OneOS's `session/xnuhost.log`
-    // (Treble standalone writes `logs/xnuhost.log` without a OneOS `switch.log`).
-    let session_log = name == "xnuhost" && path.ends_with("/session/xnuhost.log");
+    // Only apply OneOS switch.log epoch gating when following OneOS's `session/xnuhost.log` or `session/ioslog.log`
+    // (Treble standalone writes `logs/*.log` without a OneOS `switch.log`).
+    let session_log = (name == "xnuhost" && path.ends_with("/session/xnuhost.log"))
+        || (name == "ioslog" && path.ends_with("/session/ioslog.log"));
     let mut current: Option<Seen> = None;
     let mut read = 0u64;
     let mut drops = 0u64;
@@ -487,7 +500,9 @@ fn follow(adb: &Adb, name: &str, path: &str, tail: Option<u64>, sink: &mut Sink)
                 }
                 read = match current {
                     Some(_) => {
-                        eprintln!("phone log: {path} is a new file (another inode or first line); reading it from its start");
+                        eprintln!(
+                            "phone log: {path} is a new file (another inode or first line); reading it from its start"
+                        );
                         0
                     }
                     None => tail.map(|n| now.lines.saturating_sub(n)).unwrap_or(0),
@@ -515,7 +530,11 @@ fn follow(adb: &Adb, name: &str, path: &str, tail: Option<u64>, sink: &mut Sink)
             continue;
         }
         drops = if sink.lines > before { 1 } else { drops + 1 };
-        eprintln!("phone log: adb {} after {} lines; connecting again", if clean { "ended" } else { "dropped" }, sink.lines);
+        eprintln!(
+            "phone log: adb {} after {} lines; connecting again",
+            if clean { "ended" } else { "dropped" },
+            sink.lines
+        );
         if sleep_or_stop(Duration::from_secs(drops.min(5))) {
             break;
         }
@@ -592,14 +611,23 @@ pub fn log(adb: &Adb, o: &Options, filter: Filter) -> Result<()> {
 pub fn analyze(saved: &str) -> Result<()> {
     println!("--- oneios-tool log timeline {saved}");
     let status = oneios_log::run(&["timeline".to_string(), saved.to_string()]);
-    let index = std::env::var("ONEIOS_DSC_INDEX").ok().filter(|d| !d.is_empty()).map(std::path::PathBuf::from).or_else(|| {
-        let root = crate::cycle::repo_root().ok()?;
-        [root.join("out/dsc-index/latest"), crate::cycle::main_checkout(&root).join("out/dsc-index/latest")].into_iter().find(|p| p.exists())
-    });
+    let index =
+        std::env::var("ONEIOS_DSC_INDEX").ok().filter(|d| !d.is_empty()).map(std::path::PathBuf::from).or_else(|| {
+            let root = crate::cycle::repo_root().ok()?;
+            [root.join("out/dsc-index/latest"), crate::cycle::main_checkout(&root).join("out/dsc-index/latest")]
+                .into_iter()
+                .find(|p| p.exists())
+        });
     match index.filter(|p| p.exists()) {
         Some(dir) => {
             println!("--- oneios-tool log stacks {saved} --summary (the sym index: {})", dir.display());
-            oneios_log::run(&["stacks".to_string(), saved.to_string(), "--summary".to_string(), "--index".to_string(), dir.display().to_string()]);
+            oneios_log::run(&[
+                "stacks".to_string(),
+                saved.to_string(),
+                "--summary".to_string(),
+                "--index".to_string(),
+                dir.display().to_string(),
+            ]);
         }
         None => println!("--- no sym index (oneios-tool sym index builds one): the stacks are not named"),
     }
@@ -662,15 +690,31 @@ mod tests {
         let mut all = Filter::new(&[], &[], false, None).unwrap();
         assert!(all.takes("anything"));
         assert!(path_of("xnuhost").unwrap().ends_with("/session/xnuhost.log"));
+        assert!(path_of("ioslog").unwrap().ends_with("/session/ioslog.log"));
+        assert_eq!(treble_alt_rel("ioslog"), Some("logs/ioslog.log"));
+        assert!(path_of("logs/ioslog.log").unwrap().ends_with("/logs/ioslog.log"));
+        assert!(path_of("logs/ioslog.prev.log").unwrap().ends_with("/logs/ioslog.prev.log"));
         assert!(path_of("treble-init").unwrap().ends_with("/logs/treble-init.log"));
         assert!(path_of("logs/xnuhost.log").unwrap().ends_with("/logs/xnuhost.log"));
         assert!(path_of("logs/xnuhost.prev.log").unwrap().ends_with("/logs/xnuhost.prev.log"));
         assert!(path_of("logs/xnuhost-1794000000.log").is_ok());
         assert!(path_of("logs/../../etc/passwd").is_err() && path_of("session").is_err());
+        // UTC timestamp --since filter for live ioslog lines
+        let mut utc_f = Filter::new(&["SpringBoard".to_string()], &[], false, None)
+            .unwrap()
+            .with_since_utc(Some("2026-12-06T03:15:00Z"))
+            .unwrap();
+        assert!(!utc_f.takes("2026-12-06 03:14:59.999999Z SpringBoard[66] Default early"));
+        assert!(utc_f.takes("2026-12-06 03:15:00.000001Z SpringBoard[66] Default ready"));
+        assert!(!utc_f.takes("2026-12-06 03:15:01.000000Z backboardd[50] Default other"));
+        assert!(Filter::new(&[], &[], false, None).unwrap().with_since_utc(Some("not-a-time")).is_err());
         // Treble fallback resolution: missing session/ chooses logs/, newer logs/ chooses logs/, tie keeps session/.
         assert_eq!(pick_newer_rel("session/xnuhost.log", None, "logs/xnuhost.log", Some(100)), "logs/xnuhost.log");
         assert_eq!(pick_newer_rel("session/xnuhost.log", Some(90), "logs/xnuhost.log", Some(100)), "logs/xnuhost.log");
-        assert_eq!(pick_newer_rel("session/xnuhost.log", Some(100), "logs/xnuhost.log", Some(100)), "session/xnuhost.log");
+        assert_eq!(
+            pick_newer_rel("session/xnuhost.log", Some(100), "logs/xnuhost.log", Some(100)),
+            "session/xnuhost.log"
+        );
         assert_eq!(pick_newer_rel("session/xnuhost.log", Some(100), "logs/xnuhost.log", None), "session/xnuhost.log");
         assert_eq!(pick_newer_rel("session/xnuhost.log", None, "logs/xnuhost.log", None), "session/xnuhost.log");
     }

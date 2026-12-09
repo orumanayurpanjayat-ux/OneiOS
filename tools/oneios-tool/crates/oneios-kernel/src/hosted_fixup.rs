@@ -37,7 +37,8 @@ pub fn fix(data: &mut [u8]) -> Result<Vec<u64>> {
         let (cmd, length) = (u32_at(data, offset), u32_at(data, offset + 4) as usize);
         // LC_SEGMENT_64 with VM_PROT_EXECUTE in its initial protection
         if cmd == 0x19 && u32_at(data, offset + 60) & 4 != 0 {
-            let (va, fileoff, filesize) = (u64_at(data, offset + 24), u64_at(data, offset + 40) as usize, u64_at(data, offset + 48) as usize);
+            let (va, fileoff, filesize) =
+                (u64_at(data, offset + 24), u64_at(data, offset + 40) as usize, u64_at(data, offset + 48) as usize);
             for at in (fileoff..fileoff + (filesize & !3)).step_by(4) {
                 let insn = u32_at(data, at);
                 if insn & 0xffff_ffe0 == MRS_MPIDR {

@@ -378,4 +378,46 @@ void switch_awdl_write_service_responses(struct awdl_core *c, struct awdl_writer
         }
     }
 }
+
+static unsigned service_priority(const uint8_t *tlv)
+{
+    const size_t key_len = le16(tlv + 3);
+    if (key_len <= 1u)
+        return 2u;
+    const uint8_t *name = tlv + 5;
+    const size_t name_len = key_len - 1u;
+    for (size_t i = 0; i + 1u < name_len; ++i) {
+        if (name[i] == 0xc0u && (name[i + 1u] == 0x07u || name[i + 1u] == 0x08u || name[i + 1u] == 0x09u))
+            return 0u;
+    }
+    static const char asquic[] = "\x07_asquic";
+    for (size_t i = 0; i + (sizeof asquic - 1u) <= name_len; ++i) {
+        if (!memcmp(name + i, asquic, sizeof asquic - 1u))
+            return 1u;
+    }
+    return 2u;
+}
+
+size_t switch_awdl_pack_service_responses(struct awdl_core *c, uint8_t *out, size_t cap)
+{
+    static const uint8_t order[] = {DNS_PTR, DNS_SRV, DNS_TXT};
+    size_t used = 0;
+    for (unsigned tier = 0; tier < 3u; ++tier) {
+        for (unsigned pass = 0; pass < sizeof order; ++pass) {
+            for (size_t at = 0; at < c->switch_service_bytes; at += entry_bytes(c->switch_services + at)) {
+                const uint8_t *entry = c->switch_services + at;
+                const uint8_t *tlv = entry + SWITCH_AWDL_ENTRY_HEAD;
+                if (tlv[0] != AWDL_TLV_SERVICE_RESPONSE || entry[1] || tlv[4 + le16(tlv + 3)] != order[pass] ||
+                    service_priority(tlv) != tier)
+                    continue;
+                const size_t len = entry_bytes(entry) - SWITCH_AWDL_ENTRY_HEAD;
+                if (len <= cap - used) {
+                    memcpy(out + used, tlv, len);
+                    used += len;
+                }
+            }
+        }
+    }
+    return used;
+}
 #endif

@@ -9,16 +9,23 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn tool() -> PathBuf {
-    std::env::var_os("ONEIOS_TOOL").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_oneios-tool")))
+    std::env::var_os("ONEIOS_TOOL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_oneios-tool")))
 }
 
 /// `oneios-tool ioslog health ARGS`: (exit status, stdout, stderr).
 fn health(args: &[&str]) -> (i32, String, String) {
     let out = Command::new(tool()).args(["ioslog", "health"]).args(args).output().unwrap();
-    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
 }
 
-const KINDS: [&str; 8] = ["hangs", "watchdog", "xpc-timeouts", "jetsam", "crashes", "stuck-idle", "encode-fail", "audio"];
+const KINDS: [&str; 9] =
+    ["hangs", "watchdog", "xpc-timeouts", "jetsam", "crashes", "stuck-idle", "encode-fail", "audio", "sensors"];
 
 #[test]
 fn the_command() {
@@ -45,25 +52,51 @@ fn the_command() {
     // --detail and --output: the same lines, and under each kind the indented ones; stdout without --detail has none
     let report = work.join("health.txt");
     let (status, plain, err) = health(&[fixture, "--top", "1", "-o", report.to_str().unwrap()]);
-    assert!(status == 0 && err.trim_end() == format!("ioslog: the report with its details is in {}", report.display()), "{err}");
-    assert!(plain.lines().all(|l| !l.starts_with(' ')) && plain.contains("\nstuck-idle         3  profiled 2, and 1 more with 1\n"), "{plain}");
+    assert!(
+        status == 0 && err.trim_end() == format!("ioslog: the report with its details is in {}", report.display()),
+        "{err}"
+    );
+    assert!(
+        plain.lines().all(|l| !l.starts_with(' '))
+            && plain.contains("\nstuck-idle         3  profiled 2, and 1 more with 1\n"),
+        "{plain}"
+    );
     let saved = std::fs::read_to_string(&report).unwrap();
     let (status, detail, _) = health(&[fixture, "--top", "1", "--detail"]);
     assert_eq!((status, detail.as_str()), (0, saved.as_str()));
     let unindented: Vec<&str> = saved.lines().filter(|l| !l.starts_with(' ')).collect();
     assert_eq!(unindented, plain.lines().collect::<Vec<_>>());
-    assert!(saved.contains("\n    texts: exit status 1 (SpringBoard 1), extension 3 (chronod 3), fired 1 (backboardd 1)\n") && saved.contains("\n    logged by: kernel 4\n"), "{saved}");
-    assert_eq!(saved.lines().filter(|l| l.starts_with("    e.g. ")).count(), 3 * KINDS.len());
+    assert!(
+        saved.contains("\n    texts: exit status 1 (SpringBoard 1), extension 3 (chronod 3), fired 1 (backboardd 1)\n")
+            && saved.contains("\n    logged by: kernel 4\n"),
+        "{saved}"
+    );
+    // three examples of every kind but `sensors`, which has no line in the fixture (its counts: health_tests.rs)
+    assert_eq!(saved.lines().filter(|l| l.starts_with("    e.g. ")).count(), 3 * (KINDS.len() - 1));
     let (_, none, _) = health(&[fixture, "--detail", "--examples", "0"]);
     assert!(!none.contains("e.g.") && none.contains("\n    by process: profiled 2, coreauthd 1\n"), "{none}");
 
     // without SOURCE: the stage's data/data.img
     let stage = work.join("stage");
     let (status, out, err) = health(&["--stage", stage.to_str().unwrap()]);
-    assert!(status == 1 && out.is_empty() && err.starts_with(&format!("ioslog: no SOURCE, and no staged Data store at {}/data/data.img", stage.display())), "{status} {err}");
+    assert!(
+        status == 1
+            && out.is_empty()
+            && err.starts_with(&format!(
+                "ioslog: no SOURCE, and no staged Data store at {}/data/data.img",
+                stage.display()
+            )),
+        "{status} {err}"
+    );
     std::fs::copy(fixture, stage.join("data/data.img")).unwrap();
     let (status, out, err) = health(&["--stage", stage.to_str().unwrap()]);
-    assert!(status == 0 && err.is_empty() && out.starts_with(&format!("{}/data/data.img: the entries of a text file", stage.display())) && out.contains("\ncrashes            3  chronod 2, Preferences 1\n"), "{status} {out} {err}");
+    assert!(
+        status == 0
+            && err.is_empty()
+            && out.starts_with(&format!("{}/data/data.img: the entries of a text file", stage.display()))
+            && out.contains("\ncrashes            3  chronod 2, Preferences 1\n"),
+        "{status} {out} {err}"
+    );
 
     // what cannot be read ends with status 1 and no report; a wrong command line with status 2
     let other = work.join("other.img");
