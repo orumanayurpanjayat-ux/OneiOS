@@ -1,7 +1,7 @@
-# Build the Metal plug-in (NativeAdrenoMetal.bundle) on a macOS runner: Xcode's iPhoneOS SDK, the pins'
+# Build the Metal plug-in (NativeAdrenoMetal.bundle) and capture plug-in on a macOS runner: Xcode's iPhoneOS SDK, the pins'
 # public sources, this tree's patches — no Apple image, no shared cache (the link uses the SDK's .tbd
 # stubs; the plug-in's shared-cache addresses come from userland/metal/hooks/<product>-<build>.json, which
-# is committed). Manual run only; download the artifact and stage it on the phone.
+# is committed). This is reusable by the runtime workflow; it can also be run manually for a stageable artifact.
 #
 #   Actions -> metal-plugin -> Run workflow, target "iPhone18,2 24A446"
 #
@@ -10,6 +10,13 @@
 # place it; the GPU addon is the same bundle as a kernelkc.gpuaddon sidecar (oneios-tool phone addon).
 name: metal-plugin
 on:
+  workflow_call:
+    inputs:
+      target:
+        description: 'The guest to build for: "<product> <build>" (userland/metal/hooks/<product>-<build>.json)'
+        required: false
+        type: string
+        default: 'iPhone18,2 24A446'
   workflow_dispatch:
     inputs:
       target:
@@ -44,11 +51,10 @@ jobs:
             echo "::error::Target must be '<product> <build>': $ONEIOS_METAL_TARGET"
             exit 1
           fi
-          # The Galaxy A56's guest (iPhone10,3, iOS 16.5 20F66) has a Radeon GPU: its Metal is OneiOSRadeonMetal, built by
-          # userland/metal-amd/build.sh (docs/a56.md), not this Adreno plug-in (issue #90).
+          # The Galaxy A56 guest uses OneiOSRadeonMetal, not this Adreno plug-in.
           case "$ONEIOS_METAL_TARGET" in
             *iPhone10,3*|*20F66*)
-              echo "::error::$ONEIOS_METAL_TARGET is the Galaxy A56's guest: its Metal is OneiOSRadeonMetal, built by userland/metal-amd/build.sh (docs/a56.md), not NativeAdrenoMetal. This workflow builds the Adreno plug-in only (default target 'iPhone18,2 24A446')."
+              echo "::error::$ONEIOS_METAL_TARGET is the Galaxy A56's guest: build OneiOSRadeonMetal with userland/metal-amd/build.sh instead."
               exit 1 ;;
           esac
           hooks="userland/metal/hooks/$target_slug.json"
@@ -117,11 +123,15 @@ jobs:
         timeout-minutes: 120
         env:
           ONEIOS_METAL_TARGET: ${{ inputs.target }}
+          METAL_RUNTIME: rt
+          METAL_OUT: out/userland
           JOBS: '6'
         run: |
           set -euo pipefail
-          cargo build --release --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
-          tools/oneios-tool/target/release/oneios-tool build guest metal --build "${ONEIOS_METAL_TARGET##* }" --out out/userland 2>&1 | tee metal-build.log
+          userland/metal/build.sh all 2>&1 | tee metal-build.log
+      - name: Build the capture plug-in for the same guest runtime
+        timeout-minutes: 10
+        run: userland/camera/build.sh out/userland/camera
       - name: Verify the target-tagged bundle and GPU addon
         env:
           ONEIOS_METAL_TARGET: ${{ inputs.target }}
@@ -129,26 +139,28 @@ jobs:
           set -euo pipefail
           bundle=out/userland/NativeAdrenoMetal.bundle
           addon=out/userland/NativeAdrenoMetal.gpuaddon
-          cdhashes=out/userland/NativeAdrenoMetal.gpuaddon.cdhashes
+          cdhashes=$addon.cdhashes
           record=out/userland/NativeAdrenoMetal.build.json
           check=out/userland/NativeAdrenoMetal.check.txt
           runtime=out/userland/NativeAdrenoMetal.runtime
-          for file in "$bundle/NativeAdrenoMetal" "$bundle/libvulkan_freedreno.dylib" "$bundle/oneios-target" "$addon" "$cdhashes" "$record" "$check" "$runtime"; do
+          camera=out/userland/camera/H9ISP.mediacapture
+          for file in "$bundle/NativeAdrenoMetal" "$bundle/libvulkan_freedreno.dylib" "$bundle/oneios-target" "$addon" "$cdhashes" "$record" "$check" "$runtime" "$camera"; do
             [ -s "$file" ] || { echo "::error::Required Metal build output is missing or empty: $file"; exit 1; }
           done
           [ "$(cat "$bundle/oneios-target")" = "$ONEIOS_METAL_TARGET" ] || { echo "::error::Bundle target does not match $ONEIOS_METAL_TARGET"; exit 1; }
+          [ "$(cat "$runtime")" = rt ] || { echo "::error::Metal workflow produced runtime '$(cat "$runtime")'; expected rt"; exit 1; }
           grep -Fq "\"target\": \"$ONEIOS_METAL_TARGET\"" "$record" || { echo "::error::Build record target does not match $ONEIOS_METAL_TARGET"; exit 1; }
           grep -Fq '"arch": "arm64e"' "$record" || { echo "::error::Build record does not identify arm64e binaries"; exit 1; }
           grep -Fq 'ios macho-check passed' "$record" || { echo "::error::Build record does not confirm the Mach-O check"; exit 1; }
           manifest=out/userland/NativeAdrenoMetal.sha256
           find "$bundle" -type f -print0 | xargs -0 shasum -a 256 > "$manifest"
-          shasum -a 256 "$addon" "$cdhashes" "$record" "$check" "$runtime" >> "$manifest"
+          shasum -a 256 "$addon" "$cdhashes" "$record" "$check" "$runtime" "$camera" >> "$manifest"
           cat "$manifest"
           {
             echo "### Metal plug-in outputs verified"
             echo "- Target: \`$ONEIOS_METAL_TARGET\`"
-            echo "- Bridge runtime: \`$(cat "$runtime")\`"
-            echo "- Bundle, arm64e binaries, Mach-O check, build record, NGPUADD2 sidecar, and its phone-staging CDHashes are present."
+            echo "- Bridge runtime: \`$(cat "$runtime")\` (required S24 Ultra runtime)"
+            echo "- Bundle, arm64e binaries, Mach-O check, build record, capture plug-in, NGPUADD2 sidecar, and its phone-staging CDHashes are present."
             echo "- SHA-256 manifest: \`out/userland/NativeAdrenoMetal.sha256\`"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: What was built
@@ -156,7 +168,9 @@ jobs:
         timeout-minutes: 2
         run: |
           set -euo pipefail
-          { ls -l out/userland 2>/dev/null || true; cat out/userland/NativeAdrenoMetal.build.json 2>/dev/null || true; } | tee -a metal-build.log
+          mkdir -p out/userland
+          if [ -f metal-build.log ]; then cp metal-build.log out/userland/metal-build.log; else : > out/userland/metal-build.log; fi
+          { ls -l out/userland 2>/dev/null || true; cat out/userland/NativeAdrenoMetal.build.json 2>/dev/null || true; } | tee -a out/userland/metal-build.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         timeout-minutes: 10
@@ -171,5 +185,6 @@ jobs:
             out/userland/NativeAdrenoMetal.build.json
             out/userland/NativeAdrenoMetal.check.txt
             out/userland/NativeAdrenoMetal.runtime
+            out/userland/camera/H9ISP.mediacapture
             out/userland/NativeAdrenoMetal.sha256
-            metal-build.log
+            out/userland/metal-build.log

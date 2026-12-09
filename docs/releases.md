@@ -96,7 +96,10 @@ content-addressed file, the name its hash has in those lists, and refuses it (ex
   2026-11-15; `OneOSGuest.apk`, the fork's own in-guest app, excepted);
 - has, itself or by its hash in the APK's lists, a firmware, image or OTA name: Apple's (as above), `.img`,
   `.simg`, `.erofs`, `.ext4`, `payload.bin`, `.new.dat`, Samsung's `.tar.md5`, `.pit`, `.lz4`, `sboot*.bin`, OPPO's
-  `.ozip`, `.ofp`, `.ops`, an image's `.apex`, `.odex`, `.vdex`, `.oat`, or a `.tar`;
+  `.ozip`, `.ofp`, `.ops`, an image's `.apex`, `.odex`, `.vdex`, `.oat`, or a `.tar`. The sole exception is the
+  model-card asset `oneos_devpics.tar`, pinned to SHA-256
+  `8fc2c066c9a92862e1c1fad73ca1849144e824be44ecfecbbdecfb76d4b6b03c`; it contains only 66 PNG/WebP device
+  pictures. A changed archive hash stays blocked until its contents are reviewed;
 - is a Mach-O, an IMG4 container, an AEA archive, a dyld cache or an Android sparse image, or from 1 MiB an ext4,
   erofs or APFS volume or a `.dmg`. A `CAFEBABE` file is a fat Mach-O only when its next word is under 45; a Java
   class has its version there (kotlinx-coroutines' `DebugProbesKt.bin` at the APK's top, which the first run

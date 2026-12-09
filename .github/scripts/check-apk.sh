@@ -35,10 +35,21 @@ for l in "$W"/x/assets/oneos/sets/*.sha256; do
   awk -v s="$(basename "$l" .sha256)" '!/^#/ && NF == 2 { print $1, $2 " (" s ")" }' "$l" >> "$W/names"
 done
 max=$((64 * 1024 * 1024))
-# OneOS ships this exact archive of device illustrations in its own assets.
-devpics_sha256=8fc2c066c9a92862e1c1fad73ca1849144e824be44ecfecbbdecfb76d4b6b03c
+# Audited app resource: the current OneOS model-card pictures (66 PNG/WebP files), not a package archive.
+# Pin the exact bytes; re-audit and update this digest if the upstream asset changes.
+safe_devpics_sha256=8fc2c066c9a92862e1c1fad73ca1849144e824be44ecfecbbdecfb76d4b6b03c
 bad=0
-refuse() { echo "check-apk: refused $1: $2" >&2; bad=1; }
+refuse() {
+  local message="check-apk: refused $1: $2"
+  echo "$message" >&2
+  if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    message=${message//'%'/'%25'}
+    message=${message//$'\r'/'%0D'}
+    message=${message//$'\n'/'%0A'}
+    printf '::error title=APK content rejected::%s\n' "$message"
+  fi
+  bad=1
+}
 hex() { od -An -tx1 -j "$2" -N "$3" "$1" | tr -d ' \n'; }
 name_rule() { # <entry> <lower-case name> <SHA-256>
   case "$2" in
@@ -55,7 +66,11 @@ name_rule() { # <entry> <lower-case name> <SHA-256>
         refuse "$1" "an unrecognized device-picture archive ($2)"
       fi ;;
     *.apex|*.capex|*.odex|*.vdex|*.oat|*.tar|*.tar.*)
-      refuse "$1" "a system image's file or a package-set archive ($2)" ;;
+      if [ "$2" = oneos_devpics.tar ] && [ "$sum" = "$safe_devpics_sha256" ]; then
+        : # exact audited model-card image archive; every other tar remains refused
+      else
+        refuse "$1" "a system image's file or a package-set archive ($2)"
+      fi ;;
   esac
 }
 echo "assets of $(basename "$apk") (bytes, path, the name of a content-addressed file):"
