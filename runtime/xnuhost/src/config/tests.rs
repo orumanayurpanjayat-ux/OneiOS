@@ -4265,3 +4265,14 @@ fn s26_cellular_is_explicit_and_master_off_wins() {
         assert_eq!(native_cellular_request(true, true, native), Some(native != Some(false)));
     }
 }
+
+#[test]
+fn ios16_adreno_metal() {
+    let mut args = "vgpu-3d=1 oneios-gpu-metal=0 wdt=-1".to_owned();
+    assert_eq!(ios16_adreno_metal_on(&mut args, "", BOOT_ARGS_SIZE), Ok(true));
+    assert_eq!(args, "vgpu-3d=1 wdt=-1 oneios-gpu-metal=1");
+    assert_eq!(ios16_adreno_metal_on(&mut args, "", BOOT_ARGS_SIZE), Ok(false));
+    let mut off = "oneios-gpu-metal=0".to_owned();
+    assert_eq!(ios16_adreno_metal_on(&mut off, "oneios-gpu-metal=0", BOOT_ARGS_SIZE), Ok(false));
+    assert_eq!(off, "oneios-gpu-metal=0");
+}

@@ -231,6 +231,10 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
     edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &slow_work_frontend_edits())?;
     edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &library_read_frontend_edits())?;
 
+    if hooks.get("private_display_hooks").and_then(|v| v.as_bool()) == Some(false) {
+        return ios16_edits(root, s(&hooks, "target")?);
+    }
+
     // The plug-in's shared cache addresses: upstream's are the iPad17,3 24A446 cache's.
     let plugin = root.join("drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm");
     let text = std::fs::read_to_string(&plugin).with_context(|| plugin.display().to_string())?;
@@ -299,6 +303,119 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
         defines.matches("#define").count()
     );
     std::fs::write(&plugin, text)?;
+    Ok(())
+}
+
+/// The iPhone X iOS 16.5 (20F66) guest is plain arm64 and has no derived QuartzCore addresses. The pinned scripts only
+/// know iOS 17 and iOS 27, so their staged copies get an `ios16` target. The plug-in's address-dependent code is all
+/// inside `__arm64e__` blocks except `reportDisplayState`, which would read and write another build's cache in an arm64
+/// build: it is replaced with an empty one. Ported from codex/s24u-ios16 (lastksmg).
+fn ios16_edits(root: &Path, target: &str) -> Result<()> {
+    if target != "iPhone10,3 20F66" {
+        bail!("private display hooks may only be disabled for the iPhone X 20F66 guest, not {target}");
+    }
+    edit(
+        root,
+        "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+        &[(
+            "(NSUInteger)MTLLanguageVersion3_1",
+            "(NSUInteger)MTLLanguageVersion3_0".into(),
+            "the default Metal language version available on iOS 16.5",
+        )],
+    )?;
+    edit(
+        root,
+        "scripts/build-turnip-darwin.py",
+        &[
+            (
+                "choices=('host', 'ios', 'ios27')",
+                "choices=('host', 'ios', 'ios16', 'ios27')".into(),
+                "iOS 16.5 Turnip target",
+            ),
+            (
+                "'ios27': 'build/mesa-tu-ios27'}",
+                "'ios27': 'build/mesa-tu-ios27', 'ios16': 'build/mesa-tu-ios16'}".into(),
+                "separate iOS 16.5 Turnip output",
+            ),
+            (
+                "if args.target in ('ios', 'ios27'):",
+                "if args.target in ('ios', 'ios16', 'ios27'):".into(),
+                "route iOS 16.5 through the iOS cross build",
+            ),
+            (
+                "if args.target == 'ios27' else 'arm64-apple-ios17.0'",
+                "if args.target == 'ios27' else 'arm64-apple-ios16.5' if args.target == 'ios16' else 'arm64-apple-ios17.0'"
+                    .into(),
+                "iOS 16.5 ARM64 deployment target",
+            ),
+        ],
+    )?;
+    edit(
+        root,
+        "scripts/build-adreno-metal-bridge.py",
+        &[
+            (
+                "choices=['ios', 'ios27', 'host']",
+                "choices=['ios', 'ios16', 'ios27', 'host']".into(),
+                "iOS 16.5 bridge target",
+            ),
+            (
+                "'ios27': 'arm64e-apple-ios', ",
+                "'ios27': 'arm64e-apple-ios', 'ios16': 'aarch64-apple-ios', ".into(),
+                "ARM64 Rust bridge target",
+            ),
+            (
+                "'27.0' if args.target == 'ios27' else '17.0'",
+                "'27.0' if args.target == 'ios27' else '16.5' if args.target == 'ios16' else '17.0'".into(),
+                "iOS 16.5 Rust bridge deployment target",
+            ),
+        ],
+    )?;
+    edit(
+        root,
+        "scripts/build-adreno-metal-plugin.py",
+        &[
+            (
+                "OUT = ROOT / ('build/adreno-metal-plugin27' if IOS27 else 'build/adreno-metal-plugin')",
+                "IOS16 = sys.argv[1:] == ['--target', 'ios16']\nOUT = ROOT / ('build/adreno-metal-plugin27' if IOS27 else 'build/adreno-metal-plugin16' if IOS16 else 'build/adreno-metal-plugin')"
+                    .into(),
+                "separate iOS 16.5 plug-in output",
+            ),
+            (
+                "if IOS27 else 'arm64-apple-ios17.0'",
+                "if IOS27 else 'arm64-apple-ios16.5' if IOS16 else 'arm64-apple-ios17.0'".into(),
+                "iOS 16.5 ARM64 plug-in target",
+            ),
+            (
+                "('build/mesa-tu-ios27' if IOS27 else 'build/mesa-tu-ios')",
+                "('build/mesa-tu-ios27' if IOS27 else 'build/mesa-tu-ios16' if IOS16 else 'build/mesa-tu-ios')".into(),
+                "link iOS 16.5 Turnip",
+            ),
+            (
+                "BRIDGE_TARGET = 'ios27' if IOS27 else 'ios'",
+                "BRIDGE_TARGET = 'ios27' if IOS27 else 'ios16' if IOS16 else 'ios'".into(),
+                "use the iOS 16.5 bridge target",
+            ),
+            (
+                "MinimumOSVersion='27.0' if IOS27 else '17.0'",
+                "MinimumOSVersion='27.0' if IOS27 else '16.5' if IOS16 else '17.0'".into(),
+                "iOS 16.5 bundle minimum OS",
+            ),
+        ],
+    )?;
+    let plugin = root.join("drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm");
+    let text = std::fs::read_to_string(&plugin).with_context(|| plugin.display().to_string())?;
+    let (begin, end) =
+        ("static void reportDisplayState(Gpu &gpu) {\n", "// Every process other than the render server:");
+    let (Some(b), Some(e)) = (text.find(begin), text.find(end)) else {
+        bail!("NativeAdrenoMetalPlugin.mm: reportDisplayState is not where it was");
+    };
+    if b >= e || text.matches(begin).count() != 1 || text.matches(end).count() != 1 {
+        bail!("NativeAdrenoMetalPlugin.mm: reportDisplayState is not where it was");
+    }
+    let stub = "static void reportDisplayState(Gpu &gpu) { (void)gpu; }   // OneiOS: no 20F66 QuartzCore addresses\n";
+    std::fs::write(&plugin, format!("{}{stub}{}", &text[..b], &text[e..]))?;
+    println!("metal: staged NativeAdrenoMetalPlugin.mm: reportDisplayState emptied (no 20F66 QuartzCore addresses)");
     Ok(())
 }
 

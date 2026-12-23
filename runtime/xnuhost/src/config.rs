@@ -3860,6 +3860,24 @@ pub fn two_d_metal_off(args: &mut String, size: usize) -> Result<Option<&'static
     Ok(Some(WORD))
 }
 
+/// An iOS 16.5 (20F66) image carries `oneios-gpu-metal=0` in its boot arguments (written for the Galaxy A56, which has
+/// no Adreno). On the S24 Ultra, with a KGSL renderer and a 20F66 Adreno plug-in, the word becomes `=1`.
+/// `oneios-gpu-metal=0` in boot-args-add (`add`) keeps Metal off. True when `args` changed.
+pub fn ios16_adreno_metal_on(args: &mut String, add: &str, size: usize) -> Result<bool, NoRoom> {
+    const OFF: &str = "oneios-gpu-metal=0";
+    const ON: &str = "oneios-gpu-metal=1";
+    if words(add).any(|w| w == OFF) || words(args).any(|w| w == ON) {
+        return Ok(false);
+    }
+    let mut next = String::new();
+    for w in words(args).filter(|w| *w != OFF) {
+        append_arg(&mut next, size, w)?;
+    }
+    append_arg(&mut next, size, ON)?;
+    *args = next;
+    Ok(true)
+}
+
 /// Whether this boot has the A56's OpenGL ES driver, so that CoreImage's GL fallback needs no fixup (ios16_fixups):
 /// xnuhost found OneiOSRadeonGL.bundle in the gpuaddon of the amdgpu renderer it picked (`bundle`) and the guest's
 /// boot arguments turn it on. A hand-written oneios-gpu-amd-gl=1 without the bundle keeps the fixup: the kernel would

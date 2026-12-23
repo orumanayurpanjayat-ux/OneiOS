@@ -79,6 +79,11 @@ pub fn plugin_in_addon(addon: Option<&[u8]>, build: Option<&str>) -> Result<Plug
     bundle_in_addon(addon, build, PLUGIN, "the A56's Metal")
 }
 
+/// The Adreno Metal plug-in in `addon`, as [`plugin_in_addon`] says it of the A56's.
+pub fn adreno_in_addon(addon: Option<&[u8]>, build: Option<&str>) -> Result<Plugin, String> {
+    bundle_in_addon(addon, build, "NativeAdrenoMetal", "the Adreno's Metal")
+}
+
 /// The A56's OpenGL ES bundle in `addon`, as [`plugin_in_addon`] says it of the Metal plug-in.
 pub fn gl_in_addon(addon: Option<&[u8]>, build: Option<&str>) -> Result<Plugin, String> {
     bundle_in_addon(addon, build, GL_PLUGIN, "the A56's OpenGL ES")

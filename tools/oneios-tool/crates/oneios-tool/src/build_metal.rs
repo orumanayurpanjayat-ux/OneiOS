@@ -78,14 +78,28 @@ impl<'a> MetalBuild<'a> {
         }
         let here = root.join("userland/metal");
         let hooks = here.join(format!("hooks/{}.json", options.target.replace(' ', "-")));
-        let work = options
-            .work
-            .clone()
-            .unwrap_or_else(|| root.join(if options.runtime == "rt" { "out/metal-rt" } else { "out/metal" }));
+        let work = options.work.clone().unwrap_or_else(|| {
+            root.join(match (options.runtime, options.target.ends_with(" 20F66")) {
+                (_, true) => "out/metal-20F66",
+                ("rt", false) => "out/metal-rt",
+                _ => "out/metal",
+            })
+        });
         fs::create_dir_all(&work)?;
         let work = work.canonicalize()?;
         let staged = work.join("root");
-        let ios = IosEnv::load(root)?;
+        let mut ios = IosEnv::load(root)?;
+        let ios16 = options.target.ends_with(" 20F66");
+        if ios16 {
+            if options.runtime != "624bab3" {
+                return Err("metal: 20F66 is ported to the 624bab3 runtime only".into());
+            }
+            ios.min = "16.5".into();
+            ios.target = "arm64-apple-ios16.5".into();
+            if std::env::var_os("IOS_TBD").is_none() {
+                ios.tbd = ios.repo.join("out/ios16-tbd");
+            }
+        }
         let mut paths = vec![here.join("shim")];
         paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
         let path = std::env::join_paths(paths)?;
@@ -138,11 +152,35 @@ impl<'a> MetalBuild<'a> {
             .env("CXX_arm64e_apple_ios", self.ios.dir.join("ios-clang++"))
             .env("AR_arm64e_apple_ios", &self.ar)
             .env("CARGO_TARGET_ARM64E_APPLE_IOS_LINKER", self.ios.dir.join("ios-clang"));
+        if self.ios16() {
+            command
+                .env("CC_aarch64_apple_ios", self.ios.dir.join("ios-clang"))
+                .env("CXX_aarch64_apple_ios", self.ios.dir.join("ios-clang++"))
+                .env("AR_aarch64_apple_ios", &self.ar)
+                .env("CARGO_TARGET_AARCH64_APPLE_IOS_LINKER", self.ios.dir.join("ios-clang"));
+        }
         self.ios.apply(&mut command);
         if self.ios.host != "Darwin" {
             command.env("SDKROOT", &self.ios.sdk);
         }
         command
+    }
+
+    fn ios16(&self) -> bool {
+        self.target.ends_with(" 20F66")
+    }
+
+    /// The pinned scripts' --target, which also names their build folders.
+    fn script_target(&self) -> &'static str {
+        if self.ios16() {
+            "ios16"
+        } else {
+            "ios27"
+        }
+    }
+
+    fn plugin_dir(&self) -> PathBuf {
+        self.staged.join(if self.ios16() { "build/adreno-metal-plugin16" } else { "build/adreno-metal-plugin27" })
     }
 
     fn git(&self, tree: &Path) -> Command {
@@ -283,6 +321,10 @@ impl<'a> MetalBuild<'a> {
 
         let plugin = self.staged.join("drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm");
         for (include, description) in PLUGIN_INCLUDES {
+            // DisplayWide.inc writes QuartzCore state at addresses from the hooks file; 20F66 has none.
+            if self.ios16() && *include == "userland/metal/DisplayWide.inc" {
+                continue;
+            }
             append_file(&self.root.join(include), &plugin)?;
             say(&format!("staged {include}: {description}"));
         }
@@ -322,8 +364,8 @@ impl<'a> MetalBuild<'a> {
 
     fn turnip(&self, jobs: usize) -> Result<()> {
         job::step("Metal Turnip");
-        let directory = self.staged.join("build/mesa-tu-ios27");
-        let record = self.staged.join("build/mesa-tu-ios27.cross-inputs");
+        let directory = self.staged.join(format!("build/mesa-tu-{}", self.script_target()));
+        let record = self.staged.join(format!("build/mesa-tu-{}.cross-inputs", self.script_target()));
         let wanted = self.turnip_cross_inputs()?;
         if directory.join("build.ninja").is_file()
             && record.is_file()
@@ -361,7 +403,7 @@ impl<'a> MetalBuild<'a> {
             self.command("python3", jobs).current_dir(&self.staged).args([
                 "scripts/build-turnip-darwin.py",
                 "--target",
-                "ios27",
+                self.script_target(),
             ]),
             "build Turnip",
         );
@@ -373,7 +415,7 @@ impl<'a> MetalBuild<'a> {
 
     fn plugin(&self, jobs: usize) -> Result<()> {
         job::step("Metal plugin");
-        let id_file = self.staged.join("build/mesa-tu-ios27/oneios-tu-build-id.txt");
+        let id_file = self.staged.join(format!("build/mesa-tu-{}/oneios-tu-build-id.txt", self.script_target()));
         if id_file.is_file() {
             let id = fs::read_to_string(&id_file)?.trim().to_string();
             if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -389,7 +431,7 @@ impl<'a> MetalBuild<'a> {
             self.command("python3", jobs).current_dir(&self.staged).args([
                 "scripts/build-adreno-metal-plugin.py",
                 "--target",
-                "ios27",
+                self.script_target(),
             ]),
             "build Metal plugin",
         )?;
@@ -398,7 +440,7 @@ impl<'a> MetalBuild<'a> {
 
     fn finish(&self) -> Result<()> {
         job::step("Metal bundle checks");
-        let built = self.staged.join("build/adreno-metal-plugin27/NativeAdrenoMetal.bundle");
+        let built = self.plugin_dir().join("NativeAdrenoMetal.bundle");
         let bundle = self.out.join("NativeAdrenoMetal.bundle");
         if !built.join("NativeAdrenoMetal").is_file() || !built.join("libvulkan_freedreno.dylib").is_file() {
             return Err(format!("metal: no built bundle in {}", built.display()).into());
@@ -412,7 +454,7 @@ impl<'a> MetalBuild<'a> {
         // The frontend's dSYM and link map beside the bundle (not in it, nor in the addon): the shipped binary keeps
         // only its exported names, so a `phone profile` of backboardd named its Rust frames after the nearest export
         // (zm127). With these, `llvm-symbolizer --obj OUT/NativeAdrenoMetal.dSYM` names them.
-        let plugin = self.staged.join("build/adreno-metal-plugin27");
+        let plugin = self.plugin_dir();
         let dsym = self.out.join("NativeAdrenoMetal.dSYM");
         if dsym.exists() {
             fs::remove_dir_all(&dsym)?;
@@ -430,6 +472,9 @@ impl<'a> MetalBuild<'a> {
         let tool = std::env::current_exe()?;
         let mut check = Command::new(tool);
         check.arg("ios").arg("macho-check");
+        if self.ios16() {
+            check.arg("--arch").arg("arm64");
+        }
         if guest_stubs {
             check.arg("--tbd").arg(&self.ios.tbd);
         } else {

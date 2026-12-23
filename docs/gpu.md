@@ -2217,6 +2217,32 @@ fixup left out: oneios-gpu-amd-gl=1, OneiOSRadeonGL answers its EAGLContext`. A 
 without the bundle keeps the fixup (the kernel would name a bundle that is not there). `oneios-gpu-amd-gl=0` in the
 conf keeps it too. Test: `ios16_coreimage_fixup_is_left_out_only_with_the_a56_gl_driver`.
 
+## iOS 16.5 (20F66) Metal on the S24 Ultra
+
+Status: host-tested only. The plug-in has not been compiled for 16.5 since it was ported to the Rust builder, and nothing here has been booted.
+
+Build on a machine with the iPhoneOS SDK (docs/building.md), after fetching the references the Metal build needs:
+
+```sh
+T=oneios-tool
+$T image fetch profiles/ios-16.5-a56.toml inputs/20F66 -j 8 --only systemos
+$T image apfs-copy inputs/20F66/096-04666-078.dmg System/Library/Caches/com.apple.dyld out/ios16-cache
+$T ios tbds --cache out/ios16-cache --out out/ios16-tbd
+$T build guest metal --build 20F66 --no-metal-rt
+$T phone addon out/guest-20F66-legacy/NativeAdrenoMetal.gpuaddon
+```
+
+Only the legacy 624bab3 bridge is ported. The other `build guest` actions refuse 20F66. No private QuartzCore
+addresses are known for this build, so `DisplayWide.inc` is left out and `reportDisplayState` is empty.
+
+A 16.5 image carries `oneios-gpu-metal=0`. xnuhost changes it to `=1` on an S24 Ultra when the KGSL renderer is up and
+the loaded add-on holds a 20F66 `NativeAdrenoMetal`. `boot-args-add=oneios-gpu-metal=0` keeps Metal off. The image's
+own add-on still wins over the runtime's. The refresh rate needs no change: the panel's 120 Hz is passed as
+`sheng-vsync=120` unless the image set or the command line gives another rate.
+
+Proof lines for a phone boot: `ios16: S24 Ultra: oneios-gpu-metal=1`, `oneios-display: refresh range 120..120 Hz
+(fixed)`, then `frame:`, `touch:` and `thermal:`.
+
 ## 6. Not done
 
 1. **Anything on the phone.** Run `gpuctl` first; then `xnuhost --gpu 3d` with a kernel that has `0005` and

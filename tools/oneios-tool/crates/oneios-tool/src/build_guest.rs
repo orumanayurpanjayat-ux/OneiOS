@@ -31,6 +31,9 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Build {
+    /// iPhone X iOS 16.5 (`build metal` only, with --no-metal-rt).
+    #[value(name = "20F66")]
+    F66,
     #[value(name = "24A446")]
     A446,
     #[value(name = "24B156")]
@@ -45,6 +48,7 @@ enum Build {
 impl Build {
     fn id(self) -> &'static str {
         match self {
+            Self::F66 => "20F66",
             Self::A446 => "24A446",
             Self::B156 => "24B156",
             Self::C69 => "24C69",
@@ -54,6 +58,7 @@ impl Build {
 
     fn device(self) -> &'static str {
         match self {
+            Self::F66 => "iPhone10,3",
             Self::B91034 => "iPhone19,4",
             Self::A446 | Self::B156 | Self::C69 => "iPhone18,2",
         }
@@ -297,6 +302,9 @@ fn execute(root: &Path, action: Action) -> Result<()> {
     };
     let build = settings.build;
     let metal_runtime = settings.resolved_runtime();
+    if matches!(build, Build::F66) && !(matches!(action, Action::Metal(_)) && metal_runtime == MetalRuntime::Legacy) {
+        return Err("20F66: only `build guest metal --build 20F66 --no-metal-rt` is ported".into());
+    }
     let runtime = metal_runtime.id();
     let suffix = metal_runtime.out_suffix();
     let out = settings.out.clone().unwrap_or_else(|| root.join("out").join(format!("guest-{}{suffix}", build.id())));

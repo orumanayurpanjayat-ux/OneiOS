@@ -49,6 +49,7 @@ $T build all --no-camera --no-sapd --no-fairplay     # explicitly omit those def
 $T build guest all --no-compat                        # explicitly omit the 4 compatibility dylibs from build guest all
 $T build guest metal --metal-rt                      # fallback: metal2vulkan-rt + Turnip
 $T build guest metal --no-metal-rt                   # legacy 624bab3 bridge (missing some current frontend ABI exports)
+$T build guest metal --build 20F66 --no-metal-rt     # iOS 16.5 on the S24 Ultra, experimental (docs/gpu.md)
 ```
 
 Run the runtime host suite explicitly with `$T build runtime --test`. The kernel command prints the path to pass as

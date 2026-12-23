@@ -45,7 +45,9 @@ mod fences;
 pub mod selftest;
 pub mod uapi;
 
-pub use addon::{bundle_targets, gl_in_addon, kernel_knows_gl, plugin_in_addon, Plugin, GL_PLUGIN, PLUGIN};
+pub use addon::{
+    adreno_in_addon, bundle_targets, gl_in_addon, kernel_knows_gl, plugin_in_addon, Plugin, GL_PLUGIN, PLUGIN,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;

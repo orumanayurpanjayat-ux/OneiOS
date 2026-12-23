@@ -1103,6 +1103,24 @@ impl Session {
                     crate::addon::runtime_addon(&config.runtime, self.image_set.as_ref().map(|s| s.build.as_str()))
                 }),
         };
+        // iOS 16.5 on the S24 Ultra: the image turns the Adreno accelerator off (it was made for the A56).
+        let build = self.image_set.as_ref().map(|s| s.build.as_str());
+        if build == Some("20F66") && config.host.is_some_and(|host| host.0.name == "galaxy-s24-ultra") {
+            let plugin = gpu3d_amdgpu::adreno_in_addon(addon.as_ref().map(|a| a.blob.as_slice()), build);
+            match plugin {
+                _ if !kgsl || !have_3d => logi!("ios16: no KGSL 3D renderer: Metal stays off"),
+                Err(why) => logi!("ios16: Metal stays off: {}", why),
+                Ok(_) => match config::ios16_adreno_metal_on(
+                    &mut config.boot_args,
+                    &config.boot_args_add,
+                    config::BOOT_ARGS_SIZE,
+                ) {
+                    Ok(true) => logi!("ios16: S24 Ultra: oneios-gpu-metal=1 (Adreno Metal plug-in for 20F66)"),
+                    Ok(false) => logi!("ios16: S24 Ultra: the boot arguments' oneios-gpu-metal= is kept"),
+                    Err(_) => logi!("ios16: no room in the boot arguments for oneios-gpu-metal=1"),
+                },
+            }
+        }
         let addon_has_activation =
             crate::addon::addon_has_file(addon.as_ref().map(|a| a.blob.as_slice()), crate::addon::ACTIVATION_DYLIB);
         let kernel_supports_compat = image
