@@ -283,6 +283,21 @@ fn by_name(n: &[u8]) -> Option<usize> {
     kEntries.iter().position(|e| e.name.as_bytes() == n)
 }
 
+const OID_NONE: u16 = u16::MAX;
+const OID_TABLE: [[u16; 128]; 10] = {
+    let mut tbl = [[OID_NONE; 128]; 10];
+    let mut i = 0;
+    while i < kEntries.len() {
+        let o0 = kEntries[i].oid[0];
+        let o1 = kEntries[i].oid[1];
+        if o0 > 0 && o0 < 10 && o1 >= 0 && o1 < 128 && tbl[o0 as usize][o1 as usize] == OID_NONE {
+            tbl[o0 as usize][o1 as usize] = i as u16;
+        }
+        i += 1;
+    }
+    tbl
+};
+
 fn by_oid(oid: &[c_int]) -> Option<usize> {
     let n = oid.len();
     if n == 1 && oid[0] >= kSyntheticBase && oid[0] < kSyntheticBase + kCount {
@@ -290,6 +305,10 @@ fn by_oid(oid: &[c_int]) -> Option<usize> {
     }
     if n != 2 {
         return None;
+    }
+    if oid[0] > 0 && oid[0] < 10 && oid[1] >= 0 && oid[1] < 128 {
+        let idx = OID_TABLE[oid[0] as usize][oid[1] as usize];
+        return (idx != OID_NONE).then_some(idx as usize);
     }
     kEntries.iter().position(|e| e.oid[0] == oid[0] && e.oid[1] == oid[1])
 }
@@ -918,5 +937,13 @@ mod tests {
         assert!(should_log_vmm_query(c"/usr/libexec/airplayd"));
         assert!(should_log_vmm_query(c"/usr/sbin/bluetoothd"));
         assert!(!should_log_vmm_query(c"/Applications/Weather.app/Weather"));
+
+        // Verify compile-time O(1) OID_TABLE matches linear search for every 2-element OID.
+        for e in kEntries {
+            if e.oid[0] != 0 {
+                let linear = kEntries.iter().position(|x| x.oid[0] == e.oid[0] && x.oid[1] == e.oid[1]);
+                assert_eq!(by_oid(&[e.oid[0], e.oid[1]]), linear, "oid mismatch for {}", e.name);
+            }
+        }
     }
 }

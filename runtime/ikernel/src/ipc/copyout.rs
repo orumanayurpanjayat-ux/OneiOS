@@ -105,6 +105,9 @@ impl Mappings {
         }
         self.0.push((addr, len));
         write(addr as *mut u8, bytes)?;
+        // Record OOL mapping in the mmap/OOL note pool so mach_vm_region hits in O(1)
+        // without opening /proc/self/maps (iDroid #1130).
+        crate::regions::add(addr, vm::round_up(len), true);
         Ok(addr)
     }
 

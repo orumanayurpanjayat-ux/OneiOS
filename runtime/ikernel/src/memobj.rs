@@ -292,7 +292,7 @@ static PURGEABLE_GENERATION: AtomicU64 = AtomicU64::new(1);
 const kEmptyLocal: LocalMap = lm(0, 0, 0, 0, 0, false, false, false);
 static g_local: Global<[LocalMap; kLocalMaps]> = Global::new([kEmptyLocal; kLocalMaps]);
 static g_local_used: Global<usize> = Global::new(0);
-static g_local_lock: AtomicBool = AtomicBool::new(false);
+static g_local_lock: crate::lock::Lock = crate::lock::Lock::new();
 static g_local_count: AtomicU32 = AtomicU32::new(0);
 static g_cow_count: AtomicU32 = AtomicU32::new(0);
 
@@ -365,7 +365,7 @@ impl LocalGuard {
     }
 
     pub(crate) fn new() -> Self {
-        while g_local_lock.swap(true, Ordering::Acquire) {}
+        g_local_lock.lock();
         LocalGuard
     }
 
@@ -485,7 +485,7 @@ impl LocalGuard {
 }
 impl Drop for LocalGuard {
     fn drop(&mut self) {
-        g_local_lock.store(false, Ordering::Release);
+        g_local_lock.unlock();
     }
 }
 
@@ -504,19 +504,19 @@ static g_completed: Global<[CompletedRemote; kCompletedRemote]> =
     Global::new([CompletedRemote { lo: 0, hi: 0, gen: 0 }; kCompletedRemote]);
 static g_completed_next: Global<u32> = Global::new(0);
 static g_completed_gen: Global<u64> = Global::new(0);
-static g_completed_lock: AtomicBool = AtomicBool::new(false);
+static g_completed_lock: crate::lock::Lock = crate::lock::Lock::new();
 static g_completed_count: AtomicU32 = AtomicU32::new(0);
 
 struct CompletedGuard;
 impl CompletedGuard {
     fn new() -> Self {
-        while g_completed_lock.swap(true, Ordering::Acquire) {}
+        g_completed_lock.lock();
         CompletedGuard
     }
 }
 impl Drop for CompletedGuard {
     fn drop(&mut self) {
-        g_completed_lock.store(false, Ordering::Release);
+        g_completed_lock.unlock();
     }
 }
 
@@ -624,7 +624,11 @@ fn wait_remote_slot(state: &AtomicU32) -> bool {
 
 fn mprotect(lo: u64, len: u64, prot: c_int) -> c_int {
     // SAFETY: changes the protection of guest range pages, as the C++ does.
-    unsafe { libc::mprotect(lo as *mut c_void, len as usize, prot) }
+    let r = unsafe { libc::mprotect(lo as *mut c_void, len as usize, prot) };
+    if r == 0 {
+        bump_maps_gen(lo, lo.saturating_add(len));
+    }
+    r
 }
 
 static ensure_done: AtomicBool = AtomicBool::new(false);
@@ -1058,6 +1062,7 @@ fn realize_remote_map(eid: i32, addr: u64, len: u64, offset: u64, prot: c_int, u
         vm::clear_cache(addr, addr + len);
     }
     vm::mark(addr, len, true);
+    bump_maps_gen(addr, addr.saturating_add(len));
     true
 }
 
@@ -1649,6 +1654,383 @@ fn is_shared_cache(path: &[u8]) -> bool {
     path.windows(b"/dyld_shared_cache".len()).any(|w| w == b"/dyld_shared_cache") || crate::loader::tsd::is_run(path)
 }
 
+// ---- Fast mach_vm_region lookup: PROCMAP_QUERY (Linux 6.11+) + generation-invalidated MapsSnap ----
+
+const PROCMAP_QUERY_VMA_READABLE: u64 = 0x01;
+const PROCMAP_QUERY_VMA_WRITABLE: u64 = 0x02;
+const PROCMAP_QUERY_VMA_EXECUTABLE: u64 = 0x04;
+const PROCMAP_QUERY_VMA_SHARED: u64 = 0x08;
+const PROCMAP_QUERY_COVERING_OR_NEXT_VMA: u64 = 0x10;
+// _IOWR('f', 17, struct procmap_query) on asm-generic Linux (x86_64 and aarch64).
+const PROCMAP_QUERY: libc::c_ulong = 0xc068_6611;
+
+#[repr(C)]
+#[derive(Default)]
+struct ProcmapQuery {
+    size: u64,
+    query_flags: u64,
+    query_addr: u64,
+    vma_start: u64,
+    vma_end: u64,
+    vma_flags: u64,
+    vma_page_size: u64,
+    vma_offset: u64,
+    inode: u64,
+    dev_major: u32,
+    dev_minor: u32,
+    vma_name_size: u32,
+    build_id_size: u32,
+    vma_name_addr: u64,
+    build_id_addr: u64,
+}
+
+const _: () = assert!(size_of::<ProcmapQuery>() == 104);
+
+static PROCMAP_QUERY_ENABLED: AtomicBool = AtomicBool::new(true);
+
+// Per-process VMA snapshot generation and ranged change log (iDroid #1634, #3257).
+static g_maps_gen: AtomicU64 = AtomicU64::new(1);
+const kMapsChanges: usize = 512;
+const kMapsChangeBusy: u64 = u64::MAX;
+
+struct MapsChange {
+    gen: AtomicU64,
+    lo: AtomicU64,
+    hi: AtomicU64,
+}
+
+impl MapsChange {
+    const fn new() -> Self {
+        Self { gen: AtomicU64::new(0), lo: AtomicU64::new(0), hi: AtomicU64::new(0) }
+    }
+}
+
+static g_maps_changes: [MapsChange; kMapsChanges] = [const { MapsChange::new() }; kMapsChanges];
+
+/// Advances the per-process VMA snapshot generation for a mapping change covering `[lo, hi)`.
+pub(crate) fn bump_maps_gen(lo: u64, hi: u64) {
+    let gen = g_maps_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let slot = &g_maps_changes[(gen as usize) % kMapsChanges];
+    let cur = slot.gen.load(Ordering::Relaxed);
+    if cur != kMapsChangeBusy
+        && slot.gen.compare_exchange(cur, kMapsChangeBusy, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    {
+        core::sync::atomic::fence(Ordering::Release);
+        slot.lo.store(lo, Ordering::Relaxed);
+        slot.hi.store(hi, Ordering::Relaxed);
+        slot.gen.store(gen, Ordering::Release);
+    }
+}
+
+/// Invalidates all cached VMA snapshots unconditionally (whole-range change).
+pub(crate) fn bump_maps_gen_all() {
+    bump_maps_gen(0, u64::MAX);
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SnapRegion {
+    lo: u64,
+    hi: u64,
+    offset: u64,
+    prot: c_int,
+    shared: bool,
+}
+
+#[derive(Default)]
+struct MapsSnap {
+    gen: u64,
+    single_gen: u64,
+    pid: i32,
+    single_probes: u32,
+    regs: Vec<SnapRegion>,
+    changed: Vec<(u64, u64)>,
+}
+
+thread_local! {
+    static g_maps_snap: core::cell::RefCell<MapsSnap> = core::cell::RefCell::new(MapsSnap::default());
+}
+
+enum ProcmapPoint {
+    Found(SnapRegion),
+    Empty,
+    NeedSnapshot,
+    Unsupported,
+}
+
+fn try_procmap_point(fd: c_int, start: u64, glo: u64, ghi: u64) -> ProcmapPoint {
+    if !PROCMAP_QUERY_ENABLED.load(Ordering::Relaxed) {
+        return ProcmapPoint::Unsupported;
+    }
+    let mut cur = start;
+    loop {
+        let mut q = ProcmapQuery {
+            size: size_of::<ProcmapQuery>() as u64,
+            query_flags: PROCMAP_QUERY_COVERING_OR_NEXT_VMA,
+            query_addr: cur,
+            ..Default::default()
+        };
+        let mut r;
+        loop {
+            // SAFETY: PROCMAP_QUERY reads/writes the 104-byte ProcmapQuery struct on a /proc/self/maps fd.
+            r = unsafe { libc::ioctl(fd, PROCMAP_QUERY as _, &mut q) };
+            if !(r < 0 && errno() == libc::EINTR) {
+                break;
+            }
+        }
+        if r < 0 {
+            let e = errno();
+            if e == libc::ENOENT {
+                return ProcmapPoint::Empty;
+            }
+            if matches!(e, libc::ENOTTY | libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL | libc::EACCES | libc::EPERM) {
+                PROCMAP_QUERY_ENABLED.store(false, Ordering::Relaxed);
+            }
+            return ProcmapPoint::Unsupported;
+        }
+        if q.vma_start >= ghi {
+            return ProcmapPoint::Empty;
+        }
+        let prot = (if q.vma_flags & PROCMAP_QUERY_VMA_READABLE != 0 { PROT_READ } else { 0 })
+            | (if q.vma_flags & PROCMAP_QUERY_VMA_WRITABLE != 0 { PROT_WRITE } else { 0 })
+            | (if q.vma_flags & PROCMAP_QUERY_VMA_EXECUTABLE != 0 { PROT_EXEC } else { 0 });
+        if prot == 0 {
+            if q.vma_end <= cur {
+                return ProcmapPoint::Empty;
+            }
+            cur = q.vma_end;
+            continue;
+        }
+        let clo = q.vma_start.max(glo);
+        let hi = q.vma_end;
+        let shared = (q.vma_flags & PROCMAP_QUERY_VMA_SHARED) != 0;
+        if ((clo | hi) & (vm::kPage - 1)) != 0 {
+            return ProcmapPoint::NeedSnapshot;
+        }
+        if !shared && q.inode != 0 && q.vma_offset >= vm::kPage && clo >= glo + vm::kPage {
+            let mut prev = ProcmapQuery {
+                size: size_of::<ProcmapQuery>() as u64,
+                query_flags: PROCMAP_QUERY_COVERING_OR_NEXT_VMA,
+                query_addr: clo - vm::kPage,
+                ..Default::default()
+            };
+            let mut pr;
+            loop {
+                // SAFETY: same PROCMAP_QUERY ioctl on the open /proc/self/maps fd.
+                pr = unsafe { libc::ioctl(fd, PROCMAP_QUERY as _, &mut prev) };
+                if !(pr < 0 && errno() == libc::EINTR) {
+                    break;
+                }
+            }
+            if pr == 0
+                && (prev.vma_end & (vm::kPage - 1)) != 0
+                && prev.inode == q.inode
+                && prev.dev_major == q.dev_major
+                && prev.dev_minor == q.dev_minor
+            {
+                return ProcmapPoint::NeedSnapshot;
+            }
+        }
+        return ProcmapPoint::Found(SnapRegion { lo: clo, hi, offset: q.vma_offset, prot, shared });
+    }
+}
+
+fn read_guest_maps_snapshot(glo: u64, ghi: u64, regs: &mut Vec<SnapRegion>) -> bool {
+    regs.clear();
+    let mut current: Option<(Region, Grows)> = None;
+    let push_region = |r: Region, out: &mut Vec<SnapRegion>| {
+        if r.hi > glo && r.lo < ghi {
+            out.push(SnapRegion { lo: r.lo.max(glo), hi: r.hi, offset: r.offset, prot: r.prot, shared: r.shared });
+        }
+    };
+    let opened = visit_maps_in(c"/proc/self/maps", glo, |lo, hi, offset, prot, shared, path| {
+        if lo >= ghi {
+            return false;
+        }
+        let path = trim_spaces(path);
+        let path = if path.starts_with(b"/") { path } else { b"" };
+        let mut next = Region { lo, hi, offset, prot, shared, path: path.to_vec() };
+        if let Some((mut r, grows)) = current.take() {
+            let joins = !next.shared && next.lo == r.hi && next.prot == r.prot;
+            let end = vm::round_up(r.hi);
+            match grows {
+                Grows::Zeroes if joins && next.path.is_empty() && next.hi >= end => {
+                    r.hi = end;
+                    if next.hi == end {
+                        current = Some((r, Grows::Rest));
+                        return true;
+                    }
+                    next.lo = end;
+                }
+                Grows::Rest
+                    if joins
+                        && next.path == r.path
+                        && next.hi & (vm::kPage - 1) == 0
+                        && next.offset == r.offset + (next.lo - r.lo) =>
+                {
+                    r.hi = next.hi;
+                    push_region(r, regs);
+                    return true;
+                }
+                _ => {}
+            }
+            push_region(r, regs);
+        }
+        if next.prot != libc::PROT_NONE {
+            let split = !next.shared && !next.path.is_empty() && next.hi & (vm::kPage - 1) != 0;
+            if split {
+                current = Some((next, Grows::Zeroes));
+            } else {
+                push_region(next, regs);
+            }
+        }
+        true
+    });
+    if let Some((r, _)) = current {
+        push_region(r, regs);
+    }
+    opened
+}
+
+fn snap_catch_up(snap: &mut MapsSnap, to: u64) -> bool {
+    const MAX_CHANGED: usize = 32;
+    if to.wrapping_sub(snap.gen) > kMapsChanges as u64 {
+        return false;
+    }
+    let mut cur_gen = snap.gen.wrapping_add(1);
+    while cur_gen != to.wrapping_add(1) {
+        let c = &g_maps_changes[(cur_gen as usize) % kMapsChanges];
+        let before = c.gen.load(Ordering::Acquire);
+        let lo = c.lo.load(Ordering::Relaxed);
+        let hi = c.hi.load(Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::Acquire);
+        if before != cur_gen || c.gen.load(Ordering::Relaxed) != cur_gen {
+            return false;
+        }
+        if lo == 0 && hi == u64::MAX {
+            return false;
+        }
+        if snap.changed.len() == MAX_CHANGED {
+            snap.changed.sort_unstable();
+            let mut best = 0usize;
+            let mut best_gap = u64::MAX;
+            for i in 0..snap.changed.len() - 1 {
+                let gap = snap.changed[i + 1].0.saturating_sub(snap.changed[i].1);
+                if gap < best_gap {
+                    best_gap = gap;
+                    best = i;
+                }
+            }
+            snap.changed[best].1 = snap.changed[best].1.max(snap.changed[best + 1].1);
+            snap.changed.remove(best + 1);
+        }
+        snap.changed.push((lo, hi));
+        cur_gen = cur_gen.wrapping_add(1);
+    }
+    snap.gen = to;
+    true
+}
+
+/// Fast VMA lookup for `mach_vm_region` / `mach_vm_region_recurse`:
+/// 1) Uses Linux 6.11+ `PROCMAP_QUERY` ioctl for single point queries without reading `/proc/self/maps`.
+/// 2) Falls back cleanly to a generation-invalidated per-thread `MapsSnap` with ranged change catch-up
+///    (so multi-region walks and Linux < 6.11 kernels avoid O(N^2) `/proc/self/maps` parsing).
+pub(crate) fn host_region_fast(want: u64, start: u64, end: u64) -> Option<(u64, u64, u64, c_int, bool)> {
+    if want >= end {
+        return None;
+    }
+    let at = want.max(start);
+    // Custom (non-guest) ranges (e.g. unit tests calling raw host mmap/mprotect outside kGuestLo..kGuestHi)
+    // bypass the guest generation cache and query the kernel directly via PROCMAP_QUERY or guest_region.
+    if start != vm::kGuestLo || end != vm::kGuestHi {
+        if PROCMAP_QUERY_ENABLED.load(Ordering::Relaxed) {
+            // SAFETY: NUL-terminated static path.
+            let fd = unsafe { libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            if fd >= 0 {
+                let res = try_procmap_point(fd, at, start, end);
+                // SAFETY: our fd.
+                unsafe { libc::close(fd) };
+                match res {
+                    ProcmapPoint::Found(r) => {
+                        return Some((r.lo.max(start), r.hi.min(end), r.offset, r.prot, r.shared))
+                    }
+                    ProcmapPoint::Empty => return None,
+                    ProcmapPoint::NeedSnapshot | ProcmapPoint::Unsupported => {}
+                }
+            }
+        }
+        let region = guest_region(c"/proc/self/maps", at, |r| r.prot != libc::PROT_NONE)??;
+        return (region.lo < end).then_some((
+            region.lo.max(start),
+            region.hi.min(end),
+            region.offset,
+            region.prot,
+            region.shared,
+        ));
+    }
+
+    let glo = start;
+    let ghi = end;
+    // SAFETY: getpid has no precondition.
+    let pid = unsafe { libc::getpid() };
+    g_maps_snap.with(|cell| {
+        let mut snap = cell.borrow_mut();
+        for _ in 0..2 {
+            let gen = g_maps_gen.load(Ordering::Acquire);
+            if snap.gen != 0 && snap.gen != gen && snap.pid == pid && !snap_catch_up(&mut snap, gen) {
+                snap.gen = 0;
+            }
+            if snap.gen != gen || snap.pid != pid {
+                snap.changed.clear();
+                if snap.single_gen != gen || snap.pid != pid {
+                    snap.single_gen = gen;
+                    snap.single_probes = 0;
+                }
+                if PROCMAP_QUERY_ENABLED.load(Ordering::Relaxed) && snap.single_probes < 2 {
+                    // SAFETY: NUL-terminated static path.
+                    let fd = unsafe { libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                    if fd < 0 {
+                        return None;
+                    }
+                    let res = try_procmap_point(fd, at, glo, ghi);
+                    // SAFETY: our fd.
+                    unsafe { libc::close(fd) };
+                    match res {
+                        ProcmapPoint::Found(r) => {
+                            snap.pid = pid;
+                            snap.single_probes += 1;
+                            return Some((r.lo.max(glo), r.hi.min(ghi), r.offset, r.prot, r.shared));
+                        }
+                        ProcmapPoint::Empty => {
+                            snap.pid = pid;
+                            snap.single_probes += 1;
+                            return None;
+                        }
+                        ProcmapPoint::NeedSnapshot | ProcmapPoint::Unsupported => {}
+                    }
+                }
+                if !read_guest_maps_snapshot(glo, ghi, &mut snap.regs) {
+                    snap.gen = 0;
+                    return None;
+                }
+                snap.gen = gen;
+                snap.pid = pid;
+                snap.single_probes = 0;
+            }
+            let idx = snap.regs.partition_point(|r| r.hi <= at);
+            if !snap.changed.is_empty() {
+                let (lo, hi) = if let Some(r) = snap.regs.get(idx) { (at.min(r.lo), r.hi) } else { (at, ghi) };
+                if snap.changed.iter().any(|&(c_lo, c_hi)| c_lo <= hi && c_hi >= lo) {
+                    snap.gen = 0;
+                    continue;
+                }
+            }
+            let r = snap.regs.get(idx)?;
+            return (r.lo < ghi).then_some((r.lo.max(glo), r.hi.min(ghi), r.offset, r.prot, r.shared));
+        }
+        None
+    })
+}
+
 pub(crate) fn trim_spaces(mut p: &[u8]) -> &[u8] {
     while let [b' ', rest @ ..] = p {
         p = rest;
@@ -2109,6 +2491,7 @@ fn commit_cow_guard(addr: u64, len: u64, idx: c_int, fd: c_int, orig_prot: c_int
     entry.entry_id = idx;
     entry.file_off = 0;
     entry.immutable = true;
+    bump_maps_gen(addr, addr.saturating_add(len));
     true
 }
 
@@ -2298,6 +2681,7 @@ pub fn prepare_write(addr: u64, len: u64) -> bool {
 
 /// Keeps the per-process VMA cache in sync with unmaps, overwrites, mprotect, fork, and exec.
 pub fn on_unmap(addr: u64, len: u64) {
+    bump_maps_gen(addr, addr.saturating_add(len));
     crate::regions::forget(&mut LocalGuard::new(), addr, addr.saturating_add(len));
     if len == 0 {
         return;
@@ -2391,6 +2775,7 @@ pub fn on_unmap(addr: u64, len: u64) {
 }
 
 pub fn on_protect(addr: u64, len: u64, new_prot: c_int) {
+    bump_maps_gen(addr, addr.saturating_add(len));
     crate::regions::forget(&mut LocalGuard::new(), addr, addr.saturating_add(len));
     if len == 0 {
         return;
@@ -2468,10 +2853,11 @@ fn clear_completed() {
 }
 
 pub fn reset_local() {
-    // Called during exec (single-threaded after fork): clear the spinlocks directly in case
+    // Called during exec (single-threaded after fork): clear locks directly in case
     // another parent thread held them at the moment of fork(), matching vm::reset().
+    bump_maps_gen_all();
     COPY_BUSY.store(false, Ordering::Relaxed);
-    g_local_lock.store(false, Ordering::Relaxed);
+    g_local_lock.reset();
     crate::regions::forget(&mut LocalGuard::new(), 0, u64::MAX);
     // SAFETY: single-threaded at exec (and tests).
     unsafe {
@@ -2480,15 +2866,16 @@ pub fn reset_local() {
     }
     g_local_count.store(0, Ordering::Relaxed);
     g_cow_count.store(0, Ordering::Relaxed);
-    g_completed_lock.store(false, Ordering::Relaxed);
+    g_completed_lock.reset();
     clear_completed();
 }
 
 pub fn reset_lock_after_fork() {
+    bump_maps_gen_all();
     COPY_BUSY.store(false, Ordering::Relaxed);
-    g_local_lock.store(false, Ordering::Relaxed);
+    g_local_lock.reset();
     crate::regions::forget(&mut LocalGuard::new(), 0, u64::MAX);
-    g_completed_lock.store(false, Ordering::Relaxed);
+    g_completed_lock.reset();
     clear_completed();
 }
 
@@ -2569,6 +2956,7 @@ fn map_snapshot_at(dst: u64, size: u64, idx: c_int, foff: u64, dst_prot: c_int, 
         )
     };
     if r != libc::MAP_FAILED {
+        bump_maps_gen(dst, dst.saturating_add(size));
         true
     } else {
         lg.remove_overlap_locked(dst, dst + size);
@@ -2922,6 +3310,7 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
             for s in &slices {
                 lg.insert_slot_locked(lm(s.lo, s.hi, idx, s.lo - addr, s.prot, false, true, false));
             }
+            bump_maps_gen(addr, addr.saturating_add(len));
         }
     }
 
@@ -3192,6 +3581,7 @@ pub fn map_entry(
             lg.insert_slot_locked(lm(addr, addr + len, index as c_int, offset, prot, true, false, true));
         }
     }
+    bump_maps_gen(addr, addr.saturating_add(len));
     *addr_io = addr;
     ilog!(kVm, "map memory entry %llu at %#llx+%#llx", index as c_ulonglong, addr as c_ulonglong, len as c_ulonglong);
     0
@@ -3470,6 +3860,7 @@ pub fn remap(
     if dst_prot & PROT_EXEC != 0 {
         vm::clear_cache(addr, addr + len);
     }
+    bump_maps_gen(addr, addr.saturating_add(len));
     *addr_io = addr + off_in_page;
     *cur = dst_prot;
     *max = dst_max;
@@ -4526,5 +4917,33 @@ mod tests {
             }
         }
         assert_eq!(ledger_of(2), Ledger::kNone);
+    }
+
+    #[test]
+    fn maps_snap_caches_across_distant_changes_and_invalidates_on_overlap() {
+        let saved_query = PROCMAP_QUERY_ENABLED.swap(false, Ordering::Relaxed);
+        let page = vm::kPage;
+        // Allocate two separated guest pages using vm::map_anon (which bumps ranged maps_gen).
+        let mut a = 0u64;
+        let mut far = 0u64;
+        assert_eq!(vm::map_anon(&mut a, 2 * page, 0, 1, PROT_READ | PROT_WRITE), 0);
+        assert_eq!(vm::map_anon(&mut far, page, 0, 1, PROT_READ), 0);
+        // Query a via host_region_fast (populates thread-local MapsSnap).
+        let r1 = host_region_fast(a, vm::kGuestLo, vm::kGuestHi).expect("a mapped");
+        assert!(r1.0 <= a && r1.1 >= a + 2 * page);
+        assert_eq!(r1.3, PROT_READ | PROT_WRITE);
+        // Changing `far` must not discard the cached snapshot for `a`, while querying `far` refreshes cleanly.
+        assert_eq!(vm::protect(far, page, PROT_READ | PROT_WRITE), 0);
+        let r_a_again = host_region_fast(a, vm::kGuestLo, vm::kGuestHi).expect("a still cached");
+        assert_eq!(r_a_again.3, PROT_READ | PROT_WRITE);
+        let r_far = host_region_fast(far, vm::kGuestLo, vm::kGuestHi).expect("far refreshed");
+        assert_eq!(r_far.3, PROT_READ | PROT_WRITE);
+        // Protecting `a` must be observed immediately.
+        assert_eq!(vm::protect(a, 2 * page, PROT_READ), 0);
+        let r_a_ro = host_region_fast(a, vm::kGuestLo, vm::kGuestHi).expect("a now RO");
+        assert_eq!(r_a_ro.3, PROT_READ);
+        vm::deallocate(a, 2 * page);
+        vm::deallocate(far, page);
+        PROCMAP_QUERY_ENABLED.store(saved_query, Ordering::Relaxed);
     }
 }

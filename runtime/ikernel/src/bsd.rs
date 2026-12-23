@@ -10,7 +10,7 @@ use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_long, c_void, CStr};
 use core::mem::{size_of, zeroed};
 use core::ptr;
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use libc::*;
 
@@ -152,7 +152,7 @@ fn disk_stat(st: &mut libc::stat, raw: bool, rdev: u32) {
 }
 
 unsafe fn at_path(dirfd: i64, p: u64, follow: bool, host_out: &mut [u8; path::kMax]) -> c_int {
-    unsafe { resolve_at(dirfd, p, follow, host_out, None, false) }
+    unsafe { resolve_at(dirfd, p, follow, host_out, None, false, None) }
 }
 
 /// A terminal separator in a metadata query names a directory, as if followed
@@ -165,7 +165,17 @@ pub(crate) unsafe fn metadata_path(
     host_out: &mut [u8; path::kMax],
     resolved: Option<&mut [u8; path::kMax]>,
 ) -> c_int {
-    unsafe { resolve_at(dirfd, p, follow, host_out, resolved, true) }
+    unsafe { resolve_at(dirfd, p, follow, host_out, resolved, true, None) }
+}
+
+unsafe fn metadata_path_stat(
+    dirfd: i64,
+    p: u64,
+    follow: bool,
+    host_out: &mut [u8; path::kMax],
+    st_out: &mut Option<libc::stat>,
+) -> c_int {
+    unsafe { resolve_at(dirfd, p, follow, host_out, None, true, Some(st_out)) }
 }
 
 unsafe fn resolve_at(
@@ -175,7 +185,11 @@ unsafe fn resolve_at(
     host_out: &mut [u8; path::kMax],
     resolved: Option<&mut [u8; path::kMax]>,
     metadata: bool,
+    mut st_out: Option<&mut Option<libc::stat>>,
 ) -> c_int {
+    if let Some(s) = st_out.as_deref_mut() {
+        *s = None;
+    }
     if p == 0 {
         return d::EFAULT_;
     }
@@ -190,16 +204,33 @@ unsafe fn resolve_at(
         }
         Some(cbuf(&base))
     };
-    let e = path::resolve(guest, follow || directory, host_out, resolved, base);
-    if e != 0 || !directory {
+    let mut local_st = None;
+    let e = if st_out.is_some() || directory {
+        path::resolve_stat(guest, follow || directory, host_out, resolved, base, &mut local_st)
+    } else {
+        path::resolve(guest, follow, host_out, resolved, base)
+    };
+    if e != 0 {
         return e;
     }
-    let mut st = unsafe { zeroed::<libc::stat>() };
-    if unsafe { lstat(cbuf(host_out).as_ptr(), &mut st) } != 0 {
-        return d::err(errno());
+    if directory {
+        let st = match local_st {
+            Some(st) => st,
+            None => {
+                let mut st = unsafe { zeroed::<libc::stat>() };
+                if unsafe { lstat(cbuf(host_out).as_ptr(), &mut st) } != 0 {
+                    return d::err(errno());
+                }
+                local_st = Some(st);
+                st
+            }
+        };
+        if st.st_mode & S_IFMT != S_IFDIR {
+            return d::ENOTDIR_;
+        }
     }
-    if st.st_mode & S_IFMT != S_IFDIR {
-        return d::ENOTDIR_;
+    if let Some(s) = st_out {
+        *s = local_st;
     }
     0
 }
@@ -492,10 +523,17 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
     }
 }
 
-unsafe fn do_stat(host_path: &CStr, follow: bool, out: u64) -> Sys {
+unsafe fn do_stat(host_path: &CStr, follow: bool, out: u64, pre_st: Option<&libc::stat>) -> Sys {
     unsafe {
         let mut st = zeroed::<libc::stat>();
-        let r = if follow { stat(host_path.as_ptr(), &mut st) } else { lstat(host_path.as_ptr(), &mut st) };
+        let r = if let Some(pre) = pre_st {
+            st = *pre;
+            0
+        } else if follow {
+            stat(host_path.as_ptr(), &mut st)
+        } else {
+            lstat(host_path.as_ptr(), &mut st)
+        };
         let mut raw = false;
         let mut rdev = 0;
         if r != 0 && errno() == ENOENT && disk_node(host_path, &mut raw, &mut rdev, None) {
@@ -634,6 +672,7 @@ fn do_mmap(a: &[u64]) -> Sys {
     if anon && !shared && prot == (PROT_READ | PROT_WRITE) {
         crate::regions::add(addr, len, true);
     }
+    memobj::bump_maps_gen(addr, addr.saturating_add(len));
     ilog!(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", addr, len, prot, flags, fd, off as u64);
     Sys::ok(addr)
 }
@@ -1601,16 +1640,14 @@ impl RwQueue {
 const kRwQueues: usize = 512;
 const kRwIdleSeconds: i64 = 10; // XNU frees a queue nobody used for this long
 static g_rw_queues: Global<[RwQueue; kRwQueues]> = Global::new([RwQueue::new(); kRwQueues]);
-static g_rw_lock: AtomicI32 = AtomicI32::new(0);
+static g_rw_lock: crate::lock::Lock = crate::lock::Lock::new();
 
 fn rw_table_lock() {
-    while g_rw_lock.swap(1, Ordering::Acquire) != 0 {
-        unsafe { sched_yield() };
-    }
+    g_rw_lock.lock();
 }
 
 fn rw_table_unlock() {
-    g_rw_lock.store(0, Ordering::Release);
+    g_rw_lock.unlock();
 }
 
 // The lock's queue, made if it has none. Null when every queue has waiters.
@@ -1950,16 +1987,17 @@ struct UlockWaiters {
 const kUlockSlots: usize = 512;
 static g_ulock_waiters: Global<[UlockWaiters; kUlockSlots]> =
     Global::new([UlockWaiters { addr: 0, n: 0 }; kUlockSlots]);
-static g_ulock_waiters_lock: AtomicI32 = AtomicI32::new(0);
+static g_ulock_waiters_lock: crate::lock::Lock = crate::lock::Lock::new();
 
 pub fn reset_sync_after_fork() {
     memobj::reset_lock_after_fork();
+    path::reset_sys_cache_after_fork();
     unsafe {
         for w in (*g_ulock_waiters.get()).iter_mut() {
             *w = UlockWaiters { addr: 0, n: 0 };
         }
     }
-    g_ulock_waiters_lock.store(0, Ordering::SeqCst);
+    g_ulock_waiters_lock.reset();
     for g in &g_mutex_grants {
         g.addr.store(0, Ordering::SeqCst);
         g.grants.store(0, Ordering::SeqCst);
@@ -1969,7 +2007,7 @@ pub fn reset_sync_after_fork() {
             *q = RwQueue::new();
         }
     }
-    g_rw_lock.store(0, Ordering::SeqCst);
+    g_rw_lock.reset();
 }
 
 fn psynch_mutexwait(m: u64) -> Sys {
@@ -2013,13 +2051,11 @@ fn psynch_mutexdrop(m: u64) -> Sys {
 }
 
 fn ulock_waiters_lock() {
-    while g_ulock_waiters_lock.swap(1, Ordering::Acquire) != 0 {
-        unsafe { sched_yield() };
-    }
+    g_ulock_waiters_lock.lock();
 }
 
 fn ulock_waiters_unlock() {
-    g_ulock_waiters_lock.store(0, Ordering::Release);
+    g_ulock_waiters_lock.unlock();
 }
 
 fn ulock_waiter_enter(addr: u64) {
@@ -2538,12 +2574,13 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         },
         B_stat64 | B_lstat64 | B_stat64_extended | B_lstat64_extended => unsafe {
             let mut hp = [0; path::kMax];
+            let mut st = None;
             let follow = matches!(num, B_stat64 | B_stat64_extended);
-            let e = metadata_path(d::AT_FDCWD_ as i64, a[0], follow, &mut hp, None);
+            let e = metadata_path_stat(d::AT_FDCWD_ as i64, a[0], follow, &mut hp, &mut st);
             if e != 0 {
                 return Sys::fail(e);
             }
-            let r = do_stat(cbuf(&hp), follow, a[1]);
+            let r = do_stat(cbuf(&hp), follow, a[1], st.as_ref());
             if r.err == 0 && matches!(num, B_stat64_extended | B_lstat64_extended) && a[3] != 0 {
                 ptr::write_unaligned(gp(a[3]), 0u64);
             }
@@ -2554,12 +2591,13 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 return Sys::fail(d::EINVAL_);
             }
             let mut hp = [0; path::kMax];
+            let mut st = None;
             let follow = a[3] as c_int & d::AT_SYMLINK_NOFOLLOW_ == 0;
-            let e = metadata_path(a[0] as i64, a[1], follow, &mut hp, None);
+            let e = metadata_path_stat(a[0] as i64, a[1], follow, &mut hp, &mut st);
             if e != 0 {
                 Sys::fail(e)
             } else {
-                do_stat(cbuf(&hp), follow, a[2])
+                do_stat(cbuf(&hp), follow, a[2], st.as_ref())
             }
         },
         B_access | B_faccessat => unsafe {
@@ -2700,7 +2738,11 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 vm::note_ro_cache_write(addr, len);
             }
             memobj::on_protect(addr, len, prot);
-            host(unsafe { mprotect(gp(addr), len as usize, prot) })
+            let r = host(unsafe { mprotect(gp(addr), len as usize, prot) });
+            if r.err == 0 {
+                memobj::bump_maps_gen(addr, addr.saturating_add(len));
+            }
+            r
         }
         B_mincore => {
             // mincore(addr, len, vec): a byte per (16 KiB) page: MINCORE_INCORE (1) when the page
@@ -3184,11 +3226,9 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 let data = gp::<u8>(a[3]);
                 reg.tsd_offset = ptr::read_unaligned(data.add(24).cast::<u32>());
                 reg.mach_thread_self_offset = ptr::read_unaligned(data.add(32).cast::<u32>());
-                // main_qos: the main thread's QoS as a pthread priority. A thread without one is
-                // given the legacy class when it registers (qos_class_main() is then
-                // QOS_CLASS_DEFAULT, never unspecified). XNU starts an app's main thread at
-                // user-interactive instead; spawn's process type is not kept here to tell.
-                let main_qos: u64 = (1u64 << (8 + 4 - 1)) | 0xff;
+                // main_qos: the main thread's QoS as a pthread priority. An app's main thread
+                // starts at user-interactive QoS, matching threads::reset_own_state_exec() (iDroid #4230).
+                let main_qos: u64 = crate::qos::main_priority(threads::current_process_is_app()) as u64;
                 let hint: u64 = 0x16f00_0000;
                 ptr::write_unaligned(data.add(16).cast::<u64>(), main_qos);
                 ptr::write_unaligned(data.add(40).cast::<u64>(), hint); // stack_addr_hint

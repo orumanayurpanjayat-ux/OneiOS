@@ -91,8 +91,9 @@ unsafe fn uncap_rlimit_best_effort(resource: libc::c_int) {
 /// - `PR_SET_TIMERSLACK = 1` ns (inherited across `execve`, `fork`, `clone` for 120 Hz pacing);
 /// - `PR_SET_THP_DISABLE = 0` (allows 2 MiB transparent huge pages);
 /// - full online CPU affinity mask (all cores, intersected by kernel with cpuset);
-/// - best-effort uncap of `RLIMIT_AS`, `RLIMIT_DATA`, and `RLIMIT_MEMLOCK` (zero artificial RAM caps).
-unsafe fn apply_child_tuning(cpu_mask: Option<&libc::cpu_set_t>) {
+/// - best-effort uncap of `RLIMIT_AS`, `RLIMIT_DATA`, and `RLIMIT_MEMLOCK` (zero artificial RAM caps);
+/// - optional boot-window inherited `uclamp.max` ceiling (lifted back to 1024 by `ThermalAlsLink` after boot).
+unsafe fn apply_child_tuning(cpu_mask: Option<&libc::cpu_set_t>, boot_uclamp_max: Option<u32>) {
     // SAFETY: prctl with integer arguments.
     unsafe {
         libc::prctl(libc::PR_SET_TIMERSLACK, CHILD_TIMER_SLACK_NS, 0, 0, 0);
@@ -109,6 +110,12 @@ unsafe fn apply_child_tuning(cpu_mask: Option<&libc::cpu_set_t>) {
         uncap_rlimit_best_effort(libc::RLIMIT_AS as libc::c_int);
         uncap_rlimit_best_effort(libc::RLIMIT_DATA as libc::c_int);
         uncap_rlimit_best_effort(libc::RLIMIT_MEMLOCK as libc::c_int);
+    }
+    if let Some(cap) = boot_uclamp_max {
+        // SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MAX (0x40).
+        // Applied before `apply_in_child` drops `CAP_SYS_NICE` so every forked boot thread inherits it from ms 0.
+        const UCLAMP_MAX_ONLY: u64 = 0x08 | 0x10 | 0x40;
+        let _ = crate::task::sched_setattr_uclamp(0, UCLAMP_MAX_ONLY, 0, cap);
     }
 }
 
@@ -150,6 +157,7 @@ pub fn spawn(argv: &[String], env: &[String], policy: &Policy) -> io::Result<Chi
     let (w, parent) = (write.as_raw_fd(), std::process::id() as libc::pid_t);
     let policy = *policy;
     let cpu_mask = prepare_all_cpus_mask();
+    let boot_uclamp_max = realtime::boot_init_uclamp_max();
     // SAFETY: fork; the child makes only async-signal-safe calls until execve or _exit.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
@@ -168,7 +176,7 @@ pub fn spawn(argv: &[String], env: &[String], policy: &Policy) -> io::Result<Chi
             if libc::getppid() != parent {
                 libc::_exit(127); // xnuhost ended between fork and here
             }
-            apply_child_tuning(cpu_mask.as_ref());
+            apply_child_tuning(cpu_mask.as_ref(), boot_uclamp_max);
             if realtime::apply_in_child(&policy).is_err() {
                 libc::_exit(126);
             }

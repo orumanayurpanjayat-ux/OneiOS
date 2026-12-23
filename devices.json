@@ -520,6 +520,29 @@
       ],
       "takeover": false,
       "tested": false
+    },
+    {
+      "devices": [
+        "e1s"
+      ],
+      "images": [
+        "24C69",
+        "24B156"
+      ],
+      "label": "Galaxy S24 Exynos (SM-S921B, s5e9945)",
+      "models": [
+        "SM-S921B"
+      ],
+      "name": "galaxy-s24-exynos",
+      "note": "Experimental iKernel profile for SM-S921B (e1s / s5e9945), offering iOS 27.3 (24C69) and 27.2.1 (24B156). A contributor reported Home Screen, touch and in-place return on prior builds including a separate memory-reclaim experiment; this compatibility-only branch has not been phone-tested. Camera remains unverified; hosted XNU stays 2D. A return that fails restarts the phone into One UI.",
+      "platforms": [
+        "erd9945"
+      ],
+      "socs": [
+        "s5e9945"
+      ],
+      "takeover": false,
+      "tested": false
     }
   ],
   "images": [

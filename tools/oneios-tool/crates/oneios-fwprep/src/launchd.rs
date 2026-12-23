@@ -13,9 +13,9 @@ use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write
 
 mod store_events;
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v31\n";
-const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v30\n";
-const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v31-noapp\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v32\n";
+const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v31\n";
+const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v32-noapp\n";
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App, /System/Cryptexes/App dangles: launchd spawns
@@ -153,8 +153,33 @@ const COMMCENTER_MOBILE_HELPER: &str = "com.apple.CommCenterMobileHelper";
 const CALLSERVICESD: &str = "com.apple.telephonyutilities.callservicesd";
 const CELLULAR_DISABLED_LABELS: &[&str] = &[COMMCENTER, COMMCENTER_MOBILE_HELPER, CALLSERVICESD];
 
+// Crash-looping SEP/APFS daemons, Apple Intelligence daemons (no Apple Neural Engine on Android),
+// and auxiliary symptomsd telemetry helpers (core com.apple.symptomsd remains on demand for Storefront).
+// Also pruned from existing launchd.plist caches during v32 upgrades in restore_pruned_jobs.
+const PRUNE_V32_DISABLED_LABELS: &[&str] = &[
+    "com.apple.fairplayd.A2",
+    "com.apple.fairplayd.T2",
+    "com.apple.lskdd",
+    "com.apple.fileindexerd",
+    "com.apple.intelligenceflowd",
+    "com.apple.intelligencecontextd",
+    "com.apple.intelligenceplatformd",
+    "com.apple.intelligencetasksd",
+    "com.apple.callintelligenced",
+    "com.apple.fitnessintelligenced",
+    "com.apple.servicesintelligenced",
+    "com.apple.symptomsd-diag",
+    "com.apple.symptomsd-darwin",
+    "com.apple.symptomsd.distributed",
+    "com.apple.symptomsd.helper",
+];
+
 pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
-    // Absent IOWatchdog, NVMe panic dump, CoreDevice TCP pairing, Neural Engine, SEP PRNG reseed.
+    // Absent SEP DRM co-processor variants / Live Streaming Key Delivery (exits 92 in 1 s crash loop
+    // without SEP), IOWatchdog, NVMe panic dump, CoreDevice TCP pairing, Neural Engine, SEP PRNG reseed.
+    "com.apple.fairplayd.A2",
+    "com.apple.fairplayd.T2",
+    "com.apple.lskdd",
     "com.apple.watchdogd",
     "com.apple.DumpPanic",
     "com.apple.dt.remotepairingdeviced",
@@ -236,6 +261,14 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.contextstored",
     "com.apple.suggestd",
     "com.apple.visualintelligenced",
+    // Apple Intelligence daemons with no Apple Neural Engine on Android.
+    "com.apple.intelligenceflowd",
+    "com.apple.intelligencecontextd",
+    "com.apple.intelligenceplatformd",
+    "com.apple.intelligencetasksd",
+    "com.apple.callintelligenced",
+    "com.apple.fitnessintelligenced",
+    "com.apple.servicesintelligenced",
     "com.apple.spotlightknowledged",
     "com.apple.spotlightknowledged.updater",
     "com.apple.parsecd",
@@ -289,12 +322,19 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.remoted",
     "com.apple.centaurid",
     "com.apple.networkserviceproxy",
+    // Auxiliary symptomsd telemetry helpers (keep core com.apple.symptomsd intact for Storefront).
+    "com.apple.symptomsd-diag",
+    "com.apple.symptomsd-darwin",
+    "com.apple.symptomsd.distributed",
+    "com.apple.symptomsd.helper",
     "com.apple.pfd",
     "com.apple.mediaanalysisd",
     // Widgets / Spotlight / Accessibility / Background indexers.
     "com.apple.AccessibilityUIServer",
     "com.apple.accessibility.axassetsd",
     "com.apple.corespotlightservice",
+    // Aborts immediately with ENODEV (20+ crash loops during boot without Apple APFS/HFS volume fsctls).
+    "com.apple.fileindexerd",
     "com.apple.spotlight.IndexAgent",
     "com.apple.remoteappintentsd",
     "com.apple.contacts.postersyncd",
@@ -445,6 +485,8 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
                     LAUNCHD_PRUNE_VERSION
                         | LAUNCHD_PRUNE_NOAPP_VERSION
                         | LAUNCHD_PREVIOUS_VERSION
+                        | b"p1-2-v31-noapp\n"
+                        | b"p1-2-v30\n"
                         | b"p1-2-v30-noapp\n"
                         | b"p1-2-v29\n"
                         | b"p1-2-v29-noapp\n"
@@ -590,6 +632,13 @@ pub fn restore_pruned_jobs(root: &Path, native_cellular: bool) -> Result<()> {
             .and_then(Value::into_dictionary)
             .ok_or_else(|| errorf!("launchd.plist.orig has no LaunchDaemons"))?;
         let mut changed = adapt_space_attribution(jobs);
+        let before_v32 = jobs.len();
+        jobs.retain(|_, val| {
+            let Some(spec) = val.as_dictionary() else { return true };
+            let label = spec.get("Label").and_then(Value::as_string).unwrap_or_default();
+            !PRUNE_V32_DISABLED_LABELS.contains(&label)
+        });
+        changed |= jobs.len() != before_v32;
         let app_cryptex = has_app_cryptex(root);
         if !app_cryptex {
             let before_len = jobs.len();
@@ -2468,5 +2517,120 @@ mod tests {
             let kept = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
             assert_eq!(kept["LaunchDaemons"].as_dictionary().unwrap().get(KEY), Some(&local));
         }
+    }
+
+    #[test]
+    fn v32_crash_loop_and_apple_intelligence_daemons_are_disabled_while_core_features_stay() {
+        let expected_disabled = [
+            "com.apple.fileindexerd",
+            "com.apple.lskdd",
+            "com.apple.fairplayd.A2",
+            "com.apple.fairplayd.T2",
+            "com.apple.intelligenceflowd",
+            "com.apple.intelligencecontextd",
+            "com.apple.intelligenceplatformd",
+            "com.apple.intelligencetasksd",
+            "com.apple.callintelligenced",
+            "com.apple.fitnessintelligenced",
+            "com.apple.servicesintelligenced",
+            "com.apple.symptomsd-diag",
+            "com.apple.symptomsd-darwin",
+            "com.apple.symptomsd.distributed",
+            "com.apple.symptomsd.helper",
+        ];
+        for label in expected_disabled {
+            assert!(LAUNCHD_DISABLED_LABELS.contains(&label), "{label} missing from LAUNCHD_DISABLED_LABELS");
+            assert!(disabled_labels(false).contains(&label), "{label} missing from iPhone disabled_labels");
+            assert!(disabled_labels(true).contains(&label), "{label} missing from watch disabled_labels");
+        }
+        // Core user-facing features must remain enabled on demand / kept.
+        for kept in [
+            "com.apple.symptomsd",
+            "com.apple.appstored",
+            "com.apple.itunesstored",
+            "com.apple.passd",
+            "com.apple.financed",
+            "com.apple.assistantd",
+            "com.apple.corespeechd",
+            "com.apple.siriactionsd",
+            "com.apple.linkd",
+            "com.apple.duetexpertd",
+            "com.apple.mobileassetd",
+            "com.apple.wifip2pd",
+            "com.apple.sharingd",
+            "com.apple.PerfPowerServices",
+            "com.apple.intelligentroutingd",
+            "com.apple.SpringBoard",
+        ] {
+            assert!(!LAUNCHD_DISABLED_LABELS.contains(&kept), "{kept} must not be in LAUNCHD_DISABLED_LABELS");
+        }
+
+        // Fresh pruning strips all 15 newly disabled jobs while keeping com.apple.symptomsd and core jobs.
+        let mut stock = Dictionary::new();
+        for label in expected_disabled {
+            stock.insert(
+                format!("/System/Library/LaunchDaemons/{label}.plist"),
+                dict([("Label", s(label)), ("MachServices", dict([(label, b(true))])), ("RunAtLoad", b(true))]),
+            );
+        }
+        let symptoms_key = "/System/Library/LaunchDaemons/com.apple.symptomsd.plist";
+        stock.insert(
+            symptoms_key.into(),
+            dict([
+                ("Label", s("com.apple.symptomsd")),
+                ("MachServices", dict([("com.apple.usymptomsd", b(true))])),
+                ("RunAtLoad", b(true)),
+            ]),
+        );
+        let original = dict([("LaunchDaemons", Value::Dictionary(stock))]);
+        let mut fresh = original.as_dictionary().unwrap().clone();
+        prune_launchd_doc(&mut fresh);
+        let fresh_jobs = fresh["LaunchDaemons"].as_dictionary().unwrap();
+        for label in expected_disabled {
+            assert!(
+                !fresh_jobs.contains_key(&format!("/System/Library/LaunchDaemons/{label}.plist")),
+                "{label} survived fresh prune"
+            );
+        }
+        assert!(fresh_jobs.contains_key(symptoms_key), "core com.apple.symptomsd was pruned");
+
+        // Existing v31 root upgrades cleanly: strips all 15 jobs from launchd.plist, disables them in
+        // disabled.plist, preserves com.apple.symptomsd and local custom jobs, and bumps the stamp.
+        let dir = TempDir::new();
+        let root = dir.path();
+        let xpc = root.join("System/Library/xpc");
+        let db = root.join("private/var/db/com.apple.xpc.launchd");
+        fs::create_dir_all(&xpc).unwrap();
+        fs::create_dir_all(&db).unwrap();
+        let cache = xpc.join("launchd.plist");
+        let mut v31_doc = original.as_dictionary().unwrap().clone();
+        let local = dict([("Label", s("com.example.local")), ("KeepAlive", b(true))]);
+        v31_doc
+            .get_mut("LaunchDaemons")
+            .unwrap()
+            .as_dictionary_mut()
+            .unwrap()
+            .insert("local.plist".into(), local.clone());
+        write_plist(xpc.join("launchd.plist.orig"), &original).unwrap();
+        write_plist(&cache, &Value::Dictionary(v31_doc)).unwrap();
+        fs::write(xpc.join(".launchd.pruned"), b"p1-2-v31-noapp\n").unwrap();
+
+        job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+        let upgraded = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
+        let jobs = upgraded["LaunchDaemons"].as_dictionary().unwrap();
+        for label in expected_disabled {
+            assert!(
+                !jobs.contains_key(&format!("/System/Library/LaunchDaemons/{label}.plist")),
+                "{label} survived v31 -> v32 upgrade"
+            );
+        }
+        assert!(jobs.contains_key(symptoms_key), "core com.apple.symptomsd missing after upgrade");
+        assert_eq!(jobs.get("local.plist"), Some(&local), "local custom job lost on upgrade");
+        assert_eq!(fs::read(xpc.join(".launchd.pruned")).unwrap(), launchd_prune_stamp(root));
+        let disabled = unmarshal(&fs::read(db.join("disabled.plist")).unwrap()).unwrap().into_dictionary().unwrap();
+        for label in expected_disabled {
+            assert_eq!(disabled.get(label), Some(&b(true)), "{label} not disabled in disabled.plist");
+        }
+        assert!(!disabled.contains_key("com.apple.symptomsd"));
     }
 }

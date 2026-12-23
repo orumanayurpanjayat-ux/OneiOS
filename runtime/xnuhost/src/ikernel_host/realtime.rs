@@ -77,10 +77,34 @@ pub const UCLAMP_MAX_UNBOUNDED: u32 = 1024;
 pub const BG_BACKOFF_MODERATE_UCLAMP_MAX: u32 = 512;
 pub const BG_BACKOFF_HEAVY_UCLAMP_MAX: u32 = 320;
 pub const BG_BACKOFF_TRAPPING_UCLAMP_MAX: u32 = 192;
+/// Inherited `uclamp.max` ceiling applied to `ikernel` (`launchd`) and `ikernel-gpuhost` at spawn during the initial
+/// boot storm (first ~28 s), keeping all 8 cores active at efficient mid-voltage OPPs (~1.8-2.2 GHz on SM8650)
+/// instead of slamming the 3.15-3.40 GHz turbo cliff to 95 C before `BgThermalBackoff` lifts it to 1024.
+/// `ONEIOS_BOOT_UCLAMP_MAX=0` (or `ONEIOS_THERMAL_BG_CAP=0`) disables it.
+pub const BOOT_INIT_UCLAMP_MAX: u32 = 480;
+
+/// Effective inherited boot-window `uclamp.max` ceiling (`None` when disabled via `ONEIOS_THERMAL_BG_CAP=0` or
+/// `ONEIOS_BOOT_UCLAMP_MAX=0`).
+pub fn boot_init_uclamp_max() -> Option<u32> {
+    if std::env::var_os("ONEIOS_THERMAL_BG_CAP").is_some_and(|v| v == "0") {
+        return None;
+    }
+    if let Ok(raw) = std::env::var("ONEIOS_BOOT_UCLAMP_MAX") {
+        let trimmed = raw.trim();
+        if trimmed == "0" {
+            return None;
+        }
+        if let Ok(v) = trimmed.parse::<u32>() {
+            return (v < UCLAMP_MAX_UNBOUNDED).then_some(v.max(BG_BACKOFF_TRAPPING_UCLAMP_MAX));
+        }
+    }
+    Some(BOOT_INIT_UCLAMP_MAX)
+}
 
 /// Process `comm` names (15-byte Linux task names) that always remain uncapped under background thermal backoff
-/// (including every process `kgsl_boost.rs`'s `UiClamp` may boost so `uclamp.max` never conflicts with `uclamp.min`).
-pub const THERMAL_BG_PROTECTED_COMMS: [&str; 24] = [
+/// (foreground UI, compositor, GPU, audio, media, and core system daemons; non-foreground `PosterBoard` /
+/// `*PosterEx*` / `WidgetRenderer_` background threads at `nice >= 0 && util_min == 0` are eligible for backoff).
+pub const THERMAL_BG_PROTECTED_COMMS: [&str; 22] = [
     "backboardd",
     "SpringBoard",
     "WindowServer",
@@ -90,7 +114,6 @@ pub const THERMAL_BG_PROTECTED_COMMS: [&str; 24] = [
     // Now Playing, Live Activities and media producers also run unboosted helper threads.
     "MediaRemoteUI",
     "mediaremoted",
-    "WidgetRenderer_",
     "chronod",
     "MobileSafari",
     "com.apple.WebKi",
@@ -103,7 +126,6 @@ pub const THERMAL_BG_PROTECTED_COMMS: [&str; 24] = [
     "UIKitSystem",
     "runningboardd",
     "CommCenter",
-    "PosterBoard",
     "OneiOS",
     "ikernel",
 ];
@@ -122,15 +144,83 @@ pub fn thermal_bg_uclamp_max(level: u32) -> u32 {
     }
 }
 
+/// Minimum nice threshold for post-boot proactive SoC background pacing (`thermal_link.rs`).
+/// Matches `ikernel/src/threads.rs`: `Default` Utility=5 / Background=10 / Maintenance=15, `ForegroundApp`
+/// Background=10 / Maintenance=14, and `BackgroundPoster` Utility=8+; leaves all foreground app threads
+/// (`-4..=4`), `MercuryPosterEx`/`PosterBoard` interactive threads (`4`), and app-launch daemons (`-2..=0`)
+/// completely uncapped so rapid app opening/closing stays at 120 FPS.
+pub const PROACTIVE_SOC_BG_MIN_NICE: i32 = 5;
+
+/// Whether a descendant `ikernel-gpuhost` thread is a background housekeeping worker (never a hot per-frame
+/// render/submit/scanout thread and never an on-demand `rvg-compile-*` shader compiler needed during app launches).
+pub fn is_thermal_bg_gpuhost_housekeeping_thread(thread_comm: &str) -> bool {
+    thread_comm.starts_with("disk_cache")
+        || thread_comm.starts_with("rgfx-q-bg")
+        || thread_comm.starts_with("rgfx-lane-bg")
+        || thread_comm.starts_with("rvg-views-age")
+        || thread_comm.starts_with("rvg-views-let-g")
+        || thread_comm.starts_with("reims-vgpu.prec")
+        || thread_comm.starts_with("reims-vgpu.heap")
+}
+
+/// Whether a descendant `ikernel-gpuhost` thread may be paced during the cold-boot storm (includes `rvg-compile-*`
+/// shader compilers and pool threads in addition to housekeeping workers).
+pub fn is_thermal_bg_gpuhost_thread(thread_comm: &str) -> bool {
+    is_thermal_bg_gpuhost_housekeeping_thread(thread_comm)
+        || thread_comm.starts_with("rvg-compile-")
+        || thread_comm.starts_with("reims-vgpu.grap")
+        || thread_comm.starts_with("rvg-pool-")
+}
+
 /// Whether a descendant thread may receive a background-only `uclamp.max` thermal ceiling.
 /// Strictly limited to unboosted `SCHED_OTHER` background daemon threads (`nice >= 0`, `util_min == 0`) outside the
 /// protected foreground/UI/compositor/GPU/audio/system process set.
 pub fn is_thermal_bg_backoff_eligible(policy: u32, nice: i32, util_min: u32, proc_comm: &str) -> bool {
-    policy == SCHED_OTHER
-        && nice >= 0
-        && util_min == 0
-        && !THERMAL_BG_PROTECTED_COMMS.contains(&proc_comm)
-        && !proc_comm.contains("PosterEx")
+    policy == SCHED_OTHER && nice >= 0 && util_min == 0 && !THERMAL_BG_PROTECTED_COMMS.contains(&proc_comm)
+}
+
+/// Thread-aware version of [`is_thermal_bg_backoff_eligible`] for sustained thermal pressure or cold-boot pacing.
+/// Keeps all protected processes uncapped; on `ikernel-gpuhost`, only paces shader compilers during the cold-boot
+/// storm (`include_gpu_compilers == true`), leaving on-demand app-launch shader compilation uncapped post-boot.
+pub fn is_thermal_bg_backoff_eligible_thread(
+    policy: u32,
+    nice: i32,
+    util_min: u32,
+    proc_comm: &str,
+    thread_comm: &str,
+    include_gpu_compilers: bool,
+) -> bool {
+    if policy != SCHED_OTHER || nice < 0 || util_min != 0 {
+        return false;
+    }
+    if proc_comm == "ikernel-gpuhost" {
+        return if include_gpu_compilers {
+            is_thermal_bg_gpuhost_thread(thread_comm)
+        } else {
+            is_thermal_bg_gpuhost_housekeeping_thread(thread_comm)
+        };
+    }
+    !THERMAL_BG_PROTECTED_COMMS.contains(&proc_comm)
+}
+
+/// Post-boot proactive SoC background pacing eligibility: strictly limited to genuine low-priority background/utility
+/// threads (`nice >= PROACTIVE_SOC_BG_MIN_NICE`, `util_min == 0`) and `ikernel-gpuhost` housekeeping workers.
+/// Never touches foreground apps (`nice -4..=4`), `MercuryPosterEx`/`PosterBoard` interactive threads (`nice 4`),
+/// app-launch daemons (`nice -2..=0`), or `rvg-compile-*` shader compilers.
+pub fn is_proactive_soc_bg_eligible_thread(
+    policy: u32,
+    nice: i32,
+    util_min: u32,
+    proc_comm: &str,
+    thread_comm: &str,
+) -> bool {
+    if policy != SCHED_OTHER || util_min != 0 {
+        return false;
+    }
+    if proc_comm == "ikernel-gpuhost" {
+        return is_thermal_bg_gpuhost_housekeeping_thread(thread_comm);
+    }
+    nice >= PROACTIVE_SOC_BG_MIN_NICE && !THERMAL_BG_PROTECTED_COMMS.contains(&proc_comm)
 }
 
 // Android libc does not expose this resource ID. Match the NDK's asm-generic/resource.h.
@@ -491,6 +581,12 @@ mod tests {
                 "{protected} must never be background-throttled"
             );
         }
-        assert!(!is_thermal_bg_backoff_eligible(SCHED_OTHER, 4, 0, "MercuryPosterEx"));
+        // Unboosted background threads of PosterBoard / PosterEx / WidgetRenderer_ are eligible, while
+        // boosted (util_min > 0) or foreground (nice < 0) threads stay protected.
+        assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 4, 0, "MercuryPosterEx"));
+        assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 0, 0, "PosterBoard"));
+        assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 4, 0, "WidgetRenderer_"));
+        assert!(!is_thermal_bg_backoff_eligible(SCHED_OTHER, 4, 512, "MercuryPosterEx"));
+        assert!(!is_thermal_bg_backoff_eligible(SCHED_OTHER, -4, 0, "PosterBoard"));
     }
 }

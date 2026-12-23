@@ -40,7 +40,7 @@ use qrtr::{Server, Socket};
 use sns::{Attrs, Sns, Suid};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -209,6 +209,10 @@ impl MotionCadence {
     fn new(hz: u32) -> Self {
         let period = Duration::from_nanos(1_000_000_000 / u64::from(hz.clamp(5, 200)));
         Self { period, next: None, pending: None, last_timestamp: None }
+    }
+
+    fn set_hz(&mut self, hz: u32) {
+        self.period = Duration::from_nanos(1_000_000_000 / u64::from(hz.clamp(5, 200)));
     }
 
     // True means an earlier pending frame was superseded, or this report was older than the latest one.
@@ -562,6 +566,8 @@ pub struct Hub {
     found: Found,
     sensors: Mutex<Vec<Sensor>>,
     hz: u32,
+    /// Dynamic guest-requested motion rate in Hz (`0` = use `self.hz`).
+    target_hz: AtomicU32,
     coalesce_motion: bool,
     batch_us: Option<u32>,
     timeout: Duration,
@@ -649,6 +655,15 @@ pub fn display_with_motion(on: bool, demand: MotionDemand) {
         lock(&ACTIVE).as_ref().filter(|active| active.follows_hosted_display).and_then(|active| active.hub.upgrade());
     if let Some(h) = hub {
         h.set_display(on, demand);
+    }
+}
+
+/// Update the active hosted motion stream rate (Hz, `0` restores `Options::hz`).
+pub fn set_motion_hz(hz: u32) {
+    let hub =
+        lock(&ACTIVE).as_ref().filter(|active| active.follows_hosted_display).and_then(|active| active.hub.upgrade());
+    if let Some(h) = hub {
+        h.set_motion_hz(hz);
     }
 }
 
@@ -785,6 +800,7 @@ impl Hub {
             found,
             sensors: Mutex::new(sensors),
             hz: o.hz.clamp(5, 200),
+            target_hz: AtomicU32::new(0),
             coalesce_motion: o.coalesce_motion,
             batch_us: (o.batch_ms != 0).then(|| o.batch_ms.min(1000) * 1000),
             timeout: o.timeout,
@@ -858,12 +874,31 @@ impl Hub {
         self.set_display(on, MotionDemand::ALL);
     }
 
-    fn set_display(&self, on: bool, demand: MotionDemand) {
+    /// Select which physical motion channels stream while the display is on (may be called before
+    /// [`Self::start_with`] to avoid starting unused IMU streams at boot).
+    pub fn set_display(&self, on: bool, demand: MotionDemand) {
         let requested = on.then(|| demand.with_heartbeat());
         let mut streams = lock(&self.streams);
         if *streams != requested {
             *streams = requested;
             self.poke();
+        }
+    }
+
+    /// Adjust the motion stream rate in Hz (`0` resets to `Options::hz`, otherwise clamped to `5..=200`).
+    pub fn set_motion_hz(&self, hz: u32) {
+        let clamped = if hz == 0 { 0 } else { hz.clamp(5, 200) };
+        if self.target_hz.swap(clamped, Relaxed) != clamped {
+            self.poke();
+        }
+    }
+
+    fn effective_hz(&self) -> u32 {
+        let target = self.target_hz.load(Relaxed);
+        if target == 0 {
+            self.hz
+        } else {
+            target.clamp(5, 200)
         }
     }
 
@@ -885,12 +920,38 @@ impl Hub {
     }
 
     fn rate(&self, sensor: &Sensor) -> f32 {
+        let hz = self.effective_hz();
         let target = match sensor.kind {
-            Kind::Mag => self.hz.min(25) as f32,
+            Kind::Mag => hz.min(25) as f32,
             Kind::Pressure => 1.0,
-            _ => self.hz as f32,
+            _ => hz as f32,
         };
         sns::pick_rate(sensor.attrs.as_ref(), target)
+    }
+
+    fn update_active_rates(&self, sensors: &mut [Sensor]) {
+        let service = self.found.service;
+        for s in sensors {
+            if !s.active || s.dead || s.on_change || !matches!(s.kind, Kind::Accel | Kind::Gyro | Kind::Mag) {
+                continue;
+            }
+            let hz = self.rate(s);
+            let prev = f32::from_bits(self.counts.requested_rate[s.kind.index()].load(Relaxed) as u32);
+            if (hz - prev).abs() < 0.01 {
+                continue;
+            }
+            self.counts.requested_rate[s.kind.index()].store(u64::from(hz.to_bits()), Relaxed);
+            self.counts.physical_rate[s.kind.index()].store(0, Relaxed);
+            if let Err(e) = s.start(&service, hz, self.batch_us, self.timeout) {
+                br_error!(
+                    "sensors: {}: rate update to {:.1} Hz failed: {}",
+                    s.kind.name(),
+                    hz,
+                    xh_core::sys::error_text(&e)
+                );
+                s.dead = true;
+            }
+        }
     }
 
     fn set_streams(
@@ -952,9 +1013,10 @@ impl Hub {
             _ => true,
         });
         let mut streams = *lock(&self.streams);
+        let mut cur_hz = self.effective_hz();
         self.set_streams(&mut sensors, streams, Socket::open);
         let mut m = Motion::default();
-        let mut cadence = (self.coalesce_motion && listeners.motion.is_some()).then(|| MotionCadence::new(self.hz));
+        let mut cadence = (self.coalesce_motion && listeners.motion.is_some()).then(|| MotionCadence::new(cur_hz));
         let mut buf = vec![0u8; qrtr::MAX_PACKET];
         let period = Duration::from_secs(60);
         let mut next_stats = Instant::now() + period;
@@ -993,10 +1055,21 @@ impl Hub {
                     break;
                 }
                 let want = *lock(&self.streams);
+                let next_hz = self.effective_hz();
+                let hz_changed = next_hz != cur_hz;
+                if hz_changed {
+                    cur_hz = next_hz;
+                    if let Some(c) = cadence.as_mut() {
+                        c.set_hz(cur_hz);
+                    }
+                }
                 if want != streams {
                     let was_off = streams.is_none();
                     streams = want;
                     self.set_streams(&mut sensors, streams, Socket::open);
+                    if hz_changed {
+                        self.update_active_rates(&mut sensors);
+                    }
                     m.retain_streams(streams, &mut cadence);
                     if was_off {
                         paused_ms += paused_since.take().map_or(0, |t| t.elapsed().as_millis());
@@ -1026,6 +1099,8 @@ impl Hub {
                     }
                     // Some ready descriptors may just have been closed. Rebuild the poll set.
                     continue;
+                } else if hz_changed {
+                    self.update_active_rates(&mut sensors);
                 }
             }
             for (&i, p) in live.iter().zip(&fds[1..]) {
@@ -1183,6 +1258,18 @@ impl Hub {
                     if e.msg_id == sns::MSG_PHYS_CONFIG_EVENT {
                         if let Some(hz) = sns::physical_sample_rate(e.payload) {
                             self.counts.physical_rate[kind.index()].store(u64::from(hz.to_bits()), Relaxed);
+                            if kind == Kind::Accel
+                                && raw_motion.is_none()
+                                && listeners.motion.is_some()
+                                && cadence.is_none()
+                            {
+                                let requested =
+                                    f32::from_bits(self.counts.requested_rate[kind.index()].load(Relaxed) as u32);
+                                let target = if requested > 0.0 { requested } else { self.effective_hz() as f32 };
+                                if hz > target * 1.1 {
+                                    *cadence = Some(MotionCadence::new(self.effective_hz()));
+                                }
+                            }
                         }
                         continue;
                     }
@@ -1286,7 +1373,7 @@ impl Hub {
             let near = if c.last_prox_near.load(Relaxed) { "near" } else { "far" };
             extra.push_str(&format!("; proximity {} events ({near})", d[8]));
         }
-        if self.coalesce_motion {
+        if self.coalesce_motion || d[9] != 0 {
             extra.push_str(&format!("; {} coalesced motion frames", d[9]));
         }
         // Distinguish configured request, hub's advertised physical sampling, and observed events.

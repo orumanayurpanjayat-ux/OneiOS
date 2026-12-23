@@ -21,6 +21,7 @@ pub mod color_transform;
 pub mod control_link;
 pub mod devices;
 pub mod gnss_link;
+mod gpu_warmup;
 pub mod haptic;
 pub mod hid;
 pub mod kgsl_boost;

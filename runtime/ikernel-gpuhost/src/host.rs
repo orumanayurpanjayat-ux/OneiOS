@@ -430,11 +430,29 @@ fn sched_setattr_uclamp(tid: i32, util_min: u32) -> bool {
     unsafe { libc::syscall(libc::SYS_sched_setattr, tid, &raw const attr, 0u32) == 0 }
 }
 
+const K_COMPILE_NICE: i32 = 4;
+
+fn strip_comm_newline(comm: &[u8]) -> &[u8] {
+    comm.strip_suffix(b"\n").unwrap_or(comm)
+}
+
+fn is_worker_comm(comm: &[u8], prefix: &[u8]) -> bool {
+    strip_comm_newline(comm).strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with(b"-"))
+}
+
+fn is_indexed_comm(comm: &[u8], prefix: &[u8]) -> bool {
+    strip_comm_newline(comm)
+        .strip_prefix(prefix)
+        .is_some_and(|rest| !rest.is_empty() && rest.iter().all(u8::is_ascii_digit))
+}
+
 /// Whether a `/proc/self/task/<tid>/comm` name belongs to a hot per-frame GPU/display thread that should run with
 /// `nice -8` + `uclamp.min = 768` on Big/Prime cores. Matches the `<= 15`-byte Android `PR_SET_NAME` comms given to
-/// Reims's control, vblank refresh, ring-0, and compositor queue/lane threads (`rgfx-ctrl`, `rgfx-vbl`, `rgfx-ring0`,
-/// `rgfx-q-ui`, `rgfx-lane-ui`), while never matching `"reims-vgpu.grap"` (the shader compile pool) or background
-/// queue/lane workers (`rgfx-q-bg`, `rgfx-lane-bg`).
+/// Reims's control, vblank refresh, ring-0, compositor queue/lane, helper, surface, completion-handoff, staged-copy,
+/// and indexed views workers (`rgfx-ctrl`, `rgfx-vbl`, `rgfx-ring0`, `rgfx-q-ui`, `rgfx-lane-ui`, `reims-vgpu.rt-h`,
+/// `rvg-into-pages-`, `reims-vgpu.page`, `rvg-views-<digits>`, `rvg-helper`, `rvg-surfaces-*`), while never matching
+/// `"reims-vgpu.grap"` (ambiguous pre-rename prefix), `"rvg-compile-*"`, `"rvg-views-age"`, `"rvg-views-let-g"`, or
+/// background queue/lane workers (`rgfx-q-bg`, `rgfx-lane-bg`).
 pub(crate) fn is_hot_gpu_thread_comm(comm: &[u8]) -> bool {
     comm.starts_with(b"reims-vgpu.wind")
         || comm.starts_with(b"m2v-submit")
@@ -447,6 +465,19 @@ pub(crate) fn is_hot_gpu_thread_comm(comm: &[u8]) -> bool {
         || comm.starts_with(b"rgfx-ring0")
         || comm.starts_with(b"rgfx-q-ui")
         || comm.starts_with(b"rgfx-lane-ui")
+        || comm.starts_with(b"reims-vgpu.rt-h")
+        || comm.starts_with(b"rvg-into-pages-")
+        || comm.starts_with(b"reims-vgpu.page")
+        || is_indexed_comm(comm, b"rvg-views-")
+        || is_worker_comm(comm, b"rvg-helper")
+        || comm.starts_with(b"rvg-surfaces-")
+}
+
+/// Whether a `/proc/self/task/<tid>/comm` name belongs to a background shader compile worker (`rvg-compile-*`),
+/// deprioritized to `nice +4` without P-core affinity pinning so shader compiles never steal Prime/Big cores from
+/// UI frames (iDroid #3226). Leaves ambiguous `reims-vgpu.grap` untouched before its `rvg-*` rename.
+pub(crate) fn is_compile_thread_comm(comm: &[u8]) -> bool {
+    comm.starts_with(b"rvg-compile-")
 }
 
 /// Normal-CFS `(nice, uclamp_min, pin_p_cores)` profile for a `gpulink` connection thread based on the guest client.
@@ -471,6 +502,8 @@ fn client_thread_profile(compositor: bool, draws_poster: bool, name: &str) -> (i
 struct PlacementScan {
     last: Option<Instant>,
     placed: HashMap<i32, Vec<u8>>,
+    background: HashMap<i32, Vec<u8>>,
+    bg_refused: HashMap<i32, Vec<u8>>,
 }
 
 impl PlacementScan {
@@ -480,6 +513,8 @@ impl PlacementScan {
         refresh_plan: impl FnOnce() -> bool,
         discover: impl FnOnce() -> std::io::Result<I>,
         mut place: impl FnMut(i32) -> bool,
+        mut deprioritize_compile: impl FnMut(i32) -> Result<(), i32>,
+        mut on_bg_refused: impl FnMut(i32, &[u8], i32),
     ) {
         if self.last.is_some_and(|last| now.duration_since(last) < Duration::from_millis(500)) {
             return;
@@ -489,22 +524,50 @@ impl PlacementScan {
             self.placed.clear();
         }
         let Ok(threads) = discover() else { return };
-        self.placed = threads
-            .filter(|(tid, comm)| is_hot_gpu_thread_comm(comm) && (self.placed.get(tid) == Some(comm) || place(*tid)))
-            .collect();
+        let mut next_placed = HashMap::new();
+        let mut next_background = HashMap::new();
+        let mut next_bg_refused = HashMap::new();
+        for (tid, comm) in threads {
+            if is_hot_gpu_thread_comm(&comm) {
+                if self.placed.get(&tid) == Some(&comm) || place(tid) {
+                    next_placed.insert(tid, comm);
+                }
+            } else if is_compile_thread_comm(&comm) {
+                if self.background.get(&tid) == Some(&comm) {
+                    next_background.insert(tid, comm);
+                } else {
+                    match deprioritize_compile(tid) {
+                        Ok(()) => {
+                            next_background.insert(tid, comm);
+                        }
+                        Err(err) => {
+                            if self.bg_refused.get(&tid) != Some(&comm) {
+                                on_bg_refused(tid, &comm, err);
+                            }
+                            next_bg_refused.insert(tid, comm);
+                        }
+                    }
+                }
+            }
+        }
+        self.placed = next_placed;
+        self.background = next_background;
+        self.bg_refused = next_bg_refused;
     }
 }
 
 /// The big.LITTLE placement of this process's render/display threads: a thread that wakes per frame gets the render
 /// priority (`SCHED_OTHER` nice + `uclamp.min`, never realtime), and on a heterogeneous CPU the performance cores.
+/// Background shader compile workers (`rvg-compile-*`) are lowered to `nice +4` without P-core affinity pinning.
 struct GpuPerf {
+    say: fn(&str),
     plan: Mutex<Option<affinity::Plan>>,
     scan_lock: Mutex<PlacementScan>,
 }
 
 impl GpuPerf {
-    fn new() -> Self {
-        Self { plan: Mutex::default(), scan_lock: Mutex::default() }
+    fn new(say: fn(&str)) -> Self {
+        Self { say, plan: Mutex::default(), scan_lock: Mutex::default() }
     }
 
     fn init(&self) {
@@ -524,9 +587,18 @@ impl GpuPerf {
         }
     }
 
+    fn deprioritize_compile_tid(tid: i32) -> Result<(), i32> {
+        // SAFETY: setpriority on a live thread id has no memory safety preconditions.
+        if unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, K_COMPILE_NICE) } == 0 {
+            Ok(())
+        } else {
+            Err(crate::scanout::errno())
+        }
+    }
+
     /// Each thread of this process whose work is a frame's: its window draw, its submissions and their completions.
-    /// Never `"reims-vgpu.grap"`: Linux truncates a thread's comm to 15 bytes, so the background shader compile pool
-    /// (`"reims-vgpu.graphics-compile-0..3"`) shares that prefix and is no part of a frame.
+    /// Background shader compile workers (`rvg-compile-*`) receive `nice +4` without P-core pinning; `"reims-vgpu.grap"`
+    /// is left untouched before its `rvg-*` rename.
     fn apply_placement(&self) {
         let mut scan = self.scan_lock.lock().unwrap_or_else(|e| e.into_inner());
         scan.refresh(
@@ -541,6 +613,14 @@ impl GpuPerf {
                 }))
             },
             |tid| self.boost_tid(tid, -8, 768, true),
+            Self::deprioritize_compile_tid,
+            |tid, comm, err| {
+                let name = String::from_utf8_lossy(strip_comm_newline(comm));
+                (self.say)(&format!(
+                    "the CPU placement: the background priority for {name} ({err}) on tid {tid} was refused; \
+                     the next scan tries it again"
+                ));
+            },
         );
     }
 }
@@ -670,8 +750,18 @@ struct SurfaceBlock {
 struct EventPort {
     exporting: bool,
     exported: bool,
+    display_ready: bool,
     display_obj: u64,
     value: u64,
+}
+
+impl EventPort {
+    fn imported(&mut self, initial: u64) {
+        if self.value < initial {
+            self.value = initial;
+        }
+        self.display_ready = true;
+    }
 }
 
 /// Immutable/atomic identity + condvar of a guest client, held by every connection thread serving it.
@@ -839,6 +929,9 @@ struct HostState {
     next_context: u32,
     id_owners: IdOwners,
     events: BTreeMap<u64, EventPort>,
+    /// Reverse index (`display_obj -> port name`) so `take_display_ring` resolves listen-queue signals in O(1)
+    /// instead of scanning every `EventPort` (iDroid #3107).
+    display_events: HashMap<u64, u64>,
     event_names: u64,
     display_context: u32,
     display_queue: u64,
@@ -858,10 +951,53 @@ impl HostState {
             next_context: 1,
             id_owners: [0; RGFX_RESOURCE_ID_SMALL_CHUNKS as usize],
             events: BTreeMap::new(),
+            display_events: HashMap::new(),
             event_names: 0,
             display_context: 0,
             display_queue: 0,
         }
+    }
+
+    fn link_display_event(&mut self, name: u64, obj: u64) -> bool {
+        let Some(e) = self.events.get_mut(&name) else { return false };
+        if !e.exported {
+            return false;
+        }
+        if e.display_obj != 0 {
+            self.display_events.remove(&e.display_obj);
+        }
+        e.display_obj = obj;
+        e.display_ready = false;
+        self.display_events.insert(obj, name);
+        true
+    }
+
+    fn unlink_display_event(&mut self, name: u64) {
+        if let Some(e) = self.events.get_mut(&name) {
+            if e.display_obj != 0 {
+                self.display_events.remove(&e.display_obj);
+            }
+            e.display_obj = 0;
+            e.display_ready = false;
+        }
+    }
+
+    fn remove_event(&mut self, name: u64) -> Option<EventPort> {
+        let e = self.events.remove(&name)?;
+        if e.display_obj != 0 {
+            self.display_events.remove(&e.display_obj);
+        }
+        Some(e)
+    }
+
+    fn advance_display_event(&mut self, obj: u64, value: u64) -> bool {
+        let Some(&name) = self.display_events.get(&obj) else { return false };
+        let Some(e) = self.events.get_mut(&name) else { return false };
+        if e.display_obj != obj || e.value >= value {
+            return false;
+        }
+        e.value = value;
+        true
     }
 
     /// Whether the buffer `seqno` of queue `queue` still runs (`lock` held): not where the queue is gone.
@@ -1025,6 +1161,8 @@ pub struct Host {
     display_lock: Mutex<DisplayState>,
     display_complete: AtomicU64,
     display_consumed: AtomicU64,
+    /// Last guest nominal refresh period (ns) observed on `PRESENT`, used by `DisplayPace` on `EVENT_SIGNAL`.
+    guest_period_ns: AtomicU64,
 
     surface_lock: Mutex<SurfaceState>,
     surface_changed: Condvar,
@@ -1077,6 +1215,7 @@ impl Host {
             display_lock: Mutex::new(DisplayState { failed: false, ids: 1 }),
             display_complete: AtomicU64::new(0),
             display_consumed: AtomicU64::new(0),
+            guest_period_ns: AtomicU64::new(0),
             surface_lock: Mutex::new(SurfaceState::default()),
             surface_changed: Condvar::new(),
             presents_not_drawn: AtomicU64::new(0),
@@ -1085,7 +1224,7 @@ impl Host {
             present_lock: Mutex::new(PresentState::default()),
             copy_changed: Condvar::new(),
             size_cache_lock: Mutex::new(SizeCache::default()),
-            perf: GpuPerf::new(),
+            perf: GpuPerf::new(say_fn),
             pipelines_refused: AtomicU32::new(0),
         })
     }
@@ -1258,6 +1397,19 @@ impl Host {
         let surfaces_in_place = ram_size != 0
             && (features & RGFX_FEATURE_SURFACE_PAGES) != 0
             && (features & RGFX_FEATURE_SURFACE_CACHE) != 0;
+
+        if let Some(ref display_out) = display {
+            let weak_rel = Arc::downgrade(self);
+            let weak_admit = Arc::downgrade(self);
+            display_out.set_release_callback(
+                Arc::new(move |name, value| {
+                    if let Some(host) = weak_rel.upgrade() {
+                        let _ = host.display_signal(name, value);
+                    }
+                }),
+                Some(Arc::new(move |name| weak_admit.upgrade().is_some_and(|host| host.display_event_admit(name)))),
+            );
+        }
 
         let started = Started {
             device,
@@ -1560,6 +1712,27 @@ impl Host {
         let ring = unsafe { s.region().add(at as usize) };
         let mut display_consumed = self.display_consumed.load(Ordering::Relaxed);
         let ring_size = K_DISPLAY_RING as u64;
+        let mut signals = [(0u64, 0u64); 64];
+        let mut count = 0usize;
+        let flush_signals = |signals: &[(u64, u64); 64], count: &mut usize| {
+            if *count == 0 {
+                return;
+            }
+            let advanced = {
+                let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut advanced = false;
+                for &(obj, val) in &signals[..*count] {
+                    if st.advance_display_event(obj, val) {
+                        advanced = true;
+                    }
+                }
+                advanced
+            };
+            *count = 0;
+            if advanced {
+                self.events_changed.notify_all();
+            }
+        };
         loop {
             let produced = unsafe { load64(ring.add(K_PRODUCER)) };
             while display_consumed != produced {
@@ -1570,6 +1743,7 @@ impl Host {
                 let w0 = u32::from_le_bytes(words[0..4].try_into().unwrap());
                 let w1 = u32::from_le_bytes(words[4..8].try_into().unwrap());
                 if w1 < 8 || w1 % 8 != 0 || (w1 as u64) > ring_size - (display_consumed % ring_size) {
+                    flush_signals(&signals, &mut count); // the valid prefix has already been consumed
                     self.say(&format!("a broken record on the display's ring (type {w0}, size {w1})"));
                     self.display_complete.store(0, Ordering::Release);
                     return;
@@ -1582,24 +1756,18 @@ impl Host {
                     sig_obj = get(&buf, RgfxEventSignalled_obj_id);
                     sig_val = get(&buf, RgfxEventSignalled_value);
                 }
+                if sig_obj != 0 {
+                    signals[count] = (sig_obj, sig_val); // snapshot before publishing reusable ring space
+                    count += 1;
+                }
                 display_consumed += w1 as u64;
                 self.display_consumed.store(display_consumed, Ordering::Relaxed);
                 unsafe { store64(ring.add(K_CONSUMER), display_consumed) };
-                if sig_obj == 0 {
-                    continue;
-                }
-                let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                let mut advanced = false;
-                for e in st.events.values_mut() {
-                    if e.display_obj == sig_obj && e.value < sig_val {
-                        e.value = sig_val;
-                        advanced = true;
-                    }
-                }
-                if advanced {
-                    self.events_changed.notify_all();
+                if count == signals.len() {
+                    flush_signals(&signals, &mut count);
                 }
             }
+            flush_signals(&signals, &mut count); // wake dependents before arming or taking another producer snapshot
             unsafe { store32(ring.add(K_ARMED), 1) };
             std::sync::atomic::fence(Ordering::SeqCst);
             if unsafe { load64(ring.add(K_PRODUCER)) } == display_consumed {
@@ -1700,8 +1868,22 @@ impl Host {
         out_seqno: Option<&mut u64>,
         gone: G,
     ) -> i32 {
-        self.post_internal(msg, reply_type, reply_out, out_seqno, gone, None)
+        self.post_internal(msg, reply_type, reply_out, out_seqno, gone, None, None)
     }
+
+    fn post_with_closed<G: FnMut() -> bool>(
+        &self,
+        msg: Vec<u8>,
+        reply_type: u32,
+        reply_out: Option<&mut Vec<u8>>,
+        out_seqno: Option<&mut u64>,
+        gone: G,
+        closed: &AtomicBool,
+    ) -> i32 {
+        self.post_internal(msg, reply_type, reply_out, out_seqno, gone, None, Some(closed))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn post_internal<G: FnMut() -> bool>(
         &self,
         mut msg: Vec<u8>,
@@ -1710,6 +1892,7 @@ impl Host {
         out_seqno: Option<&mut u64>,
         mut gone: G,
         release: Option<(u64, u64)>,
+        closed: Option<&AtomicBool>,
     ) -> i32 {
         let s = self.started();
         let data = RGFX_CONTROL_RING_DATA_SIZE;
@@ -1777,6 +1960,11 @@ impl Host {
         let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut r = K_IO_RETURN_SUCCESS;
         while !st.waiters.get(&seqno).is_some_and(|w| w.done) {
+            // Detach may have notified after waiter registration and before this wait, or while gone() ran (iDroid #3065).
+            if closed.is_some_and(|c| c.load(Ordering::Acquire)) {
+                r = K_IO_RETURN_ABORTED;
+                break;
+            }
             let (guard, _) = ready.wait_timeout(st, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner());
             st = guard;
             if st.waiters.get(&seqno).is_some_and(|w| w.done) {
@@ -1785,8 +1973,10 @@ impl Host {
             drop(st); // (the caller's question may post)
             let is_gone = gone();
             st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            if is_gone && !st.waiters.get(&seqno).is_some_and(|w| w.done) {
-                r = K_IO_RETURN_ABORTED;
+            if is_gone {
+                if !st.waiters.get(&seqno).is_some_and(|w| w.done) {
+                    r = K_IO_RETURN_ABORTED;
+                }
                 break;
             }
         }
@@ -1996,7 +2186,7 @@ impl Host {
                     rp.result = self.display_wait(fd, rq.input[0], rq.input[1], rq.input[2], &mut rp.out[0]);
                 }
                 gpulink::EVENT_SIGNAL => {
-                    rp.result = self.display_signal(rq.input[0], rq.input[1]);
+                    rp.result = self.display_signal_paced(rq.input[0], rq.input[1]);
                 }
                 gpulink::PRESENT => {
                     if !thread_boosted {
@@ -2015,6 +2205,13 @@ impl Host {
                     };
                     let render = (rq.scalars_in == 7).then(|| [rq.input[4], rq.input[5], rq.input[6]]);
                     let surface = rq.input[0] as u32;
+                    if surface == 0 {
+                        if let Some(ref display_out) = s.display_out {
+                            display_out.hide();
+                        }
+                    } else if period_ns != 0 {
+                        self.guest_period_ns.store(period_ns, Ordering::Release);
+                    }
                     rp.result = self.present_swap(fd, surface, &mut rp.out[0], since_ns, period_ns, transfer, render);
                 }
                 gpulink::SURFACE_RAM => {
@@ -2631,7 +2828,15 @@ impl Host {
                 };
                 let release = block_release(context, offset, bytes);
                 if self.reserve_return(offset, bytes) {
-                    return self.post_internal(release, RGFX_EVT_COMPLETE, None, None, || false, Some((offset, bytes)));
+                    return self.post_internal(
+                        release,
+                        RGFX_EVT_COMPLETE,
+                        None,
+                        None,
+                        || false,
+                        Some((offset, bytes)),
+                        None,
+                    );
                 }
                 let mut reply = Vec::new();
                 let mut asked = false;
@@ -2888,7 +3093,7 @@ impl Host {
                 }
                 let mut reply = Vec::new();
                 let mut seqno = 0u64;
-                let r = self.post_with(msg, reply_type, Some(&mut reply), Some(&mut seqno), gone);
+                let r = self.post_with_closed(msg, reply_type, Some(&mut reply), Some(&mut seqno), gone, &c.closed);
                 let closed_since = c.closed.load(Ordering::Acquire);
                 if rgfx_submit_destroys_behind(type_, true, r == K_IO_RETURN_ABORTED, closed_since) {
                     self.post_fire(object_destroy(obj_id));
@@ -3241,12 +3446,13 @@ impl Host {
         };
         let mut reply = Vec::new();
         if exporting {
-            let r = self.post_with(
+            let r = self.post_with_closed(
                 rgfx_shared_event_name_message(event, name, listen),
                 RGFX_EVT_COMPLETE,
                 Some(&mut reply),
                 None,
                 gone,
+                &c.closed,
             );
             let status = if r == K_IO_RETURN_SUCCESS { status_of(&reply) } else { RGFX_STATUS_REFUSED };
             let named = r == K_IO_RETURN_SUCCESS && status == RGFX_STATUS_OK;
@@ -3264,12 +3470,13 @@ impl Host {
             rp.out[0] = status as u64;
             return r;
         }
-        let r = self.post_with(
+        let r = self.post_with_closed(
             rgfx_shared_event_import_message(event, name, listen),
             RGFX_EVT_SHARED_EVENT_VALUE,
             Some(&mut reply),
             None,
             gone,
+            &c.closed,
         );
         if r == K_IO_RETURN_ABORTED {
             self.post_fire(object_destroy(event));
@@ -3286,13 +3493,28 @@ impl Host {
     }
 
     fn event_unname(&self, name: u64) {
-        let _display = self.display_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let e = {
+        let display_out = self.started.get().and_then(|s| s.display_out.as_ref());
+        if let Some(display_out) = display_out {
+            display_out.begin_unname(name);
+        }
+        let removed = {
             let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(e) = st.events.remove(&name) else { return };
-            self.events_changed.notify_all();
-            e
+            let removed = st.remove_event(name);
+            if removed.is_some() {
+                self.events_changed.notify_all();
+            }
+            removed
         };
+        if let Some(display_out) = display_out {
+            display_out.end_unname(name);
+        }
+        let Some(e) = removed else { return };
+        if e.display_obj == 0 && !e.exported && !e.exporting {
+            return;
+        }
+        // Invalidate the host port and wake its waiters before waiting for an unrelated display operation.
+        // Its device object still lives until this lock orders the destroy after any signal already being published.
+        let _display = self.display_lock.lock().unwrap_or_else(|e| e.into_inner());
         if e.display_obj != 0 {
             self.post_fire(object_destroy(e.display_obj));
         }
@@ -3849,6 +4071,17 @@ impl Host {
     }
 
     fn display_event(&self, name: u64) -> u64 {
+        // Reject host-only names and return already-ready imports without waiting on display_lock (iDroid #3107).
+        {
+            let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(e) = st.events.get(&name) else { return 0 };
+            if !e.exported {
+                return 0;
+            }
+            if e.display_ready {
+                return e.display_obj;
+            }
+        }
         let mut disp = self.display_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
             let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3871,9 +4104,7 @@ impl Host {
         let obj = ((display_context as u64) << RGFX_CONTEXT_OBJ_ID_SHIFT) | disp.ids;
         {
             let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(e) = st.events.get_mut(&name) {
-                e.display_obj = obj;
-            } else {
+            if !st.link_display_event(name, obj) {
                 return 0;
             }
         }
@@ -3889,27 +4120,42 @@ impl Host {
             (RGFX_STATUS_INVALID_ARGUMENT, 0)
         };
         let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(e) = st.events.get_mut(&name) else { return 0 };
-        if reply.len() < SIZEOF_RgfxSharedEventValue || status != RGFX_STATUS_OK {
-            self.say(&format!("the display: no event of port {name} (status {status})"));
-            e.display_obj = 0;
+        if !st.events.get(&name).is_some_and(|e| e.display_obj == obj) {
             return 0;
         }
-        if e.value < val {
-            e.value = val;
+        if reply.len() < SIZEOF_RgfxSharedEventValue || status != RGFX_STATUS_OK {
+            self.say(&format!("the display: no event of port {name} (status {status})"));
+            st.unlink_display_event(name);
+            return 0;
         }
+        st.events.get_mut(&name).unwrap().imported(val);
         self.verbose(&format!("the display: event {obj:#x} of port {name}, at {val}"));
         obj
     }
 
+    fn display_event_admit(&self, name: u64) -> bool {
+        let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.events.get(&name).is_some_and(|e| e.exported && e.display_ready)
+    }
+
+    fn display_event_ready(&self, name: u64) -> bool {
+        self.display_event_admit(name) || self.display_event(name) != 0
+    }
+
     fn display_wait(&self, fd: RawFd, name: u64, value: u64, timeout_ms: u64, now_val: &mut u64) -> i32 {
-        if self.display_event(name) == 0 {
-            return K_IO_RETURN_NOT_READY;
+        // An unrelated import can hold display_lock across a control-ring reply.
+        // Once imported, both the value and the port's lifetime are covered by self.lock (iDroid #3107).
+        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.events.get(&name).is_some_and(|e| e.display_ready) {
+            drop(st);
+            if self.display_event(name) == 0 {
+                return K_IO_RETURN_NOT_READY;
+            }
+            st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut wait = PeerWait::new(fd, &self.events_changed, Some(deadline));
         let mut disconnected = false;
-        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let Some(e) = st.events.get(&name) else { return K_IO_RETURN_ABORTED };
             *now_val = e.value;
@@ -3926,19 +4172,58 @@ impl Host {
         }
     }
 
+    fn display_signal_paced(&self, name: u64, value: u64) -> i32 {
+        let guest_period_ns = self.guest_period_ns.load(Ordering::Acquire);
+        if guest_period_ns != 0 {
+            if let Some(ref display_out) = self.started().display_out {
+                if self.display_event_ready(name) && display_out.defer_release(guest_period_ns, name, value) {
+                    return K_IO_RETURN_SUCCESS;
+                }
+            }
+        }
+        self.display_signal(name, value)
+    }
+
     fn display_signal(&self, name: u64, value: u64) -> i32 {
-        let obj = self.display_event(name);
+        let mut obj = {
+            let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(e) = st.events.get(&name) else { return K_IO_RETURN_NOT_READY };
+            if !e.exported {
+                return K_IO_RETURN_NOT_READY;
+            }
+            // A ready import needs no second display-lock round trip. The snapshot still has to pass
+            // the lifetime check below before anything is posted.
+            if e.display_ready {
+                e.display_obj
+            } else {
+                0
+            }
+        };
+        if obj == 0 {
+            obj = self.display_event(name);
+        }
         if obj == 0 {
             return K_IO_RETURN_NOT_READY;
+        }
+        // The port can be unnamed after the lookup releases display_lock. Keep its imported object
+        // alive until the set is posted, in the same lock order as event_unname's destroy (iDroid #3107).
+        let _disp = self.display_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.events.get(&name).is_some_and(|e| e.display_ready && e.display_obj == obj) {
+                return K_IO_RETURN_NOT_READY;
+            }
         }
         let mut msg = message(RGFX_CMD_SHARED_EVENT_SET_VALUE, SIZEOF_RgfxSharedEventSetValue);
         set(&mut msg, RgfxSharedEventSetValue_obj_id, obj);
         set(&mut msg, RgfxSharedEventSetValue_value, value);
         self.post_fire(msg);
-        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(e) = st.events.get_mut(&name) {
-            if e.value < value {
-                e.value = value;
+        {
+            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = st.events.get_mut(&name) {
+                if e.display_obj == obj && e.value < value {
+                    e.value = value;
+                }
             }
         }
         self.events_changed.notify_all();
@@ -4041,7 +4326,8 @@ impl Host {
                 if surface != 0 && since_ns != 0 && period_ns != 0 && self.config.frame_hint {
                     let now = monotonic_ns();
                     if now > since_ns {
-                        self.frame_hint.report((now - since_ns) as i64, period_ns as i64, *copied != 0);
+                        let hint_period_ns = display_out.clamp_period_ns(period_ns as i64);
+                        self.frame_hint.report((now - since_ns) as i64, hint_period_ns, *copied != 0);
                     }
                 }
                 K_IO_RETURN_SUCCESS
@@ -4271,7 +4557,13 @@ impl Host {
             let parent = get(msg, RgfxTextureView_parent_obj_id);
             let pf = get32(msg, RgfxTextureView_pixel_format);
             let mut tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(&sz) = tr.sizes.get(&parent) {
+            let sz = tr.sizes.get(&parent).copied();
+            if tr.sizes.len() > 200_000 || tr.formats.len() > 200_000 || tr.kinds.len() > 200_000 {
+                tr.sizes.clear();
+                tr.formats.clear();
+                tr.kinds.clear();
+            }
+            if let Some(sz) = sz {
                 tr.sizes.insert(obj_id, sz);
             }
             tr.formats.insert(obj_id, pf);
@@ -4281,7 +4573,7 @@ impl Host {
             return;
         }
         let mut tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if tr.sizes.len() > 200_000 {
+        if tr.sizes.len() > 200_000 || tr.formats.len() > 200_000 || tr.kinds.len() > 200_000 {
             tr.sizes.clear();
             tr.formats.clear();
             tr.kinds.clear();
@@ -5961,6 +6253,7 @@ mod tests {
             None,
             || false,
             Some((offset, K_PAGE)),
+            None,
         );
         let seq = posted.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(rx.try_recv().is_err());
@@ -7092,6 +7385,8 @@ mod tests {
                     attempts.push((ms, tid));
                     true
                 },
+                |_| Ok(()),
+                |_, _, _| {},
             );
         }
         assert_eq!(discoveries, [0, 500]);
@@ -7118,6 +7413,8 @@ mod tests {
                     attempts.push((ms, tid));
                     tid != 2 || ms != 0
                 },
+                |_| Ok(()),
+                |_, _, _| {},
             );
         };
         refresh(0, b"gpu-service");
@@ -7128,6 +7425,75 @@ mod tests {
         refresh(2000, b"rgfx-q-ui");
         refresh(2500, b"rgfx-q-ui");
         assert_eq!(attempts, [(0, 1), (0, 2), (500, 2), (1000, 1), (2000, 1), (2500, 1), (2500, 2)]);
+    }
+
+    #[test]
+    fn placement_deprioritizes_compile_workers_to_nice_4_without_p_core_pinning() {
+        for i in 0..=3 {
+            let comm = format!("rvg-compile-{i}\n");
+            assert!(is_compile_thread_comm(comm.as_bytes()), "{comm}");
+            assert!(!is_hot_gpu_thread_comm(comm.as_bytes()), "{comm}");
+        }
+        assert!(!is_compile_thread_comm(b"reims-vgpu.grap\n"));
+        assert!(!is_compile_thread_comm(b"rvg-control\n"));
+        assert_eq!(K_COMPILE_NICE, 4);
+
+        let mut scan = PlacementScan::default();
+        let start = Instant::now();
+        let mut hot_placed = Vec::new();
+        let mut compile_niced = Vec::new();
+        let mut refusals = Vec::new();
+
+        let base = vec![
+            (100, &b"gpu-service\n"[..]),
+            (200, b"rvg-compile-0\n"),
+            (201, b"rvg-compile-1\n"),
+            (202, b"rvg-compile-2\n"),
+            (203, b"rvg-compile-3\n"),
+            (300, b"reims-vgpu.grap\n"),
+        ];
+
+        // Scan 0: rvg-compile-0..3 get deprioritized (tid 201 refused once), hot tid 100 gets placed,
+        // ambiguous reims-vgpu.grap (tid 300) is untouched.
+        for (ms, threads, refuse_tid) in [
+            (0u64, base.clone(), Some(201)),
+            (500, base.clone(), Some(201)),
+            (1000, base.clone(), None),
+            (1500, base, None),
+            (2000, vec![(100, b"gpu-service\n"), (200, b"reims-vgpu.rt-h\n"), (300, b"rvg-compile-4\n")], None),
+        ] {
+            scan.refresh(
+                start + Duration::from_millis(ms),
+                || false,
+                || Ok(threads.into_iter().map(|(t, c)| (t, c.to_vec()))),
+                |tid| {
+                    hot_placed.push((ms, tid));
+                    true
+                },
+                |tid| {
+                    compile_niced.push((ms, tid));
+                    if refuse_tid == Some(tid) {
+                        Err(libc::EPERM)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |tid, comm, err| refusals.push((ms, tid, comm.to_vec(), err)),
+            );
+            if ms == 0 {
+                assert_eq!(hot_placed, [(0, 100)]);
+                assert_eq!(compile_niced, [(0, 200), (0, 201), (0, 202), (0, 203)]);
+                assert_eq!(refusals, [(0, 201, b"rvg-compile-1\n".to_vec(), libc::EPERM)]);
+            } else if ms == 500 {
+                assert_eq!(hot_placed, [(0, 100)]);
+                assert_eq!(compile_niced, [(0, 200), (0, 201), (0, 202), (0, 203), (500, 201)]);
+                assert_eq!(refusals.len(), 1, "refusal logged once per (tid, comm)");
+            } else if ms == 1500 {
+                assert_eq!(compile_niced, [(0, 200), (0, 201), (0, 202), (0, 203), (500, 201), (1000, 201)]);
+            }
+        }
+        assert_eq!(hot_placed, [(0, 100), (2000, 200)]);
+        assert_eq!(compile_niced.last().copied(), Some((2000, 300)));
     }
 
     #[test]
@@ -7143,8 +7509,21 @@ mod tests {
         assert!(is_hot_gpu_thread_comm(b"rgfx-ring0\n"));
         assert!(is_hot_gpu_thread_comm(b"rgfx-q-ui\n"));
         assert!(is_hot_gpu_thread_comm(b"rgfx-lane-ui\n"));
-        // Shader compiler pool and poster/background queue workers must stay unboosted.
+        // No-import vGPU workers, helpers, and surfaces (iDroid #4390).
+        assert!(is_hot_gpu_thread_comm(b"reims-vgpu.rt-h\n"));
+        assert!(is_hot_gpu_thread_comm(b"rvg-into-pages-\n"));
+        assert!(is_hot_gpu_thread_comm(b"reims-vgpu.page\n"));
+        assert!(is_hot_gpu_thread_comm(b"rvg-views-0\n"));
+        assert!(is_hot_gpu_thread_comm(b"rvg-views-12\n"));
+        assert!(is_hot_gpu_thread_comm(b"rvg-helper\n"));
+        assert!(is_hot_gpu_thread_comm(b"rvg-helper-0\n"));
+        assert!(is_hot_gpu_thread_comm(b"rvg-surfaces-0\n"));
+        // Shader compiler pool, age/let-go view timers, and poster/background queue workers stay unboosted.
         assert!(!is_hot_gpu_thread_comm(b"reims-vgpu.grap\n"));
+        assert!(!is_hot_gpu_thread_comm(b"rvg-compile-0\n"));
+        assert!(!is_hot_gpu_thread_comm(b"rvg-views-age\n"));
+        assert!(!is_hot_gpu_thread_comm(b"rvg-views-let-g\n"));
+        assert!(!is_hot_gpu_thread_comm(b"rvg-views-\n"));
         assert!(!is_hot_gpu_thread_comm(b"rgfx-q-bg\n"));
         assert!(!is_hot_gpu_thread_comm(b"rgfx-lane-bg\n"));
         assert!(!is_hot_gpu_thread_comm(b"rgfx-q-app\n"));
@@ -7304,5 +7683,152 @@ mod tests {
             libc::close(sv[0]);
             libc::close(sv[1]);
         }
+    }
+
+    #[test]
+    fn display_events_reverse_index_batches_signals_and_skips_display_lock_on_ready_wait() {
+        let h = TestHarness::new(RGFX_FEATURE_SHARED_EVENT_NAMES, false);
+        let ring_off = RGFX_CONTEXT_ALLOCATIONS_OFFSET;
+        h.host.display_complete.store(ring_off, Ordering::Release);
+
+        // Link two exported events into the O(1) reverse index.
+        {
+            let mut st = h.host.lock.lock().unwrap();
+            st.events.insert(10, EventPort { exported: true, ..Default::default() });
+            st.events.insert(20, EventPort { exported: true, ..Default::default() });
+            assert!(st.link_display_event(10, 0x1001));
+            assert!(st.link_display_event(20, 0x1002));
+            st.events.get_mut(&10).unwrap().imported(1);
+            st.events.get_mut(&20).unwrap().imported(1);
+            assert_eq!(st.display_events.get(&0x1001), Some(&10));
+            assert_eq!(st.display_events.get(&0x1002), Some(&20));
+        }
+
+        // Write two valid signalled records followed by a broken record on the display ring:
+        // take_display_ring must flush the valid prefix before disabling the ring.
+        let ring = unsafe { h.host.started().region().add(ring_off as usize) };
+        let mut prod = 0u64;
+        for (obj, val) in [(0x1001u64, 7u64), (0x1002u64, 9u64)] {
+            let mut rec = message(RGFX_EVT_EVENT_SIGNALLED, SIZEOF_RgfxEventSignalled);
+            set(&mut rec, RgfxMsgHeader_size, SIZEOF_RgfxEventSignalled as u64);
+            set(&mut rec, RgfxEventSignalled_obj_id, obj);
+            set(&mut rec, RgfxEventSignalled_value, val);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    rec.as_ptr(),
+                    ring.add(RGFX_RING_HEADER_SIZE as usize + prod as usize),
+                    rec.len(),
+                );
+            }
+            prod += rec.len() as u64;
+        }
+        // Append a malformed zero-size record after the valid prefix.
+        let bad = [0u8; 8];
+        unsafe {
+            std::ptr::copy_nonoverlapping(bad.as_ptr(), ring.add(RGFX_RING_HEADER_SIZE as usize + prod as usize), 8);
+            store64(ring.add(K_PRODUCER), prod + 8);
+        }
+
+        h.host.take_display_ring();
+        assert_eq!(h.host.display_complete.load(Ordering::Acquire), 0);
+
+        // Ready display_wait and host-only event_unname must succeed even while display_lock is held.
+        let _hold_display = h.host.display_lock.lock().unwrap();
+        let mut now_val = 0;
+        assert_eq!(h.host.display_wait(-1, 10, 7, 10, &mut now_val), K_IO_RETURN_SUCCESS);
+        assert_eq!(now_val, 7);
+        assert_eq!(h.host.display_wait(-1, 20, 9, 10, &mut now_val), K_IO_RETURN_SUCCESS);
+        assert_eq!(now_val, 9);
+        assert_eq!(h.host.display_event(999), 0, "unknown port rejected before display_lock");
+        {
+            let mut st = h.host.lock.lock().unwrap();
+            st.events.insert(30, EventPort::default());
+        }
+        h.host.event_unname(30); // host-only port does not acquire display_lock
+        assert!(!h.host.lock.lock().unwrap().events.contains_key(&30));
+        drop(_hold_display);
+
+        // Unnaming an imported event removes it from both events and display_events.
+        h.host.event_unname(10);
+        let st = h.host.lock.lock().unwrap();
+        assert!(!st.events.contains_key(&10));
+        assert!(!st.display_events.contains_key(&0x1001));
+        assert_eq!(st.display_events.get(&0x1002), Some(&20));
+    }
+
+    #[test]
+    fn post_with_closed_exits_without_sleeping_when_closed_and_keeps_delivered_reply() {
+        let h = TestHarness::new(0, false);
+        let closed = AtomicBool::new(true);
+        let mut gone_calls = 0usize;
+        let t0 = Instant::now();
+        let mut reply = Vec::new();
+        let r = h.host.post_with_closed(
+            object_destroy(1),
+            RGFX_EVT_COMPLETE,
+            Some(&mut reply),
+            None,
+            || {
+                gone_calls += 1;
+                true
+            },
+            &closed,
+        );
+        assert_eq!(r, K_IO_RETURN_ABORTED);
+        assert_eq!(gone_calls, 0, "closed check must exit before sleeping or polling gone()");
+        assert!(t0.elapsed() < Duration::from_millis(50), "closed client must not sleep 200 ms");
+
+        // Drain the aborted request before installing the synchronous-reply hook for the next post.
+        h.dev.drain_control(|_, _, _| {});
+
+        // When the reply is delivered synchronously before post_internal enters the wait loop,
+        // the delivered answer wins even if `closed` is already true.
+        let dev = Arc::downgrade(&h.dev);
+        let host = Arc::downgrade(&h.host);
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
+            let (Some(dev), Some(host)) = (dev.upgrade(), host.upgrade()) else { return };
+            dev.drain_control(|_, seqno, _| {
+                let mut rep = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+                set(&mut rep, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+                set(&mut rep, RgfxMsgHeader_seqno, seqno);
+                set(&mut rep, RgfxComplete_status, RGFX_STATUS_OK as u64);
+                dev.push_control_reply(&host, &rep);
+                // Wait for service_loop to mark the waiter done before publish_posts returns,
+                // guaranteeing `w.done == true` when post_internal checks `closed`.
+                let mut st = host.lock.lock().unwrap();
+                if let Some(ready) = st.waiters.get(&seqno).map(|w| Arc::clone(&w.ready)) {
+                    while !st.waiters.get(&seqno).is_some_and(|w| w.done) {
+                        st = ready.wait(st).unwrap();
+                    }
+                }
+            });
+        }));
+        let mut reply = Vec::new();
+        let r = h.host.post_with_closed(object_destroy(2), RGFX_EVT_COMPLETE, Some(&mut reply), None, || true, &closed);
+        assert_eq!(r, K_IO_RETURN_SUCCESS);
+        assert_eq!(status_of(&reply), RGFX_STATUS_OK);
+    }
+
+    #[test]
+    fn note_texture_bounds_formats_and_kinds_for_texture_views() {
+        let host = Host::new(HostConfig { trace: true, ..HostConfig::default() }, quiet);
+        {
+            let mut tr = host.trace_lock.lock().unwrap();
+            for id in 1..=200_001u64 {
+                tr.formats.insert(id, 80);
+                tr.kinds.insert(id, b'v');
+            }
+            assert!(tr.sizes.is_empty());
+        }
+        let mut view = message(RGFX_CMD_TEXTURE_VIEW, SIZEOF_RgfxTextureView);
+        view[SIZEOF_RgfxMsgHeader..SIZEOF_RgfxMsgHeader + 8].copy_from_slice(&999_999u64.to_le_bytes());
+        set(&mut view, RgfxTextureView_parent_obj_id, 1);
+        set(&mut view, RgfxTextureView_pixel_format, 81);
+        host.note_texture(&view);
+        let tr = host.trace_lock.lock().unwrap();
+        assert_eq!(tr.formats.len(), 1);
+        assert_eq!(tr.kinds.len(), 1);
+        assert_eq!(tr.formats.get(&999_999), Some(&81));
+        assert_eq!(tr.kinds.get(&999_999), Some(&b'v'));
     }
 }

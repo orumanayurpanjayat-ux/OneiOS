@@ -1,0 +1,26 @@
+# Host profile: Samsung Galaxy S24 Exynos (Exynos 2400 / s5e9945), SM-S921B (e1s).
+# A record, not the runtime's defaults (runtime/bridges/hw/host_device.rs): docs/s24-exynos.md.
+# [F] read on an SM-S921B (2026-12-19/20); iKernel takeover phone-booted on 24B156.
+
+[host]
+name = "galaxy-s24-exynos"
+label = "Galaxy S24 Exynos (SM-S921B, s5e9945)"
+models = ["SM-S921B"]
+devices = ["e1s"]
+# Model, codename and SoC must all match; SoC or platform alone cannot select this profile.
+socs = ["s5e9945"]
+platforms = ["erd9945"]
+takeover = false
+
+[panel]
+# [F] card1 (exynos-drm), DSI-1, 1080x2340 up to 120 Hz; card0 is the sgpu render node.
+fallback = "1080x2340@120"
+display_backend = "treble"
+
+[memory]
+# [F] 8 GB (MemTotal 7397292 kB), zram 8 GiB in One UI. Normal iKernel memory policy is unchanged.
+ram = "auto"
+
+[gpu]
+# [F] Xclipse 940 (sgpu, amdgpu UAPI 3.42.0, 0x73a0). Hosted stays 2D; iKernel renders through the vendor Vulkan.
+backend = "2d"

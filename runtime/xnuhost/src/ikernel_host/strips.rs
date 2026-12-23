@@ -5,6 +5,7 @@
 
 use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 /// A job over a range of rows. Called from several threads at once, each with a disjoint range.
 pub type Job<'a> = dyn Fn(Range<usize>) + Sync + 'a;
@@ -14,6 +15,7 @@ struct State {
     /// The job of the current generation, its lifetime erased: valid until `remaining` is 0 (run() blocks until then).
     job: Option<(*const Job<'static>, usize, usize)>,
     remaining: usize,
+    stop: bool,
 }
 
 // SAFETY: the job pointer is only dereferenced while run() keeps the job alive and blocks.
@@ -25,10 +27,12 @@ struct Shared {
     done: Condvar,
 }
 
-/// The pool: `workers` threads plus the caller.
+/// The pool: `workers` threads (spawned lazily on first multi-strip `run()`) plus the caller, joined cleanly on `Drop`.
 pub struct Strips {
+    name: String,
+    max_workers: usize,
     shared: Arc<Shared>,
-    workers: usize,
+    handles: Mutex<Option<Vec<JoinHandle<()>>>>,
     call: Mutex<()>,
 }
 
@@ -53,8 +57,11 @@ fn worker(shared: Arc<Shared>, idx: usize) {
     loop {
         let (job, rows, parts) = {
             let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
-            while st.gen == seen {
+            while st.gen == seen && !st.stop {
                 st = shared.start.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            if st.stop {
+                break;
             }
             seen = st.gen;
             match st.job {
@@ -77,22 +84,15 @@ fn worker(shared: Arc<Shared>, idx: usize) {
 }
 
 impl Strips {
-    /// A pool of `workers` threads named `name-N` (0: the caller does every row alone).
+    /// A pool of up to `workers` threads named `name-N`, spawned lazily on the first multi-strip [`Self::run`]
+    /// (0: the caller does every row alone).
     pub fn new(name: &str, workers: usize) -> Strips {
         let shared = Arc::new(Shared {
-            mu: Mutex::new(State { gen: 0, job: None, remaining: 0 }),
+            mu: Mutex::new(State { gen: 0, job: None, remaining: 0, stop: false }),
             start: Condvar::new(),
             done: Condvar::new(),
         });
-        let mut made = 0;
-        for i in 0..workers {
-            let s = shared.clone();
-            if std::thread::Builder::new().name(format!("{name}-{}", i + 1)).spawn(move || worker(s, i)).is_err() {
-                break;
-            }
-            made += 1;
-        }
-        Strips { shared, workers: made, call: Mutex::new(()) }
+        Strips { name: name.to_owned(), max_workers: workers, shared, handles: Mutex::new(None), call: Mutex::new(()) }
     }
 
     /// The workers for this phone: one per CPU less the caller, at most 3 (a 1440x3120 frame is four strips of 4.5 MB).
@@ -101,14 +101,37 @@ impl Strips {
     }
 
     pub fn threads(&self) -> usize {
-        self.workers + 1
+        let workers =
+            self.handles.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(self.max_workers, Vec::len);
+        workers + 1
+    }
+
+    fn ensure_workers(&self) -> usize {
+        let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        let list = handles.get_or_insert_with(|| {
+            let mut spawned = Vec::with_capacity(self.max_workers);
+            for i in 0..self.max_workers {
+                let s = self.shared.clone();
+                match std::thread::Builder::new().name(format!("{}-{}", self.name, i + 1)).spawn(move || worker(s, i)) {
+                    Ok(h) => spawned.push(h),
+                    Err(_) => break,
+                }
+            }
+            spawned
+        });
+        list.len()
     }
 
     /// Runs `job` over `0..rows` in strips on every thread and returns when all are done.
     pub fn run(&self, rows: usize, job: &Job<'_>) {
         let _one = self.call.lock().unwrap_or_else(|e| e.into_inner());
-        let parts = self.threads().min(rows.max(1));
-        if parts <= 1 || self.workers == 0 {
+        if self.max_workers == 0 || rows <= 1 {
+            job(0..rows);
+            return;
+        }
+        let workers = self.ensure_workers();
+        let parts = (workers + 1).min(rows.max(1));
+        if parts <= 1 || workers == 0 {
             job(0..rows);
             return;
         }
@@ -118,7 +141,7 @@ impl Strips {
             let mut st = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
             st.gen += 1;
             st.job = Some((erased, rows, parts));
-            st.remaining = self.workers;
+            st.remaining = workers;
             self.shared.start.notify_all();
         }
         if let Some(r) = split(rows, parts).first().cloned() {
@@ -129,6 +152,22 @@ impl Strips {
             st = self.shared.done.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         st.job = None;
+    }
+}
+
+impl Drop for Strips {
+    fn drop(&mut self) {
+        let handles = self.handles.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handles) = handles {
+            {
+                let mut st = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+                st.stop = true;
+                self.shared.start.notify_all();
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -163,5 +202,21 @@ mod tests {
                 assert_eq!(threads.lock().unwrap().len(), 4, "four strips on four threads");
             }
         }
+    }
+
+    #[test]
+    fn workers_spawn_lazily_and_join_cleanly_on_drop() {
+        let pool = Strips::new("t-lazy", 3);
+        assert!(pool.handles.lock().unwrap().is_none(), "no idle threads spawned before first multi-strip run");
+        assert_eq!(pool.threads(), 4);
+        pool.run(0, &|_| {});
+        pool.run(1, &|_| {});
+        assert!(pool.handles.lock().unwrap().is_none(), "single-row work must not spawn worker pool");
+        let shared = Arc::clone(&pool.shared);
+        pool.run(8, &|_| {});
+        assert_eq!(pool.handles.lock().unwrap().as_ref().map(Vec::len), Some(3));
+        assert_eq!(Arc::strong_count(&shared), 5, "test + pool + 3 workers");
+        drop(pool);
+        assert_eq!(Arc::strong_count(&shared), 1, "all worker threads exited and joined on Drop");
     }
 }

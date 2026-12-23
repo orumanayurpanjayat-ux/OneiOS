@@ -128,6 +128,7 @@ pub const CAPTURE_BUFFERS: usize = 8;
 pub const POOL_BYTES: u64 = 192 << 20;
 const MAX_CLIENTS: usize = 64;
 const MAX_SESSIONS: usize = 8;
+const MAX_CONN_TX_BYTES: usize = 32 << 20;
 const CODED_BUF_CAP: usize = 8 << 20;
 const MIN_PARALLEL_COPY_ROWS: usize = 32;
 
@@ -1016,9 +1017,21 @@ impl Loop {
     }
 
     fn send(&mut self, id: u64, bytes: &[u8]) {
+        let exceeded = self.conns.get(&id).is_some_and(|c| c.tx.len().saturating_add(bytes.len()) > MAX_CONN_TX_BYTES);
+        if exceeded && !self.flush(id) {
+            self.drop_conn(id);
+            return;
+        }
         let Some(c) = self.conns.get_mut(&id) else { return };
+        if c.tx.len().saturating_add(bytes.len()) > MAX_CONN_TX_BYTES {
+            loge!("codec: client {} tx queue exceeded {} MiB; disconnecting", id, MAX_CONN_TX_BYTES >> 20);
+            self.drop_conn(id);
+            return;
+        }
         c.tx.extend(bytes);
-        let _ = self.flush(id);
+        if !self.flush(id) {
+            self.drop_conn(id);
+        }
     }
 
     fn flush(&mut self, id: u64) -> bool {
@@ -1027,6 +1040,9 @@ impl Loop {
             let (a, _) = c.tx.as_slices();
             // SAFETY: send from queued slice with MSG_NOSIGNAL.
             let n = unsafe { libc::send(c.fd.as_raw_fd(), a.as_ptr().cast(), a.len(), libc::MSG_NOSIGNAL) };
+            if n == 0 {
+                return false;
+            }
             if n < 0 {
                 let e = io::Error::last_os_error();
                 return matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted);

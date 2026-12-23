@@ -25,6 +25,7 @@ mod build_runtime;
 #[allow(dead_code)]
 mod jailbreak;
 mod release;
+mod warmup_select;
 
 #[derive(Subcommand)]
 enum BuildCommand {
@@ -82,6 +83,8 @@ enum Tool {
     Sym(oneios_sym::Cli),
     /// Build, verify, and optionally publish a full OneiOS release
     Release(release::Args),
+    /// Select warmup keys from observed first-use pipeline waits in a local trace
+    WarmupSelect(warmup_select::Args),
     /// Read an xnuhost session log: stacks, timeline, diff, gpu, cpu, display, perf
     Log {
         #[command(subcommand)]
@@ -394,6 +397,7 @@ fn main() {
                 }
             },
             Tool::Sym(cli) => oneios_sym::main(cli),
+            Tool::WarmupSelect(args) => warmup_select::main(args),
             Tool::Log { command } => oneios_log::main(command),
             Tool::Prelink { command } => oneios_prelink::main(command),
             Tool::Kernel { command } => oneios_kernel::main(command),

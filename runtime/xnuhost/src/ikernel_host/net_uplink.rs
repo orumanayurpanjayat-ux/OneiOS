@@ -2932,10 +2932,14 @@ impl ScanCache {
     }
 }
 
+/// Maximum concurrent guest clients on `<scratch>/wifi.sock`.
+const MAX_CLIENTS: usize = 64;
+
 struct Client {
     fd: OwnedFd,
     subscriber: bool,
     filter: KevFilter,
+    dead: bool,
 }
 
 /// The control's shared state: the server thread, the worker thread and [`NetUplink`].
@@ -3095,22 +3099,27 @@ impl Ctl {
     fn post(&self, vendor: u32, class: u32, subclass: u32, code: u32, data: &[u8]) {
         let id = self.kev_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let msg = kev_message(id, vendor, class, subclass, code, data);
-        let clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
-        for c in clients.iter().filter(|c| c.subscriber && c.filter.matches(vendor, class, subclass)) {
+        let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        for c in clients.iter_mut().filter(|c| !c.dead && c.subscriber && c.filter.matches(vendor, class, subclass)) {
             // SAFETY: a connected socket we own; `msg` is readable for its length.
             let n = unsafe {
                 libc::send(c.fd.as_raw_fd(), msg.as_ptr().cast(), msg.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
             };
             if n < 0 {
-                let dropped = self.events_dropped.fetch_add(1, Ordering::Relaxed);
-                if dropped < 8 {
-                    loge!(
-                        "ikernel: wifi control: event {}/{} not delivered to fd {}: {}",
-                        class,
-                        code,
-                        c.fd.as_raw_fd(),
-                        std::io::Error::last_os_error()
-                    );
+                let err = std::io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN | libc::EBADF)) {
+                    c.dead = true;
+                } else {
+                    let dropped = self.events_dropped.fetch_add(1, Ordering::Relaxed);
+                    if dropped < 8 {
+                        loge!(
+                            "ikernel: wifi control: event {}/{} not delivered to fd {}: {}",
+                            class,
+                            code,
+                            c.fd.as_raw_fd(),
+                            err
+                        );
+                    }
                 }
             }
         }
@@ -3923,7 +3932,8 @@ fn serve(ctl: Arc<Ctl>, listener: OwnedFd, wake: Arc<OwnedFd>) {
         pfds.push(libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         pfds.push(libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         {
-            let clients = ctl.clients.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut clients = ctl.clients.lock().unwrap_or_else(PoisonError::into_inner);
+            clients.retain(|c| !c.dead);
             pfds.extend(clients.iter().map(|c| libc::pollfd {
                 fd: c.fd.as_raw_fd(),
                 events: libc::POLLIN,
@@ -3956,7 +3966,10 @@ fn serve(ctl: Arc<Ctl>, listener: OwnedFd, wake: Arc<OwnedFd>) {
             }
         }
         if !gone.is_empty() {
-            ctl.clients.lock().unwrap_or_else(PoisonError::into_inner).retain(|c| !gone.contains(&c.fd.as_raw_fd()));
+            ctl.clients
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|c| !c.dead && !gone.contains(&c.fd.as_raw_fd()));
         }
     }
 }
@@ -3983,11 +3996,13 @@ fn accept_clients(ctl: &Ctl, listener: &OwnedFd) {
         }
         // SAFETY: `fd` is a new descriptor we own.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        ctl.clients.lock().unwrap_or_else(PoisonError::into_inner).push(Client {
-            fd,
-            subscriber: false,
-            filter: KevFilter::default(),
-        });
+        let mut clients = ctl.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        clients.retain(|c| !c.dead);
+        if clients.len() >= MAX_CLIENTS {
+            loge!("ikernel: wifi control: client limit ({}) reached; refusing connection", MAX_CLIENTS);
+            continue;
+        }
+        clients.push(Client { fd, subscriber: false, filter: KevFilter::default(), dead: false });
     }
 }
 
@@ -4017,7 +4032,14 @@ fn serve_client(ctl: &Ctl, fd: i32, buf: &mut [u8]) -> bool {
             put_u32(&mut reply, rc as u32);
             reply.extend_from_slice(&payload);
             // SAFETY: sends the reply on the client's socket.
-            unsafe { libc::send(fd, reply.as_ptr().cast(), reply.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+            let sent =
+                unsafe { libc::send(fd, reply.as_ptr().cast(), reply.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+            if sent < 0 {
+                let err = std::io::Error::last_os_error();
+                if !matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) {
+                    return false;
+                }
+            }
         }
     }
 }

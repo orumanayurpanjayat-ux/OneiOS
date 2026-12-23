@@ -468,6 +468,7 @@ const kIOReturnNoDevice: i32 = 0xe00002c0_u32 as i32;
 const kIOReturnNotPrivileged: i32 = 0xe00002c1_u32 as i32;
 const kIOReturnNoMemory: i32 = 0xe00002bd_u32 as i32;
 const kIOReturnNoSpace: i32 = 0xe00002db_u32 as i32;
+const kAksRefKeyOperation: u32 = 43; // AppleKeyStore: an operation on a SEP reference key
 const kWrappedKeyMagic: u32 = 0x574b4449; // 'IDKW': AppleKeyStore wrapped keys
 
 // The software guest has no passcode facility. Both read-only views must
@@ -2873,6 +2874,69 @@ fn read_battery(props: &mut Value) {
 fn node_properties<'a>(node: c_int, snapshot: &'a mut Value) -> &'a Value {
     properties_for(node, snapshot, true)
 }
+
+/// Fast path for reading a single property from a registry node without deep-cloning
+/// the entire `Node.props` tree when `key` is a static property (or synthesizing only
+/// the requested dynamic sub-value).
+fn single_property<'a>(node: c_int, key: &[u8], snapshot: &'a mut Value, sample: bool) -> Option<&'a Value> {
+    let n = &g_nodes()[node as usize];
+    let props = &n.props;
+    if node == reg().g_car_touch || node == reg().g_backlight || node == reg().g_battery {
+        return properties_for(node, snapshot, sample).get(key);
+    }
+    if n.cls == b"RgfxAccelerator" {
+        if key == b"PerformanceStatistics" {
+            *snapshot = Value::default();
+            set_prop(snapshot, b"Device Utilization %", make_num(gpu_utilization(sample), 64));
+            return Some(snapshot);
+        }
+        return props.get(key);
+    }
+    if n.cls == b"IOBlockStorageDriver" {
+        if key == b"Statistics" {
+            let io = io_stats();
+            *snapshot = Value::default();
+            set_prop(snapshot, b"Operations (Read)", make_num(io.reads.load(Ordering::Relaxed), 64));
+            set_prop(snapshot, b"Operations (Write)", make_num(io.writes.load(Ordering::Relaxed), 64));
+            set_prop(snapshot, b"Bytes (Read)", make_num(io.read_bytes.load(Ordering::Relaxed), 64));
+            set_prop(snapshot, b"Bytes (Write)", make_num(io.written_bytes.load(Ordering::Relaxed), 64));
+            return Some(snapshot);
+        }
+        return props.get(key);
+    }
+    if n.cls == b"AppleUSBDeviceMux" {
+        if key == b"IsActive" {
+            *snapshot = vflag(crate::usb_mux::active());
+            return Some(snapshot);
+        }
+        return props.get(key);
+    }
+    if n.cls == b"AppleBasebandPCIControl" {
+        if key == b"bootstage" {
+            *snapshot = make_num(u64::from(crate::baseband::bootstage()), 32);
+            return Some(snapshot);
+        }
+        return props.get(key);
+    }
+    if n.cls == b"IOHIDEventDriver" {
+        if let Some(m) = motion_sensor_of_node(node) {
+            if key == b"ReportInterval" {
+                if let Some(us) = motion_interval_of(m) {
+                    *snapshot = make_num(u64::from(us), 64);
+                    return Some(snapshot);
+                }
+                return props.get(key);
+            }
+            if key == b"QueueSize" && m.fast_path() {
+                *snapshot = make_num(u64::from(kHidQueueSize), 32);
+                return Some(snapshot);
+            }
+        }
+        return props.get(key);
+    }
+    props.get(key)
+}
+
 fn properties_for<'a>(node: c_int, snapshot: &'a mut Value, sample: bool) -> &'a Value {
     let props = &g_nodes()[node as usize].props;
     if node == reg().g_car_touch {
@@ -3551,6 +3615,20 @@ thread_local! {
     // The MIG descriptor outlives ReplySpec. kernel_send copies the bytes on this
     // thread before the next request, while other threads can serve their own.
     static PROPERTY_REPLY: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+const kMaxRetainedPropertyReply: usize = 256 * 1024;
+
+/// Releases oversized thread-local IOKit property reply buffers (> 256 KiB) after
+/// `kernel_send` has finished copying out the OOL bytes.
+pub(crate) fn reclaim_oversized_property_reply() {
+    PROPERTY_REPLY.with_borrow_mut(|storage| {
+        if storage.capacity() > kMaxRetainedPropertyReply {
+            *storage = Vec::new();
+        } else {
+            storage.clear();
+        }
+    });
 }
 
 fn ool_reply(out: &mut ReplySpec, bytes: Vec<u8>) {
@@ -7301,7 +7379,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             let nm = rd.cstr();
             let cap = rd.u32();
             let mut snapshot = Value::default();
-            let Some(v) = properties_for(node, &mut snapshot, nm == b"PerformanceStatistics").get(&nm) else {
+            let Some(v) = single_property(node, &nm, &mut snapshot, nm == b"PerformanceStatistics") else {
                 out.ret = kIOReturnNoResources;
                 return true;
             };
@@ -7336,8 +7414,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             }
             let lookup_on = |c: c_int| -> Option<Value> {
                 let mut snapshot = Value::default();
-                let props = properties_for(c, &mut snapshot, nm == b"PerformanceStatistics");
                 if nm == b"IORegistryEntryPropertyKeys" {
+                    let props = properties_for(c, &mut snapshot, false);
                     let keys = props
                         .dict
                         .iter()
@@ -7345,7 +7423,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         .collect();
                     return Some(Value { t: T::kArray, arr: keys, ..Default::default() });
                 }
-                props.get(&nm).cloned()
+                single_property(c, &nm, &mut snapshot, nm == b"PerformanceStatistics").cloned()
             };
             let mut v: Option<Value> = None;
             if (options & 2) != 0 {
@@ -8573,6 +8651,13 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 }
                 inband_out = (inband.len() - 8) as u32;
                 obytes = inband[8..].to_vec();
+            } else if cls == b"AppleKeyStore" && selector == kAksRefKeyOperation && identity::phone() {
+                // Every reference key operation (create, sign, key agreement): the key lives in the
+                // SEP, and there is none here. A success with an empty reply gave ctkd a key of type 0,
+                // which aborts it ("Unexpected aks_key_type 0"). Its clients then wait for ever:
+                // identityservicesd, CommCenter, callservicesd and with them the Phone app.
+                out.ret = kIOReturnUnsupported;
+                return true;
             } else if cls == b"IOPMrootDomain" && selector == 17 && scalar_out >= 1 {
                 // kPMRequestIdleSleepRevert -> bool (1 = awake / revert succeeded).
                 // powerd calls this in IOPMAssertionDeclareSystemActivityWithProperties;
@@ -9781,6 +9866,11 @@ mod tests {
             indirect[end - 8..].copy_from_slice(&8192_u64.to_le_bytes());
             assert_eq!(aks_query(&indirect).ret, kIOReturnBadArgument);
         }
+
+        // A reference key operation (43) must fail: there is no SEP to hold the key.
+        let denied = aks_query(&build_method_req(kAksRefKeyOperation, &[], &[0x31, 0], 64, 0));
+        assert_eq!(denied.ret, kIOReturnUnsupported);
+        assert!(denied.payload.is_empty());
 
         // AppleKeyStore wrap (10) & unwrap (11)
         let key = b"0123456789abcdef";
@@ -11429,41 +11519,104 @@ mod tests {
     }
 }
 
-// gpubusy is a read-and-reset sample. Share it across the guest processes.
+// gpubusy is a read-and-reset sample. Share it across the guest processes and expire
+// stale nonzero samples to 0 after 1 s at idle (iDroid #4326).
+const kGpuMinSampleIntervalNs: u64 = 200_000_000; // 200 ms
+const kGpuStaleExpiryNs: u64 = 1_000_000_000; // 1 s
+
+#[repr(C)]
+#[derive(Default)]
+struct GpuBusyState {
+    last_ns: u64,
+    last_valid_ns: u64,
+    last_util: u64,
+    has_sample: bool,
+    has_valid: bool,
+}
+
 #[repr(C)]
 struct GpuBusy {
     lock: shm::Lock,
-    at: AtomicU64,
-    percent: AtomicU64,
+    state: GpuBusyState,
 }
 static GPU_BUSY: Global<*mut GpuBusy> = Global::new(core::ptr::null_mut());
+
 fn busy_percent(s: &str) -> Option<u64> {
     let mut values = s.split_ascii_whitespace();
     let busy = values.next()?.parse::<u64>().ok()? as u128;
     let total = values.next()?.parse::<u64>().ok()? as u128;
     (total > 0).then(|| ((100 * busy + total / 2) / total).min(100) as u64)
 }
-fn gpu_utilization(sample: bool) -> u64 {
-    // SAFETY: created once in the shared arena before forking.
-    let Some(cache) = (unsafe { (*GPU_BUSY.get()).as_ref() }) else { return 0 };
-    if sample {
-        let _hold = shm::Hold::new(&cache.lock);
-        let now = now_ns();
-        let at = cache.at.load(Ordering::Relaxed);
-        if at == 0 || now.saturating_sub(at) >= 200_000_000 {
-            if let Some(pct) =
-                std::fs::read_to_string("/sys/class/kgsl/kgsl-3d0/gpubusy").ok().and_then(|s| busy_percent(&s))
-            {
-                cache.percent.store(pct, Ordering::Relaxed);
-            }
-            cache.at.store(now, Ordering::Relaxed);
-        }
+
+fn cached_gpu_utilization(state: &GpuBusyState, now_ns: u64) -> u64 {
+    if !state.has_valid {
+        return 0;
     }
-    cache.percent.load(Ordering::Relaxed)
+    if now_ns >= state.last_valid_ns && now_ns - state.last_valid_ns >= kGpuStaleExpiryNs {
+        return 0;
+    }
+    state.last_util
 }
+
+fn sample_gpu_utilization(
+    state: &mut GpuBusyState,
+    now_ns: u64,
+    allow_sample: bool,
+    read_sample: impl FnOnce() -> Option<String>,
+) -> u64 {
+    if !allow_sample {
+        return cached_gpu_utilization(state, now_ns);
+    }
+    if state.has_sample && now_ns >= state.last_ns && now_ns - state.last_ns < kGpuMinSampleIntervalNs {
+        return cached_gpu_utilization(state, now_ns);
+    }
+    if let Some(pct) = read_sample().and_then(|s| busy_percent(&s)) {
+        state.last_util = pct;
+        state.last_valid_ns = now_ns;
+        state.has_valid = true;
+    }
+    state.last_ns = now_ns;
+    state.has_sample = true;
+    cached_gpu_utilization(state, now_ns)
+}
+
+fn gpu_utilization(sample: bool) -> u64 {
+    // SAFETY: created once in the shared arena before forking; lock serializes all access to state.
+    let cache = unsafe { *GPU_BUSY.get() };
+    if cache.is_null() {
+        return 0;
+    }
+    // SAFETY: cache points to a live GpuBusy in shared memory.
+    let _hold = unsafe { shm::Hold::new(&(*cache).lock) };
+    let now = now_ns();
+    // SAFETY: protected by cache.lock.
+    unsafe {
+        sample_gpu_utilization(&mut (*cache).state, now, sample, || {
+            std::fs::read_to_string("/sys/class/kgsl/kgsl-3d0/gpubusy").ok()
+        })
+    }
+}
+
 #[test]
-fn kgsl_samples_round_and_reject_empty_intervals() {
+fn kgsl_samples_round_and_expire_at_idle() {
     assert_eq!(busy_percent("2 3\n"), Some(67));
     assert_eq!(busy_percent("4 3"), Some(100));
     assert_eq!(busy_percent("1 0"), None);
+
+    let mut st = GpuBusyState::default();
+    assert_eq!(sample_gpu_utilization(&mut st, 100_000_000, false, || panic!("no read")), 0);
+    // Initial valid sample: 14%.
+    assert_eq!(sample_gpu_utilization(&mut st, 1_000_000_000, true, || Some("14 100\n".into())), 14);
+    // Throttled within 200 ms: no read, returns cached 14%.
+    assert_eq!(sample_gpu_utilization(&mut st, 1_100_000_000, true, || panic!("throttled")), 14);
+    // Transient "0 0" within 1 s grace period keeps cached 14% without refreshing last_valid_ns.
+    assert_eq!(sample_gpu_utilization(&mut st, 1_500_000_000, true, || Some("0 0\n".into())), 14);
+    assert_eq!(sample_gpu_utilization(&mut st, 1_800_000_000, true, || None), 14);
+    // At >= 1 s after last valid sample (2_000_000_000 ns), expires to 0 on all paths.
+    assert_eq!(sample_gpu_utilization(&mut st, 2_000_000_000, false, || panic!("no read")), 0);
+    assert_eq!(sample_gpu_utilization(&mut st, 2_050_000_000, true, || Some("0 0\n".into())), 0);
+    // Nonzero recovery restores utilization immediately.
+    assert_eq!(sample_gpu_utilization(&mut st, 2_300_000_000, true, || Some("50 100\n".into())), 50);
+    // Valid 0/total drops immediately to 0.
+    assert_eq!(sample_gpu_utilization(&mut st, 2_600_000_000, true, || Some("0 100\n".into())), 0);
 }

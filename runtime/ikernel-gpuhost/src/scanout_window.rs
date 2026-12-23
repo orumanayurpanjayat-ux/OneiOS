@@ -282,7 +282,17 @@ impl SlotAllocator for GrallocAllocator {
             .filter(|_| desc.format == format && desc.width == width && desc.height == height)
         else {
             unsafe { release(ahb) };
-            return Err(format!("incompatible scanout buffer format or geometry (format {:#x})", desc.format));
+            // Galaxy S24 Exynos (docs/s24-exynos.md): Samsung's gralloc gave the first allocation a layout this check
+            // refuses, and the direct window never came up. A refused buffer is asked once more as a CPU-readable
+            // linear one (scanout_usage), which gralloc lays out plainly (stride 4352 for 1080 there); if that is
+            // refused too, the error names what gralloc returned.
+            if modifier_override != Some(scanout::DRM_FORMAT_MOD_LINEAR) {
+                return self.alloc_slot(width, height, format, usage, Some(scanout::DRM_FORMAT_MOD_LINEAR));
+            }
+            return Err(format!(
+                "incompatible scanout buffer format or geometry (format {:#x}, asked {width}x{height} fmt {format:#x}; got {}x{} stride {} layers {} usage {:#x})",
+                desc.format, desc.width, desc.height, desc.stride, desc.layers, desc.usage
+            ));
         };
         Ok(BufferSlot { ahb, anwb, dmabuf, layout, in_use: false })
     }

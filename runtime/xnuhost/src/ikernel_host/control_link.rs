@@ -38,7 +38,7 @@ const PEN_BUTTON: &str = "pen_button.request";
 const PEN_BUTTON_REPLY: &str = "pen_button.response.json";
 const RECENT_LINES: usize = 128;
 const LINE_BYTES: usize = 512;
-const REFRESH_MS: i32 = 2000;
+const REFRESH_MS: i32 = 15_000;
 const LOG_TAIL_CHUNK_BYTES: usize = 65536;
 
 #[derive(Clone, Default, Serialize)]
@@ -156,6 +156,18 @@ struct Snapshot<'a> {
     pen_button: PenButton,
 }
 
+#[derive(Serialize)]
+struct SnapshotBody<'a> {
+    display: &'a Display,
+    thermal: &'a Thermal,
+    cpu: &'a Cpu,
+    gpu: &'a Gpu,
+    memory: &'a Memory,
+    bridges: &'a Bridges,
+    privacy_display: &'a PrivacyDisplay,
+    pen_button: &'a PenButton,
+}
+
 struct Policy {
     dir: PathBuf,
     cpus: Vec<u32>,
@@ -171,7 +183,8 @@ struct HostSample {
     gpu: Gpu,
     memory: Memory,
     policies: Vec<Policy>,
-    thermal_sensors: Option<ThermalSensors>,
+    /// Lazily probed only when no `ThermalAlsLink` reporter supplies thermal readings.
+    thermal_sensors: Option<Option<ThermalSensors>>,
     thermal_state: Option<&'static str>,
     soc_c: Option<f64>,
     case_c: Option<f64>,
@@ -229,8 +242,6 @@ impl HostSample {
         }
         policies.sort_unstable_by_key(|policy| policy.cpus[0]);
         let gpu_max = number::<u64>(&root.join("sys/class/kgsl/kgsl-3d0/max_gpuclk")).map(|hz| hz / 1_000_000);
-        let thermal_root = if root == Path::new("/") { "" } else { root.to_str().unwrap_or("") };
-        let thermal_sensors = ThermalSensors::find(thermal_root);
         Self {
             last: None,
             ticks: Vec::new(),
@@ -239,7 +250,7 @@ impl HostSample {
             gpu: Gpu { max_mhz: gpu_max, ..Gpu::default() },
             memory: Memory::default(),
             policies,
-            thermal_sensors,
+            thermal_sensors: None,
             thermal_state: None,
             soc_c: None,
             case_c: None,
@@ -250,7 +261,12 @@ impl HostSample {
         }
     }
 
+    #[cfg(test)]
     fn refresh(&mut self, root: &Path, now: Instant, page_kib: u64) {
+        self.refresh_with_thermal(root, now, page_kib, true);
+    }
+
+    fn refresh_with_thermal(&mut self, root: &Path, now: Instant, page_kib: u64, read_thermal: bool) {
         let elapsed = self.last.map(|last| now.duration_since(last));
         if elapsed.is_some_and(|span| span < Duration::from_secs(1)) {
             return;
@@ -291,14 +307,18 @@ impl HostSample {
         let battery = root.join("sys/class/power_supply/battery");
         self.battery_pct = number::<u32>(&battery.join("capacity")).filter(|&pct| pct <= 100);
         self.battery_ma = number::<i64>(&battery.join("current_now")).map(|value| self.battery_units.current_ma(value));
-        if let Some(sensors) = &self.thermal_sensors {
-            let raw = sensors.read();
-            let temp = |v: i32| (v != THERMAL_UNKNOWN).then(|| f64::from(v) / 10.0);
-            self.soc_c = temp(raw.soc);
-            self.case_c = temp(raw.skin);
-            self.battery_c = temp(raw.battery);
-            self.thermal_state = (self.soc_c.is_some() || self.case_c.is_some() || self.battery_c.is_some())
-                .then(|| thermal_level_name(thermal_decide(&ThermalLimits::default(), &raw, None).level));
+        if read_thermal {
+            let thermal_root = if root == Path::new("/") { "" } else { root.to_str().unwrap_or("") };
+            let sensors = self.thermal_sensors.get_or_insert_with(|| ThermalSensors::find(thermal_root));
+            if let Some(sensors) = sensors.as_ref() {
+                let raw = sensors.read();
+                let temp = |v: i32| (v != THERMAL_UNKNOWN).then(|| f64::from(v) / 10.0);
+                self.soc_c = temp(raw.soc);
+                self.case_c = temp(raw.skin);
+                self.battery_c = temp(raw.battery);
+                self.thermal_state = (self.soc_c.is_some() || self.case_c.is_some() || self.battery_c.is_some())
+                    .then(|| thermal_level_name(thermal_decide(&ThermalLimits::default(), &raw, None).level));
+            }
         }
     }
 }
@@ -318,6 +338,8 @@ fn is_sensitive_log_line(line: &str) -> bool {
 
 struct LogTail {
     path: Option<PathBuf>,
+    /// Kept open across polls; reopened only on rotation (inode/dev change) or read error.
+    file: Option<(File, u64, u64)>,
     offset: u64,
     partial: String,
     lines: VecDeque<String>,
@@ -330,15 +352,25 @@ impl LogTail {
     }
 
     fn new(path: Option<PathBuf>) -> Self {
-        Self { path, offset: 0, partial: String::new(), lines: VecDeque::with_capacity(RECENT_LINES) }
+        Self { path, file: None, offset: 0, partial: String::new(), lines: VecDeque::with_capacity(RECENT_LINES) }
     }
 
     fn poll(&mut self) -> bool {
         let Some(path) = &self.path else { return false };
-        let Ok(mut file) = File::open(path) else { return false };
-        let Ok(meta) = file.metadata() else { return false };
-        if !meta.is_file() {
+        let Ok(meta) = fs::metadata(path) else {
+            self.file = None;
             return false;
+        };
+        if !meta.is_file() {
+            self.file = None;
+            return false;
+        }
+        let (dev, ino) = (meta.dev(), meta.ino());
+        if self.file.as_ref().is_some_and(|&(_, cur_dev, cur_ino)| (cur_dev, cur_ino) != (dev, ino)) {
+            self.file = None;
+            self.offset = 0;
+            self.partial.clear();
+            self.lines.clear();
         }
         let len = meta.len();
         if len < self.offset {
@@ -349,16 +381,29 @@ impl LogTail {
         if len == self.offset {
             return false;
         }
+        if self.file.is_none() {
+            let Ok(file) = File::open(path) else { return false };
+            let Ok(fmeta) = file.metadata() else { return false };
+            if !fmeta.is_file() {
+                return false;
+            }
+            self.file = Some((file, fmeta.dev(), fmeta.ino()));
+        }
         // On initial attach to a large existing log, jump to the trailing chunk.
         if self.offset == 0 && len > LOG_TAIL_CHUNK_BYTES as u64 {
             self.offset = len - LOG_TAIL_CHUNK_BYTES as u64;
         }
+        let Some((file, _, _)) = self.file.as_mut() else { return false };
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            self.file = None;
             return false;
         }
         let to_read = (len - self.offset).min(LOG_TAIL_CHUNK_BYTES as u64) as usize;
         let mut buf = vec![0u8; to_read];
-        let Ok(n) = file.read(&mut buf) else { return false };
+        let Ok(n) = file.read(&mut buf) else {
+            self.file = None;
+            return false;
+        };
         if n == 0 {
             return false;
         }
@@ -450,6 +495,16 @@ impl ControlReporter {
         if !std::mem::replace(&mut pending.dirty, true) {
             notify(&shared.wake);
         }
+    }
+
+    /// Updates cached report fields in place without waking the worker or forcing a flash write.
+    pub fn update_quiet(&self, update: impl FnOnce(&mut Reports)) {
+        let Some(shared) = self.0.upgrade() else { return };
+        let mut pending = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.stopped {
+            return;
+        }
+        update(&mut pending.reports);
     }
 
     /// Append an event summary, flushed on the next report or on stop. Pass only guest-visible diagnostics.
@@ -1112,6 +1167,8 @@ fn monitor(
     // SAFETY: _SC_PAGESIZE takes no additional arguments.
     let page_kib = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1024) as u64 / 1024;
     let mut first_snapshot = true;
+    let mut last_telemetry_body: Option<Vec<u8>> = None;
+    let mut last_log: Option<String> = None;
     thread::scope(|scope| {
         let (jobs, queue) = std::sync::mpsc::sync_channel::<Job>(1);
         thread::Builder::new().name("xh-ik-attest".into()).spawn_scoped(scope, move || {
@@ -1145,6 +1202,10 @@ fn monitor(
                     false
                 }
             };
+            if recreated {
+                last_telemetry_body = None;
+                last_log = None;
+            }
             if requests.watch_lost && !recreated {
                 if let Ok((new_dir, new_path, new_events)) = open_and_watch_control_dir(guest_root, false) {
                     dir = new_dir;
@@ -1191,7 +1252,31 @@ fn monitor(
                 };
                 if let Some(reports) = reports {
                     let now = Instant::now();
-                    host.refresh(host_root, now, page_kib);
+                    let has_reported_thermal = reports.thermal.soc_c.is_some()
+                        || reports.thermal.case_c.is_some()
+                        || reports.thermal.battery_c.is_some();
+                    host.refresh_with_thermal(host_root, now, page_kib, !has_reported_thermal);
+                    let thermal = Thermal {
+                        state: reports.thermal.state.or(host.thermal_state),
+                        soc_c: reports.thermal.soc_c.or(host.soc_c),
+                        case_c: reports.thermal.case_c.or(host.case_c),
+                        battery_c: reports.thermal.battery_c.or(host.battery_c),
+                        battery_pct: reports.thermal.battery_pct.or(host.battery_pct),
+                        battery_ma: reports.thermal.battery_ma.or(host.battery_ma),
+                    };
+                    let privacy_display = read_privacy_display(host_root, device);
+                    let pen_button = pen_button();
+                    let body = serde_json::to_vec(&SnapshotBody {
+                        display: &reports.display,
+                        thermal: &thermal,
+                        cpu: &host.cpu,
+                        gpu: &host.gpu,
+                        memory: &host.memory,
+                        bridges: &reports.bridges,
+                        privacy_display: &privacy_display,
+                        pen_button: &pen_button,
+                    })
+                    .ok();
                     let snapshot = Snapshot {
                         version: 1,
                         timestamp_ms: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()
@@ -1200,20 +1285,13 @@ fn monitor(
                         device,
                         engine: "ikernel",
                         display: &reports.display,
-                        thermal: Thermal {
-                            state: reports.thermal.state.or(host.thermal_state),
-                            soc_c: host.soc_c.or(reports.thermal.soc_c),
-                            case_c: host.case_c.or(reports.thermal.case_c),
-                            battery_c: host.battery_c.or(reports.thermal.battery_c),
-                            battery_pct: reports.thermal.battery_pct.or(host.battery_pct),
-                            battery_ma: reports.thermal.battery_ma.or(host.battery_ma),
-                        },
+                        thermal,
                         cpu: &host.cpu,
                         gpu: &host.gpu,
                         memory: &host.memory,
                         bridges: &reports.bridges,
-                        privacy_display: read_privacy_display(host_root, device),
-                        pen_button: pen_button(),
+                        privacy_display,
+                        pen_button,
                     };
                     if let Some(bytes) = challenge {
                         if !stopped
@@ -1225,18 +1303,28 @@ fn monitor(
                             }
                         }
                     }
-                    let result = serde_json::to_vec(&snapshot)
-                        .map_err(io::Error::other)
-                        .and_then(|bytes| atomic_write(&path, "telemetry.json", &bytes));
-                    if let Err(err) = result {
-                        loge!("ikernel: control: telemetry.json: {}", err);
-                    } else if std::mem::take(&mut first_snapshot) {
-                        logi!("ikernel: control: telemetry.json v1 published at {}", RUN_DIR);
+                    let changed = body.as_ref().is_none_or(|b| last_telemetry_body.as_deref() != Some(b.as_slice()));
+                    if changed {
+                        let result = serde_json::to_vec(&snapshot)
+                            .map_err(io::Error::other)
+                            .and_then(|bytes| atomic_write(&path, "telemetry.json", &bytes));
+                        if let Err(err) = result {
+                            loge!("ikernel: control: telemetry.json: {}", err);
+                        } else {
+                            last_telemetry_body = body;
+                            if std::mem::take(&mut first_snapshot) {
+                                logi!("ikernel: control: telemetry.json v1 published at {}", RUN_DIR);
+                            }
+                        }
                     }
                 }
                 if let Some(log) = log {
-                    if let Err(err) = atomic_write(&path, "recent.log", log.as_bytes()) {
-                        loge!("ikernel: control: recent.log: {}", err);
+                    if last_log.as_deref() != Some(log.as_str()) {
+                        if let Err(err) = atomic_write(&path, "recent.log", log.as_bytes()) {
+                            loge!("ikernel: control: recent.log: {}", err);
+                        } else {
+                            last_log = Some(log);
+                        }
                     }
                 }
                 if stopped {
@@ -1917,5 +2005,53 @@ mod tests {
         assert_eq!(lines.len(), RECENT_LINES);
         assert!(!formatted.contains("supersecret"));
         assert_eq!(lines.last().copied(), Some("[  12.000] xnuhost I ikernel: camera ready"));
+
+        // Second poll with no new bytes keeps the same open handle and does not rewrite.
+        let open_ino = tail.file.as_ref().map(|&(_, _, ino)| ino);
+        assert!(open_ino.is_some());
+        assert!(!tail.poll());
+        assert_eq!(tail.file.as_ref().map(|&(_, _, ino)| ino), open_ino);
+
+        // Appending reuses the same file handle; rotation (new inode) reopens and resets cleanly.
+        let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+        writeln!(f, "[  13.000] xnuhost I ikernel: appended").unwrap();
+        drop(f);
+        assert!(tail.poll());
+        assert_eq!(tail.file.as_ref().map(|&(_, _, ino)| ino), open_ino);
+        assert_eq!(tail.format().lines().last(), Some("[  13.000] xnuhost I ikernel: appended"));
+
+        let rotated = root.join("xnuhost.log.new");
+        fs::write(&rotated, "[  14.000] xnuhost I ikernel: rotated\n").unwrap();
+        fs::rename(&rotated, &log_path).unwrap();
+        assert!(tail.poll());
+        assert_ne!(tail.file.as_ref().map(|&(_, _, ino)| ino), open_ino);
+        assert_eq!(tail.format(), "[  14.000] xnuhost I ikernel: rotated\n");
+    }
+
+    #[test]
+    fn control_link_skips_duplicate_thermal_reads_and_unchanged_telemetry_writes() {
+        let fixture = Fixture::new();
+        let tz0 = fixture.0.join("sys/class/thermal/thermal_zone0");
+        fs::create_dir_all(&tz0).unwrap();
+        fs::write(tz0.join("type"), "cpu-1-0\n").unwrap();
+        fs::write(tz0.join("temp"), "99900\n").unwrap();
+
+        let mut link = fixture.start(None);
+        let telemetry = fixture.run_dir().join("telemetry.json");
+        for _ in 0..200 {
+            if telemetry.is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Reporter already provided soc_c = 48.2; HostSample must reuse it instead of reading 99.9 C.
+        let first: Value = serde_json::from_str(&fs::read_to_string(&telemetry).unwrap()).unwrap();
+        assert_eq!(first["thermal"]["soc_c"], 48.2);
+        let first_ino = fs::metadata(&telemetry).unwrap().ino();
+
+        // Reporting the exact same values must not rewrite telemetry.json.
+        link.reporter().report(|r| r.display.fps = Some(119.4));
+        link.stop();
+        assert_eq!(fs::metadata(&telemetry).unwrap().ino(), first_ino);
     }
 }

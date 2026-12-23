@@ -73,6 +73,13 @@ phone SC-51G m1q SM8850 canoe kgsl;        expect 0 "profile ok (s26)" "the doco
 phone SM-S941B m1q SM8850 canoe kgsl;      expect 0 "profile ok (s26)" "the S26 SM-S941 (SM8850) passes"
 phone SM-S942B m1s s5e9965 s5e9965 amdgpu; expect 0 "profile ok (s26-exynos)" "the base S26 (Exynos) passes"
 phone SM-S948B m1q SM8850 canoe kgsl;      expect 2 "device=m1q (expected m3q)" "an S26 Ultra model with another codename is refused"
+# The Exynos Galaxy S24 (docs/s24-exynos.md): SM-S921B, e1s, s5e9945; the Snapdragon SM-S921U is not this row.
+phone SM-S921B e1s s5e9945 erd9945 amdgpu; expect 0 "profile ok (s24-exynos)" "the Exynos S24 (SM-S921B) passes"
+grep -qF "amdgpu render node: /dev/dri/renderD128" "$T/out" || fail "the Exynos S24's render node line"
+phone SM-S921B r12s s5e9945 erd9945 amdgpu; expect 2 "device=r12s (expected e1s)" "an S24 model with the S24 FE's codename is refused"
+phone SM-S921U e1q SM8650 pineapple kgsl;  expect 2 "unsupported model" "the Snapdragon S24 is not the Exynos row"
+phone SM-S921B e1s SM8650 pineapple kgsl; expect 2 "soc=SM8650 (expected s5e9945)" "an S24 model with the wrong SoC is refused"
+phone SM-S921B/DS e1s s5e9945 erd9945 amdgpu; expect 2 "unsupported model" "unverified model suffix is refused"
 phone SM-A566E a56x s5e8855 s5e8855 amdgpu; expect 0 "amdgpu render node: /dev/dri/renderD128" "the A56 passes, with its render node"
 grep -qF "profile ok (a56)" "$T/out" || fail "A56 profile line"
 phone SM-A566E a56x s5e8855 s5e8855 none;  expect 0 "amdgpu render node: none" "an A56 without the render node says so"

@@ -4477,9 +4477,14 @@ mod tests;
 
 #[test]
 fn tests_fold_ipsw_profile() {
+    let dir = tests::testdir("fold-ipsw-profile");
+    let exynos_props = tests::s24_exynos_props(&dir);
     for row in bhw::host_table() {
         let mut config = Config::new();
         config.set("host-device", row.name).unwrap();
+        if row.name == "galaxy-s24-exynos" {
+            config.set("host-props", &exynos_props).unwrap();
+        }
         let fold = matches!(row.name, "galaxy-fold5" | "galaxy-fold6" | "galaxy-fold7");
         assert_eq!(config.host_info_line().unwrap().contains(" ipsw-profile=24B91034"), fold);
         if fold {
@@ -4490,6 +4495,7 @@ fn tests_fold_ipsw_profile() {
             assert!(!config.host_info_line().unwrap().contains(" ipsw-profile="));
         }
     }
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[cfg(test)]

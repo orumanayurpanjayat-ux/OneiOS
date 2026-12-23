@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Adapted from tiann/iDroid f8bb52b4 and 74917edc (gpu/host/gpu_perf.hpp).
+// Adapted from tiann/iDroid f8bb52b4, 74917edc, and 4f3abd49 (gpu/host/gpu_perf.hpp).
 
 //! Linux exposes a leader's affinity in /proc/self/status. A vendor boost
 //! can temporarily pin just that thread, so use all live workers first.
@@ -95,30 +95,83 @@ fn policies() -> impl Iterator<Item = (u64, Cpus)> {
     })
 }
 
-fn performance(allowed: Option<&Cpus>, policies: impl Iterator<Item = (u64, Cpus)>) -> Option<libc::cpu_set_t> {
-    let policies: Vec<_> = policies
-        .filter_map(|(khz, mut cpus)| {
-            if let Some(allowed) = allowed {
-                cpus.retain(|c| allowed.contains(c));
+fn merge_policies(observed: &mut Vec<(u64, Cpus)>, fresh: impl Iterator<Item = (u64, Cpus)>) {
+    for (khz, cpus) in fresh {
+        if khz == 0 || cpus.is_empty() {
+            continue;
+        }
+        if let Some(existing) = observed.iter_mut().find(|(_, existing_cpus)| *existing_cpus == cpus) {
+            if khz > existing.0 {
+                existing.0 = khz;
             }
-            (khz != 0 && !cpus.is_empty()).then_some((khz, cpus))
-        })
-        .take(16)
-        .collect();
-    let min = policies.iter().map(|p| p.0).min()?;
-    let max = policies.iter().map(|p| p.0).max()?;
-    if max <= min.saturating_add(min / 10) {
+            continue;
+        }
+        let mut merged = cpus;
+        let mut i = 0;
+        while i < observed.len() {
+            let overlaps = observed[i].1.iter().any(|c| merged.contains(c));
+            if !overlaps {
+                i += 1;
+                continue;
+            }
+            if observed[i].0 == khz {
+                merged.extend(observed[i].1.iter().copied());
+                observed.remove(i);
+            } else {
+                observed[i].1.retain(|c| !merged.contains(c));
+                if observed[i].1.is_empty() {
+                    observed.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        observed.push((khz, merged));
+    }
+}
+
+/// Evaluates efficiency clusters and the 4-P-core hardware floor against the full hardware cpufreq
+/// topology before intersecting with `allowed`, keeping P-core pinning down to 3 live P-cores when
+/// one core is excluded by a cpuset or hotplugged offline on a 4+-P-core SoC (iDroid #2963).
+fn performance(allowed: Option<&Cpus>, policies: impl Iterator<Item = (u64, Cpus)>) -> Option<libc::cpu_set_t> {
+    let valid: Vec<_> = policies.filter(|(khz, cpus)| *khz != 0 && !cpus.is_empty()).take(16).collect();
+    if valid.len() <= 1 {
         return None;
     }
-    let cpus: Cpus =
-        policies.into_iter().filter(|(khz, _)| *khz > min.saturating_add(min / 20)).flat_map(|p| p.1).collect();
-    if cpus.len() < 4 {
+    let has_live = valid.iter().any(|(_, cpus)| match allowed {
+        Some(allowed) => cpus.iter().any(|c| allowed.contains(c)),
+        None => true,
+    });
+    if !has_live {
+        return None;
+    }
+    let hw_min = valid.iter().map(|p| p.0).min()?;
+    let hw_max = valid.iter().map(|p| p.0).max()?;
+    if hw_max <= hw_min.saturating_add(hw_min / 10) {
+        return None;
+    }
+    // Classify efficiency clusters against the full hardware topology before intersecting with `allowed`.
+    let hw_p_set: Cpus = valid
+        .iter()
+        .filter(|(khz, _)| *khz > hw_min.saturating_add(hw_min / 20))
+        .flat_map(|(_, cpus)| cpus.iter().copied())
+        .collect();
+    // Hardware topology floor: genuine 2P+6E or 3P+5E chips stay unpinned.
+    if hw_p_set.len() < 4 {
+        return None;
+    }
+    let p_set: Cpus = match allowed {
+        Some(allowed) => hw_p_set.intersection(allowed).copied().collect(),
+        None => hw_p_set,
+    };
+    // Live floor: on a 4+-P-core SoC, tolerate one offline/excluded core down to 3 live P-cores.
+    if p_set.len() < 3 {
         return None;
     }
     // SAFETY: all policy members came from the bounded cpu_list parser.
     unsafe {
         let mut out = std::mem::zeroed();
-        for cpu in cpus {
+        for cpu in p_set {
             libc::CPU_SET(cpu, &mut out);
         }
         Some(out)
@@ -127,13 +180,17 @@ fn performance(allowed: Option<&Cpus>, policies: impl Iterator<Item = (u64, Cpus
 
 pub(super) struct Plan {
     allowed: Option<Cpus>,
+    observed_policies: Vec<(u64, Cpus)>,
     pub(super) mask: Option<libc::cpu_set_t>,
 }
 
 impl Plan {
     pub(super) fn read() -> Self {
         let allowed = process_allowed();
-        Self { mask: performance(allowed.as_ref(), policies()), allowed }
+        let mut observed_policies = Vec::new();
+        merge_policies(&mut observed_policies, policies());
+        let mask = performance(allowed.as_ref(), observed_policies.iter().cloned());
+        Self { mask, allowed, observed_policies }
     }
 
     /// Called on the existing throttled discovery path. No reads on present.
@@ -142,7 +199,8 @@ impl Plan {
         if allowed == self.allowed {
             return false;
         }
-        self.mask = performance(allowed.as_ref(), policies());
+        merge_policies(&mut self.observed_policies, policies());
+        self.mask = performance(allowed.as_ref(), self.observed_policies.iter().cloned());
         self.allowed = allowed;
         true
     }
@@ -237,14 +295,41 @@ mod tests {
     }
 
     #[test]
-    fn intersect_the_policy_before_counting_performance_cores() {
-        let fake = || [(1000, cpu_list("0-3")), (2000, cpu_list("4 5 6")), (3000, cpu_list("7"))].into_iter();
-        assert!(performance(Some(&cpu_list("0-6")), fake()).is_none());
-        assert!(performance(Some(&Cpus::new()), fake()).is_none());
-        let mask = performance(Some(&cpu_list("0-7")), fake()).unwrap();
+    fn keeps_p_core_placement_down_to_three_live_p_cores_on_four_p_core_soc() {
+        let soc_1_3_4 = || [(1000, cpu_list("0-3")), (2000, cpu_list("4 5 6")), (3000, cpu_list("7"))].into_iter();
+        // Full 4 P-cores online: pins to 4..=7.
+        let mask = performance(Some(&cpu_list("0-7")), soc_1_3_4()).unwrap();
         for c in 0..8 {
             // SAFETY: 0..8 fits libc::cpu_set_t.
             assert_eq!(unsafe { libc::CPU_ISSET(c, &mask) }, c >= 4);
+        }
+        // Prime core 7 excluded/offline: 4 hardware P-cores, 3 live P-cores -> keeps pinning to 4..=6.
+        let mask = performance(Some(&cpu_list("0-6")), soc_1_3_4()).unwrap();
+        for c in 0..8 {
+            assert_eq!(unsafe { libc::CPU_ISSET(c, &mask) }, (4..=6).contains(&c));
+        }
+        // Efficiency cores excluded: still pins to 4..=7 using hardware topology.
+        let mask = performance(Some(&cpu_list("4-7")), soc_1_3_4()).unwrap();
+        for c in 0..8 {
+            assert_eq!(unsafe { libc::CPU_ISSET(c, &mask) }, c >= 4);
+        }
+        // Fewer than 3 live P-cores remaining -> stops pinning.
+        assert!(performance(Some(&cpu_list("0-5")), soc_1_3_4()).is_none());
+        assert!(performance(Some(&Cpus::new()), soc_1_3_4()).is_none());
+
+        // Genuine 3P+5E and 2P+6E SoCs stay unpinned because hardware P-set < 4.
+        let soc_3p_5e = [(1000, cpu_list("0-4")), (2000, cpu_list("5-7"))];
+        assert!(performance(Some(&cpu_list("0-7")), soc_3p_5e.into_iter()).is_none());
+        let soc_2p_6e = [(1000, cpu_list("0-5")), (2000, cpu_list("6-7"))];
+        assert!(performance(Some(&cpu_list("0-7")), soc_2p_6e.into_iter()).is_none());
+
+        // Merged observed policies retain a hotplugged-offline single-CPU prime policy across replans.
+        let mut observed = Vec::new();
+        merge_policies(&mut observed, soc_1_3_4());
+        merge_policies(&mut observed, [(1000, cpu_list("0-3")), (2000, cpu_list("4-6"))].into_iter());
+        let mask = performance(Some(&cpu_list("0-6")), observed.into_iter()).unwrap();
+        for c in 0..8 {
+            assert_eq!(unsafe { libc::CPU_ISSET(c, &mask) }, (4..=6).contains(&c));
         }
     }
 }

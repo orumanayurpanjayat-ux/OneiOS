@@ -3842,18 +3842,34 @@ impl Client {
                 self.reply_status(&h, if ok { 0 } else { VT_INVALID_SESSION });
             }
             x if x == cc(b"efrm") => {
-                let err = self.handle_efrm(&h.uuid, msg, surfaces);
+                let queued = self.prepare_efrm(&h.uuid, msg, surfaces);
+                let err = queued.as_ref().err().copied().unwrap_or(0);
                 let mut w = VtWriter::new(h.msg_type, FLAG_REPLY, &h.uuid, h.request);
                 w.s32(cc(b",err"), err);
                 w.u32(cc(b",inf"), u32::from(err == 0));
+                // Queue the synchronous `efrm` reply before waking the encoder worker so
+                // `Efds`/`Eemt` callbacks for this frame never overtake the submit reply.
                 let _ = self.send_guest(&w.into_bytes());
+                if let Ok((shared, item)) = queued {
+                    let (lock, cv) = &*shared;
+                    let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    g.events.push_back(SessionEvent::EncodeFrame(item));
+                    cv.notify_all();
+                }
             }
             x if x == cc(b"etil") => {
-                let err = self.handle_etil(&h.uuid, msg, surfaces);
+                let queued = self.prepare_etil(&h.uuid, msg, surfaces);
+                let err = queued.as_ref().err().copied().unwrap_or(0);
                 let mut w = VtWriter::new(h.msg_type, FLAG_REPLY, &h.uuid, h.request);
                 w.s32(cc(b",err"), err);
                 w.u32(cc(b",efl"), if err != 0 { 0 } else { 1 });
                 let _ = self.send_guest(&w.into_bytes());
+                if let Ok((shared, item)) = queued {
+                    let (lock, cv) = &*shared;
+                    let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    g.events.push_back(SessionEvent::EncodeFrame(item));
+                    cv.notify_all();
+                }
             }
             x if x == cc(b"ecfr") || x == cc(b"ecti") => {
                 if let Some(s) = self.sessions.get(&h.uuid).filter(|s| s.worker.is_some()) {
@@ -4429,31 +4445,36 @@ impl Client {
         err
     }
 
-    fn handle_efrm(&mut self, uuid: &[u8; 16], msg: &[u8], surfaces: &[u32]) -> i32 {
+    fn prepare_efrm(
+        &mut self,
+        uuid: &[u8; 16],
+        msg: &[u8],
+        surfaces: &[u32],
+    ) -> Result<(Arc<(Mutex<SessionShared>, Condvar)>, EncodeFrameItem), i32> {
         if surfaces.is_empty() {
-            return VT_PARAMETER_ERR;
+            return Err(VT_PARAMETER_ERR);
         }
-        let Some(frame_id) = param_s64(msg, cc(b",frm")) else { return VT_PARAMETER_ERR };
-        let Some(pts_p) = find_param(msg, cc(b",pts")) else { return VT_PARAMETER_ERR };
-        let Some(uui_p) = find_param(msg, cc(b",uui")) else { return VT_PARAMETER_ERR };
+        let Some(frame_id) = param_s64(msg, cc(b",frm")) else { return Err(VT_PARAMETER_ERR) };
+        let Some(pts_p) = find_param(msg, cc(b",pts")) else { return Err(VT_PARAMETER_ERR) };
+        let Some(uui_p) = find_param(msg, cc(b",uui")) else { return Err(VT_PARAMETER_ERR) };
         if pts_p.value.len() < 24 || uui_p.value.len() < 16 {
-            return VT_PARAMETER_ERR;
+            return Err(VT_PARAMETER_ERR);
         }
         let (w, h, fmt) = {
-            let Some(s) = self.sessions.get(uuid) else { return VT_INVALID_SESSION };
+            let Some(s) = self.sessions.get(uuid) else { return Err(VT_INVALID_SESSION) };
             if !s.encoder || s.tiles || s.width == 0 {
-                return VT_INVALID_SESSION;
+                return Err(VT_INVALID_SESSION);
             }
             let fmt = host_bridge::surface_format(surfaces[0]);
             let sample_bytes = surface_sample_bytes(fmt);
             if sample_bytes == 0 && (fmt != PIXEL_FORMAT_BGRA || s.output_sample_bytes != 1) {
-                return VT_PARAMETER_ERR;
+                return Err(VT_PARAMETER_ERR);
             }
             (s.width, s.height, fmt)
         };
         let err = self.ensure_encoder(uuid, fmt);
         if err != 0 {
-            return err;
+            return Err(err);
         }
         let mut frame_uuid = [0u8; 16];
         frame_uuid.copy_from_slice(&uui_p.value[..16]);
@@ -4465,18 +4486,20 @@ impl Client {
                 dur.copy_from_slice(&d.value[..24]);
             }
         }
-        let Some(s) = self.sessions.get_mut(uuid) else { return VT_INVALID_SESSION };
-        let (lock, cv) = &*s.shared;
-        let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if !g.can_queue_encode() {
-            return VT_ENCODER_MALFUNCTION;
+        let Some(s) = self.sessions.get_mut(uuid) else { return Err(VT_INVALID_SESSION) };
+        {
+            let (lock, _) = &*s.shared;
+            let g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if !g.can_queue_encode() {
+                return Err(VT_ENCODER_MALFUNCTION);
+            }
         }
         let options = frame_options(msg, s.codec, &s.properties);
         if let Some(rate) = options.bitrate {
             // The sender only repeats this option when its target changes.
             s.bitrate = rate;
         }
-        g.events.push_back(SessionEvent::EncodeFrame(EncodeFrameItem {
+        let item = EncodeFrameItem {
             force_key: options.force_key,
             restore: options.restore,
             airplay_flags: s.properties.airplay_flags == Some(true),
@@ -4492,53 +4515,59 @@ impl Client {
             origin_y: 0,
             area_w: w,
             area_h: h,
-        }));
-        cv.notify_all();
-        0
+        };
+        Ok((Arc::clone(&s.shared), item))
     }
 
-    fn handle_etil(&mut self, uuid: &[u8; 16], msg: &[u8], surfaces: &[u32]) -> i32 {
+    fn prepare_etil(
+        &mut self,
+        uuid: &[u8; 16],
+        msg: &[u8],
+        surfaces: &[u32],
+    ) -> Result<(Arc<(Mutex<SessionShared>, Condvar)>, EncodeFrameItem), i32> {
         if surfaces.is_empty() {
-            return VT_PARAMETER_ERR;
+            return Err(VT_PARAMETER_ERR);
         }
-        let Some(tile_id) = param_s64(msg, cc(b",til")) else { return VT_PARAMETER_ERR };
-        let Some(tio) = find_param(msg, cc(b",tio")) else { return VT_PARAMETER_ERR };
-        let Some(tia) = find_param(msg, cc(b",tia")) else { return VT_PARAMETER_ERR };
-        let Some(uui) = find_param(msg, cc(b",uui")) else { return VT_PARAMETER_ERR };
+        let Some(tile_id) = param_s64(msg, cc(b",til")) else { return Err(VT_PARAMETER_ERR) };
+        let Some(tio) = find_param(msg, cc(b",tio")) else { return Err(VT_PARAMETER_ERR) };
+        let Some(tia) = find_param(msg, cc(b",tia")) else { return Err(VT_PARAMETER_ERR) };
+        let Some(uui) = find_param(msg, cc(b",uui")) else { return Err(VT_PARAMETER_ERR) };
         if tio.value.len() < 8 || tia.value.len() < 8 || uui.value.len() < 16 {
-            return VT_PARAMETER_ERR;
+            return Err(VT_PARAMETER_ERR);
         }
         let ox = be32(&tio.value[0..4]) as i32;
         let oy = be32(&tio.value[4..8]) as i32;
         let aw = be32(&tia.value[0..4]) as i32;
         let ah = be32(&tia.value[4..8]) as i32;
         {
-            let Some(s) = self.sessions.get(uuid) else { return VT_INVALID_SESSION };
+            let Some(s) = self.sessions.get(uuid) else { return Err(VT_INVALID_SESSION) };
             if !s.encoder || !s.tiles || s.width == 0 {
-                return VT_INVALID_SESSION;
+                return Err(VT_INVALID_SESSION);
             }
             if ox < 0 || oy < 0 || aw < 1 || ah < 1 || aw as u32 > s.width || ah as u32 > s.height {
-                return VT_PARAMETER_ERR;
+                return Err(VT_PARAMETER_ERR);
             }
         }
         let fmt = host_bridge::surface_format(surfaces[0]);
         let sample_bytes = surface_sample_bytes(fmt);
         if sample_bytes == 0 {
-            return VT_PARAMETER_ERR;
+            return Err(VT_PARAMETER_ERR);
         }
         let err = self.ensure_encoder(uuid, fmt);
         if err != 0 {
-            return err;
+            return Err(err);
         }
         let mut tile_uuid = [0u8; 16];
         tile_uuid.copy_from_slice(&uui.value[..16]);
-        let Some(s) = self.sessions.get(uuid) else { return VT_INVALID_SESSION };
-        let (lock, cv) = &*s.shared;
-        let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if !g.can_queue_encode() {
-            return VT_ENCODER_MALFUNCTION;
+        let Some(s) = self.sessions.get(uuid) else { return Err(VT_INVALID_SESSION) };
+        {
+            let (lock, _) = &*s.shared;
+            let g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if !g.can_queue_encode() {
+                return Err(VT_ENCODER_MALFUNCTION);
+            }
         }
-        g.events.push_back(SessionEvent::EncodeFrame(EncodeFrameItem {
+        let item = EncodeFrameItem {
             force_key: true,
             restore: false,
             airplay_flags: false,
@@ -4554,9 +4583,8 @@ impl Client {
             origin_y: oy as u32,
             area_w: aw as u32,
             area_h: ah as u32,
-        }));
-        cv.notify_all();
-        0
+        };
+        Ok((Arc::clone(&s.shared), item))
     }
 }
 
@@ -5848,7 +5876,9 @@ mod tests {
                 assert!(frame.plist(cc(b",fpr"), &properties, loss));
             }
             send_guest_msg(handle, send, &frame.into_bytes(), &[surface]);
-            assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
+            let reply = dequeue_guest(queue);
+            assert_eq!(parse_vt_header(&reply).unwrap().msg_type, cc(b"efrm"));
+            assert_eq!(param_s32(&reply, cc(b",err")), Some(0));
             if id == 1 {
                 let description = dequeue_guest(queue);
                 assert_eq!(param_s32(&description, cc(b",cod")), Some(cc(b"hvc1") as i32));

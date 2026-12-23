@@ -125,6 +125,9 @@ struct Knote {
     activations: u32,   // activate() calls: tells one that came while g_lock was dropped
     kq_prev: u16,       // 1-based intrusive doubly-linked list on owning Kq (0 = null)
     kq_next: u16,
+    active_prev: u16, // 1-based circular doubly-linked list of enabled active knotes on owning Kq
+    active_next: u16,
+    in_active: bool,
 }
 
 impl Knote {
@@ -158,6 +161,9 @@ impl Knote {
         activations: 0,
         kq_prev: 0,
         kq_next: 0,
+        active_prev: 0,
+        active_next: 0,
+        in_active: false,
     };
 }
 
@@ -169,11 +175,12 @@ struct Kq {
     ready_count: u32, // enabled active knotes on fd-backed queues, under g_lock
     seq: AtomicU32,
     waiters: u32,
-    knote_head: u16, // 1-based head of knotes attached to this Kq (0 = empty)
-    wl_id: u64,      // workloops: the dynamic kqueue id (libdispatch's wlh)
-    servicing: bool, // a workloop thread owns it
-    servicer: u32,   // that thread's port
-    requested: bool, // a thread has been asked for and has not collected yet
+    knote_head: u16,  // 1-based head of knotes attached to this Kq (0 = empty)
+    active_head: u16, // 1-based circular head of enabled active knotes on this Kq (0 = empty)
+    wl_id: u64,       // workloops: the dynamic kqueue id (libdispatch's wlh)
+    servicing: bool,  // a workloop thread owns it
+    servicer: u32,    // that thread's port
+    requested: bool,  // a thread has been asked for and has not collected yet
     wl_qos: i32,
     owner: u32, // NOTE_WL_DISCOVER_OWNER: the thread holding the queue (no servicer
     // is started for the thread request while another thread owns it)
@@ -191,6 +198,7 @@ impl Kq {
         seq: AtomicU32::new(0),
         waiters: 0,
         knote_head: 0,
+        active_head: 0,
         wl_id: 0,
         servicing: false,
         servicer: 0,
@@ -522,6 +530,83 @@ fn arm_wl_watchdog() {
     }
 }
 
+/// Atomic fast-path metadata so untracked close(fd) and idle socket hooks skip g_lock (iDroid #1251).
+static g_ever_tracked_fd: [core::sync::atomic::AtomicU64; 16] = [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+static g_nwaiting_atomic: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn mark_tracked_fd(fd: c_int) {
+    if (0..1024).contains(&fd) {
+        g_ever_tracked_fd[(fd as usize) >> 6].fetch_or(1u64 << (fd & 63), Ordering::Release);
+    }
+}
+
+#[inline]
+fn is_tracked_fd(fd: c_int) -> bool {
+    !(0..1024).contains(&fd)
+        || (g_ever_tracked_fd[(fd as usize) >> 6].load(Ordering::Acquire) & (1u64 << (fd & 63))) != 0
+}
+
+#[inline]
+fn sync_waiting_count() {
+    g_nwaiting_atomic.store(st().nwaiting, Ordering::Release);
+}
+
+fn active_list_insert(i: c_int) {
+    let k = kn(i);
+    if k.in_active || !k.used || !k.enabled || !k.active || k.dying {
+        return;
+    }
+    let idx = (i + 1) as u16;
+    let q = kqp(k.kq);
+    let head = q.active_head;
+    if head == 0 {
+        k.active_prev = idx;
+        k.active_next = idx;
+        q.active_head = idx;
+    } else {
+        let tail = kn(head as c_int - 1).active_prev;
+        k.active_prev = tail;
+        k.active_next = head;
+        kn(tail as c_int - 1).active_next = idx;
+        kn(head as c_int - 1).active_prev = idx;
+    }
+    k.in_active = true;
+}
+
+fn active_list_remove(i: c_int) {
+    let k = kn(i);
+    if !k.in_active {
+        return;
+    }
+    let idx = (i + 1) as u16;
+    let prev = k.active_prev;
+    let next = k.active_next;
+    let q = kqp(k.kq);
+    if prev == idx {
+        q.active_head = 0;
+    } else {
+        kn(prev as c_int - 1).active_next = next;
+        kn(next as c_int - 1).active_prev = prev;
+        if q.active_head == idx {
+            q.active_head = next;
+        }
+    }
+    k.active_prev = 0;
+    k.active_next = 0;
+    k.in_active = false;
+}
+
+fn sync_active(i: c_int) {
+    let k = kn(i);
+    if k.used && k.enabled && k.active && !k.dying {
+        active_list_insert(i);
+    } else {
+        active_list_remove(i);
+    }
+    sync_readiness(kn(i));
+}
+
 /// Called with g_lock held when a knote's condition becomes true.
 fn activate(i: c_int) {
     let k = kn(i);
@@ -533,6 +618,8 @@ fn activate(i: c_int) {
     if !k.enabled {
         return;
     }
+    sync_active(i);
+    let k = kn(i);
     let kqi = k.kq;
     let qos = k.kev.qos;
     let q = kqp(kqi);
@@ -545,7 +632,6 @@ fn activate(i: c_int) {
     } else if q.workq {
         threads::kevent_request(is_manager(qos));
     } else {
-        sync_readiness(k);
         signal_kq(kqi);
     }
 }
@@ -620,9 +706,7 @@ fn mach_watch_is_live(i: c_int, cookie: u64) -> bool {
     k.used && !k.dying && k.kev.filter == EVFILT_MACHPORT && k.watch_token == cookie
 }
 
-fn port_ready(cookie: u64) {
-    // From the IPC watcher thread: do not call back into the IPC layer here.
-    kev_hold!();
+fn port_ready_locked(cookie: u64) {
     let i = cookie as u16 as c_int;
     if !mach_watch_is_live(i, cookie) {
         return;
@@ -647,6 +731,23 @@ fn port_ready(cookie: u64) {
         );
     }
     activate(i);
+}
+
+fn port_ready(cookie: u64) {
+    // From the IPC watcher thread: do not call back into the IPC layer here.
+    kev_hold!();
+    port_ready_locked(cookie);
+}
+
+fn ports_ready_batch(cookies: &[u64]) {
+    if cookies.is_empty() {
+        return;
+    }
+    // Single g_lock acquisition for the entire watch_main batch (iDroid #1251).
+    kev_hold!();
+    for &cookie in cookies {
+        port_ready_locked(cookie);
+    }
 }
 
 fn set_sock_connecting(fd: c_int, v: bool) {
@@ -688,6 +789,7 @@ fn forget_key(key: u64) {
         }
         s.nwaiting -= 1;
         s.waiting[i] = s.waiting[s.nwaiting];
+        sync_waiting_count();
         return;
     }
 }
@@ -969,7 +1071,7 @@ fn detach_knote(i: c_int) {
     k.kq_prev = 0;
     k.kq_next = 0;
     k.used = false;
-    sync_readiness(k);
+    sync_active(i);
     if k.kev.filter == EVFILT_TIMER {
         disarm_timer(i);
     }
@@ -1290,8 +1392,8 @@ fn process_scan() {
         if k.kev.filter == EVFILT_MEMORYSTATUS {
             if pressure_changed(k, pressure) {
                 activate(i);
-            } else if k.counted && !k.active {
-                sync_readiness(k);
+            } else if (k.counted || k.in_active) && !k.active {
+                sync_active(i);
             }
             continue;
         }
@@ -1387,6 +1489,7 @@ fn start_threads() {
         return;
     }
     s.threads_started = true;
+    ipc::set_ready_batch_hook(ports_ready_batch);
     // SAFETY: plain system call.
     s.epoll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
     create_host_thread(&mut s.epoll_thread, ptr::null(), epoll_main, ptr::null_mut());
@@ -1469,7 +1572,7 @@ fn timer_set(i: c_int, params: (u64, u64)) {
     }
     k.fired = 0;
     k.active = false;
-    sync_readiness(k);
+    sync_active(i);
     st().timers[i as usize / 64] |= 1 << (i % 64);
     let earlier = params.0 < st().timer_next
         || st().timer_wake_ns.is_some_and(|bound| {
@@ -1511,7 +1614,7 @@ fn drop_knote(i: c_int) {
     k.enabled = false;
     k.active = false;
     k.dying = true;
-    sync_readiness(k);
+    sync_active(i);
     if k.kev.filter == EVFILT_MACHPORT {
         let name = k.kev.ident as u32;
         let cookie = k.watch_token;
@@ -1534,7 +1637,7 @@ fn finish_busy(i: c_int) {
     if kn(i).used && kn(i).dying {
         drop_knote(i);
     } else {
-        sync_readiness(kn(i));
+        sync_active(i);
     }
     if st().busy_waiters > 0 {
         g_busy_seq.fetch_add(1, Ordering::Release);
@@ -1707,6 +1810,7 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
         k.enabled = c.flags & EV_DISABLE == 0;
         match c.filter {
             EVFILT_MACHPORT => {
+                ipc::set_ready_batch_hook(ports_ready_batch);
                 let cookie = next_watch_token(i);
                 kn(i).watch_token = cookie;
                 kn(i).busy = true;
@@ -1731,6 +1835,7 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
             }
             EVFILT_TIMER => timer_set(i, timer),
             EVFILT_READ | EVFILT_WRITE => {
+                mark_tracked_fd(c.ident as c_int);
                 // SAFETY: plain system call.
                 if unsafe { libc::fcntl(c.ident as c_int, libc::F_GETFD) } < 0 {
                     detach_knote(i);
@@ -1746,6 +1851,7 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
                 epoll_arm(i);
             }
             EVFILT_SOCK => {
+                mark_tracked_fd(c.ident as c_int);
                 // SAFETY: plain system call.
                 if unsafe { libc::fcntl(c.ident as c_int, libc::F_GETFD) } < 0 {
                     detach_knote(i);
@@ -1898,7 +2004,7 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
             activate(i);
         }
     }
-    sync_readiness(kn(i));
+    sync_active(i);
     0
 }
 
@@ -1968,6 +2074,12 @@ fn send_space(fd: c_int) -> c_int {
 /// Produces an event when the knote is still active.
 /// Called with g_lock held; may drop it to receive a message.
 fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64, stack_data: bool) -> bool {
+    let ok = produce_inner(i, out, data_top, data_bottom, stack_data);
+    sync_active(i);
+    ok
+}
+
+fn produce_inner(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64, stack_data: bool) -> bool {
     let k = kn(i);
     *out = k.kev;
     out.flags = k.kev.flags & (EV_EOF | EV_ONESHOT | EV_CLEAR | EV_DISPATCH | EV_UDATA_SPECIFIC);
@@ -2047,25 +2159,6 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
             let seen = k.activations;
             let key = k.port_key;
             let (fflags, ext0, ext1) = (k.kev.fflags, k.kev.ext[0], k.kev.ext[1]);
-            temp_unlock();
-            let ready = ipc::peek_watched(name, key, &mut size, Some(&mut member));
-            ilog!(
-                kTrap,
-                "  produce machport knote %d name %#x ready %d size %u fflags %#x ext %#llx/%#llx",
-                i,
-                name,
-                ready as c_int,
-                size,
-                fflags,
-                ext0,
-                ext1
-            );
-            if !ready {
-                g_lock.lock();
-                let k = kn(i);
-                k.active = k.activations != seen;
-                return false;
-            }
             if fflags & MACH_RCV_MSG != 0 {
                 let mut buf = ext0;
                 let mut cap = ext1 as u32;
@@ -2078,14 +2171,16 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
                         buf = data_bottom; // filled from the bottom, then moved to the top
                     }
                 }
+                temp_unlock();
                 let mut got = 0u32;
-                let r = ipc::receive_watched(name, key, opts, buf, cap, &mut got);
+                let mut more = false;
+                let r = ipc::receive_watched(name, key, opts, buf, cap, &mut got, Some(&mut member), Some(&mut more));
                 if matches!(r, 0x10004002 | 0x10004003 | 0x10004009) {
                     // MACH_RCV_TIMED_OUT: another receiver took it. INVALID_NAME, PORT_DIED: the port it watched
                     // is gone. No event.
                     g_lock.lock();
                     let k = kn(i);
-                    k.active = k.activations != seen;
+                    k.active = (r == 0x10004003) && k.activations != seen;
                     return false;
                 }
                 if r == 0 && stack_data && ext1 == 0 {
@@ -2117,17 +2212,37 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
                 out.ext[0] = if r == 0 { buf } else { 0 };
                 out.ext[1] = if r == 0 || r == 0x10004004 { got as u64 } else { 0 };
                 out.data = if r == 0x10004004 { member as i64 } else { 0 }; // MACH_RCV_LARGE_IDENTITY
+                g_lock.lock();
+                let k = kn(i);
+                k.active = more || k.activations != seen;
             } else {
+                temp_unlock();
+                let ready = ipc::peek_watched(name, key, &mut size, Some(&mut member));
+                ilog!(
+                    kTrap,
+                    "  produce machport knote %d name %#x ready %d size %u fflags %#x ext %#llx/%#llx",
+                    i,
+                    name,
+                    ready as c_int,
+                    size,
+                    fflags,
+                    ext0,
+                    ext1
+                );
+                if !ready {
+                    g_lock.lock();
+                    let k = kn(i);
+                    k.active = k.activations != seen;
+                    return false;
+                }
                 // Readiness only: the name of the port with a message; fflags carries receive
                 // results, none here (the registration's fflags stay in the knote).
                 out.data = member as i64;
                 out.fflags = 0;
+                g_lock.lock();
+                let k = kn(i);
+                k.active = true;
             }
-            let mut s2 = 0u32;
-            let more = ipc::peek_watched(name, key, &mut s2, None);
-            g_lock.lock();
-            let k = kn(i);
-            k.active = more || k.activations != seen;
         }
         EVFILT_MEMORYSTATUS => {
             k.active = false;
@@ -2190,6 +2305,7 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
 }
 
 /// `manager`: -1 any knote, 0 the others, 1 the event manager's.
+#[allow(clippy::too_many_arguments)]
 fn collect(
     kq: c_int,
     out: &mut [Kev],
@@ -2198,6 +2314,7 @@ fn collect(
     data_bottom: u64,
     stack_data: bool,
     manager: c_int,
+    skip_wl: bool,
 ) -> c_int {
     let mut n: c_int = 0;
     // Knotes already offered in this call. Only kept when a full batch delivered
@@ -2207,22 +2324,30 @@ fn collect(
     loop {
         let mut cands = [0 as c_int; 128];
         let mut nc = 0usize;
-        let mut cur = kqp(kq).knote_head;
-        while cur != 0 && nc < 128 {
-            let i = cur as c_int - 1;
-            let k = kn(i);
-            cur = k.kq_next;
-            if !k.enabled || !k.active || k.busy {
-                continue;
+        let head = kqp(kq).active_head;
+        if head != 0 {
+            let mut cur = head;
+            loop {
+                let i = cur as c_int - 1;
+                let k = kn(i);
+                cur = k.active_next;
+                if k.enabled
+                    && k.active
+                    && !k.busy
+                    && (!skip_wl || k.kev.filter != EVFILT_WORKLOOP)
+                    && (manager < 0 || is_manager(k.kev.qos) == (manager == 1))
+                    && (seen.is_empty() || !seen.contains(&i))
+                {
+                    cands[nc] = i;
+                    nc += 1;
+                    if nc == 128 {
+                        break;
+                    }
+                }
+                if cur == head || cur == 0 {
+                    break;
+                }
             }
-            if manager >= 0 && is_manager(k.kev.qos) != (manager == 1) {
-                continue;
-            }
-            if !seen.is_empty() && seen.contains(&i) {
-                continue;
-            }
-            cands[nc] = i;
-            nc += 1;
         }
         let mut ci = 0;
         while ci < nc && n < max {
@@ -2230,6 +2355,9 @@ fn collect(
             ci += 1;
             let k = kn(i);
             if !k.used || k.kq != kq || !k.enabled || !k.active || k.busy {
+                continue;
+            }
+            if skip_wl && k.kev.filter == EVFILT_WORKLOOP {
                 continue;
             }
             if manager >= 0 && is_manager(k.kev.qos) != (manager == 1) {
@@ -2285,7 +2413,7 @@ fn retire_knote(i: c_int) {
     k.enabled = false;
     k.active = false;
     k.dying = true;
-    sync_readiness(k);
+    sync_active(i);
     if k.edge_fd >= 0 {
         unwatch_edge(i);
     }
@@ -2458,6 +2586,7 @@ fn find_workloop(id: u64, create: bool) -> c_int {
             q.workq = false;
             q.fd = -1;
             q.knote_head = 0;
+            q.active_head = 0;
             q.waiters = 0;
             q.wl_id = id;
             q.servicing = false;
@@ -2480,16 +2609,10 @@ fn find_workloop(id: u64, create: bool) -> c_int {
 /// Pending work of a workloop nobody serves or owns gets a thread.
 fn request_if_pending(kq: c_int) {
     let q = kqp(kq);
-    let mut cur = q.knote_head;
-    while cur != 0 {
-        let k = kn(cur as c_int - 1);
-        if k.enabled && k.active {
-            q.requested = true;
-            arm_wl_watchdog();
-            threads::workloop_request(q.wl_id, q.wl_qos);
-            break;
-        }
-        cur = k.kq_next;
+    if q.active_head != 0 {
+        q.requested = true;
+        arm_wl_watchdog();
+        threads::workloop_request(q.wl_id, q.wl_qos);
     }
 }
 
@@ -2600,6 +2723,7 @@ fn apply_workloop(kq: c_int, c: &Kev) -> c_int {
             // No QoS: the request stays registered but drives no thread (libdispatch parks it
             // this way when a sync owner took the queue).
             kn(i).active = false;
+            sync_active(i);
             ilog!(kTrap, "  wl %#llx thread request parked (qos 0)", kqp(kq).wl_id);
         }
         return 0;
@@ -2740,27 +2864,11 @@ pub fn workloop_collect(
     kqp(kq).servicer = thread;
     // Owned by another thread: its thread request waits for the owner (XNU binds no
     // servicer then); other events still go to this thread.
-    let mut held = [0 as c_int; 64];
-    let mut nheld = 0usize;
-    if kqp(kq).owner != 0 && kqp(kq).owner != thread {
-        let mut cur = kqp(kq).knote_head;
-        while cur != 0 && nheld < 64 {
-            let j = cur as c_int - 1;
-            let k = kn(j);
-            if k.enabled && k.kev.filter == EVFILT_WORKLOOP {
-                k.enabled = false;
-                held[nheld] = j;
-                nheld += 1;
-            }
-            cur = k.kq_next;
-        }
-    }
+    let skip_wl = kqp(kq).owner != 0 && kqp(kq).owner != thread;
     st().collecting_thread = thread;
-    let n = nerr as c_int + collect(kq, &mut evs[nerr..], 16 - nerr as c_int, Some(&mut top), data_buf, true, -1);
+    let n =
+        nerr as c_int + collect(kq, &mut evs[nerr..], 16 - nerr as c_int, Some(&mut top), data_buf, true, -1, skip_wl);
     st().collecting_thread = 0;
-    for &j in &held[..nheld] {
-        kn(j).enabled = true;
-    }
     let q = kqp(kq);
     q.servicing = n > 0;
     q.servicer = if n > 0 { thread } else { 0 };
@@ -2807,6 +2915,7 @@ pub fn workloop_rebind_thread(id: u64, old: u32, new: u32) {
 }
 
 pub fn socket_waiting(fd: c_int) {
+    mark_tracked_fd(fd);
     kev_hold!();
     let s = st();
     if s.nwaiting < kMaxKnotes {
@@ -2814,6 +2923,7 @@ pub fn socket_waiting(fd: c_int) {
         let n = s.nwaiting;
         s.waiting[n] = WaitingSocket { key: fd as u32 as u64, serial: s.next_socket };
         s.nwaiting = n + 1;
+        sync_waiting_count();
     }
 }
 
@@ -2821,34 +2931,55 @@ pub fn socket_duplicated(from: c_int, to: c_int) {
     if from < 0 || to < 0 || from == to {
         return;
     }
+    if !is_tracked_fd(from) && !is_tracked_fd(to) {
+        return;
+    }
     kev_hold!();
     // dup2 in a SETEXEC spawn can replace the target without an earlier fd_closed.
     release_queue_fd(to);
     let queue = kq_from_fd(from);
     if queue >= 0 {
+        mark_tracked_fd(to);
         st().queue_fds.push((to, queue));
     }
     forget_socket(to);
     // A nonblocking connect is already out of the waiting set before it has a peer.
-    set_sock_connecting(to, connect_started(from));
+    let connecting = connect_started(from);
+    if connecting {
+        mark_tracked_fd(to);
+    }
+    set_sock_connecting(to, connecting);
     let serial = waiting_socket(from);
-    remember_socket(to as u32 as u64, serial);
+    if serial != 0 {
+        mark_tracked_fd(to);
+        remember_socket(to as u32 as u64, serial);
+    }
 }
 
 // Fileports hold an open description in the session keeper. An unconnected
 // local stream still shares readiness with its dup aliases after close(fd).
 pub fn socket_to_fileport(fd: c_int, key: u64) -> bool {
+    if g_nwaiting_atomic.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     kev_hold!();
     remember_socket(key, waiting_socket(fd))
 }
 
 pub fn socket_from_fileport(key: u64, fd: c_int) {
+    if g_nwaiting_atomic.load(Ordering::Acquire) == 0 && !is_tracked_fd(fd) {
+        return;
+    }
+    mark_tracked_fd(fd);
     kev_hold!();
     forget_socket(fd);
     remember_socket(fd as u32 as u64, waiting_key(key));
 }
 
 pub fn socket_fileport_gone(key: u64) {
+    if g_nwaiting_atomic.load(Ordering::Acquire) == 0 {
+        return;
+    }
     kev_hold!();
     forget_key(key);
 }
@@ -2859,6 +2990,7 @@ fn remember_socket(key: u64, serial: u64) -> bool {
         let n = s.nwaiting;
         s.waiting[n] = WaitingSocket { key, serial };
         s.nwaiting = n + 1;
+        sync_waiting_count();
         return true;
     }
     false
@@ -2881,6 +3013,7 @@ fn arm_waiting(fd: c_int, connecting: bool) -> bool {
         let s = st();
         s.nwaiting -= 1;
         s.waiting[j] = s.waiting[s.nwaiting];
+        sync_waiting_count();
         if alias > c_int::MAX as u64 {
             continue; // fileport only, with no local descriptor to arm
         }
@@ -2910,11 +3043,17 @@ fn arm_waiting(fd: c_int, connecting: bool) -> bool {
 }
 
 pub fn socket_ready(fd: c_int) {
+    if g_nwaiting_atomic.load(Ordering::Acquire) == 0 {
+        return;
+    }
     kev_hold!();
     arm_waiting(fd, false);
 }
 
 pub fn socket_gone(fd: c_int) {
+    if !is_tracked_fd(fd) {
+        return;
+    }
     kev_hold!();
     release_queue_fd(fd);
     set_sock_connecting(fd, false);
@@ -2922,6 +3061,7 @@ pub fn socket_gone(fd: c_int) {
 }
 
 pub fn socket_connecting(fd: c_int) {
+    mark_tracked_fd(fd);
     kev_hold!();
     if arm_waiting(fd, true) {
         return;
@@ -2964,6 +3104,9 @@ pub fn fd_closed(fd: c_int) -> c_int {
     if fd < 0 {
         return 0;
     }
+    if fd < kEdgeFdMin && !is_tracked_fd(fd) {
+        return 0;
+    }
     kev_hold!();
     // A guest close or dup2 can target the private duplicate. Move the watch
     // while fd is still occupied, then leave fd itself to the caller.
@@ -3000,9 +3143,8 @@ pub fn fd_closed(fd: c_int) -> c_int {
 
 /// In a new process: no knotes, kqueues or helper threads.
 pub fn reset_after_fork() {
-    // SAFETY: `new (&g_lock) Lock()`: the fork's only thread re-initializes the lock word (an atomic, so interior
-    // mutability makes the write sound).
-    unsafe { ptr::write(&g_lock as *const Lock as *mut Lock, Lock::new()) };
+    // The fork's only remaining thread resets the inherited lock word.
+    g_lock.reset();
     g_kev_wakes.with(|c| c.set(ptr::null_mut()));
     reset_queues();
     let s = st();
@@ -3048,6 +3190,10 @@ fn reset_queues() {
     }
     // Spawn file actions can replace inherited descriptors without fd_closed.
     s.nwaiting = 0;
+    g_nwaiting_atomic.store(0, Ordering::Relaxed);
+    for w in &g_ever_tracked_fd {
+        w.store(0, Ordering::Relaxed);
+    }
     // Only what the parent used is written: the tables are megabytes, and a page that is
     // written becomes this process's own (every guest process is a fork of its parent).
     for i in 0..s.knote_end as usize {
@@ -3084,6 +3230,7 @@ fn reset_queues() {
         q.workq = false;
         q.fd = -1;
         q.knote_head = 0;
+        q.active_head = 0;
         q.waiters = 0;
         q.wl_id = 0;
         q.servicing = false;
@@ -3136,8 +3283,10 @@ pub fn kqueue_create() -> Sys {
         q.fd = fd;
         q.ready_count = 0;
         q.knote_head = 0;
+        q.active_head = 0;
         q.waiters = 0;
         st().queue_fds.push((fd, i));
+        mark_tracked_fd(fd);
         if i >= st().kq_end {
             st().kq_end = i + 1;
         }
@@ -3322,7 +3471,7 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
             }
             let max = if nevents < 64 { nevents } else { 64 };
             let top = if data_top != 0 { Some(&mut data_top) } else { None };
-            n = collect(kq, &mut evs, max, top, data_bottom, flags & KEVENT_FLAG_STACK_DATA != 0, -1);
+            n = collect(kq, &mut evs, max, top, data_bottom, flags & KEVENT_FLAG_STACK_DATA != 0, -1, false);
             // collect can drop g_lock to receive a Mach message.
             if n == 0 && kqp(kq).fd == CLOSED_KQ {
                 put_queue(kq);
@@ -3410,7 +3559,7 @@ pub fn workq_collect(
     apply_workq_changes(kq, changes, nchanges);
     let mut top = data_buf + data_size;
     let mut evs = [Kev::ZERO; 16];
-    let n = collect(kq, &mut evs, 16, Some(&mut top), data_buf, true, if manager { 1 } else { 0 });
+    let n = collect(kq, &mut evs, 16, Some(&mut top), data_buf, true, if manager { 1 } else { 0 }, false);
     // SAFETY: list is the worker's kevent_qos_s[16].
     unsafe { ptr::copy_nonoverlapping(evs.as_ptr().cast::<u8>(), list as *mut u8, n as usize * 72) };
     for e in &evs[..n as usize] {
@@ -3442,13 +3591,20 @@ pub fn workq_pending(manager: bool) -> bool {
     if wq < 0 {
         return false;
     }
-    let mut cur = kqp(wq).knote_head;
-    while cur != 0 {
+    let head = kqp(wq).active_head;
+    if head == 0 {
+        return false;
+    }
+    let mut cur = head;
+    loop {
         let k = kn(cur as c_int - 1);
-        if k.enabled && k.active && is_manager(k.kev.qos) == manager {
+        if k.enabled && k.active && !k.busy && is_manager(k.kev.qos) == manager {
             return true;
         }
-        cur = k.kq_next;
+        cur = k.active_next;
+        if cur == head || cur == 0 {
+            break;
+        }
     }
     false
 }

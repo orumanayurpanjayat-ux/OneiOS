@@ -21,6 +21,7 @@ use xh_core::{loge, logi};
 use super::bridge::{Bridge, Paths, TorchMode};
 use super::childlog::{self, Event};
 use super::control_link::{self, ControlLink, Display as ControlDisplay, Reports as ControlReports};
+use super::gpu_warmup;
 use super::options::{self, GuestOs, InputModeSetting, Panel, RefreshSource, Resources, Settings};
 use super::realtime::{self, Policy, Throttle};
 use super::supervisor::{self, End};
@@ -187,7 +188,7 @@ pub fn guest_display_plan(
 /// `userland/metal/rt/RtSwitches.inc` (disables concurrent binning while letting Turnip select GMEM/sysmem).
 pub const DEFAULT_TURNIP_TU_DEBUG: &str = "nocb";
 
-fn set_env_var(out: &mut Vec<String>, key: &str, value: &str) {
+pub(super) fn set_env_var(out: &mut Vec<String>, key: &str, value: &str) {
     let prefix = format!("{key}=");
     out.retain(|e| !e.starts_with(&prefix));
     out.push(format!("{prefix}{value}"));
@@ -389,7 +390,7 @@ fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
     (config.sensors != crate::config::Sensors::Off).then(|| onebridges::sensors::Options {
         hz: config.sensors_hz,
         light_index: config.sensors_light.map(|index| index as usize),
-        coalesce_motion: config.coalesce_motion(),
+        coalesce_motion: true,
         mag_cal: true,
         pressure: enabled("oneios-baro"),
         proximity: enabled("oneios-prox"),
@@ -459,6 +460,13 @@ pub fn main(config: &Config) -> i32 {
     // 3. Hardware backends (hw-backend=samsung|treble|auto, hw-backend-<bridge>, hw-backend-fallback):
     // must be configured before display::init and before any onebridges driver opens (matching hosted board.rs).
     configure_hw_backends(&config.hw);
+    // The exact Exynos row alone requests a framebuffer width matching its padded linear stride.
+    let pitch_width =
+        !is_macos && config.host.as_ref().is_some_and(|h| h.0.env.contains(&"ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"));
+    super::scanout_link::set_fb_width_from_pitch(pitch_width);
+    if pitch_width {
+        logi!("ikernel: scanout: galaxy-s24-exynos: framebuffers as wide as their pitch");
+    }
     // 4. the panel
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
     let explicit_ppi = s.was_set("ikernel-ppi").then_some(s.ppi);
@@ -736,7 +744,7 @@ fn run_children(
         if config.require_metal {
             set_env_var(&mut gpu_env, "ONEIOS_REQUIRE_METAL", "1");
         }
-        if bridge.is_s24_ultra() && gpu_driver.is_some() {
+        if gpu_driver.is_some() {
             gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
         }
         queue_display_env(&mut gpu_env, s);
@@ -751,6 +759,7 @@ fn run_children(
         // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
         // (e.g. Camera Cinematic/Portrait pipelines) can never enter SCHED_FIFO or be killed by SIGXCPU (signal 24).
         let gpu_policy = policy.cfs_only();
+        let warmup_request = gpu_warmup::prepare(&mut gpu_env);
         match supervisor::spawn(&argv, &gpu_env, &gpu_policy) {
             Ok(gpu) => {
                 gpu_pid = Some(gpu.pid);
@@ -768,6 +777,9 @@ fn run_children(
                     on_event.clone(),
                     Some(Box::new(move || panel_on_exit.set_scanout_active(false))),
                 );
+                if let Some(request) = warmup_request {
+                    request.wait();
+                }
             }
             Err(e) => {
                 loge!("ikernel: cannot start gpu-host {}: {}", path, e);
@@ -1176,6 +1188,23 @@ mod tests {
             let mut env = vec!["IKERNEL_SWAP_PACING=1".into()];
             swap_pacing_env(&mut env, &off);
             assert!(env.is_empty());
+        }
+    }
+
+    #[test]
+    fn poster_pacing_is_never_injected_and_preserves_explicit_value() {
+        const KEY: &str = "REIMS_VGPU_POSTER_PACING=";
+        let base = vec!["PATH=/system/bin".to_owned()];
+        for custom_driver in [false, true] {
+            let default_env = gpu_host_env(&base, "/data/runtime", custom_driver, &|_| false);
+            assert!(!default_env.iter().any(|e| e.starts_with(KEY)));
+            for value in ["0", "1", "", "invalid"] {
+                let explicit = format!("{KEY}{value}");
+                let mut configured = base.clone();
+                configured.push(explicit.clone());
+                let env = gpu_host_env(&configured, "/data/runtime", custom_driver, &|_| false);
+                assert_eq!(env.iter().filter(|e| e.starts_with(KEY)).collect::<Vec<_>>(), vec![&explicit]);
+            }
         }
     }
 

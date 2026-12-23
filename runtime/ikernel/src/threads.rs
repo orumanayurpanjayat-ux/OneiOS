@@ -133,6 +133,10 @@ pub fn classify_process_sched_tier(path: &[u8]) -> ProcessSchedTier {
     ProcessSchedTier::Default
 }
 
+pub fn current_process_is_app() -> bool {
+    current_process_sched_tier() == ProcessSchedTier::ForegroundApp
+}
+
 fn current_process_sched_tier() -> ProcessSchedTier {
     // SAFETY: g_exe_path is updated at exec before guest threads run and NUL-terminated.
     let path = cbuf(unsafe { &*crate::g_exe_path.get() }).to_bytes();
@@ -225,24 +229,12 @@ fn nice_for_upcall_flags(tier: ProcessSchedTier, flags: u32) -> c_int {
 /// (not a demoted background creator's nice) so `backboardd`'s Metal/render/completion pthreads
 /// always run at nice -8.
 pub fn nice_for_bsdthread_create(tier: ProcessSchedTier, flags: u32) -> c_int {
-    if (flags & kPthreadStartQosClass) != 0 {
-        let qos_bits = (flags >> 8) & 0x3fff;
-        let qos = if qos_bits != 0 { qos_bits.trailing_zeros() + 1 } else { kQosLegacy };
-        return nice_for_qos(tier, qos, false);
+    let state = qos::decode_bsdthread_create_state(flags);
+    if state != 0 {
+        return nice_for_state(tier, state, tier.baseline_nice());
     }
-    if (flags & kPthreadStartSetSched) != 0 {
-        let importance = (flags & 0xffff) as i32;
-        if importance >= 45 {
-            return nice_for_qos(tier, kQosUserInteractive, false);
-        } else if importance >= 37 {
-            return nice_for_qos(tier, kQosUserInitiated, false);
-        } else if importance >= kBasePriDefault {
-            return tier.baseline_nice();
-        } else if importance >= 20 {
-            return nice_for_qos(tier, kQosUtility, false);
-        } else {
-            return nice_for_qos(tier, kQosBackground, false);
-        }
+    if (flags & kPthreadStartQosClass) != 0 {
+        return nice_for_qos(tier, kQosLegacy, false);
     }
     tier.baseline_nice()
 }
@@ -264,9 +256,35 @@ pub fn apply_qos_nice_for_priority(pp: u64) {
     set_thread_nice(0, nice);
 }
 
-/// The nice of a thread that set its own QoS or had a Mach policy set on it (iDroid #3177): background first, then
-/// realtime, then its QoS, else what it started with. Realtime is ahead of every QoS of an app or a daemon, level
-/// with the compositor's own, and leaves a poster extension behind what is on the screen.
+/// Maps a packed XNU importance (relative to `BASEPRI_DEFAULT = 31`) to a Linux nice value
+/// within the process's tier (iDroid #4428): XNU priority `48..=63` (`BASEPRI_CONTROL..=MAXPRI_USER`)
+/// runs at `-5` (strictly ahead of UI `-4`, behind RT `-6` and compositor/host `-8`).
+fn nice_for_importance(tier: ProcessSchedTier, imp: i32, base: c_int) -> c_int {
+    let pri = (kBasePriDefault + imp).clamp(0, qos::kMaxPriUser);
+    if pri >= 48 {
+        let best = nice_for_qos(tier, kQosUserInteractive, false);
+        if tier == ProcessSchedTier::BackgroundPoster {
+            best
+        } else {
+            best.min(-5)
+        }
+    } else if pri >= 45 {
+        nice_for_qos(tier, kQosUserInteractive, false)
+    } else if pri >= 37 {
+        nice_for_qos(tier, kQosUserInitiated, false)
+    } else if pri >= kBasePriDefault {
+        base
+    } else if pri >= 20 {
+        nice_for_qos(tier, kQosUtility, false)
+    } else {
+        nice_for_qos(tier, kQosBackground, false)
+    }
+}
+
+/// The nice of a thread that set its own QoS or had a Mach policy set on it (iDroid #3177, #4428):
+/// background first, then realtime, then its QoS, then its fixed/precedence importance, else what it
+/// started with. Realtime (-6) and high-priority fixed/precedence (-5) stay ahead of UI (-4) while
+/// leaving poster extensions behind what is on the screen.
 pub fn nice_for_state(tier: ProcessSchedTier, state: u32, base: c_int) -> c_int {
     if qos::background(state) {
         nice_for_qos(tier, kQosBackground, false)
@@ -279,6 +297,8 @@ pub fn nice_for_state(tier: ProcessSchedTier, state: u32, base: c_int) -> c_int 
         }
     } else if qos::qos(state) != 0 {
         nice_for_qos(tier, qos::qos(state), false)
+    } else if qos::importance(state) != 0 {
+        nice_for_importance(tier, qos::importance(state), base)
     } else {
         base
     }
@@ -315,21 +335,38 @@ pub fn change_thread_state(port: u32, change: qos::Change) -> bool {
     crate::signals::with_thread(port, |th| change_state(th, change))
 }
 
-/// The calling thread starts over with QoS `qos` (0: none) above `base`: a new thread, a worker at its next request,
-/// a process after fork.
-fn start_state(qos: u32, base: c_int) {
+/// The calling thread starts over with packed policy state `state` above `base`.
+fn start_state_packed(state: u32, base: c_int) {
     // SAFETY: the calling thread's own block, or none.
     if let Some(th) = unsafe { current_thread().as_ref() } {
         th.base_nice.store(base, Ordering::SeqCst);
-        th.sched_state.store(qos::state_of(qos), Ordering::SeqCst);
+        th.sched_state.store(state, Ordering::SeqCst);
     }
 }
 
-/// exec and fork: the process's one thread runs at the program's own nice, whatever the thread it comes from asked for.
+/// The calling thread starts over with QoS `qos` (0: none) above `base`: a new thread, a worker at its next request,
+/// a process after fork.
+fn start_state(qos: u32, base: c_int) {
+    start_state_packed(qos::state_of(qos), base);
+}
+
+/// fork: the process's one thread runs at the program's own nice, whatever the thread it comes from asked for.
 pub fn reset_own_state() {
-    let base = current_process_sched_tier().baseline_nice();
-    set_thread_nice(0, base);
-    start_state(0, base);
+    reset_own_state_with_qos(0);
+}
+
+/// exec: initialize the main thread's QoS state and host nice from its advertised main-thread class (iDroid #4230).
+pub fn reset_own_state_exec() {
+    reset_own_state_with_qos(qos::main_class(current_process_is_app()));
+}
+
+pub fn reset_own_state_with_qos(initial_qos: u32) {
+    let tier = current_process_sched_tier();
+    let base = tier.baseline_nice();
+    let state = qos::state_of(initial_qos);
+    let nice = nice_for_state(tier, state, base);
+    set_thread_nice(0, nice);
+    start_state_packed(state, base);
 }
 
 struct Start {
@@ -339,6 +376,7 @@ struct Start {
     worker: *mut Worker,
     sigmask: u32, // creator's Darwin signal mask (0 for workqueue threads)
     initial_nice: c_int,
+    initial_state: u32,
     pthread_made: bool, // XNU's thread_terminate refuses it
 }
 
@@ -380,8 +418,9 @@ extern "C" fn host_thread_main(arg: *mut c_void) -> *mut c_void {
         // Explicit initial nice so plain pthreads spawned from a demoted background worker still get their
         // process/QoS tier, and background pthreads do not inherit nice -8 / -4. Before the port is published: from
         // then on another thread can find this one and set a policy on it.
+        let base = current_process_sched_tier().baseline_nice();
         set_thread_nice(0, s.initial_nice);
-        start_state(0, s.initial_nice);
+        start_state_packed(s.initial_state, base);
     }
     // SAFETY: thread_prepare returns this thread's live block.
     let host_tid = unsafe {
@@ -852,6 +891,7 @@ fn dispatch_worker_request(rq: &Request) {
                 worker: w,
                 sigmask: 0,
                 initial_nice: want_nice,
+                initial_state: 0,
                 pthread_made: true,
             });
             if e != 0 {
@@ -1137,7 +1177,13 @@ pub fn kevent_request(manager: bool) {
     dispatch_worker_request(&rq);
 }
 
-fn spawn_with_nice(r: &GuestRegs, thread_port: ipc::ThreadPort, initial_nice: c_int, pthread_made: bool) {
+fn spawn_with_nice(
+    r: &GuestRegs,
+    thread_port: ipc::ThreadPort,
+    initial_nice: c_int,
+    initial_state: u32,
+    pthread_made: bool,
+) {
     let cur = current_thread();
     let sigmask = if !cur.is_null() {
         // SAFETY: cur is the calling thread's live ThreadHost block.
@@ -1152,13 +1198,14 @@ fn spawn_with_nice(r: &GuestRegs, thread_port: ipc::ThreadPort, initial_nice: c_
         worker: ptr::null_mut(),
         sigmask,
         initial_nice,
+        initial_state,
         pthread_made,
     });
 }
 
 /// Starts a host thread that enters guest code with these registers.
 pub fn spawn(r: &GuestRegs, thread_port: u32) {
-    spawn_with_nice(r, ipc::ThreadPort::from_name(thread_port), current_process_sched_tier().baseline_nice(), false);
+    spawn_with_nice(r, ipc::ThreadPort::from_name(thread_port), current_process_sched_tier().baseline_nice(), 0, false);
 }
 
 /// bsdthread_create(func, func_arg, stack, pthread, flags)
@@ -1185,8 +1232,9 @@ pub fn bsdthread_create(c: &mut Ctx, a: &[u64]) -> Sys {
     // to tell a running thread from an exited one.
     // SAFETY: a[3] is the guest's pthread_t, mapped by libpthread before the call.
     unsafe { set_port_slot(r.x18, port.name) };
+    let initial_state = qos::decode_bsdthread_create_state(raw_flags);
     let initial_nice = nice_for_bsdthread_create(current_process_sched_tier(), raw_flags);
-    spawn_with_nice(&r, port, initial_nice, true);
+    spawn_with_nice(&r, port, initial_nice, initial_state, true);
     // SAFETY: as above.
     let sig = unsafe { (a[3] as *const u64).read_unaligned() };
     ilog!(
@@ -1681,5 +1729,26 @@ mod tests {
         let (got, pol) = handle.join().unwrap();
         assert_eq!(got, 10);
         assert_eq!(pol, crate::sys::SCHED_OTHER);
+    }
+
+    #[test]
+    fn high_priority_fixed_and_precedence_map_to_minus_five() {
+        // XNU priority 48..=63 (importance +17..=+32) maps to -5 on ForegroundApp/Default,
+        // stays at -8 on CompositorOrShell, and stays demoted on BackgroundPoster (iDroid #4428).
+        let prec_48 = qos::apply(0, qos::Change::Precedence(17));
+        assert_eq!(nice_for_state(ProcessSchedTier::Default, prec_48, 0), -5);
+        assert_eq!(nice_for_state(ProcessSchedTier::ForegroundApp, prec_48, -4), -5);
+        assert_eq!(nice_for_state(ProcessSchedTier::CompositorOrShell, prec_48, -8), -8);
+        assert_eq!(nice_for_state(ProcessSchedTier::BackgroundPoster, prec_48, 4), 4);
+
+        // PTHREAD_START_SETSCHED with priority 48 maps to -5 on Default/ForegroundApp.
+        assert_eq!(nice_for_bsdthread_create(ProcessSchedTier::Default, 0x0100_0000 | kPthreadStartSetSched | 48), -5);
+        assert_eq!(
+            nice_for_bsdthread_create(ProcessSchedTier::ForegroundApp, 0x0100_0000 | kPthreadStartSetSched | 63),
+            -5
+        );
+        // Legacy MIG_thread_policy (POLICY_FIFO pri=50 -> importance +19 -> -5).
+        let leg = qos::apply(0, qos::decode_thread_policy(4, &[50]).unwrap());
+        assert_eq!(nice_for_state(ProcessSchedTier::Default, leg, 0), -5);
     }
 }

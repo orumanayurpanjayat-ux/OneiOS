@@ -5,19 +5,80 @@
 //! osfmk/mach/thread_policy.h); `threads.rs` turns the state into a nice value of the program's tier.
 
 pub const kQosDefault: u32 = 4;
+pub const kQosUserInteractive: u32 = 6;
 const kQosLast: u32 = 7;
 
 const kPrioSchedPriFlag: u32 = 0x2000_0000;
 const kPrioEventManagerFlag: u32 = 0x0200_0000;
 const kPrioOverrideQosFlag: u32 = 0x0080_0000;
+const kPthreadStartSetSched: u32 = 0x0200_0000;
+const kPthreadStartQosClass: u32 = 0x0800_0000;
+const kPthreadStartQosMask: u32 = 0x00ff_ffff;
+const kPthreadStartImportanceMask: u32 = 0xffff;
 const kMinRelpri: i32 = -15;
 
-// The state word: the QoS class in the low bits, then the policies.
+// XNU osfmk/kern/sched.h user-thread priority bands (BASEPRI_DEFAULT = 31, MAXPRI_USER = 63).
+pub const kBasePriDefault: i32 = 31;
+pub const kMaxPriUser: i32 = 63;
+const kMinPri: i32 = 0;
+const kMaxPri: i32 = 127;
+
+// Legacy Mach thread_policy / thread_set_policy constants (osfmk/mach/policy.h).
+pub const kPolicyBaseMax: usize = 5;
+pub const kPolicyLimitMax: usize = 1;
+const kPolicyTimeshare: i32 = 1;
+const kPolicyRr: i32 = 2;
+const kPolicyFifo: i32 = 4;
+const kKernInvalidArgument: i32 = 4;
+const kKernInvalidPolicy: i32 = 28;
+
+// The state word: QoS class in bits 0..3, realtime/background flags in bits 4..5,
+// signed clamped XNU importance relative to BASEPRI_DEFAULT (31) in bits 8..16.
 const kQosMask: u32 = 7;
 const kRealtime: u32 = 0x10;
 const kBackground: u32 = 0x20;
+const kImportanceShift: u32 = 8;
+const kImportanceMask: u32 = 0xff00;
 /// The thread changed its state itself (or another did): a worker's next request applies its nice again.
 pub const kTouched: u32 = 0x8000_0000;
+
+/// The initial QoS class `bsdthread_register` reports to libpthread (iDroid #4230).
+pub const fn main_class(app: bool) -> u32 {
+    if app {
+        kQosUserInteractive
+    } else {
+        kQosDefault
+    }
+}
+
+/// The `pthread_priority_t` word `bsdthread_register` reports for the main thread.
+pub const fn main_priority(app: bool) -> u32 {
+    (1u32 << (8 + main_class(app) - 1)) | 0xff
+}
+
+/// Clamps XNU importance relative to `BASEPRI_DEFAULT` (31) to user priority band `[0..=63]` (`[-31..=32]`).
+pub const fn clamp_importance(imp: i32) -> i32 {
+    let min_imp = kMinPri - kBasePriDefault;
+    let max_imp = kMaxPriUser - kBasePriDefault;
+    if imp < min_imp {
+        min_imp
+    } else if imp > max_imp {
+        max_imp
+    } else {
+        imp
+    }
+}
+
+pub const fn pack_state(qos: u32, rt: bool, bg: bool, importance: i32) -> u32 {
+    let q = if qos < kQosLast { qos } else { 0 };
+    let imp = (clamp_importance(importance) as i8) as u8 as u32;
+    q | (if rt { kRealtime } else { 0 }) | (if bg { kBackground } else { 0 }) | (imp << kImportanceShift)
+}
+
+fn with_importance(state: u32, importance: i32) -> u32 {
+    let imp = (clamp_importance(importance) as i8) as u8 as u32;
+    (state & !kImportanceMask) | (imp << kImportanceShift)
+}
 
 pub fn state_of(qos: u32) -> u32 {
     if qos < kQosLast {
@@ -34,6 +95,9 @@ pub fn realtime(state: u32) -> bool {
 }
 pub fn background(state: u32) -> bool {
     state & kBackground != 0
+}
+pub fn importance(state: u32) -> i32 {
+    (((state & kImportanceMask) >> kImportanceShift) as u8 as i8) as i32
 }
 
 /// A pthread_priority_t.
@@ -82,6 +146,10 @@ pub enum Change {
     Fixed,
     Qos(u32),
     Background(bool),
+    /// THREAD_PRECEDENCE_POLICY: signed importance relative to BASEPRI_DEFAULT (31).
+    Precedence(i32),
+    /// Legacy MIG thread_policy / thread_set_policy (ignored while realtime).
+    LegacyPolicy(i32),
     /// pthread_set_qos_class_self_np and the scheduling calls beside it, in one step.
     SetSelf {
         qos: Option<u32>,
@@ -98,6 +166,14 @@ pub fn apply(state: u32, change: Change) -> u32 {
         Change::Qos(q) => (state & !kQosMask) | state_of(q),
         Change::Background(true) => state | kBackground,
         Change::Background(false) => state & !kBackground,
+        Change::Precedence(imp) => with_importance(state & !kQosMask, imp),
+        Change::LegacyPolicy(imp) => {
+            if realtime(state) {
+                state
+            } else {
+                with_importance(state & !kQosMask, imp)
+            }
+        }
         Change::SetSelf { qos, leave_realtime, leave_qos } => {
             let mut s = qos.map_or(state, |q| (state & !kQosMask) | state_of(q));
             if leave_realtime {
@@ -110,6 +186,59 @@ pub fn apply(state: u32, change: Change) -> u32 {
         }
     };
     next | kTouched
+}
+
+/// Decodes `bsdthread_create` flags (`PTHREAD_START_SETSCHED` or `PTHREAD_START_QOSCLASS`) into packed policy state.
+pub fn decode_bsdthread_create_state(flags: u32) -> u32 {
+    if (flags & kPthreadStartSetSched) != 0 {
+        let pri = (flags & kPthreadStartImportanceMask) as i32;
+        return pack_state(0, false, false, pri - kBasePriDefault);
+    }
+    if (flags & kPthreadStartQosClass) != 0 {
+        let q = decode_priority(flags & kPthreadStartQosMask).qos;
+        return pack_state(q, false, false, 0);
+    }
+    0
+}
+
+const fn legacy_policy_base_count(policy: i32) -> usize {
+    match policy {
+        kPolicyTimeshare | kPolicyFifo => 1,
+        kPolicyRr => 2,
+        _ => 0,
+    }
+}
+
+/// Decodes legacy `MIG_thread_policy` (3616, used by `pthread_setschedparam`).
+pub fn decode_thread_policy(policy: i32, base: &[i32]) -> Result<Change, i32> {
+    let need = legacy_policy_base_count(policy);
+    if need == 0 {
+        return Err(kKernInvalidPolicy);
+    }
+    if base.len() != need {
+        return Err(kKernInvalidArgument);
+    }
+    let pri = base[0];
+    if !(kMinPri..=kMaxPri).contains(&pri) {
+        return Err(kKernInvalidArgument);
+    }
+    let clamped = pri.min(kMaxPriUser);
+    Ok(Change::LegacyPolicy(clamped - kBasePriDefault))
+}
+
+/// Decodes legacy `MIG_thread_set_policy` (3624).
+pub fn decode_thread_set_policy(policy: i32, base: &[i32], limit: &[i32]) -> Result<Change, i32> {
+    let need = legacy_policy_base_count(policy);
+    if need == 0 || base.len() != need || limit.len() != kPolicyLimitMax {
+        return Err(kKernInvalidArgument);
+    }
+    let pri = base[0];
+    let max_pri = limit[0];
+    if !(kMinPri..=kMaxPri).contains(&pri) || !(kMinPri..=kMaxPri).contains(&max_pri) {
+        return Err(kKernInvalidArgument);
+    }
+    let clamped = pri.min(kMaxPriUser);
+    Ok(Change::LegacyPolicy(clamped - kBasePriDefault))
 }
 
 /// BSDTHREAD_CTL_SET_SELF (priority, voucher, flags): the change, None for flags that ask for none, or Err for EINVAL.
@@ -149,6 +278,11 @@ pub fn decode_policy(flavor: u32, words: &[i32]) -> Result<Option<Change>, ()> {
             }
             Some(Change::Realtime)
         }
+        3 => {
+            // THREAD_PRECEDENCE_POLICY: importance relative to BASEPRI_DEFAULT (iDroid #4428).
+            need(1)?;
+            Some(Change::Precedence(clamp_importance(words[0])))
+        }
         5 => {
             need(1)?;
             Some(Change::Background(words[0] == 0x1000 /*PRIO_DARWIN_BG*/))
@@ -163,8 +297,8 @@ pub fn decode_policy(flavor: u32, words: &[i32]) -> Result<Option<Change>, ()> {
             }
             Some(Change::Qos(tier as u32))
         }
-        // PRECEDENCE, AFFINITY, LATENCY_QOS, THROUGHPUT_QOS
-        3 | 4 | 7 | 8 => {
+        // AFFINITY, LATENCY_QOS, THROUGHPUT_QOS
+        4 | 7 | 8 => {
             need(1)?;
             None
         }
@@ -227,6 +361,26 @@ mod tests {
         assert_eq!(s, 5, "timeshare again, its QoS as it was");
         assert_eq!(set(s | kRealtime, 1, &[0]), 0, "fixed priority");
         assert_eq!(set(s | kRealtime, 0, &[]), 5);
+    }
+
+    #[test]
+    fn precedence_and_legacy_policies_pack_importance() {
+        // THREAD_PRECEDENCE_POLICY clears QoS and stores clamped importance.
+        let s = apply(pack_state(5, false, false, 0), decode_policy(3, &[17]).unwrap().unwrap()) & !kTouched;
+        assert_eq!(qos(s), 0);
+        assert_eq!(importance(s), 17);
+        // Legacy MIG_thread_policy (POLICY_FIFO pri=55 -> importance +24).
+        let ch = decode_thread_policy(kPolicyFifo, &[55]).unwrap();
+        let s2 = apply(pack_state(4, false, false, 0), ch) & !kTouched;
+        assert_eq!(qos(s2), 0);
+        assert_eq!(importance(s2), 24);
+        // Legacy policy does not override an active realtime thread.
+        let rt = pack_state(0, true, false, 0);
+        assert_eq!(apply(rt, ch) & !kTouched, rt);
+        assert_eq!(decode_thread_policy(99, &[31]), Err(kKernInvalidPolicy));
+        assert_eq!(decode_thread_set_policy(kPolicyRr, &[48, 10], &[63]).unwrap(), Change::LegacyPolicy(17));
+        assert_eq!(main_class(true), kQosUserInteractive);
+        assert_eq!(main_class(false), kQosDefault);
     }
 
     #[test]

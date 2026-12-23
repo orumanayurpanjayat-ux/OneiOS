@@ -601,18 +601,12 @@ clocks_top_pick() {
     S26_SOC_POLICY=0
     ci=$HOST_INFO
     if [ "${ENGINE:-xnu}" = ikernel ]; then
-        # Keep the native default on other devices.
-        # S26 Ultra may opt into the existing One UI ceilings.
+        # S26 Ultra (SM-S948B) opts into the SoC thermal policy alongside One UI ceilings.
         case "$ci" in
             "host-info: device=galaxy-s26-ultra takeover=yes clocks-top=oneui "*)
                 if [ "$(getprop ro.product.model)" = SM-S948B ]; then
                     S26_SOC_POLICY=1
                 fi
-                ;;
-            *)
-                CLOCKS_TOP=hardware
-                echo "CPU clock ceiling: clocks-top=hardware (engine=ikernel: uncapped CPU and GPU clocks)"
-                return 0
                 ;;
         esac
     fi
@@ -637,8 +631,13 @@ cpufreq_limit_pick() { # <want kHz>: highest frequency in Samsung's cpufreq_tabl
 clocks_save() {
     out="$CTL/base/clocks"
     true > "$out"
+    rm -f "$CTL/base/ikernel-boot-pace"
     if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
         echo 1 > "$CTL/base/s26-soc-policy"
+    elif [ "${ENGINE:-xnu}" = ikernel ] && [ "${ONEIOS_BOOT_CPU_CAP:-1}" != 0 ]; then
+        # Paces CPU turbo bins (62% of top) during the first ~40 s of ikernel cold boot (~33 s of xnuhost time) so
+        # walt cannot slam Big/Prime clusters to 3.15-3.40 GHz turbo voltage during launchd startup; lifts to 100%.
+        echo 1 > "$CTL/base/ikernel-boot-pace"
     fi
     # Samsung's cpufreq_limit (drivers/cpufreq/cpufreq_limit.c of the SM8650 kernel): SSRM's one value for every
     # cluster, held as a freq QoS request of its own above scaling_max_freq and scaling_min_freq (so a write there
@@ -1325,6 +1324,9 @@ cap_pct() { # choose the stricter percentage, battery wins ties
     if [ "${SOC_ON:-0}" = 1 ] && [ "${SOC_PCT:-100}" -lt "$PCT" ]; then
         PCT=$SOC_PCT LEVEL=$SOC_LEVEL CAP_SOURCE=soc
     fi
+    if [ "${BOOT_PACE_ON:-0}" = 1 ] && [ "${BOOT_PCT:-100}" -lt "$PCT" ]; then
+        PCT=$BOOT_PCT CAP_SOURCE=boot
+    fi
 }
 
 # B1: real junction sensors, not cpu-hw-trip-* threshold zones.
@@ -1743,6 +1745,12 @@ case "$MODE" in
         }
         LEVEL=0 PCT=100 CAP_SOURCE=none BATTERY_LEVEL=0 CASE_LEVEL=0
         CASE= CELL= CASE_LOW=0 CELL_LOW=0 bad="" asked=0 t=0
+        BOOT_PACE_ON=0 BOOT_PCT=100 BOOT_PACE_SECS=${ONEIOS_BOOT_CPU_CAP_SECS:-40}
+        case "$BOOT_PACE_SECS" in ''|*[!0-9]*) BOOT_PACE_SECS=40 ;; esac
+        if [ -s "$CTL/base/ikernel-boot-pace" ] && [ "$SOC_ON" != 1 ] && [ "${ONEIOS_BOOT_CPU_CAP:-1}" != 0 ] &&
+            [ "$BOOT_PACE_SECS" -gt 0 ]; then
+            BOOT_PACE_ON=1 BOOT_PCT=62
+        fi
         # Samsung's camera HYPER-HAL can latch a positive cpufreq_max_limit (e.g. 1843200) after camera open
         # and never clear it while system_server is stopped. Only release it back to -1 when clocks_save
         # explicitly recorded target -1, cpufreq_max_limit is not acting as our fallback ceiling, and no thermal
@@ -1791,12 +1799,20 @@ case "$MODE" in
         }
         echo 0 > "$CTL/cpu-cap.level"
         csay "watching every $CAP_EVERY s: case $CASE_F (policy=$CASE_POLICY), cell $CELL_F; policies:$(for node in $NODES; do printf " %s" "$(pol_name "$node")"; done), tops$TOPS; independent case and battery caps; only battery level 3 asks for return"
+        if [ "$BOOT_PACE_ON" = 1 ]; then
+            csay "boot pace: capping CPU policies to $BOOT_PCT % of top for first $BOOT_PACE_SECS s (GPU uncapped; lifts to 100 % after boot)"
+            cap_write || exit 0
+        fi
         while :; do
             read -r st < "$CTL/state" 2>/dev/null || st=""
             case "$st" in starting|running) ;; *) csay "the session is over (state '$st'): the cap ends at level $LEVEL"; exit 0 ;; esac
             [ ! -e "$CTL/cpu-cap.off" ] || { csay "control/cpu-cap.off: the cap ends at level $LEVEL"; exit 0; }
             c="" b=""
-            OLD_BATTERY_LEVEL=$BATTERY_LEVEL OLD_CASE_LEVEL=$CASE_LEVEL
+            OLD_BATTERY_LEVEL=$BATTERY_LEVEL OLD_CASE_LEVEL=$CASE_LEVEL OLD_BOOT_PACE=$BOOT_PACE_ON
+            if [ "$BOOT_PACE_ON" = 1 ] && [ "$t" -ge "$BOOT_PACE_SECS" ]; then
+                BOOT_PACE_ON=0 BOOT_PCT=100
+                csay "boot pace: lifted after $t s (restoring CPU policies to 100 % of top)"
+            fi
             if [ "$CASE_POLICY" != off ]; then { read -r c < "$CASE_F"; } 2>/dev/null || c=""; fi
             { read -r b < "$CELL_F"; } 2>/dev/null || b=""
             case "${c#-}" in ''|*[!0-9]*) c="" ;; esac
@@ -1814,7 +1830,8 @@ case "$MODE" in
                     bad="" CELL=$b
                     cap_battery_step ;;
             esac
-            if [ "$BATTERY_LEVEL" != "$OLD_BATTERY_LEVEL" ] || [ "$CASE_LEVEL" != "$OLD_CASE_LEVEL" ]; then
+            if [ "$BATTERY_LEVEL" != "$OLD_BATTERY_LEVEL" ] || [ "$CASE_LEVEL" != "$OLD_CASE_LEVEL" ] ||
+                [ "$BOOT_PACE_ON" != "$OLD_BOOT_PACE" ]; then
                 cap_write || exit 0
             fi
             if [ "$BATTERY_LEVEL" = 3 ] && [ $asked = 0 ]; then

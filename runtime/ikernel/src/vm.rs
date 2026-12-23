@@ -636,6 +636,7 @@ pub fn release(addr: u64, len: u64) {
     ilog!(kVm, "release %#llx+%#llx", addr as c_ulonglong, len as c_ulonglong);
     map_none_fixed(addr, len);
     mark(addr, len, false);
+    memobj::bump_maps_gen(addr, addr.saturating_add(len));
 }
 
 pub fn is_heap_tag(tag: u32) -> bool {
@@ -787,6 +788,7 @@ fn map_region(
         // memory-entry request that might later mention the same address.
         memobj::note_purgeable_allocation(addr, len, prot);
     }
+    memobj::bump_maps_gen(addr, addr.saturating_add(len));
     *addr_io = addr;
     ilog!(kVm, "vm_map anon %#llx+%#llx flags %#x prot %d", addr as c_ulonglong, len as c_ulonglong, flags, prot);
     0
@@ -807,6 +809,7 @@ pub fn protect(a: u64, size: u64, prot: c_int) -> c_int {
     memobj::on_protect(addr, len, prot);
     // SAFETY: a guest range.
     if unsafe { libc::mprotect(addr as *mut c_void, len as usize, prot) } == 0 {
+        memobj::bump_maps_gen(addr, addr.saturating_add(len));
         0
     } else {
         2 // KERN_PROTECTION_FAILURE
@@ -893,6 +896,7 @@ pub fn write_code(addr: u64, bytes: *const c_void, n: usize) -> bool {
         }
     }
     clear_cache(addr, addr + n as u64);
+    memobj::bump_maps_gen(page, page.saturating_add(len));
     true
 }
 
@@ -971,6 +975,7 @@ pub fn make_shareable(addr: u64, len: u64, prot: c_int, backing: Option<c_int>) 
         g_released_ns.store(monotonic_ns(), Ordering::SeqCst);
         g_holding.store(0, Ordering::SeqCst);
         shm::futex_wake_all(&g_holding);
+        memobj::bump_maps_gen(addr, addr.saturating_add(len));
         set_errno(err);
         ok
     }

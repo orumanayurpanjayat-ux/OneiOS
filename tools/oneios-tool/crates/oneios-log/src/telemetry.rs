@@ -1,6 +1,7 @@
 //! Structured session telemetry extracted from a redacted `xnuhost-session.log` for app reports:
 //! FPS history (native scanout flips or hosted display flushes), temperature and battery discharge history
-//! (`thermal: N s: host CPU ...; battery T C, Discharging -X mA, case C C, SoC S C`), thermal
+//! (`thermal: sample-ms <ms> case <c> C soc <s> C`,
+//! `thermal: N s: host CPU ...; battery T C, Discharging -X mA, case C C, SoC S C`), thermal
 //! level transitions (`thermal: <level> (was ...)`), and kernel/host fault counts via
 //! [`crate::app_summary::summarize_text`]. Output is compact, capped (at most 300 samples per
 //! series), and contains no personal or hardware identifiers.
@@ -60,6 +61,71 @@ pub struct Telemetry {
 
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
+}
+
+fn merge_opt_max(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn push_temp_sample(samples: &mut Vec<TempPoint>, t: u64, soc_c: Option<f64>, case_c: Option<f64>, bat_c: Option<f64>) {
+    let soc_c = soc_c.map(round1);
+    let case_c = case_c.map(round1);
+    let bat_c = bat_c.map(round1);
+    if soc_c.is_none() && case_c.is_none() && bat_c.is_none() {
+        return;
+    }
+    if let Some(last) = samples.last_mut().filter(|p| p.t == t) {
+        last.soc_c = merge_opt_max(last.soc_c, soc_c);
+        last.case_c = merge_opt_max(last.case_c, case_c);
+        last.bat_c = merge_opt_max(last.bat_c, bat_c);
+        return;
+    }
+    samples.push(TempPoint { t, soc_c, case_c, bat_c });
+}
+
+/// Time-weighted (trapezoidal) mean of SoC temperature samples so rapid thermal-level transition
+/// flaps and same-second duplicate transition records do not over-weight `soc_avg_c`.
+fn time_weighted_soc_avg(samples: &[TempPoint]) -> Option<f64> {
+    let mut pts: Vec<(u64, f64)> = samples.iter().filter_map(|p| Some((p.t, p.soc_c?))).collect();
+    if pts.is_empty() {
+        return None;
+    }
+    pts.sort_by_key(|&(t, _)| t);
+    let mut collapsed: Vec<(u64, f64)> = Vec::with_capacity(pts.len());
+    let mut i = 0;
+    while i < pts.len() {
+        let t = pts[i].0;
+        let mut sum = pts[i].1;
+        let mut count = 1usize;
+        i += 1;
+        while i < pts.len() && pts[i].0 == t {
+            sum += pts[i].1;
+            count += 1;
+            i += 1;
+        }
+        collapsed.push((t, sum / count as f64));
+    }
+    if collapsed.len() == 1 {
+        return Some(round1(collapsed[0].1));
+    }
+    let mut area = 0.0;
+    let mut total_dt = 0u64;
+    for w in collapsed.windows(2) {
+        let dt = w[1].0.saturating_sub(w[0].0);
+        if dt > 0 {
+            area += 0.5 * (w[0].1 + w[1].1) * dt as f64;
+            total_dt += dt;
+        }
+    }
+    if total_dt == 0 {
+        let mean = collapsed.iter().map(|&(_, v)| v).sum::<f64>() / collapsed.len() as f64;
+        return Some(round1(mean));
+    }
+    Some(round1(area / total_dt as f64))
 }
 
 fn native_scanout(line: &str) -> Option<f64> {
@@ -264,26 +330,16 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
                         let soc_c = parse_number_after(rest, "SoC ");
                         let case_c = parse_number_after(rest, "case ");
                         let bat_c = parse_number_after(rest, "battery ");
-                        if soc_c.is_some() || case_c.is_some() || bat_c.is_some() {
-                            temp_samples.push(TempPoint {
-                                t: rel_t,
-                                soc_c: soc_c.map(round1),
-                                case_c: case_c.map(round1),
-                                bat_c: bat_c.map(round1),
-                            });
-                        }
+                        push_temp_sample(&mut temp_samples, rel_t, soc_c, case_c, bat_c);
+                    } else if rest.starts_with("sample-ms ") {
+                        let case_c = parse_number_after(rest, " case ");
+                        let soc_c = parse_number_after(rest, " soc ").or_else(|| parse_number_after(rest, " SoC "));
+                        push_temp_sample(&mut temp_samples, rel_t, soc_c, case_c, None);
                     } else if rest.contains(": host CPU ") {
                         let bat_c = parse_number_after(rest, "; battery ");
                         let case_c = parse_number_after(rest, " case ");
                         let soc_c = parse_number_after(rest, ", SoC ");
-                        if soc_c.is_some() || case_c.is_some() || bat_c.is_some() {
-                            temp_samples.push(TempPoint {
-                                t: rel_t,
-                                soc_c: soc_c.map(round1),
-                                case_c: case_c.map(round1),
-                                bat_c: bat_c.map(round1),
-                            });
-                        }
+                        push_temp_sample(&mut temp_samples, rel_t, soc_c, case_c, bat_c);
                         if let Some((_, reading)) = rest.split_once("; battery ") {
                             let reading = reading.split(';').next().unwrap_or(reading);
                             if let Some((_, status)) = reading.split_once(", ") {
@@ -479,8 +535,7 @@ impl Telemetry {
         let soc_vals: Vec<f64> = self.temp_samples.iter().filter_map(|p| p.soc_c).collect();
         let case_vals: Vec<f64> = self.temp_samples.iter().filter_map(|p| p.case_c).collect();
         let bat_vals: Vec<f64> = self.temp_samples.iter().filter_map(|p| p.bat_c).collect();
-        let soc_avg =
-            if soc_vals.is_empty() { None } else { Some(round1(soc_vals.iter().sum::<f64>() / soc_vals.len() as f64)) };
+        let soc_avg = time_weighted_soc_avg(&self.temp_samples);
         let soc_max = soc_vals.iter().copied().reduce(f64::max).map(round1);
         let case_max = case_vals.iter().copied().reduce(f64::max).map(round1);
         let bat_max = bat_vals.iter().copied().reduce(f64::max).map(round1);
@@ -753,5 +808,122 @@ xnuhost !! fault on a host thread: signal, address 0x0
         ] {
             assert!(performance_only(&log(v)).is_none(), "{v}");
         }
+    }
+
+    #[test]
+    fn parses_sample_ms_lines_with_missing_sensors_and_preserves_schema() {
+        let log = "\
+[  0.000] xnuhost I versions: runtime 0.1.95
+[  5.000] xnuhost I thermal: sample-ms 5000 case 38.4 C soc 70.2 C
+[ 10.000] xnuhost I thermal: sample-ms 10000 case - soc 74.6 C
+[ 15.000] xnuhost I thermal: sample-ms 15000 case 39.8 C soc -
+[ 20.000] xnuhost I thermal: sample-ms 20000 case - soc -
+[ 25.000] xnuhost I thermal: sample-ms 25000 case 40.0 C soc 72.0 C
+";
+        let t = extract(log);
+        assert_eq!(t.temp_samples.len(), 4);
+        assert_eq!(t.temp_samples[0], TempPoint { t: 5, soc_c: Some(70.2), case_c: Some(38.4), bat_c: None });
+        assert_eq!(t.temp_samples[1], TempPoint { t: 10, soc_c: Some(74.6), case_c: None, bat_c: None });
+        assert_eq!(t.temp_samples[2], TempPoint { t: 15, soc_c: None, case_c: Some(39.8), bat_c: None });
+        assert_eq!(t.temp_samples[3], TempPoint { t: 25, soc_c: Some(72.0), case_c: Some(40.0), bat_c: None });
+
+        let j = performance_only(log).unwrap();
+        // Time-weighted SoC over [5..10] (70.2 -> 74.6, avg 72.4, dt 5) and [10..25] (74.6 -> 72.0, avg 73.3, dt 15):
+        // (5 * 72.4 + 15 * 73.3) / 20 = 1461.5 / 20 = 73.075 -> 73.1 C.
+        assert_eq!(j["temp"]["soc_avg_c"], 73.1);
+        assert_eq!(j["temp"]["soc_max_c"], 74.6);
+        assert_eq!(j["temp"]["case_max_c"], 40.0);
+        assert!(j["temp"]["battery_max_c"].is_null());
+        let samples = j["temp"]["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 4);
+        assert_eq!(samples[0], json!({"t": 5, "soc": 70.2, "case": 38.4}));
+        assert_eq!(samples[1], json!({"t": 10, "soc": 74.6}));
+        assert_eq!(samples[2], json!({"t": 15, "case": 39.8}));
+        assert_eq!(samples[3], json!({"t": 25, "soc": 72.0, "case": 40.0}));
+    }
+
+    #[test]
+    fn soc_avg_is_time_weighted_and_resists_transition_flap_inflation() {
+        use std::fmt::Write as _;
+
+        // 180 s session mostly at 70.0 C, with a brief 4 s thermal flap (t=61..64) that emits
+        // duplicate `thermal: <level> (was ...)` + `ikernel: thermal: pressure ... -> ...` pairs
+        // peaking at 94.0 C.
+        let mut log = String::from("[0.000] xnuhost I versions: runtime 0.1.95\n");
+        let push_steady = |log: &mut String, t: u64| {
+            writeln!(log, "[{t}.000] xnuhost I thermal: sample-ms {} case 39.0 C soc 70.0 C", t * 1000).unwrap();
+            if t > 0 && t % 30 == 0 {
+                writeln!(
+                    log,
+                    "[{t}.000] xnuhost I thermal: 30 s: host CPU 120% of 800%; battery 37.5 C, Discharging -900 mA; case 39.0 C, SoC 70.0 C (cpu-0)"
+                )
+                .unwrap();
+            }
+        };
+        for t in (0..=60).step_by(5) {
+            push_steady(&mut log, t);
+        }
+        // Inject 4 seconds of duplicate transition flaps between t=61 and t=64.
+        for (t, level_a, level_b, soc, case_c, bat_c) in [
+            (61, "heavy", "nominal", 94.0, 43.2, 41.0),
+            (62, "nominal", "heavy", 82.0, 42.5, 40.8),
+            (63, "heavy", "nominal", 92.0, 43.0, 41.2),
+            (64, "nominal", "heavy", 70.0, 39.5, 38.0),
+        ] {
+            writeln!(
+                log,
+                "[{t}.100] xnuhost I thermal: {level_a} (was {level_b}; by SoC): case {case_c:.1} C, SoC {soc:.1} C (cpu-0), battery {bat_c:.1} C"
+            )
+            .unwrap();
+            writeln!(
+                log,
+                "[{t}.200] xnuhost I ikernel: thermal: pressure {level_b} -> {level_a} (case {case_c:.1} C, SoC {soc:.1} C)"
+            )
+            .unwrap();
+        }
+        for t in (65..=180).step_by(5) {
+            push_steady(&mut log, t);
+        }
+
+        let j = performance_only(&log).unwrap();
+        let soc_avg = j["temp"]["soc_avg_c"].as_f64().unwrap();
+        // Exact maxima across all samples (including transition peaks) must be preserved.
+        assert_eq!(j["temp"]["soc_max_c"], 94.0);
+        assert_eq!(j["temp"]["case_max_c"], 43.2);
+        assert_eq!(j["temp"]["battery_max_c"], 41.2);
+        // Time-weighted average reflects the brief 4 s excursion (~70.4 C), nowhere near the
+        // unweighted transition-inflated mean (~78-80 C).
+        assert!(soc_avg >= 70.0 && soc_avg <= 71.0, "expected ~70.4 C, got {soc_avg}");
+
+        // Duplicate same-second emissions (sample-ms + host CPU + transitions) must collapse to one point per second.
+        let t = extract(&log);
+        let at_61: Vec<_> = t.temp_samples.iter().filter(|p| p.t == 61).collect();
+        assert_eq!(at_61.len(), 1);
+        assert_eq!(at_61[0].soc_c, Some(94.0));
+        assert_eq!(at_61[0].bat_c, Some(41.0));
+        let at_30: Vec<_> = t.temp_samples.iter().filter(|p| p.t == 30).collect();
+        assert_eq!(at_30.len(), 1);
+        assert_eq!(at_30[0].bat_c, Some(37.5));
+    }
+
+    #[test]
+    fn soc_avg_handles_duplicate_timestamps_and_single_point() {
+        let single = vec![TempPoint { t: 42, soc_c: Some(68.4), case_c: None, bat_c: None }];
+        assert_eq!(time_weighted_soc_avg(&single), Some(68.4));
+
+        // Even if duplicate timestamps are passed directly (bypassing extract_log), same-second
+        // transition duplicates cannot inflate the average.
+        let with_dups = vec![
+            TempPoint { t: 0, soc_c: Some(70.0), case_c: None, bat_c: None },
+            TempPoint { t: 30, soc_c: Some(70.0), case_c: None, bat_c: None },
+            TempPoint { t: 31, soc_c: Some(90.0), case_c: None, bat_c: None },
+            TempPoint { t: 31, soc_c: Some(90.0), case_c: None, bat_c: None },
+            TempPoint { t: 31, soc_c: Some(90.0), case_c: None, bat_c: None },
+            TempPoint { t: 32, soc_c: Some(70.0), case_c: None, bat_c: None },
+            TempPoint { t: 32, soc_c: Some(70.0), case_c: None, bat_c: None },
+            TempPoint { t: 60, soc_c: Some(70.0), case_c: None, bat_c: None },
+        ];
+        // Area = 30*70 + 1*80 + 1*80 + 28*70 = 4220 over 60 s = 70.333... -> 70.3 C.
+        assert_eq!(time_weighted_soc_avg(&with_dups), Some(70.3));
     }
 }

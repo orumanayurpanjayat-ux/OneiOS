@@ -97,6 +97,8 @@ fn device_images(name: &str) -> &'static [&'static str] {
     match name {
         "galaxy-a56" | "galaxy-a55" | "galaxy-a35" => &["20F66"],
         "galaxy-s25-fe" => &["24B156"],
+        // iKernel has run iOS 27.3 (24C69, the default) and 27.2.1 (24B156) on the Exynos S24 (2026-12-21).
+        "galaxy-s24-exynos" => &["24C69", "24B156"],
         _ => &["24C69", "24B156", "24A446"],
     }
 }
@@ -112,6 +114,7 @@ fn device_note(name: &str) -> Option<&'static str> {
         "galaxy-s23" => Some("On the Galaxy S23 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s23 host row (1080x2340@120 fallback; the SM-S911 base, dm1q, SM8550 — the S23+ and S23 Ultra have no OneiOS host row yet); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S23 here. A return that fails restarts the phone into One UI."),
         "galaxy-s22-plus" => Some("The Snapdragon Galaxy S22+ (SM-S906 / g0q / SM8450) has an experimental hosted-only profile. Boot and graphics are unverified on hardware; takeover is not supported."),
         "galaxy-s26" | "galaxy-s26-exynos" => Some("On the Galaxy S26 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s26 / galaxy-s26-exynos host row (1080x2340@120 fallback); another fork reports a session and a return in place on the SC-51G, but this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S26 here. A return that fails restarts the phone into One UI."),
+        "galaxy-s24-exynos" => Some("Experimental iKernel profile for SM-S921B (e1s / s5e9945), offering iOS 27.3 (24C69) and 27.2.1 (24B156). A contributor reported Home Screen, touch and in-place return on prior builds including a separate memory-reclaim experiment; this compatibility-only branch has not been phone-tested. Camera remains unverified; hosted XNU stays 2D. A return that fails restarts the phone into One UI."),
         "galaxy-a35" => Some("Experimental hosted-only Galaxy A35 5G (SM-A356B, Exynos 1380): iOS 16.5 (20F66), 2D display. A contributor reached the lock screen; touch and return to One UI still need verification."),
         "galaxy-a56" => Some("On the Galaxy A56 this app makes and starts iOS 16.5 (20F66), not iOS 27. iOS 16.5 reached the lock screen there only in another fork (Musicalista/OneiOS-A56), and touch did not work there; this app's A56 path has not run on an A56 yet. A return that fails restarts the phone into One UI."),
         "galaxy-s25-fe" => Some("Experimental hosted-only Galaxy S25 FE (SM-S731B / r13s, Exynos 2400 / s5e9945): iOS 27.2.1 (24B156), 2D display (720x1560 @2x, 60 Hz; 1080x2340@120 fallback). Boot, touch, hardware bridges, and in-place return to One UI are not yet verified on mainline; takeover and 3D acceleration are not supported. A return that fails restarts the phone into One UI."),

@@ -1701,12 +1701,14 @@ fn stream_peer(
     };
     let opened = Instant::now();
     // Native iKernel does not run the hosted session's host_env_apply. Detect the
-    // physical model when no override is supplied; other devices keep RAW by default.
+    // physical model once and cache it; other devices keep RAW by default.
+    static HOST_MODEL: LazyLock<Option<String>> =
+        LazyLock::new(|| onebridges::hw::host_read("", "").ok().map(|facts| facts.model));
     let raw_setting = std::env::var_os("ONEIOS_CAMERA_RAW");
-    let model = onebridges::hw::host_read("", "").ok().map(|facts| facts.model);
-    let yuv_default = model.as_deref().is_some_and(yuv_still_model);
+    let model = HOST_MODEL.as_deref();
+    let yuv_default = model.is_some_and(yuv_still_model);
     let mut raw_allowed = raw_camera_allowed(raw_setting.as_deref(), yuv_default || incoming.raw_hung);
-    let is_s26 = model.as_deref().is_some_and(|model| model.starts_with("SM-S948"));
+    let is_s26 = model.is_some_and(|model| model.starts_with("SM-S948"));
 
     let Some(mut session) = camera_session(helper, source) else { return };
     // Drain any immediately-queued extended control packets (e.g. OP_SELECT_ROLE for Ultrawide/Telephoto or initial

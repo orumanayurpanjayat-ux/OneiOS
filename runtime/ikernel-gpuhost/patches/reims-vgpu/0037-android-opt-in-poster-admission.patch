@@ -1,0 +1,441 @@
+From 2f493e221443d792f434c0310417bacd2b39b463 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:27:21 +0700
+Subject: [PATCH] Android: opt in to pacing wallpaper poster command buffers
+
+Limit the start of whole, tagged poster buffers on their own lane when explicitly enabled. Recent tagged compositor dispatches select a longer interval. Leave FIFO jobs in place until eligible, so overdue workers cannot admit a catch-up burst. Do not change waits on the shared service thread or untagged queues.
+---
+ crates/reims-vgpu/src/graphics.rs             |  24 +-
+ crates/reims-vgpu/src/graphics/decode/lane.rs | 275 +++++++++++++++++-
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |   7 +-
+ 3 files changed, 284 insertions(+), 22 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 240ac20ac1af420d2938604154aace04813ec39e..55da9e13c4eed3924d7fe6184a814c334b32f0d3 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -5426,15 +5426,17 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         let lane = decoder.lane();
+         let expected = walk.to_lane;
+         let begun_whole = matches!(&begun, Ok(Ok(_)));
+-        let here = match &begun {
+-            Ok(Ok(_)) if !walk.made || !walk.awaited.is_empty() => false,
+-            Ok(Ok(b)) if b.ordered() => decoder.turn_is_next(),
+-            Ok(Ok(_)) => {
+-                (message.len() <= self.inline_walk_max.load(Ordering::Relaxed) || walk.alone)
+-                    && decoder.commits_at_once()
+-            }
+-            _ => false,
+-        };
++        // A tagged and opted-in poster always queues; only its lane worker paces it.
++        let here = !lane.as_ref().is_some_and(|lane| lane.is_paced_poster())
++            && match &begun {
++                Ok(Ok(_)) if !walk.made || !walk.awaited.is_empty() => false,
++                Ok(Ok(b)) if b.ordered() => decoder.turn_is_next(),
++                Ok(Ok(_)) => {
++                    (message.len() <= self.inline_walk_max.load(Ordering::Relaxed) || walk.alone)
++                        && decoder.commits_at_once()
++                }
++                _ => false,
++            };
+         let control = Arc::clone(self);
+         let read_on_lane = walk.read_on_lane;
+         let awaited = walk.awaited;
+@@ -5448,7 +5450,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         } else {
+             0
+         };
++        let note_compositor = lane.as_ref().and_then(|lane| lane.compositor_note());
+         let job = move || {
++            if let Some(note) = note_compositor {
++                note();
++            }
+             // Its job's start on its lane, where the presents' late-show lines are on: the
+             // walk's, the wait for the pipelines it names among it (`present`).
+             let walked = control.presents.late_now();
+diff --git a/crates/reims-vgpu/src/graphics/decode/lane.rs b/crates/reims-vgpu/src/graphics/decode/lane.rs
+index 34972b65ed5bc46de8d92c5acd4468db57ee0b94..534dc30e4f6ba372a6810ed38fde440415876926 100644
+--- a/crates/reims-vgpu/src/graphics/decode/lane.rs
++++ b/crates/reims-vgpu/src/graphics/decode/lane.rs
+@@ -87,8 +87,8 @@ use std::cell::Cell;
+ use std::collections::{BTreeSet, HashMap, VecDeque};
+ use std::rc::Rc;
+ use std::sync::Arc;
+-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+-use std::time::Duration;
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
++use std::time::{Duration, Instant};
+ 
+ use reims_vgpu_vulkan::core::platform::device::METAL_MAX_COMMAND_BUFFER_COUNT;
+ use reims_vgpu_vulkan::core::platform::os::Threads;
+@@ -122,6 +122,64 @@ pub(crate) const DEFAULT_LANE_MOST: usize = METAL_MAX_COMMAND_BUFFER_COUNT as us
+ /// m3-max-30453; measured).
+ pub(crate) const EXPECT_SPIN: Duration = Duration::from_micros(50);
+ 
++const QUEUE_COMPOSITOR: u32 = 0x4f49_0001;
++const QUEUE_POSTER: u32 = 0x4f49_0002;
++
++fn poster_pacing_enabled(android: bool, value: Option<&std::ffi::OsStr>) -> bool {
++    android && value == Some(std::ffi::OsStr::new("1"))
++}
++
++/// Compositor activity shared by the lanes of *one device*, not by all GPU hosts.
++struct PosterClock {
++    origin: Instant,
++    last: AtomicU64,
++    // The device's existing nested reset/settle generation, not a separate reset flag.
++    cancel: Arc<super::commit_order::Cancel>,
++}
++
++impl PosterClock {
++    fn new(cancel: Arc<super::commit_order::Cancel>) -> Self {
++        Self {
++            origin: Instant::now(),
++            last: AtomicU64::new(0),
++            cancel,
++        }
++    }
++
++    // 0 is reserved for "no compositor work yet", even if the first event is at origin.
++    fn stamp(&self, now: Instant) -> u64 {
++        u64::try_from(now.saturating_duration_since(self.origin).as_nanos())
++            .unwrap_or(u64::MAX)
++            .saturating_add(1)
++    }
++
++    fn note(&self, now: Instant) {
++        self.last.fetch_max(self.stamp(now), Ordering::Relaxed);
++    }
++
++    fn interval(&self, now: Instant) -> Duration {
++        let last = self.last.load(Ordering::Relaxed);
++        if last != 0 && self.stamp(now).saturating_sub(last) <= 250_000_000 {
++            Duration::from_millis(100)
++        } else {
++            Duration::from_millis(33)
++        }
++    }
++}
++
++/// Called under the same lock as FIFO dequeue. An early caller does not reserve a
++/// future slot; even several late workers cannot dequeue a burst of overdue jobs.
++fn poster_wait(last_start: &mut Option<Instant>, now: Instant, gap: Duration) -> Option<Duration> {
++    if let Some(last) = *last_start {
++        let wait = gap.saturating_sub(now.saturating_duration_since(last));
++        if !wait.is_zero() {
++            return Some(wait);
++        }
++    }
++    *last_start = Some(now);
++    None
++}
++
+ thread_local! {
+     /// The address of the lane whose job the thread runs and walks; 0 while the job waits
+     /// ([`Lane::waiting`]), and on a thread that runs no lane's job.
+@@ -136,6 +194,7 @@ pub(crate) type Job = Box<dyn FnOnce() + Send>;
+ pub(crate) struct Budget {
+     limit: usize,
+     taken: AtomicUsize,
++    poster_clock: Option<Arc<PosterClock>>,
+     /// The platform's threads, whose walk hints each lane thread gives itself as it starts
+     /// ([`Threads::give_walk_hints`]); none in the tests that make no platform.
+     hints: Option<Arc<dyn Threads>>,
+@@ -157,22 +216,38 @@ impl Budget {
+     /// turns ([`Lane::waiting`]), which take no core; its lanes' threads give themselves `threads`'
+     /// walk hints. So a device holds a thread of each lane with work and the budget's at most,
+     /// whatever its processes do.
+-    pub(crate) fn of_host(threads: Arc<dyn Threads>) -> Arc<Budget> {
++    pub(crate) fn of_host(
++        threads: Arc<dyn Threads>,
++        cancel: &Arc<super::commit_order::Cancel>,
++    ) -> Arc<Budget> {
+         let cores = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+-        Budget::with_hints(2 * cores + DEFAULT_LANE_MOST, Some(threads))
++        let clock = poster_pacing_enabled(
++            cfg!(target_os = "android"),
++            std::env::var_os("REIMS_VGPU_POSTER_PACING").as_deref(),
++        )
++        .then(|| {
++            eprintln!("reims-vgpu: experimental poster admission enabled");
++            Arc::new(PosterClock::new(Arc::clone(cancel)))
++        });
++        Budget::with_hints(2 * cores + DEFAULT_LANE_MOST, Some(threads), clock)
+     }
+ 
+     /// A budget of `limit` threads, whose lanes' threads give themselves no hints (for the tests).
+     #[cfg(test)]
+     pub(crate) fn new(limit: usize) -> Arc<Budget> {
+-        Budget::with_hints(limit, None)
++        Budget::with_hints(limit, None, None)
+     }
+ 
+     /// A budget of `limit` threads, whose lanes' threads give themselves `hints`' walk hints.
+-    fn with_hints(limit: usize, hints: Option<Arc<dyn Threads>>) -> Arc<Budget> {
++    fn with_hints(
++        limit: usize,
++        hints: Option<Arc<dyn Threads>>,
++        poster_clock: Option<Arc<PosterClock>>,
++    ) -> Arc<Budget> {
+         Arc::new(Budget {
+             limit,
+             taken: AtomicUsize::new(0),
++            poster_clock,
+             hints,
+         })
+     }
+@@ -201,6 +276,8 @@ impl Budget {
+ /// What a lane's lock guards.
+ #[derive(Default)]
+ struct State {
++    /// Actual admission of the last paced poster job. Never changed by non-poster lanes.
++    poster_started: Option<Instant>,
+     /// The jobs not yet started, in the order they came.
+     jobs: VecDeque<Job>,
+     /// The lane has its own thread.
+@@ -557,6 +634,38 @@ impl Lane {
+         wait()
+     }
+ 
++    pub(crate) fn is_paced_poster(&self) -> bool {
++        self.android_priority == QUEUE_POSTER && self.budget.poster_clock.is_some()
++    }
++
++    // Capture the clock only for enabled compositor jobs. Either dispatch route may note
++    // real work; the service path itself never performs a pacing wait.
++    pub(crate) fn compositor_note(&self) -> Option<impl FnOnce() + Send + 'static + use<>> {
++        if self.android_priority != QUEUE_COMPOSITOR {
++            return None;
++        }
++        self.budget
++            .poster_clock
++            .clone()
++            .map(|clock| move || clock.note(Instant::now()))
++    }
++
++    fn wait_before_dequeue(&self, state: &mut State) -> Option<Duration> {
++        if state.closed || self.android_priority != QUEUE_POSTER {
++            return None;
++        }
++        let clock = self.budget.poster_clock.as_ref()?;
++        // Queued jobs already hold a walk/reset gate; drain immediately while either
++        // reset or settle is active, even before the lane is closed. A worker already
++        // asleep rechecks here after at most one configured interval.
++        if !clock.cancel.now().is_multiple_of(2) {
++            state.poster_started = None;
++            return None;
++        }
++        let now = Instant::now();
++        poster_wait(&mut state.poster_started, now, clock.interval(now))
++    }
++
+     /// A lane thread: the walk hints, then the jobs, in the order they came, each once fewer
+     /// than [`LANE_THREADS`] of the lane's threads walk, until the lane closes with none left or
+     /// none comes for the lane's `idle_for`. It goes as one of the budget's where the lane has
+@@ -578,9 +687,21 @@ impl Lane {
+         // Made for a job ([`Self::start`]).
+         state.woken -= 1;
+         loop {
+-            if state.walking < LANE_THREADS
+-                && let Some(job) = state.jobs.pop_front()
+-            {
++            if state.walking < LANE_THREADS && !state.jobs.is_empty() {
++                if let Some(wait) = self.wait_before_dequeue(&mut state) {
++                    // Count sleeping workers against the normal cap; leave the first job in
++                    // the FIFO. Do not hold the lane mutex or occupy the service thread.
++                    state.walking += 1;
++                    drop(state);
++                    std::thread::sleep(wait);
++                    state = self.state.lock();
++                    state.walking -= 1;
++                    continue;
++                }
++                let job = state
++                    .jobs
++                    .pop_front()
++                    .expect("non-empty FIFO under lane lock");
+                 state.walking += 1;
+                 // The closed lane's last job: its idle threads go.
+                 if state.closed && state.jobs.is_empty() {
+@@ -774,6 +895,140 @@ mod tests {
+ 
+     use super::*;
+ 
++    #[test]
++    fn poster_admission_requires_literal_android_opt_in() {
++        use std::ffi::OsStr;
++        for value in [
++            None,
++            Some(OsStr::new("")),
++            Some(OsStr::new("0")),
++            Some(OsStr::new("true")),
++        ] {
++            assert!(!poster_pacing_enabled(true, value));
++        }
++        assert!(!poster_pacing_enabled(false, Some(OsStr::new("1"))));
++        assert!(poster_pacing_enabled(true, Some(OsStr::new("1"))));
++    }
++
++    #[test]
++    fn poster_admission_switches_on_real_recent_compositor_work() {
++        let clock = PosterClock::new(Arc::default());
++        let t = clock.origin;
++        let ms = Duration::from_millis;
++        assert_eq!(clock.interval(t), ms(33));
++        clock.note(t);
++        assert_eq!(clock.interval(t + ms(250)), ms(100));
++        assert_eq!(clock.interval(t + ms(251)), ms(33));
++        clock.note(t + ms(100));
++        clock.note(t + ms(1)); // late reporting of earlier work cannot move activity backward
++        assert_eq!(clock.interval(t + ms(350)), ms(100));
++        assert_eq!(clock.interval(t + ms(351)), ms(33));
++    }
++
++    #[test]
++    fn poster_admission_does_not_stack_waits_or_catch_up_in_a_burst() {
++        let t = Instant::now();
++        let ms = Duration::from_millis;
++        let mut last = None;
++        assert_eq!(poster_wait(&mut last, t, ms(33)), None);
++        assert_eq!(poster_wait(&mut last, t + ms(5), ms(33)), Some(ms(28)));
++        assert_eq!(poster_wait(&mut last, t + ms(5), ms(33)), Some(ms(28)));
++        assert_eq!(poster_wait(&mut last, t + ms(40), ms(100)), Some(ms(60)));
++        assert_eq!(poster_wait(&mut last, t + ms(100), ms(100)), None);
++        assert_eq!(poster_wait(&mut last, t + ms(101), ms(33)), Some(ms(32)));
++        assert_eq!(poster_wait(&mut last, t + ms(900), ms(33)), None);
++        assert_eq!(poster_wait(&mut last, t + ms(900), ms(33)), Some(ms(33)));
++    }
++
++    #[test]
++    fn poster_admission_only_routes_tagged_queues_and_bypasses_closed_lanes() {
++        let mut budget = Budget::new(0);
++        let clock = Arc::new(PosterClock::new(Arc::default()));
++        Arc::get_mut(&mut budget).unwrap().poster_clock = Some(Arc::clone(&clock));
++        for (tag, poster, note) in [
++            (QUEUE_POSTER, true, false),
++            (QUEUE_COMPOSITOR, false, true),
++            (0x4f49_0003, false, false),
++            (0, false, false),
++        ] {
++            let lane = Lane::holding(1, 2, Arc::clone(&budget), tag);
++            assert_eq!(lane.is_paced_poster(), poster);
++            assert_eq!(lane.compositor_note().is_some(), note);
++            let mut state = lane.state.lock();
++            // Keep this check deterministic under arbitrary test-runner scheduling.
++            state.poster_started = Some(Instant::now() + Duration::from_secs(5));
++            assert_eq!(lane.wait_before_dequeue(&mut state).is_some(), poster);
++            state.closed = true;
++            assert!(lane.wait_before_dequeue(&mut state).is_none());
++        }
++        let mut off = Budget::new(0);
++        Arc::get_mut(&mut off).unwrap().poster_clock = None;
++        let lane = Lane::holding(1, 2, off, QUEUE_POSTER);
++        assert!(!lane.is_paced_poster());
++        assert!(lane.wait_before_dequeue(&mut lane.state.lock()).is_none());
++    }
++
++    #[test]
++    fn poster_admission_drains_queued_work_through_nested_reset_and_settle() {
++        let cancel = Arc::new(super::super::commit_order::Cancel::default());
++        let clock = Arc::new(PosterClock::new(Arc::clone(&cancel)));
++        let lane = Lane::holding(1, 2, Budget::with_hints(0, None, Some(clock)), QUEUE_POSTER);
++        let mut state = lane.state.lock();
++        // Start in the paced, open lane state, without a scheduling-based assertion.
++        state.poster_started = Some(Instant::now() + Duration::from_secs(5));
++        assert!(lane.wait_before_dequeue(&mut state).is_some());
++        cancel.begin(); // control reset
++        cancel.begin(); // overlapping host settle
++        for _ in 0..512 {
++            assert!(lane.wait_before_dequeue(&mut state).is_none());
++        }
++        assert!(state.poster_started.is_none());
++        cancel.end();
++        assert!(lane.wait_before_dequeue(&mut state).is_none());
++        assert!(state.poster_started.is_none(), "settle still active");
++        cancel.end();
++        assert!(
++            lane.wait_before_dequeue(&mut state).is_none(),
++            "first job after reset"
++        );
++        assert!(state.poster_started.is_some());
++        state.poster_started = Some(Instant::now() + Duration::from_secs(5));
++        assert!(
++            lane.wait_before_dequeue(&mut state).is_some(),
++            "pacing resumes"
++        );
++    }
++
++    // A real single-worker lane. Read the admission time recorded at dequeue, not the time a
++    // test thread happens to receive a message. No upper-bound scheduling assertions.
++    #[test]
++    fn poster_worker_admits_fifo_jobs_without_dropping_them() {
++        let mut budget = Budget::new(0);
++        Arc::get_mut(&mut budget).unwrap().poster_clock =
++            Some(Arc::new(PosterClock::new(Arc::default())));
++        let lane = Lane::holding(1, 2, budget, QUEUE_POSTER);
++        let (tx, rx) = std::sync::mpsc::channel();
++        for index in 0..3 {
++            let tx = tx.clone();
++            let own = Arc::clone(&lane);
++            lane.run(Box::new(move || {
++                assert!(own.runs_here());
++                let admitted = own.state.lock().poster_started.unwrap();
++                tx.send((index, admitted)).unwrap();
++            }));
++        }
++        let mut previous = None;
++        for index in 0..3 {
++            let (actual, admitted) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
++            assert_eq!(actual, index);
++            if let Some(last) = previous {
++                assert!(admitted.duration_since(last) >= Duration::from_millis(33));
++            }
++            previous = Some(admitted);
++        }
++        lane.close();
++    }
++
+     /// A turn is next once every turn before it has passed, whichever order they pass in.
+     #[test]
+     fn a_turn_is_next_once_every_turn_before_it_has_passed() {
+@@ -1370,7 +1625,7 @@ mod tests {
+     fn each_thread_gives_itself_the_walk_hints_before_its_first_job() {
+         let log = Arc::new(Mutex::new(Vec::new()));
+         let threads: Arc<dyn Threads> = Arc::new(HintLog(Arc::clone(&log)));
+-        let lane = Lane::new(6, Budget::with_hints(LANE_THREADS, Some(threads)));
++        let lane = Lane::new(6, Budget::with_hints(LANE_THREADS, Some(threads), None));
+         let gate = Arc::new(Gate::default());
+         let running = Arc::new(AtomicUsize::new(0));
+         for _ in 0..3 {
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 68a9dc29e8c926df8c936af3be414d043e7f3538..b7ba085f57e86002bc83a43b3c71226899b81a68 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -1233,7 +1233,7 @@ pub(crate) struct Shared<P: Platform> {
+     completed_ahead: Arc<surface_order::CompletedAhead>,
+     /// The device's resets, which end every wait for another queue's buffers
+     /// ([`commit_order`]), and a walk's end's wait for its pre-pass's makes ([`prepass`]).
+-    commit_cancel: commit_order::Cancel,
++    commit_cancel: Arc<commit_order::Cancel>,
+     /// The pre-passes whose close waits for makes still running, which a reset wakes as it begins
+     /// ([`prepass::Closes`]).
+     prepass_closes: prepass::Closes<P>,
+@@ -1908,7 +1908,8 @@ impl<P: Platform> GraphicsDecoder<P> {
+         };
+         let let_go_views =
+             views_let_go::ViewsLetGo::bounded(most_jobs, most_bytes, Arc::clone(&views_now));
+-        let lanes = lane::Budget::of_host(platform.threads().handle());
++        let commit_cancel = Arc::new(commit_order::Cancel::default());
++        let lanes = lane::Budget::of_host(platform.threads().handle(), &commit_cancel);
+         let helpers = helpers::Helpers::new(Some(platform.threads().handle()));
+         let shared = Arc::new(Shared {
+             waits: waits::WaitWatch::new(Arc::clone(&platform)),
+@@ -1963,7 +1964,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+             split_gate: Arc::default(),
+             surface_order: Mutex::new(surface_order::SurfaceOrder::new()),
+             completed_ahead: Arc::default(),
+-            commit_cancel: commit_order::Cancel::default(),
++            commit_cancel,
+             prepass_closes: prepass::Closes::default(),
+             release_queue: OnceLock::new(),
+             shares: Arc::default(),

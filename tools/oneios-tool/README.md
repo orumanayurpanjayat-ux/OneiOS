@@ -2453,6 +2453,26 @@ shape of the case rule riding its SLEEPING threshold when the phone runs hot —
 re-places every vCPU). Built from the 2026-12-03 S24 Ultra sessions, where the case rode 47-50 C: 15 SLEEPING-in,
 12 out. Tested: `cargo test -p oneios-log` (`synthetic.rs` `thermal_report`).
 
+## warmup-select
+
+`oneios-tool warmup-select LOG [--window START_NS:END_NS]... [--max-keys N]` reads a local opt-in
+`pipeline-trace` log and writes only observed keys with nonzero first-use waits
+to standard output. Keys are deduplicated and ordered by accumulated observed
+wait, with first observation as the tie-breaker. `--max-keys` defaults to 32
+and accepts 1–4096. An empty or unrelated log produces an empty list; it does
+not invent keys or select the full journal. Review the output before using it
+as `hot.list`. The trace does not infer frame causality from timestamps.
+
+For scene-specific ranking, repeat `--window START_NS:END_NS` for each measured interval
+(CLOCK_MONOTONIC nanoseconds, start < end). The entire wait interval must fit in one window;
+overlapping windows count an event only once. Without windows the entire log is ranked, including boot.
+Window membership alone does not establish that a wait caused a late frame.
+
+Use this only with compatible trace and journal data from the same runtime and
+workload: the existence of an entry does not prove a driver-cache hit or a
+future performance improvement. See [selective replay](../../docs/booter.md#opt-in-ikernel-pipeline-warmup).
+
+
 ## log
 
 `oneios-tool log stacks|timeline|summary|diff|gpu|cpu|display|perf|thermal|pen LOG...` reads an xnuhost session log

@@ -49,7 +49,10 @@ reported ON despite a dark LED on the [base Galaxy S25](https://github.com/aksha
 and the [Galaxy Z Fold5](https://github.com/akshaynexus/OneiOS/issues/416).
 On the [Galaxy S26 Ultra](https://github.com/akshaynexus/OneiOS/issues/468), the LED flashed briefly
 even though `sysfs-rear-flash` accepted repeated ON writes and the guest kept the torch on.
-On SM-S928, SM-S931, SM-F946 and SM-S948 (host-tested, not booted) the flashlight prefers the camera server's persistent
+On the Galaxy S23 Ultra (SM-S918B, iOS 27.3, 2026-12-22) `sysfs-qcom-switch` also reported ON with a dark LED: that phone
+has both the PM8550 `led:torch_N` nodes and an `s2mpb02` flash chip (`torch-sec1`). The contributor
+reported this from a v0.1.114-based build; visible LED operation via the helper is not confirmed.
+On SM-S918, SM-S928, SM-S931, SM-F946 and SM-S948 (host-tested, not booted) the flashlight prefers the camera server's persistent
 `oneios-camera` process. If that helper cannot list a rear camera, the bridge falls back to
 direct sysfs. The helper enumerates the cameras without starting capture. Role 0 lets it
 select the rear flash and use Samsung's HAL when idle or capture metadata while that

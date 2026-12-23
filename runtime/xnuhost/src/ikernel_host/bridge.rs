@@ -416,7 +416,7 @@ impl Bridge {
         *self.input.lock().unwrap_or_else(|e| e.into_inner()) =
             Reader::start(self.panel.clone(), on_power_key, boost.clone(), self.paths.touch_wake, rim);
         if self.paths.pen_enabled {
-            let kg_pen = boost;
+            let kg_pen = boost.clone();
             let on_pen_touch = Box::new(move || {
                 if let Some(k) = &kg_pen {
                     k.on_touch();
@@ -495,6 +495,7 @@ impl Bridge {
             cap_dwell_ms: self.paths.thermal_cap_dwell_ms,
             bg_backoff: true,
             control: self.control.clone(),
+            kgsl: boost,
         };
         *self.thermal_als.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(ThermalAlsLink::start_with_als_cb(self.environment.clone(), bright_arc.clone(), false, tcfg, on_als));
@@ -960,7 +961,8 @@ impl TorchMode {
         // The first writable Qualcomm switch can leave the rear LED dark (#308, #416).
         // On SM-S948 the rear_flash node accepts every ON but only lights briefly (#468).
         // Let the camera HAL own continuous torch mode and its brightness steps.
-        let prefer_helper = ["SM-S928", "SM-S931", "SM-F946", "SM-S948"].iter().any(|m| model.starts_with(m));
+        let prefer_helper =
+            ["SM-S918", "SM-S928", "SM-S931", "SM-F946", "SM-S948"].iter().any(|m| model.starts_with(m));
         if backend.eq_ignore_ascii_case("helper") {
             Self::HelperOnly
         } else if prefer_helper && !backend.eq_ignore_ascii_case("sysfs") {
@@ -1335,7 +1337,7 @@ mod tests {
             let mut response = [0u8; 40];
             server.read_exact(&mut response).unwrap();
             assert!(matches!(wire::ClientMsg::decode(&response[20..]), Ok(Some((wire::ClientMsg::Sensor { .. }, 20)))));
-            assert_eq!(bridge.rates.aod_motion(), expected);
+            assert_eq!(bridge.rates.active_motion(), expected);
         };
         let accel = ssc::MotionDemand { accel: true, ..Default::default() };
         // S24 Ultra: DeviceMotion stops just before lock. Orientation stays subscribed.
@@ -1357,7 +1359,7 @@ mod tests {
         deliver(&[power(0), rate(Sensor::DeviceMotion, 50_000)], None);
         assert!(!bridge.panel.is_on());
         deliver(&[power(1)], Some(ssc::MotionDemand { gyro: true, ..accel }));
-        deliver(&[power(120), rate(Sensor::DeviceMotion, 0)], None);
+        deliver(&[power(120), rate(Sensor::DeviceMotion, 0)], Some(ssc::MotionDemand::default()));
         assert!(bridge.panel.is_on() && !bridge.panel.is_aod());
         bridge.panel.close();
     }
@@ -1474,12 +1476,12 @@ mod tests {
 
     #[test]
     fn torch_camera_preference_is_model_scoped_and_overridable() {
-        for model in ["SM-S931U", "SM-F946B", "SM-S931B", "SM-S928B", "SM-S948B", "SM-S948U1"] {
+        for model in ["SM-S918B", "SM-S931U", "SM-F946B", "SM-S931B", "SM-S928B", "SM-S948B", "SM-S948U1"] {
             assert_eq!(TorchMode::select(model, ""), TorchMode::HelperFirst, "{model}");
             assert_eq!(TorchMode::select(model, "sysfs"), TorchMode::SysfsFirst);
             assert_eq!(TorchMode::select(model, "helper"), TorchMode::HelperOnly);
         }
-        for model in ["SM-S936B", "SM-S938U", "SM-S942U1", ""] {
+        for model in ["SM-S911B", "SM-S916B", "SM-S936B", "SM-S938U", "SM-S942U1", ""] {
             assert_eq!(TorchMode::select(model, ""), TorchMode::SysfsFirst, "{model}");
             assert_eq!(TorchMode::select(model, "HELPER"), TorchMode::HelperOnly);
         }
@@ -1487,6 +1489,7 @@ mod tests {
 
     #[test]
     fn torch_hal_uses_acknowledged_steps_instead_of_writable_sysfs_nodes() {
+        check_torch_hal("SM-S918B", &["leds/led:torch_0/brightness", "leds/led:switch_0/brightness"]);
         check_torch_hal("SM-S931U", &["leds/led:torch_0/brightness", "leds/led:switch_0/brightness"]);
         check_torch_hal("SM-S948B", &["camera/flash/rear_flash"]);
     }

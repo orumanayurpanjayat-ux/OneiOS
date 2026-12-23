@@ -552,6 +552,23 @@ pub const TABLE: &[HostDevice] = &[
         env: &[],
         takeover: false,
     },
+    HostDevice {
+        name: "galaxy-s24-exynos",
+        label: "Galaxy S24 Exynos (SM-S921B, s5e9945)",
+        models: &["SM-S921B"],
+        devices: &["e1s"],
+        socs: &["s5e9945"],
+        platforms: &["erd9945"],
+        config: &[
+            "gpu=2d",
+            "panel-fallback=1080x2340@120",
+            "hw-backend-display=treble",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"],
+        takeover: false,
+    },
 ];
 
 /// What was read (an empty string: not there).
@@ -645,7 +662,19 @@ pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
     }) {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
-    let candidates = || TABLE.iter().filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe"));
+    if let Some(e) = TABLE.iter().find(|e| {
+        e.name == "galaxy-s24-exynos"
+            && any_case(e.models, &f.model)
+            && any_case(e.devices, &f.device)
+            && any_case(e.socs, &f.soc_model)
+    }) {
+        return Some((e, format!("ro.product.model={}", f.model)));
+    }
+    let candidates = || {
+        TABLE
+            .iter()
+            .filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe" | "galaxy-s24-exynos"))
+    };
     if !f.model.is_empty() {
         let model_matches = |e: &&HostDevice| e.models.iter().any(|m| f.model.starts_with(m));
         let hw_agrees = |e: &&HostDevice| {
@@ -761,6 +790,15 @@ mod tests {
         assert_eq!(name(&facts("SM-S942U", "m1q", "canoe", "SM8850")), "galaxy-s26");
         assert_eq!(name(&facts("SM-S942B", "m1s", "s5e9965", "s5e9965")), "galaxy-s26-exynos");
         assert_eq!(name(&facts("", "m1s", "", "")), "galaxy-s26-exynos");
+        // The Exynos S24 needs the exact model, codename and SoC together; never an FE model on the same SoC.
+        assert_eq!(name(&facts("SM-S921B", "e1s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("", "e1s", "", "")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S921B", "e1s", "erd9945", "")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S921B", "e1s", "erd9945", "SM8650")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S921B/DS", "e1s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S926B", "e2s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S731B", "r13s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S721B", "r12s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
         assert_eq!(name(&facts("SM-A566E", "a56x", "s5e8855", "s5e8855")), "galaxy-a56");
         assert_eq!(name(&facts("SM-A556B", "a55x", "s5e8845", "s5e8845")), "galaxy-a55");
         assert_eq!(name(&facts("SM-A556E", "a55x", "s5e8845", "s5e8845")), "galaxy-a55");
@@ -788,7 +826,7 @@ mod tests {
         assert_eq!(name(&facts("", "", "trinket", "")), "xiaomi-mi-a3");
         assert_eq!(name(&facts("", "", "", "Trinket")), "xiaomi-mi-a3");
         assert_eq!(name(&facts("", "pa1q", "", "")), "galaxy-s25");
-        let base = facts("SM-S921B", "e1q", "pineapple", "SM8650");
+        let base = facts("SM-S921U", "e1q", "pineapple", "SM8650");
         assert_eq!(name(&base), "unknown");
         assert!(line(&base).starts_with("host: automatic (untested), engine=ikernel metal=required"));
         assert_eq!(name(&facts("", "", "SUN", "")), "galaxy-s25-ultra");
@@ -930,7 +968,6 @@ mod tests {
             ("", "r13s", "", ""),
             ("", "", "erd9945", ""),
             ("", "", "", "s5e9945"),
-            ("SM-S921B", "e1s", "erd9945", "s5e9945"),
             ("SM-S926B", "e2s", "erd9945", "s5e9945"),
             ("SM-S721B", "r12s", "erd9945", "s5e9945"),
         ] {

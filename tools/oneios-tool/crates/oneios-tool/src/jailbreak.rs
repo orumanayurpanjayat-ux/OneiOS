@@ -25,6 +25,8 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use oneios_common::job;
+
 /// Relative cache directory under the OneiOS repository root.
 pub const CACHE_REL_DIR: &str = "out/ikernel-cache/jailbreak";
 /// Default upstream Procursus rootless bootstrap archive (ABI 1900, `iphoneos-arm64`).
@@ -415,21 +417,22 @@ pub fn sanitize_tar_entry_path(raw: &str) -> Result<Option<String>, TarError> {
     }
 }
 
-/// Validates a tar symlink target so it cannot escape `dest_root` via relative `..` hops or
-/// arbitrary absolute paths outside `/var/jb` / `/private/var/jb`.
+/// Guest-root absolute links are normally limited to /var/jb. The stock Procursus
+/// bootstrap also contains exactly etc/localtime -> /var/db/timezone/localtime.
+/// The exception is tied to that entry (before or after prefix normalization);
+/// never permit arbitrary absolute targets or traverse these links on the host.
 pub fn validate_symlink_target(entry_rel: &str, target: &str) -> Result<(), TarError> {
     if target.is_empty() || target.as_bytes().contains(&0) || target.contains('\\') {
         return Err(TarError::SymlinkEscape { entry: entry_rel.to_owned(), target: target.to_owned() });
     }
     if target.starts_with('/') {
-        if target.split('/').any(|seg| seg == "..") {
-            return Err(TarError::SymlinkEscape { entry: entry_rel.to_owned(), target: target.to_owned() });
-        }
-        let ok_prefix = target == "/var/jb"
+        let jb_target = target == "/var/jb"
             || target.starts_with("/var/jb/")
             || target == "/private/var/jb"
             || target.starts_with("/private/var/jb/");
-        if !ok_prefix {
+        let timezone = matches!(entry_rel, "etc/localtime" | "var/jb/etc/localtime" | "private/var/jb/etc/localtime")
+            && target == "/var/db/timezone/localtime";
+        if target.split('/').any(|seg| seg == "..") || !(jb_target || timezone) {
             return Err(TarError::SymlinkEscape { entry: entry_rel.to_owned(), target: target.to_owned() });
         }
         return Ok(());
@@ -494,7 +497,7 @@ fn ensure_no_symlink_ancestors(dest_root: &Path, rel: &str, include_leaf: bool) 
 ///
 /// Safety guarantees:
 /// - Rejects `..` path traversal, backslashes, NUL bytes, and symlink-ancestor writes.
-/// - Rejects symlinks escaping `dest_root` or pointing outside `/var/jb`.
+/// - Rejects symlinks escaping the root; absolute guest links are limited to the jailbreak prefix and known timezone link.
 /// - Rejects hardlinks escaping `dest_root`, with a regular-file copy fallback if `fs::hard_link`
 ///   fails (e.g. Android SELinux).
 /// - Strips setuid/setgid (`0o6000`) bits from restored modes.
@@ -504,6 +507,7 @@ pub fn extract_tar_reader<R: Read>(
     reader: &mut R,
     dest_root: &Path,
     preserve_user_dpkg: bool,
+    progress: Option<&job::Progress>,
 ) -> Result<ExtractReport, TarError> {
     fs::create_dir_all(dest_root)?;
     let root_canon = fs::canonicalize(dest_root)?;
@@ -562,6 +566,9 @@ pub fn extract_tar_reader<R: Read>(
 
         let Some(rel) = sanitize_tar_entry_path(&name)? else {
             skip_tar_payload(reader, size)?;
+            if let Some(p) = progress {
+                p.add(1);
+            }
             continue;
         };
 
@@ -571,6 +578,9 @@ pub fn extract_tar_reader<R: Read>(
         if should_preserve_existing(&rel, auto_preserve) && dst.exists() && !dst.is_dir() {
             skip_tar_payload(reader, size)?;
             report.preserved += 1;
+            if let Some(p) = progress {
+                p.add(1);
+            }
             continue;
         }
 
@@ -627,23 +637,18 @@ pub fn extract_tar_reader<R: Read>(
                     fs::create_dir_all(parent)?;
                 }
                 remove_existing_leaf(&dst)?;
-                let tmp = tmp_sibling(&dst);
-                {
-                    let mut out = File::create(&tmp)?;
-                    let mut rem = size;
-                    while rem > 0 {
-                        let want = (copy_buf.len() as u64).min(rem) as usize;
-                        let n = reader.read(&mut copy_buf[..want])?;
-                        if n == 0 {
-                            let _ = fs::remove_file(&tmp);
-                            return Err(TarError::InvalidHeader(format!("truncated entry {rel}")));
-                        }
-                        out.write_all(&copy_buf[..n])?;
-                        rem -= n as u64;
+                let mut tmp = ExtractOutput::new(&dst)?;
+                let mut rem = size;
+                while rem > 0 {
+                    let want = (copy_buf.len() as u64).min(rem) as usize;
+                    let n = reader.read(&mut copy_buf[..want])?;
+                    if n == 0 {
+                        return Err(TarError::InvalidHeader(format!("truncated entry {rel}")));
                     }
+                    tmp.file.write_all(&copy_buf[..n])?;
+                    rem -= n as u64;
                 }
-                set_safe_mode(&tmp, mode, false);
-                fs::rename(&tmp, &dst)?;
+                tmp.persist(&dst, mode)?;
                 let pad = (512 - (size % 512)) % 512;
                 skip_exact(reader, pad)?;
                 report.files += 1;
@@ -652,6 +657,9 @@ pub fn extract_tar_reader<R: Read>(
                 skip_tar_payload(reader, size)?;
                 report.skipped += 1;
             }
+        }
+        if let Some(p) = progress {
+            p.add(1);
         }
     }
 
@@ -678,11 +686,64 @@ fn remove_existing_leaf(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Reserve a fresh sibling exclusively. An archive entry (or an existing
+/// staged file) cannot redirect our temporary output. Drop removes incomplete output.
+struct ExtractOutput {
+    path: PathBuf,
+    file: File,
+    persisted: bool,
+}
+
+impl ExtractOutput {
+    fn new(dst: &Path) -> io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        for _ in 0..128 {
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".oneios-extract-{}-{seq}", std::process::id()));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(file) => return Ok(Self { path, file, persisted: false }),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "no unused extraction temporary filename"))
+    }
+
+    fn persist(mut self, dst: &Path, mode: u32) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let masked = mode & 0o0777;
+            if masked != 0 {
+                self.file.set_permissions(fs::Permissions::from_mode(masked))?;
+            }
+        }
+        fs::rename(&self.path, dst)?;
+        self.persisted = true;
+        Ok(())
+    }
+}
+
+impl Drop for ExtractOutput {
+    fn drop(&mut self) {
+        if !self.persisted {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn copy_file_atomic(src: &Path, dst: &Path, mode: u32) -> io::Result<()> {
-    let tmp = tmp_sibling(dst);
-    fs::copy(src, &tmp)?;
-    set_safe_mode(&tmp, mode, false);
-    fs::rename(&tmp, dst)
+    let mut tmp = ExtractOutput::new(dst)?;
+    io::copy(&mut File::open(src)?, &mut tmp.file)?;
+    tmp.persist(dst, mode)
 }
 
 fn set_safe_mode(path: &Path, mode: u32, is_dir: bool) {
@@ -817,6 +878,18 @@ fn skip_exact<R: Read>(r: &mut R, mut n: u64) -> io::Result<()> {
 /// Ensures Sileo/APT/dpkg runtime directories, default APT sources (only when absent), virtual
 /// dpkg packages, held iOS 27 `launchctl` shim, and `uicache` wake shim are in place under `jb_dir`.
 pub fn ensure_sileo_runtime_layout(jb_dir: &Path, ios_version: &str) -> Result<(), String> {
+    // Check every path that post-extraction setup may touch, including leaf links.
+    // Guest links are stored, not followed for host-side mkdir/chmod/write.
+    for rel in ROOT_OWNED_DIRS.into_iter().chain(MOBILE_WRITABLE_DIRS).chain([
+        ".installed_dopamine",
+        "etc/apt/sources.list.d/procursus.sources",
+        "etc/apt/sources.list.d/sileo.sources",
+        "usr/bin/launchctl",
+        "usr/bin/uicache",
+        "Library/dpkg/status",
+    ]) {
+        ensure_no_symlink_ancestors(jb_dir, rel, true).map_err(|e| e.to_string())?;
+    }
     for rel in ROOT_OWNED_DIRS {
         let dir = jb_dir.join(rel);
         fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
@@ -978,30 +1051,42 @@ pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<B
     fs::create_dir_all(&stage_dir).map_err(|e| format!("mkdir {}: {e}", stage_dir.display()))?;
 
     // 1. Decompress Procursus bootstrap via `zstd -dc` piped into our pure-Rust safe tar extractor.
-    extract_compressed_tar(&bootstrap_path, "zstd", &["-dc"], &stage_dir, false)?;
+    let bootstrap_progress = job::Progress::new("extract bootstrap", "entries", 0);
+    let _bootstrap_report =
+        extract_compressed_tar(&bootstrap_path, "zstd", &["-dc"], &stage_dir, false, Some(&bootstrap_progress))?;
+    bootstrap_progress.finish();
 
     // 2. Unpack Sileo `.deb` via `ar x`, then pipe `data.tar.*` and `control.tar.*` into safe tar extractor.
-    let deb_tmp = stage_dir.join(".sileo-deb");
+    // The ar workspace must live outside both archive extraction roots:
+    // neither bootstrap nor Sileo data entries can replace the control tar or its parent.
+    let deb_workspace = DebWorkspace::new(&cache_dir).map_err(|e| format!("create Sileo workspace: {e}"))?;
+    let deb_tmp = &deb_workspace.0;
     let ctrl_dir = deb_tmp.join("control");
-    fs::create_dir_all(&ctrl_dir).map_err(|e| format!("mkdir {}: {e}", ctrl_dir.display()))?;
+    fs::create_dir(&ctrl_dir).map_err(|e| format!("mkdir {}: {e}", ctrl_dir.display()))?;
     let abs_sileo = fs::canonicalize(&sileo_path).map_err(|e| format!("canonicalize {}: {e}", sileo_path.display()))?;
     let ar_status = Command::new("ar")
         .arg("x")
         .arg(&abs_sileo)
-        .current_dir(&deb_tmp)
+        .current_dir(deb_tmp)
         .status()
         .map_err(|e| format!("failed to run 'ar': {e}"))?;
     if !ar_status.success() {
         return Err(format!("ar x {} failed with {ar_status}", abs_sileo.display()));
     }
-    let data_tar = find_deb_member(&deb_tmp, "data.tar.")?;
-    let ctrl_tar = find_deb_member(&deb_tmp, "control.tar.")?;
-    extract_auto_tar(&data_tar, &stage_dir, false)?;
-    extract_auto_tar(&ctrl_tar, &ctrl_dir, false)?;
+    let data_tar = find_deb_member(deb_tmp, "data.tar.")?;
+    let ctrl_tar = find_deb_member(deb_tmp, "control.tar.")?;
+    let data_progress = job::Progress::new("extract Sileo data.tar", "entries", 0);
+    let _data_report = extract_auto_tar(&data_tar, &stage_dir, false, Some(&data_progress))?;
+    data_progress.finish();
+    let ctrl_progress = job::Progress::new("extract Sileo control.tar", "entries", 0);
+    let _ctrl_report = extract_auto_tar(&ctrl_tar, &ctrl_dir, false, Some(&ctrl_progress))?;
+    ctrl_progress.finish();
 
     // Normalize prefix: accept either stage/var/jb or stage/private/var/jb.
     let priv_jb = stage_dir.join("private/var/jb");
     let jb = stage_dir.join("var/jb");
+    ensure_no_symlink_ancestors(&stage_dir, "private/var/jb", true).map_err(|e| e.to_string())?;
+    ensure_no_symlink_ancestors(&stage_dir, "var/jb", true).map_err(|e| e.to_string())?;
     if priv_jb.is_dir() && !jb.is_dir() {
         fs::create_dir_all(stage_dir.join("var")).map_err(|e| format!("mkdir stage/var: {e}"))?;
         fs::rename(&priv_jb, &jb).map_err(|e| format!("move private/var/jb -> var/jb: {e}"))?;
@@ -1013,18 +1098,23 @@ pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<B
     // 3. Record org.coolstar.sileo in dpkg status if absent, then ensure runtime layout + virtual pkgs.
     let ctrl_file = ctrl_dir.join("control");
     let status_file = jb.join("Library/dpkg/status");
+    ensure_no_symlink_ancestors(&ctrl_dir, "control", true).map_err(|e| e.to_string())?;
+    ensure_no_symlink_ancestors(&jb, "Library/dpkg/status", true).map_err(|e| e.to_string())?;
     if ctrl_file.is_file() && status_file.is_file() {
         register_sileo_control(&status_file, &ctrl_file)?;
     }
     ensure_sileo_runtime_layout(&jb, &opts.ios_version)?;
-    let _ = fs::remove_dir_all(&deb_tmp);
+    drop(deb_workspace);
 
     // 4. Pack var/jb into jb.tar.gz using POSIX ustar tar + deterministic gzip (-n).
+    let pack_progress = job::Progress::new("pack jb.tar.gz", "archives", 1);
     let archive_name = "jb.tar.gz".to_owned();
     let archive_final = cache_dir.join(&archive_name);
     let archive_part = cache_dir.join("jb.tar.gz.part");
     pack_tar_gz(&jb, &archive_part)?;
+    pack_progress.add(1);
     fs::rename(&archive_part, &archive_final).map_err(|e| format!("rename {}: {e}", archive_final.display()))?;
+    pack_progress.finish();
     let _ = fs::remove_dir_all(&stage_dir);
 
     let archive_sha256 = sha256_file_hex(&archive_final)?;
@@ -1094,7 +1184,7 @@ pub fn unpack_local_archive(
     preserve_user_state: bool,
     ios_version: &str,
 ) -> Result<ExtractReport, String> {
-    let report = extract_auto_tar(archive, dest, preserve_user_state)?;
+    let report = extract_auto_tar(archive, dest, preserve_user_state, None)?;
     ensure_sileo_runtime_layout(dest, ios_version)?;
     Ok(report)
 }
@@ -1113,6 +1203,38 @@ fn download_file(url: &str, dst: &Path) -> Result<(), String> {
     fs::rename(&part, dst).map_err(|e| format!("rename {}: {e}", dst.display()))
 }
 
+// Exclusive temporary workspace, separate from archive-controlled staging paths.
+struct DebWorkspace(PathBuf);
+
+impl DebWorkspace {
+    fn new(parent: &Path) -> io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..128 {
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".oneios-sileo-{}-{seq}", std::process::id()));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "no unused Sileo workspace"))
+    }
+}
+
+impl Drop for DebWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn find_deb_member(dir: &Path, prefix: &str) -> Result<PathBuf, String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
     for entry in entries.flatten() {
@@ -1125,20 +1247,25 @@ fn find_deb_member(dir: &Path, prefix: &str) -> Result<PathBuf, String> {
     Err(format!("missing {prefix}* member in {}", dir.display()))
 }
 
-fn extract_auto_tar(archive: &Path, dest: &Path, preserve_user_dpkg: bool) -> Result<ExtractReport, String> {
+fn extract_auto_tar(
+    archive: &Path,
+    dest: &Path,
+    preserve_user_dpkg: bool,
+    progress: Option<&job::Progress>,
+) -> Result<ExtractReport, String> {
     let name = archive.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if name.ends_with(".zst") {
-        extract_compressed_tar(archive, "zstd", &["-dc"], dest, preserve_user_dpkg)
+        extract_compressed_tar(archive, "zstd", &["-dc"], dest, preserve_user_dpkg, progress)
     } else if name.ends_with(".gz") || name.ends_with(".tgz") {
-        extract_compressed_tar(archive, "gzip", &["-dc"], dest, preserve_user_dpkg)
+        extract_compressed_tar(archive, "gzip", &["-dc"], dest, preserve_user_dpkg, progress)
     } else if name.ends_with(".xz") {
-        extract_compressed_tar(archive, "xz", &["-dc"], dest, preserve_user_dpkg)
+        extract_compressed_tar(archive, "xz", &["-dc"], dest, preserve_user_dpkg, progress)
     } else if name.ends_with(".lzma") {
-        extract_compressed_tar(archive, "lzma", &["-dc"], dest, preserve_user_dpkg)
+        extract_compressed_tar(archive, "lzma", &["-dc"], dest, preserve_user_dpkg, progress)
     } else {
         let f = File::open(archive).map_err(|e| format!("open {}: {e}", archive.display()))?;
         let mut br = BufReader::new(f);
-        extract_tar_reader(&mut br, dest, preserve_user_dpkg).map_err(|e| e.to_string())
+        extract_tar_reader(&mut br, dest, preserve_user_dpkg, progress).map_err(|e| e.to_string())
     }
 }
 
@@ -1148,6 +1275,7 @@ fn extract_compressed_tar(
     args: &[&str],
     dest: &Path,
     preserve_user_dpkg: bool,
+    progress: Option<&job::Progress>,
 ) -> Result<ExtractReport, String> {
     let mut child = Command::new(decompressor)
         .args(args)
@@ -1156,9 +1284,21 @@ fn extract_compressed_tar(
         .spawn()
         .map_err(|e| format!("failed to spawn {decompressor}: {e}"))?;
     let mut stdout = child.stdout.take().ok_or_else(|| format!("{decompressor} missing stdout"))?;
-    let res = extract_tar_reader(&mut stdout, dest, preserve_user_dpkg);
+    // A tar parser stops at its first zero block, while a valid compressor may
+    // still emit padding. Drain before waiting, so normal padding is not EPIPE.
+    // On parse or read failure close the pipe and reap the child immediately.
+    let result = extract_tar_reader(&mut stdout, dest, preserve_user_dpkg, progress)
+        .map_err(|e| e.to_string())
+        .and_then(|report| {
+            io::copy(&mut stdout, &mut io::sink()).map_err(|e| format!("drain {decompressor}: {e}"))?;
+            Ok(report)
+        });
+    drop(stdout);
+    if result.is_err() {
+        let _ = child.kill();
+    }
     let status = child.wait().map_err(|e| format!("wait {decompressor}: {e}"))?;
-    let report = res.map_err(|e| e.to_string())?;
+    let report = result?;
     if !status.success() {
         return Err(format!("{decompressor} failed on {} with {status}", archive.display()));
     }
@@ -1436,24 +1576,31 @@ mod tests {
         // 1. Direct `..` path traversal rejected.
         let mut evil1 = Vec::new();
         push_tar_entry(&mut evil1, "../escape.txt", b'0', 0o644, "", b"pwn");
-        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil1)), &dir.0, false).unwrap_err();
+        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil1)), &dir.0, false, None).unwrap_err();
         assert!(matches!(err, TarError::PathTraversal(_)));
 
         // 2. Nested `..` traversal rejected.
         let mut evil2 = Vec::new();
         push_tar_entry(&mut evil2, "usr/bin/../../../etc/passwd", b'0', 0o644, "", b"pwn");
-        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil2)), &dir.0, false).unwrap_err();
+        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil2)), &dir.0, false, None).unwrap_err();
         assert!(matches!(err, TarError::PathTraversal(_)));
 
-        // 3. Symlink targeting outside root rejected (relative escape and arbitrary absolute target).
+        // 3. Symlink targeting outside root rejected (relative `..` escape and `..` in absolute target).
         let mut evil3 = Vec::new();
         push_tar_entry(&mut evil3, "usr/bin/link", b'2', 0o777, "../../../etc/passwd", b"");
-        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil3)), &dir.0, false).unwrap_err();
+        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil3)), &dir.0, false, None).unwrap_err();
         assert!(matches!(err, TarError::SymlinkEscape { .. }));
 
+        // Arbitrary absolute symlinks remain prohibited, even without '..'.
+        let mut absolute = Vec::new();
+        push_tar_entry(&mut absolute, "usr/bin/abslink", b'2', 0o777, "/etc/passwd", b"");
+        assert!(matches!(
+            extract_tar_reader(&mut Cursor::new(finish_tar(absolute)), &dir.0, false, None),
+            Err(TarError::SymlinkEscape { .. })
+        ));
         let mut evil4 = Vec::new();
-        push_tar_entry(&mut evil4, "usr/bin/abslink", b'2', 0o777, "/etc/passwd", b"");
-        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil4)), &dir.0, false).unwrap_err();
+        push_tar_entry(&mut evil4, "usr/bin/abslink", b'2', 0o777, "/etc/../passwd", b"");
+        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil4)), &dir.0, false, None).unwrap_err();
         assert!(matches!(err, TarError::SymlinkEscape { .. }));
 
         // 4. Writing through an existing symlink directory inside dest_root rejected.
@@ -1462,14 +1609,77 @@ mod tests {
         push_tar_entry(&mut evil5, "usr/real", b'5', 0o755, "", b"");
         push_tar_entry(&mut evil5, "usr/alias", b'2', 0o777, "real", b"");
         push_tar_entry(&mut evil5, "usr/alias/sneaky.txt", b'0', 0o644, "", b"data");
-        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil5)), &dir_sym.0, false).unwrap_err();
+        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil5)), &dir_sym.0, false, None).unwrap_err();
         assert!(matches!(err, TarError::SymlinkEscape { .. }));
 
         // 5. Out-of-root hardlink rejected.
         let mut evil6 = Vec::new();
         push_tar_entry(&mut evil6, "usr/bin/hl", b'1', 0o755, "../../etc/hosts", b"");
-        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil6)), &dir.0, false).unwrap_err();
+        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil6)), &dir.0, false, None).unwrap_err();
         assert!(matches!(err, TarError::PathTraversal(_)));
+    }
+
+    #[test]
+    fn bootstrap_timezone_link_is_exact_and_never_traversed() {
+        for entry in ["etc/localtime", "var/jb/etc/localtime", "private/var/jb/etc/localtime"] {
+            assert!(validate_symlink_target(entry, "/var/db/timezone/localtime").is_ok());
+        }
+        assert!(validate_symlink_target("usr/bin/link", "/var/db/timezone/localtime").is_err());
+        assert!(validate_symlink_target("etc/localtime", "/var/db/timezone/other").is_err());
+        let dir = TempDir::new("timezone-link");
+        let mut tar = Vec::new();
+        push_tar_entry(&mut tar, "etc/localtime", b'2', 0o777, "/var/db/timezone/localtime", b"");
+        push_tar_entry(&mut tar, "etc/localtime/child", b'0', 0o644, "", b"data");
+        assert!(matches!(
+            extract_tar_reader(&mut Cursor::new(finish_tar(tar)), &dir.0, false, None),
+            Err(TarError::SymlinkEscape { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extraction_ignores_preexisting_temporary_symlink() {
+        let dir = TempDir::new("safe-temp");
+        fs::write(dir.0.join("sentinel"), b"original").unwrap();
+        symlink("sentinel", dir.0.join("file.new")).unwrap();
+        let mut tar = Vec::new();
+        push_tar_entry(&mut tar, "file", b'0', 0o644, "", b"extracted");
+        extract_tar_reader(&mut Cursor::new(finish_tar(tar)), &dir.0, false, None).unwrap();
+        assert_eq!(fs::read(dir.0.join("sentinel")).unwrap(), b"original");
+        assert_eq!(fs::read(dir.0.join("file")).unwrap(), b"extracted");
+        assert!(fs::symlink_metadata(dir.0.join("file.new")).unwrap().file_type().is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layout_does_not_follow_archive_links() {
+        let dir = TempDir::new("layout-link");
+        let guest = dir.0.join("guest");
+        let outside = dir.0.join("outside");
+        fs::create_dir(&guest).unwrap();
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, guest.join("usr")).unwrap();
+        assert!(ensure_sileo_runtime_layout(&guest, "27.3").is_err());
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decompressor_drains_after_tar_end() {
+        let dir = TempDir::new("decompress-padding");
+        let mut archive = Vec::new();
+        push_tar_entry(&mut archive, "file", b'0', 0o644, "", b"data");
+        let mut archive = finish_tar(archive);
+        archive.resize(256 * 1024, 0);
+        let source = dir.0.join("padded.tar");
+        fs::write(&source, archive).unwrap();
+        // cat stands in for the streaming decompressor, with more padding than a pipe can hold.
+        let dest = dir.0.join("unpacked");
+        let progress = job::Progress::new("test extraction", "entries", 0);
+        let report = extract_compressed_tar(&source, "cat", &[], &dest, false, Some(&progress)).unwrap();
+        assert_eq!(report.files, 1);
+        assert_eq!(progress.done(), 1);
+        assert_eq!(fs::read(dest.join("file")).unwrap(), b"data");
     }
 
     #[test]
@@ -1494,7 +1704,7 @@ mod tests {
         let long_path = format!("usr/share/{}/readme.txt", "a".repeat(110));
         push_tar_entry(&mut tar, &long_path, b'0', 0o644, "", b"hello-long");
 
-        let report = extract_tar_reader(&mut Cursor::new(finish_tar(tar)), &dir.0, true).unwrap();
+        let report = extract_tar_reader(&mut Cursor::new(finish_tar(tar)), &dir.0, true, None).unwrap();
         assert_eq!(report.preserved, 2);
         assert_eq!(report.files, 2);
         assert_eq!(report.symlinks, 1);

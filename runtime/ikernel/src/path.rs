@@ -15,6 +15,168 @@ use crate::sys::{errno, set_errno};
 
 pub const kMax: usize = 4096;
 
+// Bounded lock-free-on-contention cache of immutable system-prefix directory and symlink
+// resolutions (/System outside writable Volumes/Caches, /usr outside /usr/local, /bin, /sbin).
+// Each slot is guarded by its own AtomicBool try-lock: a thread finding a slot busy skips the
+// cache and walks normally without blocking.
+const kSysCacheSlots: usize = 1024;
+const kSysCacheMaxLen: usize = 256;
+
+#[repr(align(64))]
+struct SysCacheSlot {
+    busy: AtomicBool,
+    valid: bool,
+    kind: u8, // 1 = dir, 2 = symlink
+    klen: u16,
+    tlen: u16,
+    hash: u64,
+    key: [u8; kSysCacheMaxLen],
+    target: [u8; kSysCacheMaxLen],
+}
+
+impl SysCacheSlot {
+    const fn new() -> Self {
+        Self {
+            busy: AtomicBool::new(false),
+            valid: false,
+            kind: 0,
+            klen: 0,
+            tlen: 0,
+            hash: 0,
+            key: [0; kSysCacheMaxLen],
+            target: [0; kSysCacheMaxLen],
+        }
+    }
+}
+
+static g_sys_cache: Global<[SysCacheSlot; kSysCacheSlots]> =
+    Global::new([const { SysCacheSlot::new() }; kSysCacheSlots]);
+
+#[inline]
+fn fnv1a(s: &[u8]) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    for &b in s {
+        h ^= b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    h
+}
+
+#[inline]
+fn has_path_prefix(s: &[u8], p: &[u8]) -> bool {
+    s.len() >= p.len() && &s[..p.len()] == p && (s.len() == p.len() || s[p.len()] == b'/')
+}
+
+#[inline]
+fn is_cacheable_system_prefix(guest: &[u8]) -> bool {
+    if guest.len() < 4 || guest.len() >= kSysCacheMaxLen || guest[0] != b'/' {
+        return false;
+    }
+    if has_path_prefix(guest, b"/System") {
+        if has_path_prefix(guest, b"/System/Volumes") || has_path_prefix(guest, b"/System/Library/Caches") {
+            return false;
+        }
+        return true;
+    }
+    if has_path_prefix(guest, b"/usr") {
+        if has_path_prefix(guest, b"/usr/local") {
+            return false;
+        }
+        return true;
+    }
+    has_path_prefix(guest, b"/bin") || has_path_prefix(guest, b"/sbin")
+}
+
+fn sys_cache_lookup(key: &[u8], h: u64, target_out: &mut [u8; kMax]) -> Option<(u8, usize)> {
+    // SAFETY: per-slot `busy` try-lock serializes all reads and writes of the slot's fields.
+    unsafe {
+        let slot = &mut (*g_sys_cache.get())[(h as usize) & (kSysCacheSlots - 1)];
+        if slot.busy.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        let mut res = None;
+        if slot.valid && slot.hash == h && slot.klen as usize == key.len() && &slot.key[..key.len()] == key {
+            if slot.kind == 1 {
+                res = Some((1, 0));
+            } else if slot.kind == 2 && (slot.tlen as usize) < kSysCacheMaxLen {
+                let tlen = slot.tlen as usize;
+                target_out[..tlen].copy_from_slice(&slot.target[..tlen]);
+                target_out[tlen] = 0;
+                res = Some((2, tlen));
+            }
+        }
+        slot.busy.store(false, Ordering::Release);
+        res
+    }
+}
+
+fn sys_cache_insert(key: &[u8], h: u64, kind: u8, target: &[u8]) {
+    if key.len() >= kSysCacheMaxLen || (kind == 2 && target.len() >= kSysCacheMaxLen) {
+        return;
+    }
+    // SAFETY: per-slot `busy` try-lock serializes all reads and writes of the slot's fields.
+    unsafe {
+        let slot = &mut (*g_sys_cache.get())[(h as usize) & (kSysCacheSlots - 1)];
+        if slot.busy.swap(true, Ordering::Acquire) {
+            return;
+        }
+        slot.valid = false;
+        slot.hash = h;
+        slot.klen = key.len() as u16;
+        slot.kind = kind;
+        slot.key[..key.len()].copy_from_slice(key);
+        slot.key[key.len()] = 0;
+        if kind == 2 {
+            slot.tlen = target.len() as u16;
+            slot.target[..target.len()].copy_from_slice(target);
+            slot.target[target.len()] = 0;
+        } else {
+            slot.tlen = 0;
+        }
+        slot.valid = true;
+        slot.busy.store(false, Ordering::Release);
+    }
+}
+
+/// Invalidates all entries in the immutable system-prefix path cache.
+pub fn invalidate_sys_cache() {
+    // SAFETY: each slot is acquired via its busy try-lock (spinning briefly on rare concurrent
+    // invalidation) before clearing valid.
+    unsafe {
+        for slot in (*g_sys_cache.get()).iter_mut() {
+            while slot.busy.swap(true, Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            slot.valid = false;
+            slot.busy.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Clears any busy flags and entries in a single-threaded forked child.
+pub fn reset_sys_cache_after_fork() {
+    // SAFETY: single-threaded in forked child.
+    unsafe {
+        for slot in (*g_sys_cache.get()).iter_mut() {
+            slot.busy.store(false, Ordering::Relaxed);
+            slot.valid = false;
+        }
+    }
+}
+
+/// Invalidates the system-prefix cache if `host_path` falls under a cacheable system prefix.
+pub fn invalidate_sys_cache_host(host_path: &CStr) {
+    let root = root_bytes();
+    let h = host_path.to_bytes();
+    if root.is_empty() || h.len() <= root.len() || &h[..root.len()] != root {
+        return;
+    }
+    let guest = &h[root.len()..];
+    if is_cacheable_system_prefix(guest) {
+        invalidate_sys_cache();
+    }
+}
+
 // Opt-in only. Older Android syscall filters can reject openat2.
 pub static DIRECT_LOOKUP: AtomicBool = AtomicBool::new(false);
 
@@ -117,6 +279,7 @@ pub fn set_root(r_in: &CStr) {
             libc::snprintf(shm.as_mut_ptr().cast(), shm.len(), c"%s/../.ikernel-shm".as_ptr(), root.as_ptr());
         }
     }
+    invalidate_sys_cache();
 }
 
 pub fn root() -> &'static CStr {
@@ -305,13 +468,27 @@ pub fn resolve(
     resolve_impl(guest, follow_last, host_out, guest_out, base, None)
 }
 
+/// Like `resolve`, and also returns the final component's `lstat` metadata in `st_out` when the
+/// walk obtained it for a non-symlink, avoiding a redundant `stat`/`lstat` syscall in `do_stat`.
+pub fn resolve_stat(
+    guest: &CStr,
+    follow_last: bool,
+    host_out: &mut [u8; kMax],
+    guest_out: Option<&mut [u8; kMax]>,
+    base: Option<&CStr>,
+    st_out: &mut Option<libc::stat>,
+) -> c_int {
+    *st_out = None;
+    resolve_impl(guest, follow_last, host_out, guest_out, base, Some(st_out))
+}
+
 fn resolve_impl(
     guest: &CStr,
     follow_last: bool,
     host_out: &mut [u8; kMax],
     guest_out: Option<&mut [u8; kMax]>,
     base: Option<&CStr>,
-    stat: Option<&mut Option<libc::stat>>,
+    mut stat: Option<&mut Option<libc::stat>>,
 ) -> c_int {
     // pending: the rest of the path still to walk; out: the resolved guest prefix.
     let mut pending = [0u8; kMax];
@@ -328,7 +505,9 @@ fn resolve_impl(
     }
     pending[..plen].copy_from_slice(g);
     pending[plen] = 0;
-    if DIRECT_LOOKUP.load(Ordering::Relaxed) && direct_lookup(&pending[..plen], follow_last, host_out, stat) {
+    if DIRECT_LOOKUP.load(Ordering::Relaxed)
+        && direct_lookup(&pending[..plen], follow_last, host_out, stat.as_deref_mut())
+    {
         if let Some(resolved) = guest_out {
             resolved[..=plen].copy_from_slice(&pending[..=plen]);
         }
@@ -421,26 +600,119 @@ fn resolve_impl(
         if last && !follow_last {
             break;
         }
-        if !to_host(&out[..olen], &mut tmp) {
-            return darwin::ENAMETOOLONG_;
+        // Lookups under /.nofollow/ must never consult or populate the cache so symlinks always ELOOP.
+        let cacheable = !nofollow && is_cacheable_system_prefix(&out[..olen]);
+        let mut ch = 0u64;
+        let mut cached_link_len: Option<usize> = None;
+        if cacheable {
+            ch = fnv1a(&out[..olen]);
+            if let Some((ckind, clen)) = sys_cache_lookup(&out[..olen], ch, &mut link) {
+                if ckind == 1 && (!last || stat.is_none()) {
+                    continue;
+                }
+                if ckind == 2 {
+                    cached_link_len = Some(clen);
+                }
+            }
         }
-        if lstat_mode(&tmp) != Some(libc::S_IFLNK) {
-            continue;
-        }
-        if nofollow {
-            return darwin::ELOOP_;
-        }
-        links += 1;
-        if links > 32 {
-            return darwin::ELOOP_;
-        }
-        // SAFETY: tmp is NUL-terminated; readlink writes at most link.len() - 1 bytes.
-        let ln = unsafe { libc::readlink(tmp.as_ptr().cast(), link.as_mut_ptr().cast(), link.len() - 1) };
-        if ln <= 0 {
-            continue;
-        }
-        let ln = ln as usize;
-        link[ln] = 0;
+        let ln = if let Some(clen) = cached_link_len {
+            if nofollow {
+                return darwin::ELOOP_;
+            }
+            links += 1;
+            if links > 32 {
+                return darwin::ELOOP_;
+            }
+            clen
+        } else {
+            if !to_host(&out[..olen], &mut tmp) {
+                return darwin::ENAMETOOLONG_;
+            }
+            // SAFETY: tmp is NUL-terminated (a to_host result); st is a local.
+            let mut st: libc::stat = unsafe { core::mem::zeroed() };
+            if unsafe { libc::lstat(tmp.as_ptr().cast(), &mut st) } != 0 {
+                // Once an intermediate component fails lstat with ENOENT, none of its descendants
+                // can exist or be symlinks. Append remaining components directly unless "." or ".."
+                // appears later, preserving traversal/ENOTDIR/ENOENT semantics (iDroid #4378).
+                if !last && errno() == libc::ENOENT {
+                    let mut rp = pos;
+                    let mut has_dot = false;
+                    while pending[rp] != 0 {
+                        while pending[rp] == b'/' {
+                            rp += 1;
+                        }
+                        if pending[rp] == 0 {
+                            break;
+                        }
+                        let mut re = rp;
+                        while pending[re] != 0 && pending[re] != b'/' {
+                            re += 1;
+                        }
+                        let rn = re - rp;
+                        if (rn == 1 && pending[rp] == b'.')
+                            || (rn == 2 && pending[rp] == b'.' && pending[rp + 1] == b'.')
+                        {
+                            has_dot = true;
+                            break;
+                        }
+                        rp = re;
+                    }
+                    if !has_dot {
+                        while pending[pos] != 0 {
+                            while pending[pos] == b'/' {
+                                pos += 1;
+                            }
+                            if pending[pos] == 0 {
+                                break;
+                            }
+                            let mut re = pos;
+                            while pending[re] != 0 && pending[re] != b'/' {
+                                re += 1;
+                            }
+                            let rn = re - pos;
+                            let mut rem = [0u8; kMax];
+                            rem[..rn].copy_from_slice(&pending[pos..re]);
+                            if !append(&mut out, &mut olen, &rem[..rn]) {
+                                return darwin::ENAMETOOLONG_;
+                            }
+                            pos = re;
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+            let ftype = st.st_mode & libc::S_IFMT;
+            if ftype != libc::S_IFLNK {
+                if cacheable && ftype == libc::S_IFDIR {
+                    sys_cache_insert(&out[..olen], ch, 1, &[]);
+                }
+                if last && follow_last {
+                    if let Some(st_out) = stat.as_deref_mut() {
+                        *st_out = Some(st);
+                    }
+                }
+                continue;
+            }
+            if nofollow {
+                return darwin::ELOOP_;
+            }
+            links += 1;
+            if links > 32 {
+                return darwin::ELOOP_;
+            }
+            // SAFETY: tmp is NUL-terminated; readlink writes at most link.len() - 1 bytes.
+            let raw_ln = unsafe { libc::readlink(tmp.as_ptr().cast(), link.as_mut_ptr().cast(), link.len() - 1) };
+            if raw_ln <= 0 {
+                continue;
+            }
+            let ln = raw_ln as usize;
+            link[ln] = 0;
+            if cacheable {
+                sys_cache_insert(&out[..olen], ch, 2, &link[..ln]);
+            }
+            ln
+        };
         // New pending = link target + rest of the old pending.
         let rest = cstrlen(&pending[pos..]);
         if ln + rest + 1 >= kMax {
@@ -468,6 +740,9 @@ fn resolve_impl(
     }
     // Device nodes are the host's (null, zero, random, urandom, tty, ...).
     if out.starts_with(b"/dev/") && olen < kMax {
+        if let Some(st_out) = stat.as_deref_mut() {
+            *st_out = None;
+        }
         host_out[..=olen].copy_from_slice(&out[..=olen]);
         return 0;
     }
@@ -693,6 +968,62 @@ mod tests {
         let e = resolve(&CString::new(guest).unwrap(), follow, &mut h, Some(&mut g), None);
         let rel = cbuf(&h).to_str().unwrap().strip_prefix(root.to_str().unwrap()).unwrap_or("?").to_string();
         (e, rel, cbuf(&g).to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn sys_cache_prefix_hits_invalidation_and_enoent_short_circuit() {
+        let root = test_root();
+        // Verify cacheable prefix filter excludes writable subtrees.
+        assert!(is_cacheable_system_prefix(b"/System"));
+        assert!(is_cacheable_system_prefix(b"/System/Library/Frameworks"));
+        assert!(is_cacheable_system_prefix(b"/usr/lib"));
+        assert!(is_cacheable_system_prefix(b"/bin/sh"));
+        assert!(is_cacheable_system_prefix(b"/sbin/launchd"));
+        assert!(!is_cacheable_system_prefix(b"/System/Volumes/Data/foo"));
+        assert!(!is_cacheable_system_prefix(b"/System/Library/Caches/foo"));
+        assert!(!is_cacheable_system_prefix(b"/usr/local/lib"));
+        assert!(!is_cacheable_system_prefix(b"/private/var/mobile"));
+
+        // Create a symlink under /usr/lib and verify cache hit, /.nofollow/ ELOOP, and invalidation.
+        let usr_lib = root.join("usr/lib");
+        std::fs::create_dir_all(&usr_lib).unwrap();
+        std::fs::write(usr_lib.join("target_a"), b"hello").unwrap();
+        std::fs::write(usr_lib.join("target_b"), b"world!").unwrap();
+        let link_path = usr_lib.join("sys_cache_link");
+        let _ = std::fs::remove_file(&link_path);
+        symlink("target_a", &link_path).unwrap();
+        invalidate_sys_cache();
+
+        let mut hp = [0u8; kMax];
+        let mut st = None;
+        assert_eq!(resolve_stat(c"/usr/lib/sys_cache_link", true, &mut hp, None, None, &mut st), 0);
+        assert!(cbuf(&hp).to_str().unwrap().ends_with("/usr/lib/target_a"));
+        assert_eq!(st.unwrap().st_size, 5);
+
+        // /.nofollow/ must still return ELOOP even though /usr/lib/sys_cache_link is cached.
+        assert_eq!(resolve(c"/.nofollow/usr/lib/sys_cache_link", true, &mut hp, None, None), darwin::ELOOP_);
+        assert_eq!(resolve(c"/.nofollow/usr/lib/sys_cache_link", false, &mut hp, None, None), 0);
+
+        // Replace symlink on disk and invalidate: cache must reflect target_b.
+        std::fs::remove_file(&link_path).unwrap();
+        symlink("target_b", &link_path).unwrap();
+        invalidate_sys_cache_host(&CString::new(link_path.to_str().unwrap()).unwrap());
+        assert_eq!(resolve_stat(c"/usr/lib/sys_cache_link", true, &mut hp, None, None, &mut st), 0);
+        assert!(cbuf(&hp).to_str().unwrap().ends_with("/usr/lib/target_b"));
+        assert_eq!(st.unwrap().st_size, 6);
+
+        // ENOENT short-circuit preserves deep missing paths and still rejects trailing .. on missing parents.
+        let mut gp = [0u8; kMax];
+        assert_eq!(resolve(c"/private/var/no_such_dir/a/b/c/d", true, &mut hp, Some(&mut gp), None), 0);
+        assert_eq!(cbuf(&gp), c"/private/var/no_such_dir/a/b/c/d");
+        assert_eq!(resolve(c"/private/var/no_such_dir/a/../b", true, &mut hp, None, None), darwin::ENOENT_);
+        // /dev/ returns None for pre-stat so host /dev/* is stat'd directly.
+        assert_eq!(resolve_stat(c"/dev/null", true, &mut hp, None, None, &mut st), 0);
+        assert_eq!(cbuf(&hp), c"/dev/null");
+        assert!(st.is_none());
+
+        let _ = std::fs::remove_file(&link_path);
+        invalidate_sys_cache();
     }
 
     #[test]

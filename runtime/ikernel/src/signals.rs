@@ -305,21 +305,18 @@ struct RetiredList {
 }
 static g_retired: Global<RetiredList> =
     Global::new(RetiredList { list: [Retired { base: 0, tid: 0 }; kMaxRetired], n: 0 });
-static g_retired_lock: AtomicI32 = AtomicI32::new(0);
+static g_retired_lock: crate::lock::Lock = crate::lock::Lock::new();
 
 struct RetiredHold;
 impl RetiredHold {
     fn new() -> Self {
-        while g_retired_lock.swap(1, Ordering::Acquire) != 0 {
-            // SAFETY: sched_yield has no precondition.
-            unsafe { libc::sched_yield() };
-        }
+        g_retired_lock.lock();
         RetiredHold
     }
 }
 impl Drop for RetiredHold {
     fn drop(&mut self) {
-        g_retired_lock.store(0, Ordering::Release);
+        g_retired_lock.unlock();
     }
 }
 
@@ -592,7 +589,7 @@ struct GuestSigAction {
 
 const kNoGuestSigAction: GuestSigAction = GuestSigAction { handler: 0, tramp: 0, mask: 0, flags: 0 };
 static g_guest_actions: Global<[GuestSigAction; 32]> = Global::new([kNoGuestSigAction; 32]);
-static g_sigact_lock: AtomicI32 = AtomicI32::new(0);
+static g_sigact_lock: crate::lock::Lock = crate::lock::Lock::new();
 static g_pending_guest_sigs: AtomicU32 = AtomicU32::new(0);
 static g_sigchld_autoreap: AtomicBool = AtomicBool::new(false);
 static g_sigchld_caught: AtomicBool = AtomicBool::new(false);
@@ -636,16 +633,13 @@ fn translate_sender_pid(lsi: *const libc::siginfo_t) -> i32 {
 struct SigActHold;
 impl SigActHold {
     fn new() -> Self {
-        while g_sigact_lock.swap(1, Ordering::Acquire) != 0 {
-            // SAFETY: sched_yield has no precondition.
-            unsafe { libc::sched_yield() };
-        }
+        g_sigact_lock.lock();
         SigActHold
     }
 }
 impl Drop for SigActHold {
     fn drop(&mut self) {
-        g_sigact_lock.store(0, Ordering::Release);
+        g_sigact_lock.unlock();
     }
 }
 
@@ -1465,7 +1459,7 @@ fn retire(th: *mut ThreadHost) {
 pub fn threads_retired_reset() {
     // After fork: the list's lock may have been held by a thread that is not here. The
     // blocks listed are threads' of the parent, gone here: the next new threads take them.
-    g_retired_lock.store(0, Ordering::SeqCst);
+    g_retired_lock.reset();
     // The threads of the parent but this one are not here.
     let me = tls_th();
     for slot in &g_live {
@@ -2677,7 +2671,7 @@ pub fn guest_signals_reset_default(dmask: u32) {
 
 pub fn guest_signals_on_fork(th: *mut ThreadHost) {
     GET_STATE_REPORTS.reset();
-    g_sigact_lock.store(0, Ordering::Relaxed);
+    g_sigact_lock.reset();
     g_pending_guest_sigs.store(0, Ordering::Relaxed);
     g_need_reap_children.store(false, Ordering::Relaxed);
     // SAFETY: single-threaded in forked child.
@@ -2851,7 +2845,7 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
             g_need_reap_children.store(true, Ordering::Release);
         }
         let th = current_thread();
-        if vm::in_guest(pc) && !th.is_null() && g_sigact_lock.swap(1, Ordering::Acquire) == 0 {
+        if vm::in_guest(pc) && !th.is_null() && g_sigact_lock.try_lock() {
             // SAFETY: acquired g_sigact_lock.
             let act = unsafe {
                 let actions = &mut *g_guest_actions.get();
@@ -2866,7 +2860,7 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
                 }
                 act
             };
-            g_sigact_lock.store(0, Ordering::Release);
+            g_sigact_lock.unlock();
             if act.handler > 1 && act.tramp != 0 {
                 // SAFETY: th is this thread's live block.
                 let saved_mask = unsafe { (*th).guest_sigmask };

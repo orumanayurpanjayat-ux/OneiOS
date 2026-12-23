@@ -1229,7 +1229,59 @@ fn serve_loop(
             break;
         }
 
-        // 1. Accept new guest clients (same UID only) and lazily start the GNSS HAL on 0 -> 1 transition.
+        // 1. Service existing polled clients FIRST while `fds[3 + idx]` matches `clients[idx]` 1-to-1
+        //    (before accept or broadcast `swap_remove`/`clear` can shift or remove slots).
+        let polled_clients = fds.len().saturating_sub(3);
+        let mut remove_indices = Vec::new();
+        for idx in 0..polled_clients {
+            let rev = fds[3 + idx].revents;
+            if rev == 0 {
+                continue;
+            }
+            let mut drop_client = false;
+            if rev & libc::POLLOUT != 0 && !clients[idx].flush_nonblocking() {
+                drop_client = true;
+            }
+            if !drop_client && (rev & libc::POLLIN != 0) {
+                // SAFETY: non-blocking read on guest client stream fd.
+                let n =
+                    unsafe { libc::read(clients[idx].fd.as_raw_fd(), read_buf.as_mut_ptr().cast(), read_buf.len()) };
+                if n == 0 {
+                    drop_client = true;
+                } else if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::WouldBlock && err.kind() != io::ErrorKind::Interrupted {
+                        drop_client = true;
+                    }
+                } else {
+                    let frames = clients[idx].rx_framer.feed(&read_buf[..n as usize]);
+                    for (kind, _flags, payload) in frames {
+                        if kind == WIRE_KIND_CTRL && payload.len() >= 4 {
+                            let req = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
+                                .clamp(MIN_INTERVAL_CLAMP_MS, MAX_INTERVAL_CLAMP_MS);
+                            if req != current_interval_ms {
+                                current_interval_ms = req;
+                                if hal_active {
+                                    if let Err(why) = backend.set_interval_ms(current_interval_ms) {
+                                        loge!("ikernel: gnss: interval update failed: {}", why);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if !drop_client && (rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0) {
+                drop_client = true;
+            }
+            if drop_client {
+                remove_indices.push(idx);
+            }
+        }
+        for idx in remove_indices.into_iter().rev() {
+            clients.remove(idx);
+        }
+
+        // 2. Accept new guest clients (same UID only) and lazily start the GNSS HAL on 0 -> 1 transition.
         if fds[0].revents & libc::POLLIN != 0 {
             loop {
                 // SAFETY: non-blocking accept4 with SOCK_CLOEXEC | SOCK_NONBLOCK.
@@ -1286,7 +1338,7 @@ fn serve_loop(
             }
         }
 
-        // 2. Drain asynchronous HAL events and broadcast structured fix + NMEA sentences to all clients.
+        // 3. Drain asynchronous HAL events and broadcast structured fix + NMEA sentences to all clients.
         if fds[1].revents != 0 {
             drain_eventfd(rx_wake_fd);
             let pending: Vec<GnssEvent> = {
@@ -1370,58 +1422,6 @@ fn serve_loop(
                     }
                 }
             }
-        }
-
-        // 3. Service per-client readability (control frames / EOF) and writability (pending TX drain).
-        let polled_clients = fds.len().saturating_sub(3);
-        let mut remove_indices = Vec::new();
-        for idx in 0..polled_clients.min(clients.len()) {
-            let rev = fds[3 + idx].revents;
-            if rev == 0 {
-                continue;
-            }
-            let mut drop_client = false;
-            if rev & libc::POLLOUT != 0 && !clients[idx].flush_nonblocking() {
-                drop_client = true;
-            }
-            if !drop_client && (rev & libc::POLLIN != 0) {
-                // SAFETY: non-blocking read on guest client stream fd.
-                let n =
-                    unsafe { libc::read(clients[idx].fd.as_raw_fd(), read_buf.as_mut_ptr().cast(), read_buf.len()) };
-                if n == 0 {
-                    drop_client = true;
-                } else if n < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() != io::ErrorKind::WouldBlock && err.kind() != io::ErrorKind::Interrupted {
-                        drop_client = true;
-                    }
-                } else {
-                    let frames = clients[idx].rx_framer.feed(&read_buf[..n as usize]);
-                    for (kind, _flags, payload) in frames {
-                        if kind == WIRE_KIND_CTRL && payload.len() >= 4 {
-                            let req = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
-                                .clamp(MIN_INTERVAL_CLAMP_MS, MAX_INTERVAL_CLAMP_MS);
-                            if req != current_interval_ms {
-                                current_interval_ms = req;
-                                if hal_active {
-                                    if let Err(why) = backend.set_interval_ms(current_interval_ms) {
-                                        loge!("ikernel: gnss: interval update failed: {}", why);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if !drop_client && (rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0) {
-                drop_client = true;
-            }
-            if drop_client {
-                remove_indices.push(idx);
-            }
-        }
-
-        for idx in remove_indices.into_iter().rev() {
-            clients.remove(idx);
         }
 
         // 4. Cleanly stop & close Android GNSS HAL as soon as the last guest disconnects.

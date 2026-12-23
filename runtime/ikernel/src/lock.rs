@@ -29,13 +29,22 @@ impl Lock {
     }
 
     pub fn lock(&self) {
-        let mut c = match self.s_.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed) {
-            Ok(_) => return,
-            Err(c) => c,
-        };
-        if c != 2 {
-            c = self.s_.swap(2, Ordering::Acquire);
+        if self.s_.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            return;
         }
+        // Brief bounded spin for short critical sections before sleeping in futex(2).
+        for _ in 0..64 {
+            core::hint::spin_loop();
+            if self.s_.load(Ordering::Relaxed) == 0
+                && self.s_.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
+            {
+                return;
+            }
+        }
+        // Preserve host errno across contended futex waits so callers in syscall helpers
+        // and signal handlers never observe EAGAIN/EINTR from futex(2).
+        let saved_errno = errno();
+        let mut c = self.s_.swap(2, Ordering::Acquire);
         let mut waits = 0;
         while c != 0 {
             // Waits are bounded only for diagnosis: a lock held for seconds is a kernel bug.
@@ -56,12 +65,24 @@ impl Lock {
             }
             c = self.s_.swap(2, Ordering::Acquire);
         }
+        crate::sys::set_errno(saved_errno);
+    }
+
+    pub fn try_lock(&self) -> bool {
+        self.s_.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
     }
 
     pub fn unlock(&self) {
         if self.s_.swap(0, Ordering::Release) == 2 {
+            let saved_errno = errno();
             futex_call(self.s_.as_ptr().cast(), crate::sys::FUTEX_WAKE_PRIVATE, 1, core::ptr::null());
+            crate::sys::set_errno(saved_errno);
         }
+    }
+
+    /// Resets the lock to unlocked in a single-threaded forked child.
+    pub fn reset(&self) {
+        self.s_.store(0, Ordering::SeqCst);
     }
 
     /// Snapshot only. The caller needs a separate lock to block new work.
@@ -130,5 +151,18 @@ mod tests {
             assert_eq!(l.s_.load(Ordering::Relaxed), 1);
         }
         assert_eq!(l.s_.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn reset_unlocks_a_lock_whose_holder_is_gone() {
+        let l = Lock::new();
+        let h = Hold::new(&l);
+        // The holder never unlocks, as a parent thread that held it at fork.
+        core::mem::forget(h);
+        assert_eq!(l.s_.load(Ordering::Relaxed), 1);
+        l.reset();
+        assert_eq!(l.s_.load(Ordering::Relaxed), 0);
+        let _h = Hold::new(&l);
+        assert_eq!(l.s_.load(Ordering::Relaxed), 1);
     }
 }

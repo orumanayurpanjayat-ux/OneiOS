@@ -37,6 +37,13 @@ isolate the cost of boosts from rendering or memory pressure, or explain the GPU
   CPU boost along with KGSL's floor. The existing 2 °C hysteresis governs recovery.
   A failed KGSL release remains pending for the next watchdog event or shutdown.
   CPU-only boosting also checks enclosure temperatures with `gpu-level=governor`.
+- Follow-up thermal and efficiency pass ([ikernel-thermal-efficiency.md](ikernel-thermal-efficiency.md)):
+  eliminates 20 Hz PMIC thermal sysfs reads during continuous touch drags by consuming
+  `ThermalAlsLink`'s cached readings atomically, adds SoC-aware KGSL floor relaxation
+  at 78 / 85 / 90 °C (5 °C hysteresis, never capping `max_gpuclk`), raises idle slow-frame
+  `BUSY_KEEP_PCT` from 10% to 25%, excludes `rvg-compile-*` and `ikernel-gpuhost`
+  housekeeping workers from `UiClamp`, and disables `UiClamp` and `BgThermalBackoff`
+  permanently on `E2BIG`/`EOPNOTSUPP`/`EINVAL`. Host-tested only.
 
 These changes use the existing display, frame and scheduling signals. The iOS
 Low Power Mode switch has no new protocol here. Maximum frequency, available cores,

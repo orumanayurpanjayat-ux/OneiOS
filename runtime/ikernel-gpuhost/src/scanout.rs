@@ -474,12 +474,14 @@ struct State {
     held: BTreeMap<u32, Held>,
     seq: u32,
     refresh_mhz: u32,
+    live_refresh_mhz: u32,
     since: Option<Instant>,
     frames: u32,
     presented: u32,
     released: u32,
     dropped: u32,
     waited: u32,
+    state_observer: Option<Arc<dyn Fn(bool, u32) + Send + Sync>>,
 }
 
 /// The GPU host's end of the scanout link.
@@ -519,12 +521,14 @@ impl Scanout {
                 held: BTreeMap::new(),
                 seq: 0,
                 refresh_mhz,
+                live_refresh_mhz: 0,
                 since: None,
                 frames: 0,
                 presented: 0,
                 released: 0,
                 dropped: 0,
                 waited: 0,
+                state_observer: None,
             }),
             image_released: Condvar::new(),
         })
@@ -585,6 +589,17 @@ impl Scanout {
     /// The panel's refresh as xnuhost last said it (millihertz), or the configured one.
     pub fn refresh_mhz(&self) -> u32 {
         self.lock().refresh_mhz
+    }
+
+    /// Registers a callback notified with `(showing, live_refresh_mhz)` whenever `READY` or a link disconnect updates
+    /// the live display state (`live_refresh_mhz` is 0 until a `READY` packet reports a nonzero rate or on disconnect).
+    pub fn set_state_observer(&self, observer: Arc<dyn Fn(bool, u32) + Send + Sync>) {
+        let initial = {
+            let mut s = self.lock();
+            s.state_observer = Some(Arc::clone(&observer));
+            (s.link.is_some() && s.showing, s.live_refresh_mhz)
+        };
+        observer(initial.0, initial.1);
     }
 
     /// A second's count, for the log: a present asked of the display.
@@ -842,11 +857,30 @@ impl Scanout {
                 if p.buffer != 0 {
                     s.checked = p.buffer;
                 }
-                if p.refresh_mhz != 0 {
+                let refresh_changed = if p.refresh_mhz != 0 {
                     s.refresh_mhz = p.refresh_mhz;
-                }
+                    let prev = s.live_refresh_mhz;
+                    s.live_refresh_mhz = p.refresh_mhz;
+                    prev != p.refresh_mhz
+                } else {
+                    false
+                };
+                let live_refresh = s.live_refresh_mhz;
+                let observer = s.state_observer.clone();
                 self.image_released.notify_all();
                 drop(s);
+                if let Some(obs) = observer {
+                    obs(showing, live_refresh);
+                }
+                if refresh_changed {
+                    let period_ns = crate::display_link::refresh_mhz_to_period_ns(live_refresh);
+                    if period_ns > 0 {
+                        (self.say)(&format!(
+                            "the scanout: live refresh {:.1} Hz ({period_ns} ns)",
+                            f64::from(live_refresh) / 1000.0
+                        ));
+                    }
+                }
                 if changed {
                     trace.flush(self.say);
                     (self.say)(if showing {
@@ -887,7 +921,7 @@ impl Scanout {
             }
         }
         unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR) };
-        let held = {
+        let (held, observer) = {
             let mut s = self.lock();
             if s.generation != generation {
                 return;
@@ -897,10 +931,15 @@ impl Scanout {
             s.showing = false;
             s.hdr_caps = 0;
             s.checked = 0;
+            s.live_refresh_mhz = 0;
             s.sent.clear();
+            let observer = s.state_observer.clone();
             self.image_released.notify_all();
-            std::mem::take(&mut s.held)
+            (std::mem::take(&mut s.held), observer)
         };
+        if let Some(obs) = observer {
+            obs(false, 0);
+        }
         // Everything the connection held is back: xnuhost drops its framebuffers once they are off the glass.
         for (_, h) in held {
             h.image.release(-1);
@@ -1235,5 +1274,52 @@ mod tests {
         assert_eq!(rx.recv_timeout(WAIT), Ok(false));
         // xnuhost sees the end too.
         assert!(recv_packet(xnuhost.as_raw_fd()).is_none());
+    }
+
+    #[test]
+    fn state_observer_receives_ready_refresh_transitions_and_disconnect() {
+        let mut sv = [0; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        let xnuhost = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+        let config = Config {
+            address: Address::Fd(sv[0]),
+            width: 1440,
+            height: 3120,
+            refresh_mhz: 120_000,
+            images: 2,
+            modifier: None,
+        };
+        let scanout = Scanout::new(config, say);
+        let (tx, rx) = std::sync::mpsc::channel();
+        scanout.set_state_observer(Arc::new(move |showing, refresh_mhz| {
+            let _ = tx.send((showing, refresh_mhz));
+        }));
+        assert_eq!(rx.recv_timeout(WAIT), Ok((false, 0)));
+
+        scanout.ensure_link();
+        let _ = recv_packet(xnuhost.as_raw_fd()).unwrap();
+
+        let mut ready = Packet::new(READY);
+        ready.flags = SHOWING;
+        ready.refresh_mhz = 60_000;
+        assert!(send_packet(xnuhost.as_raw_fd(), &ready, -1));
+        assert_eq!(rx.recv_timeout(WAIT), Ok((true, 60_000)));
+
+        ready.refresh_mhz = 120_000;
+        assert!(send_packet(xnuhost.as_raw_fd(), &ready, -1));
+        assert_eq!(rx.recv_timeout(WAIT), Ok((true, 120_000)));
+
+        // Panel off clears showing while keeping live refresh until disconnect.
+        ready.flags = 0;
+        ready.refresh_mhz = 0;
+        assert!(send_packet(xnuhost.as_raw_fd(), &ready, -1));
+        assert_eq!(rx.recv_timeout(WAIT), Ok((false, 120_000)));
+
+        // Link close clears both showing and live refresh.
+        drop(xnuhost);
+        assert_eq!(rx.recv_timeout(WAIT), Ok((false, 0)));
     }
 }

@@ -98,6 +98,13 @@ enum VgpuRole {
 /// `rvg-*` are upstream's names, `rgfx-*` ours (patches/reims-vgpu/0007).
 fn classify(comm: &str) -> ThreadKind {
     let worker = |prefix: &str| comm.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
+    // Matches `<prefix><digits>` so indexed workers like `rvg-views-0` are distinct from background siblings
+    // (`rvg-views-age`, `rvg-views-let-g`).
+    let indexed = |prefix: &str| {
+        comm.strip_prefix(prefix)
+            .map(|rest| rest.trim_end_matches('\n'))
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    };
     let any = |prefixes: &[&str]| prefixes.iter().any(|p| comm.starts_with(p));
     if comm == K_THREAD_NAME || any(&["rgfx-q-bg", "rgfx-lane-bg"]) {
         ThreadKind::Library
@@ -105,13 +112,24 @@ fn classify(comm: &str) -> ThreadKind {
         ThreadKind::Window
     } else if any(&["m2v-submit", "m2v-complete", "gpu-service", "display-link", "scanout-link"]) {
         ThreadKind::Frame
-    } else if any(&["rvg-control", "rvg-refresh", "rvg-ring0-", "rgfx-ctrl", "rgfx-vbl", "rgfx-ring0"]) {
+    } else if any(&[
+        "rvg-control",
+        "rvg-refresh",
+        "rvg-ring0-",
+        "reims-vgpu.rt-h",
+        "rgfx-ctrl",
+        "rgfx-vbl",
+        "rgfx-ring0",
+    ]) {
         ThreadKind::Vgpu(VgpuRole::Control)
     } else if worker("rvg-lane") || any(&["rgfx-lane-", "rgfx-q-ui"]) {
         ThreadKind::Vgpu(VgpuRole::Lane)
     } else if worker("rvg-queue") || any(&["rgfx-q-"]) {
         ThreadKind::Vgpu(VgpuRole::Queue)
-    } else if worker("rvg-helper") || any(&["rvg-surfaces-", "ImageReader-", "mali-event-hand"]) {
+    } else if worker("rvg-helper")
+        || indexed("rvg-views-")
+        || any(&["rvg-surfaces-", "rvg-into-pages-", "reims-vgpu.page", "ImageReader-", "mali-event-hand"])
+    {
         ThreadKind::Vgpu(VgpuRole::Other)
     } else if any(&["reims-vgpu", "rvg-", "rgfx-"]) {
         ThreadKind::Library
@@ -680,8 +698,9 @@ impl Sessions {
 
     /// The order a session of fewer than all takes them in: the thread reporting the frame, the window, the core
     /// frame threads, the vGPU's, the host's others; within each, those in the session first. Of the vGPU's: those
-    /// that ran lately, most first; then the session's control and lane threads, then new ones, which have had no
-    /// time to run; then the session's sleeping others; then the rest. So a pause in the frames moves nothing.
+    /// that ran lately, most first; then held/fresh control and lane threads; then held/fresh support, staged-copy,
+    /// views, display-reader, and driver-event threads ahead of held sleeping queue threads; then the rest. So a
+    /// pause in the frames moves nothing while lazily spawned non-queue workers still beat sleeping queues (iDroid #4390).
     fn ranked(&self, candidates: &[Candidate]) -> Vec<i32> {
         let mut order = candidates.to_vec();
         order.sort_by_cached_key(|c| {
@@ -698,10 +717,14 @@ impl Sessions {
                         1
                     } else if c.fresh && front {
                         2
-                    } else if held {
+                    } else if held && role != VgpuRole::Queue {
                         3
-                    } else {
+                    } else if c.fresh && role != VgpuRole::Queue {
                         4
+                    } else if held {
+                        5
+                    } else {
+                        6
                     };
                     (3, band, if band == 0 { c.ticks } else { 0 }, role)
                 }
@@ -817,11 +840,10 @@ impl Sessions {
             let selected = &want[..n];
             let promoted = |tid: &i32| {
                 candidates.iter().any(|c| {
-                    let front = matches!(c.kind, ThreadKind::Vgpu(r) if r <= VgpuRole::Lane);
+                    let ThreadKind::Vgpu(role) = c.kind else { return false };
                     c.tid == *tid
                         && !self.held(c.tid)
-                        && matches!(c.kind, ThreadKind::Vgpu(_))
-                        && (c.ticks >= K_PROMOTE_TICKS || (c.fresh && front))
+                        && (c.ticks >= K_PROMOTE_TICKS || (c.fresh && role != VgpuRole::Queue))
                 })
             };
             if self.is_session(selected) || (!handoff && !selected.iter().any(promoted)) {
@@ -1619,6 +1641,7 @@ mod tests {
             ("rgfx-vbl", Vgpu(VgpuRole::Control)),
             ("rgfx-ring0", Vgpu(VgpuRole::Control)),
             ("rvg-ring0-2", Vgpu(VgpuRole::Control)),
+            ("reims-vgpu.rt-h", Vgpu(VgpuRole::Control)),
             ("rvg-lane-0x1000", Vgpu(VgpuRole::Lane)),
             ("rgfx-lane-ui", Vgpu(VgpuRole::Lane)),
             ("rgfx-lane-app", Vgpu(VgpuRole::Lane)),
@@ -1628,8 +1651,16 @@ mod tests {
             ("rgfx-q-app", Vgpu(VgpuRole::Queue)),
             ("rvg-helper", Vgpu(VgpuRole::Other)),
             ("rvg-surfaces-0", Vgpu(VgpuRole::Other)),
+            ("rvg-views-0", Vgpu(VgpuRole::Other)),
+            ("rvg-views-12", Vgpu(VgpuRole::Other)),
+            ("rvg-into-pages-", Vgpu(VgpuRole::Other)),
+            ("reims-vgpu.page", Vgpu(VgpuRole::Other)),
             ("ImageReader-117", Vgpu(VgpuRole::Other)),
             ("mali-event-hand", Vgpu(VgpuRole::Other)),
+            ("rvg-views-age", Library),
+            ("rvg-views-let-g", Library),
+            ("rvg-views-", Library),
+            ("rvg-views-0a", Library),
             ("rgfx-q-bg", Library),
             ("rgfx-lane-bg", Library),
             ("rvg-compile-0", Library),
@@ -1640,6 +1671,94 @@ mod tests {
         ] {
             assert_eq!(classify(comm), kind, "{comm}");
         }
+    }
+
+    #[test]
+    fn no_import_workers_and_fresh_other_outrank_sleeping_queues_under_31_cap() {
+        let mut r = Rig::new(
+            &[
+                (10, "display-link-rx"),
+                (11, "reims-vgpu.wind"),
+                (12, "m2v-submit"),
+                (13, "m2v-complete"),
+                (14, "gpu-service"),
+                (15, "display-link"),
+                (16, "rvg-control"),
+                (110, "ImageReader-117"),
+                (115, "mali-event-hand"),
+            ],
+            10,
+        );
+        (200..230).for_each(|t| r.wm().set(t, &format!("rvg-queue-{}", t - 200), 10));
+        r.frame(0, 5_000_000);
+        let first = r.w().made[0].clone();
+        assert_eq!(first.len(), 31);
+        assert!(first.contains(&221) && !first.contains(&222));
+
+        // Lazily spawned 0-tick no-import workers and replacement ImageReader outrank sleeping queues.
+        for (tid, comm, ticks) in [
+            (5001, "reims-vgpu.rt-h", 0),
+            (5002, "rvg-into-pages-", 0),
+            (5003, "reims-vgpu.page", 0),
+            (5004, "reims-vgpu.page", 0),
+            (5005, "rvg-views-0", 0),
+            (5006, "ImageReader-118", 0),
+            (5007, "rvg-views-age", 50),
+            (5008, "rvg-views-let-g", 50),
+        ] {
+            r.wm().set(tid, comm, ticks);
+        }
+        r.scan();
+        let after_spawn = r.last_set();
+        assert_eq!((r.w().sets.len(), after_spawn.len()), (1, 31));
+        assert!([16, 110, 115, 5001, 5002, 5003, 5004, 5005, 5006].iter().all(|t| after_spawn.contains(t)));
+        assert!(!after_spawn.contains(&5007) && !after_spawn.contains(&5008) && !after_spawn.contains(&221));
+
+        // Idle stability: 0-tick and 1-tick noise on evicted queues cause zero setThreads churn.
+        r.scan();
+        (215..230).for_each(|t| r.wm().run(t, 1));
+        r.scan();
+        assert_eq!(r.w().sets.len(), 1);
+
+        // Fresh foreground lanes evict remaining sleeping queues before held Control/Other workers.
+        r.wm().set(5101, "rvg-lane-0x1000", 0);
+        r.wm().set(5102, "rvg-lane-0x2000", 0);
+        r.scan();
+        let after_lanes = r.last_set();
+        assert_eq!(r.w().sets.len(), 2);
+        assert!([5001, 5002, 5003, 5005, 5006, 5101, 5102].iter().all(|t| after_lanes.contains(t)));
+
+        // Same-TID recycled 0-tick Other respawn promotes over sleeping queues without needing >= 2 ticks.
+        r.wm().set(229, "ImageReader-119", 0);
+        r.scan();
+        let after_recycle = r.last_set();
+        assert_eq!(r.w().sets.len(), 3);
+        assert!([229, 5001, 5002].iter().all(|t| after_recycle.contains(t)));
+
+        // When no sleeping queue remains under a tight cap, a fresh 0-tick Other does not displace held Other.
+        let mut tight = Rig::new(
+            &[
+                (10, "display-link-rx"),
+                (11, "reims-vgpu.wind"),
+                (12, "m2v-submit"),
+                (13, "m2v-complete"),
+                (14, "gpu-service"),
+                (15, "display-link"),
+                (16, "rvg-control"),
+                (110, "ImageReader-117"),
+            ],
+            10,
+        );
+        tight.wm().limit(8, 8);
+        tight.frame(0, 5_000_000);
+        assert_eq!(tight.w().made[0].len(), 8);
+        tight.wm().set(5003, "reims-vgpu.page", 0);
+        tight.scan();
+        assert_eq!(tight.hint.tids.len(), 8);
+        assert!(tight.hint.tids.contains(&16) && tight.hint.tids.contains(&110) && !tight.hint.tids.contains(&5003));
+        let sets_after = tight.w().sets.len();
+        tight.scan();
+        assert_eq!(tight.w().sets.len(), sets_after, "unadmitted Other must not churn at idle");
     }
 
     #[test]

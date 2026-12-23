@@ -655,15 +655,14 @@ fn serve_loop(
         if pollfds[1].revents != 0 || stopped.load(Ordering::Acquire) {
             break;
         }
-        if pollfds[0].revents & libc::POLLIN != 0 {
-            accept_pending(listener.as_raw_fd(), &mut peers);
-        }
+        let accept_ready = pollfds[0].revents & libc::POLLIN != 0;
         let push_als = pollfds[2].revents & libc::POLLIN != 0;
         if push_als {
             drain_eventfd(als_wake.as_raw_fd());
         }
 
-        // Process peer reads (using pollfds[3..], which corresponds to peers prior to any new accepts).
+        // Process existing polled peers BEFORE accepting new ones so `accept_pending` evicting slot 0
+        // at `MAX_PEERS` can never shift `peers` indices out of sync with `pollfds[3..]`.
         let polled_peers = pollfds.len().saturating_sub(3);
         let mut keep = vec![true; peers.len()];
         for idx in 0..polled_peers {
@@ -688,6 +687,9 @@ fn serve_loop(
             i += 1;
             k
         });
+        if accept_ready {
+            accept_pending(listener.as_raw_fd(), &mut peers);
+        }
     }
     logi!("ikernel: brightness: stopped ({})", path);
 }

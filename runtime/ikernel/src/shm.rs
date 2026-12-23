@@ -18,25 +18,32 @@ use crate::sys::{errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 // (large blocks are kept on their own free list by exact page count).
 const kArenaSize: u64 = 8u64 << 30; // virtual; pages are allocated on touch
 const kClasses: usize = 16; // 32 << 0 .. 32 << 15 (1 MiB)
-const kPunched: u64 = 1; // low bit of a queued large block whose tail was discarded
+const kPunched: u64 = 1; // low bit of a queued large block whose tail pages were discarded
 
 /// Header in front of every allocation.
 #[repr(C)]
 struct Block {
-    size: u64,        // class size or page-run size
+    size: u64,        // class size or page-run size (low bit kPunched when queued with discarded tail)
     next: *mut Block, // free list link
+}
+
+#[repr(C, align(64))]
+struct SizeClass {
+    lock: Lock,
+    head: *mut Block,
 }
 
 #[repr(C)]
 struct Header {
     lock: Lock,
     bump: u64, // offset of the first unused byte
-    free_class: [*mut Block; kClasses],
+    classes: [SizeClass; kClasses],
     free_large: *mut Block,
 }
 
 static g_hdr: Global<*mut Header> = Global::new(ptr::null_mut());
 static g_base: Global<*mut u8> = Global::new(ptr::null_mut());
+static g_page: AtomicU64 = AtomicU64::new(4096);
 
 fn class_of(n: usize) -> c_int {
     let mut c: usize = 32;
@@ -385,31 +392,48 @@ pub fn wait(w: &AtomicU32, expect: u32, timeout_ns: i64, interrupted: Option<&mu
 
 /// Maps the arena (call once, in the first process).
 pub fn init() {
-    // SAFETY: memfd/ftruncate/mmap/close system calls; the header is written into fresh zeroed memfd pages.
-    unsafe {
+    // SAFETY: memfd/ftruncate/mmap/madvise/close system calls; the header is written into fresh zeroed memfd pages.
+    let (fd, p, page) = unsafe {
         let fd = libc::syscall(libc::SYS_memfd_create, c"ikernel-shared".as_ptr(), 1 /*MFD_CLOEXEC*/) as c_int;
-        if fd < 0 || libc::ftruncate(fd, kArenaSize as libc::off_t) != 0 {
-            fatal!("shared arena: memfd");
+        let trunc_ok = fd >= 0 && libc::ftruncate(fd, kArenaSize as libc::off_t) == 0;
+        let p = if trunc_ok {
+            libc::mmap(
+                ptr::null_mut(),
+                kArenaSize as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_NORESERVE,
+                fd,
+                0,
+            )
+        } else {
+            libc::MAP_FAILED
+        };
+        if fd >= 0 {
+            libc::close(fd);
         }
-        let p = libc::mmap(
-            ptr::null_mut(),
-            kArenaSize as usize,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED | libc::MAP_NORESERVE,
-            fd,
-            0,
-        );
-        if p == libc::MAP_FAILED {
-            fatal!("shared arena: mmap");
-        }
-        libc::close(fd);
+        let page = libc::sysconf(libc::_SC_PAGESIZE);
+        (if trunc_ok { fd } else { -1 }, p, page)
+    };
+    if fd < 0 {
+        fatal!("shared arena: memfd");
+    }
+    if p == libc::MAP_FAILED {
+        fatal!("shared arena: mmap");
+    }
+    let page = if page > 0 { page as u64 } else { 4096 };
+    g_page.store(page, Ordering::Relaxed);
+    // Exclude the 8 GiB sparse memfd arena from Linux core dumps so an unlimited RLIMIT_CORE
+    // never faults sparse zero holes into unreclaimable shmem.
+    // SAFETY: p is the valid kArenaSize mapping just returned by mmap.
+    unsafe {
+        libc::madvise(p, kArenaSize as usize, libc::MADV_DONTDUMP);
         *g_base.get() = p.cast();
         let hdr = p.cast::<Header>();
         *g_hdr.get() = hdr;
         hdr.write(Header {
             lock: Lock::new(),
             bump: 0,
-            free_class: [ptr::null_mut(); kClasses],
+            classes: [const { SizeClass { lock: Lock::new(), head: ptr::null_mut() } }; kClasses],
             free_large: ptr::null_mut(),
         });
         (*hdr).bump = (core::mem::size_of::<Header>() as u64 + 63) & !63u64;
@@ -431,65 +455,115 @@ fn alloc_impl(n: usize, zero_fill: bool) -> *mut c_void {
         fatal!("shared arena allocation overflow");
     }
     let c = class_of(n + core::mem::size_of::<Block>());
-    let b: *mut Block;
+    let page = g_page.load(Ordering::Relaxed);
+    let mut b: *mut Block = ptr::null_mut();
     let mut fresh = false; // fresh arena memory is already zero (memfd pages)
     let mut punched = false;
 
-    // SAFETY: g_hdr/g_base are set by init before any allocation; the header's fields are
-    // touched under its lock; the block is the caller's once it is off the free list.
+    // SAFETY: g_hdr/g_base are set by init before any allocation; each size-class freelist is
+    // guarded by its own lock, the bump pointer and large freelist by hdr.lock (lock order:
+    // hdr.lock -> classes[c].lock). Once popped/allocated, the block belongs to the caller alone.
     unsafe {
         let hdr = *g_hdr.get();
         let base = *g_base.get();
-        {
-            let _h = Hold::new(&(*hdr).lock);
-            if c >= 0 {
-                let size = 32u64 << c;
-                let head = (*hdr).free_class[c as usize];
+        if c >= 0 {
+            let ci = c as usize;
+            let size = 32u64 << c;
+            {
+                let _h = Hold::new(&(*hdr).classes[ci].lock);
+                let head = (*hdr).classes[ci].head;
                 if !head.is_null() {
                     b = head;
-                    (*hdr).free_class[c as usize] = (*b).next;
-                } else {
-                    fresh = true;
-                    if (*hdr).bump + size > kArenaSize {
-                        fatal!("shared arena exhausted");
-                    }
-                    b = base.add((*hdr).bump as usize).cast();
-                    (*hdr).bump += size;
+                    (*hdr).classes[ci].head = (*b).next;
+                    punched = (*b).size & kPunched != 0;
                 }
+            }
+            if b.is_null() {
+                let batch: u64 = if size <= 1024 { 4 } else { 1 };
+                let _h = Hold::new(&(*hdr).lock);
+                let mut total = size * batch;
+                if (*hdr).bump + total > kArenaSize {
+                    total = size;
+                }
+                if (*hdr).bump + total <= kArenaSize {
+                    let off = (*hdr).bump;
+                    (*hdr).bump += total;
+                    b = base.add(off as usize).cast();
+                    (*b).size = size;
+                    fresh = true;
+                    let mut extra_head: *mut Block = ptr::null_mut();
+                    let mut extra_tail: *mut Block = ptr::null_mut();
+                    let mut cur = off + size;
+                    while cur < off + total {
+                        let e = base.add(cur as usize).cast::<Block>();
+                        (*e).size = size;
+                        (*e).next = extra_head;
+                        if extra_tail.is_null() {
+                            extra_tail = e;
+                        }
+                        extra_head = e;
+                        cur += size;
+                    }
+                    if !extra_head.is_null() {
+                        // Publish spares before dropping hdr.lock so a concurrent refiller seeing
+                        // bump exhausted is guaranteed to find any spares already on the class list.
+                        let _ch = Hold::new(&(*hdr).classes[ci].lock);
+                        (*extra_tail).next = (*hdr).classes[ci].head;
+                        (*hdr).classes[ci].head = extra_head;
+                    }
+                } else {
+                    let _ch = Hold::new(&(*hdr).classes[ci].lock);
+                    let head = (*hdr).classes[ci].head;
+                    if !head.is_null() {
+                        b = head;
+                        (*hdr).classes[ci].head = (*b).next;
+                        punched = (*b).size & kPunched != 0;
+                    }
+                }
+            }
+            if !b.is_null() {
                 (*b).size = size;
-            } else {
-                let size = (n as u64 + core::mem::size_of::<Block>() as u64 + 4095) & !4095u64;
-                let mut prev: *mut *mut Block = &mut (*hdr).free_large;
-                let mut it = (*hdr).free_large;
-                while !it.is_null() {
-                    if (*it).size & !kPunched == size {
-                        punched = (*it).size & kPunched != 0;
-                        *prev = (*it).next;
-                        break;
-                    }
-                    prev = &mut (*it).next;
-                    it = (*it).next;
+            }
+        } else {
+            let mask = page - 1;
+            let size = (n as u64 + core::mem::size_of::<Block>() as u64 + mask) & !mask;
+            let _h = Hold::new(&(*hdr).lock);
+            let mut prev: *mut *mut Block = &mut (*hdr).free_large;
+            let mut it = (*hdr).free_large;
+            while !it.is_null() {
+                if (*it).size & !kPunched == size {
+                    punched = (*it).size & kPunched != 0;
+                    *prev = (*it).next;
+                    break;
                 }
-                if !it.is_null() {
-                    b = it;
-                } else {
-                    fresh = true;
-                    (*hdr).bump = ((*hdr).bump + 4095) & !4095u64;
-                    if (*hdr).bump + size > kArenaSize {
-                        fatal!("shared arena exhausted");
-                    }
+                prev = &mut (*it).next;
+                it = (*it).next;
+            }
+            if !it.is_null() {
+                b = it;
+            } else {
+                fresh = true;
+                (*hdr).bump = ((*hdr).bump + mask) & !mask;
+                if (*hdr).bump + size <= kArenaSize {
                     b = base.add((*hdr).bump as usize).cast();
                     (*hdr).bump += size;
                 }
+            }
+            if !b.is_null() {
                 (*b).size = size;
             }
         }
-        // The block is the caller's alone by now: cleared without the arena's lock, which every
-        // message of every process takes.
+    }
+    if b.is_null() {
+        fatal!("shared arena exhausted");
+    }
+    // The block is the caller's alone by now: cleared without holding any arena lock.
+    // SAFETY: b is a valid Block allocated above and exclusively owned by this caller.
+    unsafe {
         (*b).next = ptr::null_mut();
         let r = b.add(1).cast::<c_void>();
         if zero_fill && !fresh {
-            let bytes = if punched { n.min(4096 - size_of::<Block>()) } else { n };
+            let bytes = if punched { n.min(page as usize - size_of::<Block>()) } else { n };
             ptr::write_bytes(r.cast::<u8>(), 0, bytes);
         }
         r
@@ -498,10 +572,12 @@ fn alloc_impl(n: usize, zero_fill: bool) -> *mut c_void {
 
 /// Zeroes [p, p+len) of arena memory, giving whole pages back to the system.
 pub fn zero(p: *mut c_void, len: usize) {
+    let page = g_page.load(Ordering::Relaxed) as usize;
+    let mask = page - 1;
     let a = p as usize;
     let e = a + len;
-    let pa = (a + 4095) & !4095usize;
-    let pe = e & !4095usize;
+    let pa = (a + mask) & !mask;
+    let pe = e & !mask;
     // SAFETY: [p, p+len) is arena memory the caller owns.
     unsafe {
         if pe <= pa {
@@ -527,22 +603,33 @@ fn free_with(p: *mut c_void, discard: impl FnOnce(*mut c_void, usize) -> bool) {
     if p.is_null() {
         return;
     }
+    let page = g_page.load(Ordering::Relaxed);
     // SAFETY: p came from alloc: a Block sits in front of it.
     unsafe {
         let b = p.cast::<Block>().sub(1);
-        let c = class_of((*b).size as usize);
-        let small = c >= 0 && (32u64 << c) == (*b).size;
-        // Give a large block's pages back to the memfd (before the lock: it is still the
-        // caller's alone); the block stays reusable.
-        if !small && discard(b.cast::<u8>().add(4096).cast(), (*b).size as usize - 4096) {
-            (*b).size |= kPunched;
-        }
+        let raw_size = (*b).size & !kPunched;
+        let c = class_of(raw_size as usize);
+        let small = c >= 0 && (32u64 << c) == raw_size;
+        // Give tail pages back to the memfd (before the lock: the block is still the caller's
+        // alone) only for large (> 1 MiB) blocks. Size-class blocks (<= 1 MiB) stay warm on their
+        // sharded freelists so hot Mach OOL / graphics / IPC churn never triggers MADV_REMOVE TLB
+        // shootdowns or minor page-fault storms mid-frame.
+        let punched =
+            !small && raw_size > page && discard(b.cast::<u8>().add(page as usize).cast(), (raw_size - page) as usize);
         let hdr = *g_hdr.get();
-        let _h = Hold::new(&(*hdr).lock);
         if small {
-            (*b).next = (*hdr).free_class[c as usize];
-            (*hdr).free_class[c as usize] = b;
+            let ci = c as usize;
+            let _h = Hold::new(&(*hdr).classes[ci].lock);
+            if punched {
+                (*b).size = raw_size | kPunched;
+            }
+            (*b).next = (*hdr).classes[ci].head;
+            (*hdr).classes[ci].head = b;
         } else {
+            let _h = Hold::new(&(*hdr).lock);
+            if punched {
+                (*b).size = raw_size | kPunched;
+            }
             (*b).next = (*hdr).free_large;
             (*hdr).free_large = b;
         }
@@ -631,6 +718,60 @@ mod tests {
             }
             assert!(std::slice::from_raw_parts(q.cast::<u8>(), N).iter().all(|&v| v == 0));
             free(q);
+        }
+    }
+
+    #[test]
+    fn arena_reuse_keeps_size_class_blocks_warm_without_madvise_faults() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        const N: usize = 200 * 1024; // 256 KiB size class (<= 1 MiB)
+        let m1 = alloc(N);
+        let mut discard_called = false;
+        // SAFETY: m1 owns N bytes of arena memory.
+        unsafe {
+            ptr::write_bytes(m1.cast::<u8>(), 0xa5, N);
+            free_with(m1, |_, _| {
+                discard_called = true;
+                true
+            });
+            assert!(!discard_called, "hot size-class blocks must stay warm without MADV_REMOVE");
+            let m2 = alloc(N);
+            assert_eq!(m2, m1);
+            assert!(std::slice::from_raw_parts(m2.cast::<u8>(), N).iter().all(|&v| v == 0));
+            free(m2);
+        }
+    }
+
+    #[test]
+    fn sharded_classes_multithreaded_alloc_free() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let threads: Vec<_> = (0..6)
+            .map(|tid| {
+                std::thread::spawn(move || {
+                    let sizes = [16usize, 48, 200, 900, 4000, 65_536];
+                    for iter in 0..400 {
+                        let sz = sizes[(tid + iter) % sizes.len()];
+                        let p = alloc(sz).cast::<u8>();
+                        assert!(!p.is_null());
+                        // SAFETY: caller exclusively owns [p, p+sz).
+                        unsafe {
+                            assert_eq!(*p, 0);
+                            assert_eq!(*p.add(sz - 1), 0);
+                            let tag = ((tid * 31 + iter) & 0xff) as u8 | 1;
+                            *p = tag;
+                            *p.add(sz - 1) = tag;
+                            assert_eq!(*p, tag);
+                            assert_eq!(*p.add(sz - 1), tag);
+                        }
+                        free(p.cast());
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
         }
     }
 

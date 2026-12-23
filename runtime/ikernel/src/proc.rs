@@ -1862,7 +1862,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         (*th).suspend_count = 0;
         (*th).stopped = 0;
     }
-    threads::reset_own_state();
+    threads::reset_own_state_exec();
     let mut lo: u64 = 0;
     let mut hi: u64 = 0;
     let mut sp =
@@ -2250,18 +2250,28 @@ fn pressure_tier_for(path: &[u8], severe: bool, reserve_at_risk: bool, mac: bool
         if matches!(name, b"com.apple.WebKit.WebContent" | b"com.apple.WebKit.Networking" | b"com.apple.WebKit.GPU") {
             return (severe || reserve_at_risk).then_some(1);
         }
-        if mac && !severe {
+        if !severe {
             let bundle = path[..end].rsplit(|&b| b == b'/').next()?;
-            let wallpaper = path.starts_with(b"/System/Library/ExtensionKit/Extensions/")
-                && matches!(bundle, b"Wallpaper" | b"WallpaperImageExtension" | b"WallpaperAerialsExtension");
-            if wallpaper
-                || ![b"Widget".as_slice(), b"Poster", b"Wallpaper", b"Complication"]
-                    .iter()
-                    .any(|kind| find(bundle, kind).is_some())
-            {
-                // Attached settings panes and wallpaper providers stay live
-                // except as a last resort to protect return or at severe pressure.
+            // On iOS, PhotosPosterProvider.appex serves interactive photo-wallpaper selection,
+            // editing, and active custom photo wallpapers; spare it from early widget/poster jetsam
+            // just like macOS wallpaper providers (iDroid #4292).
+            let photos_poster =
+                path.starts_with(b"/System/Library/ExtensionKit/Extensions/") && bundle == b"PhotosPosterProvider";
+            if photos_poster {
                 return reserve_at_risk.then_some(2);
+            }
+            if mac {
+                let wallpaper = path.starts_with(b"/System/Library/ExtensionKit/Extensions/")
+                    && matches!(bundle, b"Wallpaper" | b"WallpaperImageExtension" | b"WallpaperAerialsExtension");
+                if wallpaper
+                    || ![b"Widget".as_slice(), b"Poster", b"Wallpaper", b"Complication"]
+                        .iter()
+                        .any(|kind| find(bundle, kind).is_some())
+                {
+                    // Attached settings panes and wallpaper providers stay live
+                    // except as a last resort to protect return or at severe pressure.
+                    return reserve_at_risk.then_some(2);
+                }
             }
         }
         return Some(0);
@@ -4873,6 +4883,13 @@ pub(crate) mod tests {
         for bundle in ["NewsWidget", "WeatherPoster", "MyWallpaper", "WatchComplication"] {
             let path = format!("/Applications/X.app/PlugIns/{bundle}.appex/{bundle}");
             assert_eq!(pressure_tier_for(path.as_bytes(), false, false, true), Some(0));
+        }
+        // PhotosPosterProvider is spared from early widget/poster jetsam on both iOS and macOS (iDroid #4292).
+        let photos = b"/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/PhotosPosterProvider";
+        for mac in [false, true] {
+            assert_eq!(pressure_tier_for(photos, false, false, mac), None);
+            assert_eq!(pressure_tier_for(photos, false, true, mac), Some(2));
+            assert_eq!(pressure_tier_for(photos, true, false, mac), Some(0));
         }
     }
 

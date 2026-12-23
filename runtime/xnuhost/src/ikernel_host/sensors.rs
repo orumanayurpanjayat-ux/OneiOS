@@ -337,30 +337,59 @@ impl MotionProcessor {
     }
 }
 
+/// Modest hardware accelerometer rate (Hz) when iOS only subscribes to change-driven Orientation (which sends
+/// `interval_us = 1` as a sentinel). Active streaming subscriptions (Accelerometer, Gyro, DeviceMotion, etc.) raise
+/// the rate to their exact requested Hz up to 200 Hz.
+const ORIENTATION_ONLY_HZ: u32 = 20;
+
+struct ActiveMotion {
+    /// `None` while the panel is off; `Some(demand)` while On or AOD (demand-gated in both modes).
+    demand: Option<MotionDemand>,
+    hz: u32,
+}
+
 /// Each sensor's asked interval and when it was last sent.
-#[derive(Default)]
 pub struct Rates {
     interval_us: [AtomicU32; Sensor::COUNT],
     last_ns: [AtomicU64; Sensor::COUNT],
     orientation_gen: AtomicU64,
     // Serialize IDSR and IDPW on reconnect. Only panel control messages take
     // this lock. The hub's sample delivery path still reads atomics alone.
-    aod_motion: Mutex<Option<MotionDemand>>,
+    active_motion: Mutex<ActiveMotion>,
+}
+
+impl Default for Rates {
+    fn default() -> Self {
+        Self {
+            interval_us: std::array::from_fn(|_| AtomicU32::new(0)),
+            last_ns: std::array::from_fn(|_| AtomicU64::new(0)),
+            orientation_gen: AtomicU64::new(0),
+            // Start with PowerMode::On and zero active IMU streams until iOS asks via IDSR.
+            active_motion: Mutex::new(ActiveMotion { demand: Some(MotionDemand::default()), hz: 0 }),
+        }
+    }
 }
 
 impl Rates {
     pub fn set(&self, s: Sensor, interval_us: u32) {
-        let mut aod = self.aod_motion.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = self.active_motion.lock().unwrap_or_else(|e| e.into_inner());
         self.interval_us[s.index()].store(interval_us, Ordering::Relaxed);
         self.last_ns[s.index()].store(0, Ordering::Relaxed);
         if s == Sensor::Orientation {
             self.orientation_gen.fetch_add(1, Ordering::Release);
         }
-        if let Some(current) = aod.as_mut() {
-            let next = self.demand();
-            if next != *current {
-                *current = next;
-                sensors::display_with_motion(true, next);
+        if let Some(current) = active.demand {
+            let next_demand = self.demand();
+            let next_hz = self.requested_hz();
+            if next_hz != active.hz {
+                active.hz = next_hz;
+                if next_hz > 0 {
+                    sensors::set_motion_hz(next_hz);
+                }
+            }
+            if next_demand != current {
+                active.demand = Some(next_demand);
+                sensors::display_with_motion(true, next_demand);
             }
         }
     }
@@ -375,15 +404,50 @@ impl Rates {
         MotionDemand { accel, gyro, mag }
     }
 
+    /// Highest Hz requested by any active streaming motion subscription, or [`ORIENTATION_ONLY_HZ`] when only
+    /// change-driven Orientation is subscribed, or `0` when no motion sensor is active.
+    pub fn requested_hz(&self) -> u32 {
+        let mut max_hz = 0u32;
+        for sensor in
+            [Sensor::Accelerometer, Sensor::Gyro, Sensor::Magnetometer, Sensor::DeviceMotion, Sensor::CompassMotion]
+        {
+            let iv = self.interval_us[sensor.index()].load(Ordering::Acquire);
+            if iv > 0 {
+                let hz = 1_000_000u32.div_ceil(iv).clamp(5, 200);
+                max_hz = max_hz.max(hz);
+            }
+        }
+        if max_hz == 0 && self.enabled(Sensor::Orientation) {
+            ORIENTATION_ONLY_HZ
+        } else {
+            max_hz
+        }
+    }
+
+    fn initial_stream_state(&self) -> (bool, MotionDemand, u32) {
+        let active = self.active_motion.lock().unwrap_or_else(|e| e.into_inner());
+        match active.demand {
+            Some(demand) => (true, demand, active.hz),
+            None => (false, MotionDemand::default(), 0),
+        }
+    }
+
     pub(super) fn display(&self, mode: PowerMode) {
-        let mut aod = self.aod_motion.lock().unwrap_or_else(|e| e.into_inner());
-        *aod = (mode == PowerMode::Aod).then(|| self.demand());
-        sensors::display_with_motion(mode != PowerMode::Off, aod.unwrap_or(MotionDemand::ALL));
+        let mut active = self.active_motion.lock().unwrap_or_else(|e| e.into_inner());
+        let on = mode != PowerMode::Off;
+        let next_demand = on.then(|| self.demand());
+        let next_hz = if on { self.requested_hz() } else { 0 };
+        active.demand = next_demand;
+        active.hz = next_hz;
+        if next_hz > 0 {
+            sensors::set_motion_hz(next_hz);
+        }
+        sensors::display_with_motion(on, next_demand.unwrap_or_default());
     }
 
     #[cfg(test)]
-    pub(super) fn aod_motion(&self) -> Option<MotionDemand> {
-        *self.aod_motion.lock().unwrap_or_else(|e| e.into_inner())
+    pub(super) fn active_motion(&self) -> Option<MotionDemand> {
+        self.active_motion.lock().unwrap_or_else(|e| e.into_inner()).demand
     }
 
     pub fn enabled(&self, s: Sensor) -> bool {
@@ -466,6 +530,11 @@ impl Sensors {
                 environment.publish(EnvironmentalSample::Proximity { near, raw });
             }));
         }
+        let (display_on, demand, hz) = rates.initial_stream_state();
+        if hz > 0 {
+            hub.set_motion_hz(hz);
+        }
+        hub.set_display(display_on, demand);
         if !hub.start_with(listeners) {
             loge!("ikernel: sensors: the SSC hub did not start");
             return None;
@@ -532,9 +601,13 @@ mod tests {
     }
 
     #[test]
-    fn aod_preserves_each_raw_and_fused_subscription_including_its_delivery_clock() {
+    fn demand_gating_covers_power_on_and_aod_and_tracks_requested_hz() {
         let rates = Rates::default();
+        // Starts in PowerMode::On with zero IMU streams active until iOS sends IDSR.
+        assert_eq!(rates.active_motion(), Some(MotionDemand::default()));
         assert_eq!(rates.demand(), MotionDemand::default());
+        assert_eq!(rates.requested_hz(), 0);
+
         let accel = MotionDemand { accel: true, ..Default::default() };
         for (sensor, want) in [
             (Sensor::Accelerometer, accel),
@@ -547,9 +620,32 @@ mod tests {
         ] {
             rates.set(sensor, 20_000);
             assert_eq!(rates.demand(), want, "{sensor:?}");
+            assert_eq!(rates.active_motion(), Some(want), "{sensor:?} demand-gated in PowerMode::On");
             rates.set(sensor, 0);
             assert_eq!(rates.demand(), MotionDemand::default());
+            assert_eq!(rates.active_motion(), Some(MotionDemand::default()));
         }
+
+        // Orientation-only (sentinel 1 us) requests modest ORIENTATION_ONLY_HZ and never enables Gyro/Mag.
+        rates.set(Sensor::Orientation, 1);
+        assert_eq!(rates.active_motion(), Some(accel));
+        assert_eq!(rates.requested_hz(), ORIENTATION_ONLY_HZ);
+
+        // High-rate game/camera subscription (100 Hz) preserves full requested Hz.
+        rates.set(Sensor::DeviceMotion, 10_000);
+        assert_eq!(rates.active_motion(), Some(MotionDemand { gyro: true, ..accel }));
+        assert_eq!(rates.requested_hz(), 100);
+
+        // Unsubscribing DeviceMotion drops Gyro and returns to ORIENTATION_ONLY_HZ.
+        rates.set(Sensor::DeviceMotion, 0);
+        assert_eq!(rates.active_motion(), Some(accel));
+        assert_eq!(rates.requested_hz(), ORIENTATION_ONLY_HZ);
+
+        // Display off disables all streams; display on restores only active subscriptions.
+        rates.display(PowerMode::Off);
+        assert_eq!(rates.active_motion(), None);
+        rates.display(PowerMode::On);
+        assert_eq!(rates.active_motion(), Some(accel));
     }
 
     #[test]

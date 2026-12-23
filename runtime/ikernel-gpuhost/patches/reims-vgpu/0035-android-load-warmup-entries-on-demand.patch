@@ -1,0 +1,664 @@
+From df42e85f2d8fffa2230fc9ab4c986977e8d34cfe Mon Sep 17 00:00:00 2001
+From: Dot <dot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:26:21 +0700
+Subject: [PATCH] Android: load and replay warmup entries in priority order
+
+Parse the bounded hot list before touching entry files, then validate and replay one key at a time. A lower-priority read can no longer deny already ready work to an earlier key; stop reading once the shared deadline expires or admission stops.
+---
+ crates/reims-vgpu/src/graphics.rs            | 154 +++++++++------
+ crates/reims-vgpu/src/graphics/precompile.rs | 185 +++++++++++--------
+ crates/reims-vgpu/src/graphics/tests.rs      |  91 ++++++---
+ 3 files changed, 272 insertions(+), 158 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index c6e1633..a97867d 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -274,34 +274,68 @@ fn finish_replayed_pipeline(
+ }
+
+ struct ReplayAttempt {
++    result: &'static str,
+     continue_pass: bool,
+     driver_overrun_ns: u64,
+ }
+
+-fn replay_until_deadline<T>(
+-    entries: &[T],
++impl ReplayAttempt {
++    fn stop(result: &'static str, driver_overrun_ns: u64) -> Self {
++        Self {
++            result,
++            continue_pass: false,
++            driver_overrun_ns,
++        }
++    }
++}
++
++#[derive(Default)]
++struct ReplayPass {
++    loaded: usize,
++    done: usize,
++    expired: bool,
++    driver_overrun_ns: u64,
++    /// One result for each visited key, in list order; the unread tail has no result yet.
++    outcomes: Vec<(&'static str, u64)>,
++}
++
++fn replay_until_deadline<K, T>(
++    keys: &[K],
+     deadline_ns: u64,
+     mut now_ns: impl FnMut() -> u64,
+-    mut ready: impl FnMut() -> bool,
++    mut load: impl FnMut(&K) -> Result<T, &'static str>,
+     mut replay: impl FnMut(&T) -> ReplayAttempt,
+-) -> (usize, bool, u64) {
+-    let mut done = 0;
+-    let mut overrun_ns = 0;
+-    for entry in entries {
+-        if now_ns() >= deadline_ns || !ready() {
+-            return (done, true, overrun_ns);
+-        }
+-        let attempt = replay(entry);
+-        overrun_ns = overrun_ns.max(attempt.driver_overrun_ns);
+-        if !attempt.continue_pass {
+-            return (done, true, overrun_ns);
++) -> ReplayPass {
++    let mut pass = ReplayPass::default();
++    for key in keys {
++        if now_ns() >= deadline_ns {
++            break;
+         }
+-        done += 1;
++        // Load and replay this key before doing any file I/O for the next key.
++        // A late read cannot admit driver work or trigger another entry read.
++        let entry = match load(key) {
++            Ok(entry) => entry,
++            Err(reason) => {
++                pass.outcomes.push((reason, 0));
++                continue;
++            }
++        };
++        pass.loaded += 1;
+         if now_ns() >= deadline_ns {
+-            return (done, true, overrun_ns);
++            pass.outcomes.push(("deadline", 0));
++            break;
++        }
++        let attempt = replay(&entry);
++        pass.outcomes
++            .push((attempt.result, attempt.driver_overrun_ns));
++        pass.driver_overrun_ns = pass.driver_overrun_ns.max(attempt.driver_overrun_ns);
++        if !attempt.continue_pass {
++            break;
+         }
++        pass.done += 1;
+     }
+-    (done, false, overrun_ns)
++    pass.expired = now_ns() >= deadline_ns;
++    pass
+ }
+
+ /// Wait for guest graphics work to drain, remaining cancellable while it does.
+@@ -5866,39 +5900,44 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+     /// Replays only the request's ordered journal keys, once, until its monotonic deadline.
+     fn precompile(weak: &Weak<Self>, warmup: precompile::Warmup) {
+         const BATCH: usize = 32;
+-        let loaded = warmup.selection.entries.len();
+-        let total = loaded + warmup.selection.unavailable.len();
++        let keys = warmup.keys.as_deref().unwrap_or_default();
++        let total = keys.len();
+         let started = Instant::now();
+         let (mut made, mut skipped) = (0, 0);
+         let mut libraries: HashMap<decode::LibraryKey, u64> = HashMap::new();
+         let mut next_id: u64 = 1;
+         let base = u64::from(precompile::CONTEXT) << RGFX_CONTEXT_OBJ_ID_SHIFT;
+-        // Emit per-key results after the terminal ACK, not on the replay admission path.
+-        let mut outcomes = Vec::new();
+-        let current = std::cell::RefCell::new(None);
+-        let (done, deadline_partial, overrun_ns) = replay_until_deadline(
+-            &warmup.selection.entries,
++        // Collect per-key results; emit them after the terminal ACK.
++        let ReplayPass {
++            loaded,
++            done,
++            expired,
++            driver_overrun_ns: overrun_ns,
++            outcomes,
++        } = replay_until_deadline(
++            keys,
+             warmup.deadline_ns,
+             precompile::monotonic_ns,
+-            || {
++            |key| warmup.load_entry(key),
++            |kept| {
+                 let Some(me) = weak.upgrade() else {
+-                    return false;
++                    return ReplayAttempt::stop("not_attempted", 0);
+                 };
++                // Recheck guest work after the entry read, not before potentially slow I/O.
+                 if !wait_for_precompile_pool_until(
+                     warmup.deadline_ns,
+                     precompile::monotonic_ns,
+                     |timeout| me.pool.wait_idle_for(timeout),
+                 ) {
+-                    return false;
++                    return ReplayAttempt::stop(
++                        if precompile::monotonic_ns() >= warmup.deadline_ns {
++                            "deadline"
++                        } else {
++                            "not_attempted"
++                        },
++                        0,
++                    );
+                 }
+-                *current.borrow_mut() = Some(me);
+-                true
+-            },
+-            |kept| {
+-                let me = current
+-                    .borrow_mut()
+-                    .take()
+-                    .expect("admitted precompile device");
+                 let mut driver_overrun_ns = 0;
+                 let mut expired_before_admit = false;
+                 let outcome = entry::run(|_| {
+@@ -5925,21 +5964,17 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 let outcome = match outcome {
+                     Some(outcome) => outcome,
+                     None => {
+-                        let result = if expired_before_admit { "deadline" } else { "not_admitted" };
+-                        outcomes.push((kept.hash, result, driver_overrun_ns));
+-                        return ReplayAttempt {
+-                            continue_pass: false,
+-                            driver_overrun_ns,
++                        let result = if expired_before_admit {
++                            "deadline"
++                        } else {
++                            "not_admitted"
+                         };
++                        return ReplayAttempt::stop(result, driver_overrun_ns);
+                     }
+                 };
+                 let result = match outcome {
+                     Ok(Replayed::NotStarted) => {
+-                        outcomes.push((kept.hash, "deadline", driver_overrun_ns));
+-                        return ReplayAttempt {
+-                            continue_pass: false,
+-                            driver_overrun_ns,
+-                        };
++                        return ReplayAttempt::stop("deadline", driver_overrun_ns);
+                     }
+                     Ok(Replayed::Made) => {
+                         made += 1;
+@@ -5958,18 +5993,18 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                         "deferred_driver"
+                     }
+                 };
+-                outcomes.push((kept.hash, result, driver_overrun_ns));
+                 if (made + skipped) % BATCH == 0 {
+                     me.precompile_let_go();
+                     libraries.clear();
+                 }
+                 ReplayAttempt {
++                    result,
+                     continue_pass: true,
+                     driver_overrun_ns,
+                 }
+             },
+         );
+-        let mut partial = warmup.selection.partial || deadline_partial;
++        let partial = warmup.keys.is_none() || expired || done < total || skipped > 0;
+         if overrun_ns > 0 {
+             eprintln!(
+                 "reims-vgpu: precompile request {}: in-flight work overran deadline by {overrun_ns} ns",
+@@ -5979,9 +6014,6 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         if let Some(me) = weak.upgrade() {
+             me.precompile_let_go();
+         }
+-        if done < total || skipped > 0 {
+-            partial = true;
+-        }
+         precompile::request_progress(
+             &warmup.id,
+             if partial { "partial" } else { "done" },
+@@ -5990,14 +6022,22 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             skipped,
+         );
+         let reported = outcomes.len();
+-        for (key, result, overrun_ns) in outcomes {
+-            eprintln!("{}", precompile::warmup_result_line(&warmup.id, &key, result, overrun_ns));
+-        }
+-        for kept in &warmup.selection.entries[reported..] {
+-            eprintln!("{}", precompile::warmup_result_line(&warmup.id, &kept.hash, "not_attempted", 0));
++        for (key, (result, overrun_ns)) in keys.iter().zip(outcomes) {
++            eprintln!(
++                "{}",
++                precompile::warmup_result_line(&warmup.id, key, result, overrun_ns)
++            );
+         }
+-        for (key, reason) in &warmup.selection.unavailable {
+-            eprintln!("{}", precompile::warmup_result_line(&warmup.id, key, reason, 0));
++        let unread = if expired {
++            "deadline_before_load"
++        } else {
++            "not_attempted"
++        };
++        for key in &keys[reported..] {
++            eprintln!(
++                "{}",
++                precompile::warmup_result_line(&warmup.id, key, unread, 0)
++            );
+         }
+         let result = if partial {
+             "partial"
+diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
+index b4a0fac..c7ac55e 100644
+--- a/crates/reims-vgpu/src/graphics/precompile.rs
++++ b/crates/reims-vgpu/src/graphics/precompile.rs
+@@ -81,14 +81,15 @@ pub(crate) struct Entry {
+ pub(crate) struct Warmup {
+     pub(crate) id: String,
+     pub(crate) deadline_ns: u64,
+-    pub(crate) selection: HotSelection,
++    /// None if the deadline passed before selection, or the list was unavailable or invalid.
++    pub(crate) keys: Option<Vec<Hash>>,
++    store: &'static Store,
+ }
+
+-#[derive(Default)]
+-pub(crate) struct HotSelection {
+-    pub(crate) entries: Vec<Entry>,
+-    pub(crate) unavailable: Vec<(Hash, &'static str)>,
+-    pub(crate) partial: bool,
++impl Warmup {
++    pub(crate) fn load_entry(&self, key: &Hash) -> Result<Entry, &'static str> {
++        load_hot_entry(&self.store.dir, &self.store.quarantined, key)
++    }
+ }
+
+ enum Write {
+@@ -424,23 +425,32 @@ pub(crate) fn warmup() -> Option<Warmup> {
+     if !pending_request(&store.dir, &id) {
+         return None;
+     }
+-    let unavailable = || HotSelection { partial: true, ..HotSelection::default() };
+-    let selection = if monotonic_ns() >= deadline_ns {
+-        unavailable()
++    let keys = if monotonic_ns() >= deadline_ns {
++        None
+     } else {
+         match read_small_file(&store.dir.join("hot.list"), HOT_LIST_MAX_BYTES) {
+-            Ok(list) => load_hot_entries(&store.dir, &store.quarantined, &list, deadline_ns, monotonic_ns)
+-                .unwrap_or_else(|| {
++            Ok(list) => {
++                let keys = parse_hot_list(&list);
++                if keys.is_none() {
+                     eprintln!("reims-vgpu: precompile request {id}: invalid hot.list");
+-                    unavailable()
+-                }),
++                }
++                keys
++            }
+             Err(error) => {
+-                eprintln!("reims-vgpu: precompile request {id}: hot.list unavailable ({})", error.kind());
+-                unavailable()
++                eprintln!(
++                    "reims-vgpu: precompile request {id}: hot.list unavailable ({})",
++                    error.kind()
++                );
++                None
+             }
+         }
+     };
+-    Some(Warmup { id, deadline_ns, selection })
++    Some(Warmup {
++        id,
++        deadline_ns,
++        keys,
++        store,
++    })
+ }
+
+ fn pending_request(directory: &Path, id: &str) -> bool {
+@@ -477,13 +487,7 @@ fn read_warmup_file(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
+     Ok(bytes)
+ }
+
+-fn load_hot_entries(
+-    dir: &Path,
+-    quarantined: &HashSet<Hash>,
+-    hot_list: &str,
+-    deadline_ns: u64,
+-    mut now_ns: impl FnMut() -> u64,
+-) -> Option<HotSelection> {
++fn parse_hot_list(hot_list: &str) -> Option<Vec<Hash>> {
+     // Validate the whole bounded list before loading anything. Corruption is not a partial list.
+     let mut keys = Vec::new();
+     let mut seen = HashSet::new();
+@@ -496,29 +500,22 @@ fn load_hot_entries(
+             keys.push(key);
+         }
+     }
+-    let mut selection = HotSelection::default();
+-    for key in keys {
+-        let unavailable = if now_ns() >= deadline_ns {
+-            "deadline_before_load"
+-        } else if quarantined.contains(&key) {
+-            "quarantined_entry"
+-        } else {
+-            match read_warmup_file(&entry_path(dir, &key), CAP_BYTES) {
+-                Ok(bytes) => match parse(key, &bytes) {
+-                    Some(entry) => {
+-                        selection.entries.push(entry);
+-                        continue;
+-                    }
+-                    None => "invalid_entry",
+-                },
+-                Err(error) if error.kind() == io::ErrorKind::NotFound => "missing_entry",
+-                Err(_) => "unreadable_entry",
+-            }
+-        };
+-        selection.unavailable.push((key, unavailable));
++    Some(keys)
++}
++
++fn load_hot_entry(
++    dir: &Path,
++    quarantined: &HashSet<Hash>,
++    key: &Hash,
++) -> Result<Entry, &'static str> {
++    if quarantined.contains(key) {
++        return Err("quarantined_entry");
++    }
++    match read_warmup_file(&entry_path(dir, key), CAP_BYTES) {
++        Ok(bytes) => parse(*key, &bytes).ok_or("invalid_entry"),
++        Err(error) if error.kind() == io::ErrorKind::NotFound => Err("missing_entry"),
++        Err(_) => Err("unreadable_entry"),
+     }
+-    selection.partial = !selection.unavailable.is_empty() || now_ns() >= deadline_ns;
+-    Some(selection)
+ }
+
+ fn parse_hot_key(line: &str) -> Option<Hash> {
+@@ -820,18 +817,18 @@ mod tests {
+         assert!(parse(hash, &bytes).is_none());
+     }
+     #[test]
+-    fn hot_list_preserves_order_deduplicates_and_ignores_missing_keys() {
+-        let dir = scratch("hot-order");
+-        let (first, first_bytes) = entry_bytes(&[1], &[]);
+-        let (second, second_bytes) = entry_bytes(&[2], &[]);
+-        fs::write(entry_path(&dir, &first), &first_bytes).unwrap();
+-        fs::write(entry_path(&dir, &second), &second_bytes).unwrap();
+-        let list = [hex(&second), hex(&first), hex(&second), hex(&[0x33; 32])].join("\n");
+-        let selected = load_hot_entries(&dir, &HashSet::new(), &list, u64::MAX, || 0).unwrap();
+-        assert!(selected.partial);
+-        assert_eq!(selected.unavailable, [([0x33; 32], "missing_entry")]);
+-        assert_eq!(selected.entries.iter().map(|entry| entry.hash).collect::<Vec<_>>(), vec![second, first]);
+-        let _ = fs::remove_dir_all(dir);
++    fn hot_list_preserves_order_and_deduplicates() {
++        let (first, second, missing) = ([0x11; 32], [0x22; 32], [0x33; 32]);
++        let list = [hex(&second), hex(&first), hex(&second), hex(&missing)].join("\n");
++        assert_eq!(parse_hot_list(&list).unwrap(), [second, first, missing]);
++    }
++
++    #[test]
++    fn hot_list_rejects_malformed_or_excess_lines_before_replay() {
++        let key = hex(&[0x11; 32]);
++        assert!(parse_hot_list(&format!("{key}\nnonsense")).is_none());
++        assert!(parse_hot_list(&format!("{key}\n").repeat(HOT_LIST_MAX_KEYS + 1)).is_none());
++        assert!(parse_hot_list("").unwrap().is_empty());
+     }
+
+     #[test]
+@@ -865,11 +862,19 @@ mod tests {
+         let (quarantined, bytes) = entry_bytes(&[2], &[]);
+         fs::write(entry_path(&dir, &bad), b"bad").unwrap();
+         fs::write(entry_path(&dir, &quarantined), bytes).unwrap();
+-        let list = [hex(&bad), hex(&quarantined)].join("\n");
+-        let selected = load_hot_entries(&dir, &HashSet::from([quarantined]), &list, u64::MAX, || 0).unwrap();
+-        assert!(selected.partial);
+-        assert!(selected.entries.is_empty());
+-        assert_eq!(selected.unavailable, [(bad, "invalid_entry"), (quarantined, "quarantined_entry")]);
++        let quarantines = HashSet::from([quarantined]);
++        assert_eq!(
++            load_hot_entry(&dir, &quarantines, &bad).err(),
++            Some("invalid_entry")
++        );
++        assert_eq!(
++            load_hot_entry(&dir, &quarantines, &quarantined).err(),
++            Some("quarantined_entry")
++        );
++        assert_eq!(
++            load_hot_entry(&dir, &quarantines, &[0x33; 32]).err(),
++            Some("missing_entry")
++        );
+         let _ = fs::remove_dir_all(dir);
+     }
+
+@@ -911,26 +916,56 @@ mod tests {
+     fn missing_hot_list_file_selects_no_entries() {
+         let dir = scratch("missing-hot-list");
+         assert_eq!(read_small_file(&dir.join("hot.list"), HOT_LIST_MAX_BYTES).unwrap_err().kind(), io::ErrorKind::NotFound);
+-        assert!(load_hot_entries(&dir, &HashSet::new(), "nonsense", u64::MAX, || 0).is_none());
+         let _ = fs::remove_dir_all(dir);
+     }
+
+     #[test]
+-    fn an_unrun_selected_entry_is_unchanged_after_deadline_cutoff() {
++    fn first_entry_replays_before_slow_later_read_and_the_tail_is_not_read() {
++        use super::super::{ReplayAttempt, replay_until_deadline};
++        use std::cell::{Cell, RefCell};
++
+         let dir = scratch("partial-preserves");
+         let (first, first_bytes) = entry_bytes(&[1], &[]);
+-        let (unrun, unrun_bytes) = entry_bytes(&[2], &[]);
+-        fs::write(entry_path(&dir, &first), &first_bytes).unwrap();
++        let (slow, slow_bytes) = entry_bytes(&[2], &[]);
++        let (unrun, unrun_bytes) = entry_bytes(&[3], &[]);
++        fs::write(entry_path(&dir, &first), first_bytes).unwrap();
++        fs::write(entry_path(&dir, &slow), slow_bytes).unwrap();
+         fs::write(entry_path(&dir, &unrun), &unrun_bytes).unwrap();
+-        let list = [hex(&first), hex(&unrun)].join("\n");
+-        let mut clock_calls = 0;
+-        let selected = load_hot_entries(&dir, &HashSet::new(), &list, 10, || {
+-            clock_calls += 1;
+-            if clock_calls == 1 { 0 } else { 10 }
+-        }).unwrap();
+-        assert!(selected.partial);
+-        assert_eq!(selected.unavailable, [(unrun, "deadline_before_load")]);
+-        assert_eq!(selected.entries.iter().map(|entry| entry.hash).collect::<Vec<_>>(), vec![first]);
++        let list = [hex(&first), hex(&slow), hex(&first), hex(&unrun)].join("\n");
++        let keys = parse_hot_list(&list).unwrap();
++        let quarantined = HashSet::new();
++        let now = Cell::new(0);
++        let events = RefCell::new(Vec::new());
++        let pass = replay_until_deadline(
++            &keys,
++            10,
++            || now.get(),
++            |key| {
++                events.borrow_mut().push(("load", *key));
++                let entry = load_hot_entry(&dir, &quarantined, key);
++                if *key == slow {
++                    now.set(10);
++                }
++                entry
++            },
++            |entry| {
++                events.borrow_mut().push(("replay", entry.hash));
++                ReplayAttempt {
++                    result: "made",
++                    continue_pass: true,
++                    driver_overrun_ns: 0,
++                }
++            },
++        );
++        assert_eq!(
++            events.into_inner(),
++            [("load", first), ("replay", first), ("load", slow)]
++        );
++        assert_eq!(pass.done, 1);
++        assert_eq!(pass.loaded, 2);
++        assert!(pass.expired);
++        assert_eq!(pass.driver_overrun_ns, 0);
++        assert_eq!(pass.outcomes, [("made", 0), ("deadline", 0)]);
+         assert_eq!(fs::read(entry_path(&dir, &unrun)).unwrap(), unrun_bytes);
+         let _ = fs::remove_dir_all(dir);
+     }
+diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
+index f268f6d..d86dbc1 100644
+--- a/crates/reims-vgpu/src/graphics/tests.rs
++++ b/crates/reims-vgpu/src/graphics/tests.rs
+@@ -60,75 +60,80 @@ fn precompile_wait_continues_when_the_pool_becomes_idle_before_deadline() {
+
+ #[test]
+ fn a_late_final_driver_call_is_partial_and_reports_overrun() {
+-    let entries = [1];
++    let keys = [1];
+     let now = std::cell::Cell::new(0);
+-    let (done, partial, overrun_ns) = replay_until_deadline(
+-        &entries,
++    let pass = replay_until_deadline(
++        &keys,
+         100,
+         || now.get(),
+-        || true,
++        |key| Ok(*key),
+         |_| {
+             now.set(150);
+             ReplayAttempt {
++                result: "made",
+                 continue_pass: true,
+                 driver_overrun_ns: 50,
+             }
+         },
+     );
+-    assert_eq!(done, 1);
+-    assert!(partial);
+-    assert_eq!(overrun_ns, 50);
++    assert_eq!(pass.done, 1);
++    assert!(pass.expired);
++    assert_eq!(pass.driver_overrun_ns, 50);
+ }
+
+ #[test]
+-fn late_driver_does_not_start_the_second_entry() {
+-    let entries = [1, 2];
++fn late_driver_does_not_load_or_start_the_second_entry() {
++    let keys = [1, 2];
+     let now = std::cell::Cell::new(0);
++    let mut loaded = Vec::new();
+     let mut started = Vec::new();
+-    let (done, partial, overrun_ns) = replay_until_deadline(
+-        &entries,
++    let pass = replay_until_deadline(
++        &keys,
+         100,
+         || now.get(),
+-        || true,
++        |key| {
++            loaded.push(*key);
++            Ok(*key)
++        },
+         |entry| {
+             started.push(*entry);
+             now.set(150);
+             ReplayAttempt {
++                result: "made",
+                 continue_pass: true,
+                 driver_overrun_ns: 50,
+             }
+         },
+     );
++    assert_eq!(loaded, [1]);
+     assert_eq!(started, [1]);
+-    assert_eq!(done, 1);
+-    assert!(partial);
+-    assert_eq!(overrun_ns, 50);
++    assert_eq!(pass.done, 1);
++    assert!(pass.expired);
++    assert_eq!(pass.driver_overrun_ns, 50);
+ }
+
+ #[test]
+ fn a_late_library_driver_call_does_not_start_its_pipeline() {
+-    let entries = [1, 2];
++    let keys = [1, 2];
+     let now = std::cell::Cell::new(0);
+     let mut library_started = false;
+     let mut pipeline_started = false;
+     let mut next_entry_started = false;
+-    let (done, partial, overrun_ns) = replay_until_deadline(
+-        &entries,
++    let pass = replay_until_deadline(
++        &keys,
+         100,
+         || now.get(),
+-        || true,
++        |key| Ok(*key),
+         |entry| {
+             if *entry == 1 {
+                 library_started = true;
+                 now.set(150);
+-                ReplayAttempt {
+-                    continue_pass: false,
+-                    driver_overrun_ns: 50,
+-                }
++                ReplayAttempt::stop("deadline", 50)
+             } else {
+                 pipeline_started = true;
+                 next_entry_started = true;
+                 ReplayAttempt {
++                    result: "made",
+                     continue_pass: true,
+                     driver_overrun_ns: 0,
+                 }
+@@ -138,9 +143,43 @@ fn a_late_library_driver_call_does_not_start_its_pipeline() {
+     assert!(library_started);
+     assert!(!pipeline_started);
+     assert!(!next_entry_started);
+-    assert_eq!(done, 0);
+-    assert!(partial);
+-    assert_eq!(overrun_ns, 50);
++    assert_eq!(pass.done, 0);
++    assert!(pass.expired);
++    assert_eq!(pass.driver_overrun_ns, 50);
++}
++
++#[test]
++fn unreadable_key_does_not_discard_or_block_other_keys() {
++    let keys = [1, 2, 3];
++    let mut started = Vec::new();
++    let pass = replay_until_deadline(
++        &keys,
++        100,
++        || 0,
++        |key| {
++            if *key == 2 {
++                Err("unreadable_entry")
++            } else {
++                Ok(*key)
++            }
++        },
++        |entry| {
++            started.push(*entry);
++            ReplayAttempt {
++                result: "made",
++                continue_pass: true,
++                driver_overrun_ns: 0,
++            }
++        },
++    );
++    assert_eq!(started, [1, 3]);
++    assert_eq!(pass.loaded, 2);
++    assert_eq!(pass.done, 2);
++    assert!(!pass.expired);
++    assert_eq!(
++        pass.outcomes,
++        [("made", 0), ("unreadable_entry", 0), ("made", 0)]
++    );
+ }
+
+ #[test]

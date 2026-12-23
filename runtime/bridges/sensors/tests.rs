@@ -208,6 +208,7 @@ fn hub() -> Hub {
         found: Found::default(),
         sensors: Mutex::new(Vec::new()),
         hz: 50,
+        target_hz: AtomicU32::new(0),
         coalesce_motion: false,
         batch_us: None,
         timeout: Options::default().timeout,
@@ -617,6 +618,30 @@ fn physical_sensor_config_is_not_a_sample() {
     h.take(Kind::Accel, ACC, None, &packet, &mut Motion::default(), &Listeners::default(), &mut None, true, None);
     assert_eq!(h.counts.samples[0].load(Relaxed), 0);
     assert_eq!(f32::from_bits(h.counts.physical_rate[0].load(Relaxed) as u32), 225.0);
+
+    // When physical ODR exceeds requested rate, auto-enable motion coalescing before dispatching to guest.
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let d2 = Arc::clone(&delivered);
+    let listeners = Listeners {
+        motion: Some(Arc::new(move |m| {
+            d2.lock().unwrap().push(*m);
+            true
+        })),
+        ..Listeners::default()
+    };
+    let mut cadence = None;
+    let mut m = Motion::default();
+    h.take(Kind::Accel, ACC, None, &packet, &mut m, &listeners, &mut cadence, true, None);
+    assert!(cadence.is_some(), "oversampled physical ODR must activate cadence coalescing");
+    h.take(Kind::Accel, ACC, None, &hx(DATA_ACCEL), &mut m, &listeners, &mut cadence, true, None);
+    assert!(delivered.lock().unwrap().is_empty(), "samples are coalesced until cadence attempt");
+    assert_eq!(h.counts.coalesced.load(Relaxed), 1);
+
+    // Dynamic set_motion_hz updates effective_hz and cadence period cleanly for high-rate subscribers.
+    h.set_motion_hz(100);
+    assert_eq!(h.effective_hz(), 100);
+    cadence.as_mut().unwrap().set_hz(100);
+    assert_eq!(cadence.as_ref().unwrap().period, Duration::from_millis(10));
 }
 
 #[test]

@@ -1,0 +1,2132 @@
+From d8ac1404383c83fdec77d4130093978d02bb1898 Mon Sep 17 00:00:00 2001
+From: Dot <dot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:09:34 +0700
+Subject: [PATCH] Android: implement opt-in, bounded selective pipeline warmup
+
+---
+ .../src/core/platform/resource.rs             |  12 +
+ .../src/rt_platform/pipeline.rs               |   8 +-
+ .../src/rt_platform/render_pipeline.rs        |  19 +-
+ crates/reims-vgpu/Cargo.toml                  |   3 +
+ crates/reims-vgpu/src/graphics.rs             | 397 +++++++--
+ crates/reims-vgpu/src/graphics/compile.rs     |  53 +-
+ .../reims-vgpu/src/graphics/decode/library.rs |  66 +-
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |  24 +-
+ crates/reims-vgpu/src/graphics/precompile.rs  | 816 ++++++++++++++++--
+ crates/reims-vgpu/src/graphics/tests.rs       | 200 +++++
+ 10 files changed, 1407 insertions(+), 191 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+index cbd7fd2..014b990 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -612,6 +612,12 @@ pub trait ComputePipeline<P: Platform>: Handle {
+     ///
+     /// [`new_compute_pipeline_state_full`]: super::device::GpuDevice::new_compute_pipeline_state_full
+     fn finish(&self) -> Result<(), String>;
++
++    /// Whether the platform performed the pipeline's finish, rather than deliberately
++    /// deferring it. A successful finish is not proof that every later variant is warm.
++    fn finish_disposition(&self) -> Result<bool, String> {
++        self.finish().map(|()| true)
++    }
+ }
+ 
+ /// The function of a render pipeline a texture slot is bound for, as the render encoder's
+@@ -689,6 +695,12 @@ pub trait RenderPipeline: Handle {
+     ///
+     /// [`DisplayPipelineCache`]: crate::core::display::pipeline::DisplayPipelineCache
+     fn finish(&self) -> Result<(), String>;
++
++    /// Whether the platform performed the pipeline's finish, rather than deliberately
++    /// deferring it. A successful finish is not proof that every later variant is warm.
++    fn finish_disposition(&self) -> Result<bool, String> {
++        self.finish().map(|()| true)
++    }
+ }
+ 
+ /// One function-constant value, keyed by its index (`setConstantValue:type:atIndex:`).
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
+index 287c6e0..ca0fcf7 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
+@@ -661,6 +661,10 @@ impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
+     /// here, a Vulkan one, as its text ([`finished`]): rt keeps nothing, and the state's first
+     /// dispatch makes the pipeline again.
+     fn finish(&self) -> Result<(), String> {
++        self.finish_disposition().map(|_| ())
++    }
++
++    fn finish_disposition(&self) -> Result<bool, String> {
+         // On Android, iOS daemons such as cameracaptured eagerly create thousands of
+         // compute pipeline states at startup that are never dispatched. Calling
+         // vkCreateShaderModule + vkCreateComputePipelines up front for every one of
+@@ -669,11 +673,11 @@ impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
+         // dispatch / pre-pass (`prepare_dispatch`), which already handles it.
+         #[cfg(target_os = "android")]
+         {
+-            Ok(())
++            Ok(false)
+         }
+         #[cfg(not(target_os = "android"))]
+         {
+-            finished(self.rt.finish_pipeline())
++            finished(self.rt.finish_pipeline()).map(|()| true)
+         }
+     }
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index ec43630..09fc9ad 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -637,13 +637,24 @@ impl RenderPipeline for RtObj<RtRenderPipeline> {
+     /// the make (rt's `Metrics::first_use_unfinished_waits`), failing as a draw rt refuses where
+     /// that make fails too.
+     fn finish(&self) -> Result<(), String> {
+-        // This is only the speculative second step, not the state creation
+-        // or a draw. rt makes any missing variant on first use.
++        self.finish_disposition().map(|_| ())
++    }
++
++    fn finish_disposition(&self) -> Result<bool, String> {
++        // Preserve Android's existing speculative-finish pressure guard for both
++        // ordinary creates and replay. Rt makes missing variants on first use.
+         let finish = || super::pipeline::finished(self.rt.finish_pipeline());
+         #[cfg(target_os = "android")]
+-        return crate::os::finish_render_if_room(finish);
++        {
++            let mut ran = false;
++            crate::os::finish_render_if_room(|| {
++                ran = true;
++                finish()
++            })?;
++            Ok(ran)
++        }
+         #[cfg(not(target_os = "android"))]
+-        finish()
++        finish().map(|()| true)
+     }
+ }
+ 
+diff --git a/crates/reims-vgpu/Cargo.toml b/crates/reims-vgpu/Cargo.toml
+index cd1c242..46c4bea 100644
+--- a/crates/reims-vgpu/Cargo.toml
++++ b/crates/reims-vgpu/Cargo.toml
+@@ -45,6 +45,9 @@ reims-vgpu-vulkan.workspace = true
+ # The platform's runtime, metal2vulkan-runtime: the pool's block source over it (`pool::rt_blocks`).
+ metal2vulkan-runtime.workspace = true
+ 
++[target.'cfg(unix)'.dependencies]
++libc.workspace = true
++
+ # On Windows, a file's ID and times, which name the library's build (`graphics/answers/windows.rs`),
+ # and the lines a fault writes (`faults.rs`): its exception handler, the loader's and the unwind's
+ # queries, the thread's name and stderr.
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 240ac20..c6e1633 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -240,12 +240,92 @@ mod walks;
+ 
+ /// What the precompile replay made of one kept create.
+ enum Replayed {
+-    /// Made, its driver work done.
++    /// Made, its pipeline-create driver work done.
+     Made,
++    /// The platform deferred Vulkan creation (compute or Android render pressure).
++    Deferred,
+     /// Made, and its driver work failed: its draws would make it again.
+     Unfinished,
+     /// Not made.
+     Unmade,
++    /// The handle was compiled, but its separate finish was no longer admissible.
++    DeadlineBeforeFinish,
++    /// The deadline passed before a driver call began.
++    NotStarted,
++}
++
++fn finish_replayed_pipeline(
++    made: bool,
++    deadline_ns: u64,
++    now_ns: impl FnOnce() -> u64,
++    finish: impl FnOnce() -> Option<bool>,
++) -> Replayed {
++    if !made {
++        return Replayed::Unmade;
++    }
++    if now_ns() >= deadline_ns {
++        return Replayed::DeadlineBeforeFinish;
++    }
++    match finish() {
++        None => Replayed::Unfinished,
++        Some(false) => Replayed::Deferred,
++        Some(true) => Replayed::Made,
++    }
++}
++
++struct ReplayAttempt {
++    continue_pass: bool,
++    driver_overrun_ns: u64,
++}
++
++fn replay_until_deadline<T>(
++    entries: &[T],
++    deadline_ns: u64,
++    mut now_ns: impl FnMut() -> u64,
++    mut ready: impl FnMut() -> bool,
++    mut replay: impl FnMut(&T) -> ReplayAttempt,
++) -> (usize, bool, u64) {
++    let mut done = 0;
++    let mut overrun_ns = 0;
++    for entry in entries {
++        if now_ns() >= deadline_ns || !ready() {
++            return (done, true, overrun_ns);
++        }
++        let attempt = replay(entry);
++        overrun_ns = overrun_ns.max(attempt.driver_overrun_ns);
++        if !attempt.continue_pass {
++            return (done, true, overrun_ns);
++        }
++        done += 1;
++        if now_ns() >= deadline_ns {
++            return (done, true, overrun_ns);
++        }
++    }
++    (done, false, overrun_ns)
++}
++
++/// Wait for guest graphics work to drain, remaining cancellable while it does.
++/// The wait never admits a replayed entry while the pool is busy.
++fn take_pipeline_trace_key(
++    keys: &Mutex<HashMap<u64, (precompile::Hash, Option<bool>)>>,
++    awaited: &[u64],
++) -> Option<(u64, (precompile::Hash, Option<bool>))> {
++    let [obj_id] = awaited else {
++        return None;
++    };
++    keys.lock().remove(obj_id).map(|trace| (*obj_id, trace))
++}
++
++fn wait_for_precompile_pool_until(
++    deadline_ns: u64,
++    mut now_ns: impl FnMut() -> u64,
++    mut wait_idle: impl FnMut(Duration) -> bool,
++) -> bool {
++    let now = now_ns();
++    if now >= deadline_ns {
++        return false;
++    }
++    wait_idle(Duration::from_nanos(deadline_ns - now)) && now_ns() < deadline_ns
+ }
+ 
+ /// Keeps a pipeline create's form (taken when it was prepared) for the precompile replay, once
+@@ -1492,6 +1572,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                 colors: (0..count).map(|_| Mutex::default()).collect(),
+                 pool,
+                 pending: Pending::default(),
++                pipeline_trace_keys: Mutex::default(),
+                 answers,
+                 region: Arc::clone(&region),
+                 icb_worker: Worker::new("reims-vgpu.icb-create"),
+@@ -2646,6 +2727,8 @@ struct GraphicsControl<P: ApiPlatform> {
+     /// The pipelines being compiled, from their create's hand-over to the pool to their store,
+     /// which a command buffer naming one waits for.
+     pending: Pending,
++    /// Journal keys awaiting their first causally-associated lane wait, by pipeline object id.
++    pipeline_trace_keys: Mutex<HashMap<u64, (precompile::Hash, Option<bool>)>>,
+     /// The answers it gave keyed pipeline creates, kept from one run of the host to the next
+     /// (`answers`): learnt as each make finishes ([`Self::store_made`]), handed to the kext on
+     /// `PIPELINE_ANSWERS` ([`Self::pipeline_answers`]).
+@@ -3904,6 +3987,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             let decoder = self.decoder();
+             // Its compiles first, so none stores a pipeline in the table its close empties.
+             self.pending.cancel_context(context);
++            if precompile::trace_enabled() {
++                self.pipeline_trace_keys
++                    .lock()
++                    .retain(|&obj_id, _| decode::context_of(obj_id) != context);
++            }
+             let (dropped, closed) = decoder.close_tables(&self.device, context);
+             self.pool.context_closed(context);
+             self.presents.context_gone(context);
+@@ -4140,6 +4228,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 self.pending.resetting();
+                 let _alone = self.reset_gate.write();
+                 self.pending.reset();
++                if precompile::trace_enabled() {
++                    self.pipeline_trace_keys.lock().clear();
++                }
+                 let decoder = self.decoder();
+                 // After the closes before it let go of their objects, as the guest's next creates
+                 // may take the texture resource ids and GPU addresses they held.
+@@ -5024,6 +5115,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 if r#type == RGFX_CMD_OBJECT_DESTROY {
+                     let (_, _, obj_id) = message_identity(message);
+                     self.pending.cancel(obj_id);
++                    if precompile::trace_enabled() {
++                        self.pipeline_trace_keys.lock().remove(&obj_id);
++                    }
+                     // A queue's destroy: nothing more of it finishes for a present to wait for,
+                     // and no more of its buffers is begun.
+                     self.presents.queue_gone(obj_id);
+@@ -5467,8 +5561,27 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 // of the lane's walks; its views then name those stored since.
+                 if matches!(&begun, Ok(Ok(_))) && !awaited.is_empty() {
+                     control.pool.prioritize(&awaited);
++                    let trace_wait = precompile::trace_enabled()
++                        .then(|| take_pipeline_trace_key(&control.pipeline_trace_keys, &awaited))
++                        .flatten();
+                     let from = compile::made_line_on().then(|| control.pool.now());
+-                    decoder.waiting(|| control.pending.wait_on_lane(&awaited));
++                    let trace_interval = decoder.waiting(|| {
++                        control.pending.wait_on_lane(
++                            &awaited,
++                            trace_wait.as_ref().map(|_| precompile::monotonic_ns),
++                        )
++                    });
++                    if let (Some((obj_id, (hash, cache))), Some((start_ns, wait_ns))) =
++                        (trace_wait, trace_interval)
++                    {
++                        precompile::trace_pipeline(
++                            &hash,
++                            (obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) as u32,
++                            cache,
++                            start_ns,
++                            wait_ns,
++                        );
++                    }
+                     if let Some(from) = from {
+                         let waited = control.pool.now().saturating_duration_since(from);
+                         compile::lane_waited(&awaited, waited);
+@@ -5652,9 +5765,27 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             let prepared = decoder.prepare_pipeline(message).map(|job| {
+                 // Its libraries as its ids name them now: the guest may release one once it has
+                 // its reply, before the compile below is done.
+-                let kept = precompile::on()
++                let kept = (precompile::on() || precompile::trace_enabled())
+                     .then(|| decoder.precompile_form(message))
+                     .flatten();
++                let trace = if precompile::trace_enabled() {
++                    kept.as_ref().and_then(|(form, libraries)| {
++                        let keys: Option<Vec<(u32, decode::LibraryKey)>> = libraries
++                            .iter()
++                            .map(|(at, library)| Some((*at, library.key()?)))
++                            .collect();
++                        keys.map(|keys| {
++                            let hash = precompile::pipeline_form_hash(form, &keys);
++                            let cache = precompile::journal_contains(&hash);
++                            (hash, cache)
++                        })
++                    })
++                } else {
++                    None
++                };
++                if let Some(trace) = trace {
++                    self.pipeline_trace_keys.lock().insert(job.obj_id, trace);
++                }
+                 (self.pending.begin(job.obj_id), job, kept)
+             });
+             // One the bundle posted unanswered stands refused: its draws are dropped, and the
+@@ -5711,10 +5842,12 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         }
+     }
+ 
+-    /// Starts the thread that waits for the app's `force` and replays the kept creates
+-    /// ([`Self::precompile`]), where the host keeps them.
++    /// Starts request-scoped warmup in the background, independent of the ready handshake.
+     fn start_precompile(control: &Arc<Self>) {
+-        if !precompile::on() {
++        if !precompile::on()
++            || std::env::var_os(precompile::WARMUP_ID_ENV).is_none()
++            || std::env::var_os(precompile::WARMUP_DEADLINE_ENV).is_none()
++        {
+             return;
+         }
+         let weak = Arc::downgrade(control);
+@@ -5723,89 +5856,163 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             .spawn(move || {
+                 reims_vgpu_vulkan::pacing::name_this_thread();
+                 reims_vgpu_vulkan::os::lower_this_thread();
+-                precompile::progress("idle", 0, 0, 0);
+-                loop {
+-                    std::thread::sleep(Duration::from_secs(2));
+-                    if weak.strong_count() == 0 {
+-                        return;
+-                    }
+-                    if let Some(precompile::Request::Force) = precompile::take_request() {
+-                        Self::precompile(&weak);
+-                    }
+-                }
++                let Some(warmup) = precompile::warmup() else {
++                    return;
++                };
++                Self::precompile(&weak, warmup);
+             });
+     }
+ 
+-    /// Makes every kept create again, one at a time, in the context no guest process has, while
+-    /// no compile of the guest's waits; then lets go of what it made. What stays is the store's
+-    /// lowerings and the driver's cache.
+-    fn precompile(weak: &Weak<Self>) {
++    /// Replays only the request's ordered journal keys, once, until its monotonic deadline.
++    fn precompile(weak: &Weak<Self>, warmup: precompile::Warmup) {
+         const BATCH: usize = 32;
+-        let entries = precompile::entries();
+-        let total = entries.len();
+-        log::warn!(target: "reims_vgpu::graphics", "precompile: {total} entries");
++        let loaded = warmup.selection.entries.len();
++        let total = loaded + warmup.selection.unavailable.len();
+         let started = Instant::now();
+-        let (mut done, mut made, mut skipped, mut last) = (0, 0, 0, Instant::now());
++        let (mut made, mut skipped) = (0, 0);
+         let mut libraries: HashMap<decode::LibraryKey, u64> = HashMap::new();
+         let mut next_id: u64 = 1;
+         let base = u64::from(precompile::CONTEXT) << RGFX_CONTEXT_OBJ_ID_SHIFT;
+-        let mut stopped = false;
+-        precompile::progress("running", 0, total, 0);
+-        for kept in &entries {
+-            if matches!(precompile::take_request(), Some(precompile::Request::Stop)) {
+-                stopped = true;
+-                break;
+-            }
+-            let Some(me) = weak.upgrade() else { return };
+-            while me.pool.busy() {
+-                std::thread::sleep(Duration::from_millis(50));
+-            }
+-            // The marker is written and cleared inside the admitted entry: a host that is
+-            // quiescing for its exit waits for both, and one that refuses the entry writes none.
+-            let outcome = entry::run(|_| {
+-                precompile::making(Some(&kept.hash));
+-                let decoder = me
+-                    .decoders
+-                    .sender(Some(precompile::CONTEXT), Sinks::default());
+-                let outcome = me.precompile_one(&decoder, kept, &mut libraries, base, &mut next_id);
+-                precompile::making(None);
+-                outcome
+-            });
+-            match outcome {
+-                Ok(Replayed::Made) => made += 1,
+-                // The driver's finish failed: kept, as a later replay may make it.
+-                Ok(Replayed::Unfinished) => skipped += 1,
+-                Ok(Replayed::Unmade) | Err(_) => {
+-                    skipped += 1;
+-                    precompile::remove(&kept.hash);
++        // Emit per-key results after the terminal ACK, not on the replay admission path.
++        let mut outcomes = Vec::new();
++        let current = std::cell::RefCell::new(None);
++        let (done, deadline_partial, overrun_ns) = replay_until_deadline(
++            &warmup.selection.entries,
++            warmup.deadline_ns,
++            precompile::monotonic_ns,
++            || {
++                let Some(me) = weak.upgrade() else {
++                    return false;
++                };
++                if !wait_for_precompile_pool_until(
++                    warmup.deadline_ns,
++                    precompile::monotonic_ns,
++                    |timeout| me.pool.wait_idle_for(timeout),
++                ) {
++                    return false;
+                 }
+-            }
+-            done += 1;
+-            if done % BATCH == 0 {
+-                me.precompile_let_go();
+-                libraries.clear();
+-            }
+-            if last.elapsed() >= Duration::from_secs(1) {
+-                precompile::progress("running", done, total, skipped);
+-                last = Instant::now();
+-            }
++                *current.borrow_mut() = Some(me);
++                true
++            },
++            |kept| {
++                let me = current
++                    .borrow_mut()
++                    .take()
++                    .expect("admitted precompile device");
++                let mut driver_overrun_ns = 0;
++                let mut expired_before_admit = false;
++                let outcome = entry::run(|_| {
++                    if precompile::monotonic_ns() >= warmup.deadline_ns {
++                        expired_before_admit = true;
++                        return None;
++                    }
++                    precompile::making(Some(&kept.hash));
++                    let decoder = me
++                        .decoders
++                        .sender(Some(precompile::CONTEXT), Sinks::default());
++                    let outcome = me.precompile_one(
++                        &decoder,
++                        kept,
++                        &mut libraries,
++                        base,
++                        &mut next_id,
++                        warmup.deadline_ns,
++                        &mut driver_overrun_ns,
++                    );
++                    precompile::making(None);
++                    Some(outcome)
++                });
++                let outcome = match outcome {
++                    Some(outcome) => outcome,
++                    None => {
++                        let result = if expired_before_admit { "deadline" } else { "not_admitted" };
++                        outcomes.push((kept.hash, result, driver_overrun_ns));
++                        return ReplayAttempt {
++                            continue_pass: false,
++                            driver_overrun_ns,
++                        };
++                    }
++                };
++                let result = match outcome {
++                    Ok(Replayed::NotStarted) => {
++                        outcomes.push((kept.hash, "deadline", driver_overrun_ns));
++                        return ReplayAttempt {
++                            continue_pass: false,
++                            driver_overrun_ns,
++                        };
++                    }
++                    Ok(Replayed::Made) => {
++                        made += 1;
++                        "made"
++                    }
++                    Ok(Replayed::Unfinished | Replayed::Unmade) | Err(_) => {
++                        skipped += 1;
++                        "skipped"
++                    }
++                    Ok(Replayed::DeadlineBeforeFinish) => {
++                        skipped += 1;
++                        "deadline_before_finish"
++                    }
++                    Ok(Replayed::Deferred) => {
++                        skipped += 1;
++                        "deferred_driver"
++                    }
++                };
++                outcomes.push((kept.hash, result, driver_overrun_ns));
++                if (made + skipped) % BATCH == 0 {
++                    me.precompile_let_go();
++                    libraries.clear();
++                }
++                ReplayAttempt {
++                    continue_pass: true,
++                    driver_overrun_ns,
++                }
++            },
++        );
++        let mut partial = warmup.selection.partial || deadline_partial;
++        if overrun_ns > 0 {
++            eprintln!(
++                "reims-vgpu: precompile request {}: in-flight work overran deadline by {overrun_ns} ns",
++                warmup.id
++            );
+         }
+         if let Some(me) = weak.upgrade() {
+             me.precompile_let_go();
+         }
+-        precompile::progress(
+-            if stopped { "stopped" } else { "done" },
++        if done < total || skipped > 0 {
++            partial = true;
++        }
++        precompile::request_progress(
++            &warmup.id,
++            if partial { "partial" } else { "done" },
+             done,
+             total,
+             skipped,
+         );
+-        log::warn!(
+-            target: "reims_vgpu::graphics",
+-            "precompile: {done} of {total} done in {:.1} s: {made} made, {skipped} skipped{}",
++        let reported = outcomes.len();
++        for (key, result, overrun_ns) in outcomes {
++            eprintln!("{}", precompile::warmup_result_line(&warmup.id, &key, result, overrun_ns));
++        }
++        for kept in &warmup.selection.entries[reported..] {
++            eprintln!("{}", precompile::warmup_result_line(&warmup.id, &kept.hash, "not_attempted", 0));
++        }
++        for (key, reason) in &warmup.selection.unavailable {
++            eprintln!("{}", precompile::warmup_result_line(&warmup.id, key, reason, 0));
++        }
++        let result = if partial {
++            "partial"
++        } else if total == 0 {
++            "no_work"
++        } else if made == 0 {
++            "no_pipeline_made"
++        } else {
++            "completed"
++        };
++        eprintln!(
++            "reims-vgpu: precompile request {}: {done}/{total} done in {:.1} s: {made} made, {skipped} skipped; loaded={loaded}; result={result}",
++            warmup.id,
+             started.elapsed().as_secs_f64(),
+-            if stopped { ", stopped" } else { "" }
+         );
+-        precompile::prune_now();
+     }
+ 
+     /// Lets go of everything the replay made: its pipelines, and its libraries into the cache.
+@@ -5827,28 +6034,48 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         libraries: &mut HashMap<decode::LibraryKey, u64>,
+         base: u64,
+         next_id: &mut u64,
++        deadline_ns: u64,
++        driver_overrun_ns: &mut u64,
+     ) -> Result<Replayed, String> {
+         let mut take_id = || {
+             *next_id += 1;
+             base | (*next_id & ((1 << RGFX_CONTEXT_OBJ_ID_SHIFT) - 1))
+         };
+         for (_, key) in &entry.libraries {
++            if precompile::monotonic_ns() >= deadline_ns {
++                return Ok(Replayed::NotStarted);
++            }
+             if libraries.contains_key(key) {
+                 continue;
+             }
+-            let bytes = precompile::blob(key).ok_or("no bytes kept")?;
++            let blob = precompile::blob(key).ok_or("invalid or missing journal library")?;
+             let id = take_id();
+-            let job = decoder.prepare_library_bytes(id, bytes, Some(*key));
+-            let made =
+-                refusing(|| make_library::<P>(&self.device, &job)).map_err(|r| r.to_string())?;
++            let job = blob.prepare(decoder, id);
++            let started_ns = precompile::monotonic_ns();
++            if started_ns >= deadline_ns {
++                return Ok(Replayed::NotStarted);
++            }
++            let made_result = refusing(|| job.make(&self.device));
++            let ended_ns = precompile::monotonic_ns();
++            *driver_overrun_ns = (*driver_overrun_ns).max(ended_ns.saturating_sub(deadline_ns));
++            let made = match made_result {
++                Ok(made) => made,
++                Err(_) if ended_ns >= deadline_ns => return Ok(Replayed::NotStarted),
++                Err(refused) => return Err(refused.to_string()),
++            };
+             let status = {
+                 let _carried = self.reset_gate.read();
+                 decoder.finish_library(made)
+             };
++            *driver_overrun_ns =
++                (*driver_overrun_ns).max(precompile::monotonic_ns().saturating_sub(deadline_ns));
+             if status != RGFX_STATUS_OK {
+                 return Err(format!("library refused ({status})"));
+             }
+             libraries.insert(*key, id);
++            if ended_ns >= deadline_ns {
++                return Ok(Replayed::NotStarted);
++            }
+         }
+         let ids = entry
+             .libraries
+@@ -5858,16 +6085,28 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         let job = decoder
+             .prepare_pipeline(&message)
+             .map_err(|e| format!("{e:?}"))?;
++        if precompile::monotonic_ns() >= deadline_ns {
++            return Ok(Replayed::NotStarted);
++        }
++        let started_ns = precompile::monotonic_ns();
++        if started_ns >= deadline_ns {
++            return Ok(Replayed::NotStarted);
++        }
+         let (compiled, _) = stage::making(|| compile_refusing::<P>(&self.device, job));
++        let ended_ns = precompile::monotonic_ns();
++        *driver_overrun_ns = (*driver_overrun_ns).max(ended_ns.saturating_sub(deadline_ns));
+         // As `store_made`: a handle whose finish failed is kept, and its draws make what it left
+         // at their encode, so it is no warm pipeline.
+-        let outcome = match (compiled.is_made(), compiled.is_made() && compiled.finish(0)) {
+-            (false, _) => Replayed::Unmade,
+-            (true, false) => Replayed::Unfinished,
+-            (true, true) => Replayed::Made,
+-        };
++        let outcome = finish_replayed_pipeline(
++            compiled.is_made(),
++            deadline_ns,
++            precompile::monotonic_ns,
++            || compiled.finish_disposition(0),
++        );
+         let _carried = self.reset_gate.read();
+         decoder.finish_pipeline_if(compiled, None, || true);
++        *driver_overrun_ns =
++            (*driver_overrun_ns).max(precompile::monotonic_ns().saturating_sub(deadline_ns));
+         Ok(outcome)
+     }
+ 
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 69bd67b..ef2a6fc 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -679,12 +679,6 @@ impl CompilePool {
+         self.threads.max(1)
+     }
+ 
+-    /// Whether any compile is queued or running.
+-    pub(crate) fn busy(&self) -> bool {
+-        let state = self.shared.state.lock();
+-        state.waiting() > 0 || !state.running.is_empty() || state.prepasses_running > 0
+-    }
+-
+     /// Hands `job`, the compile of `of`, to the threads, or gives it back where the pool has
+     /// none.
+     pub(crate) fn submit(&self, of: CompileOf, job: CompileJob) -> Result<(), CompileJob> {
+@@ -850,6 +844,31 @@ impl CompilePool {
+             self.shared.waiting.wait(&mut state);
+         }
+     }
++    /// Waits for the pool to idle, returning false if `timeout` expires first.
++    pub(crate) fn wait_idle_for(&self, timeout: Duration) -> bool {
++        let started = std::time::Instant::now();
++        let mut state = self.shared.state.lock();
++        loop {
++            if state.waiting() == 0
++                && state.running.values().copied().sum::<usize>() == 0
++                && state.prepasses_running == 0
++            {
++                return true;
++            }
++            let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
++                return false;
++            };
++            if remaining.is_zero()
++                || self
++                    .shared
++                    .waiting
++                    .wait_for(&mut state, remaining)
++                    .timed_out()
++            {
++                return false;
++            }
++        }
++    }
+ 
+     /// Ends the threads once nothing waits; later compiles run where they are handed over.
+     fn close(&self) {
+@@ -1183,13 +1202,33 @@ impl Pending {
+ 
+     /// Waits, on a command buffer's lane, until none of the pipelines `named` is pending and not
+     /// cancelled, or the device's reset begins ([`Self::resetting`]).
+-    pub(crate) fn wait_on_lane(&self, named: &[u64]) {
++    /// When tracing, measure only after a pending dependency is confirmed under the lock.
++    /// In particular, a pipeline that finished before this call has no wait to report.
++    pub(crate) fn wait_on_lane(
++        &self,
++        named: &[u64],
++        mut trace_clock: Option<impl FnMut() -> u64>,
++    ) -> Option<(u64, u64)> {
+         let mut ids = self.ids.lock();
++        let mut start_ns = None;
+         while self.resetting.load(Ordering::Acquire) == 0
+             && named.iter().any(|&id| uncancelled(&ids, id))
+         {
++            if start_ns.is_none() {
++                start_ns = trace_clock.as_mut().map(|clock| clock());
++            }
+             self.done.wait(&mut ids);
+         }
++        let start_ns = start_ns?;
++        if self.resetting.load(Ordering::Acquire) != 0
++            || named
++                .iter()
++                .any(|id| ids.get(id).is_some_and(|&(cancelled, _)| cancelled))
++        {
++            return None;
++        }
++        let end_ns = trace_clock.as_mut()?();
++        (start_ns != 0 && end_ns > start_ns).then_some((start_ns, end_ns.saturating_sub(start_ns)))
+     }
+ }
+ 
+diff --git a/crates/reims-vgpu/src/graphics/decode/library.rs b/crates/reims-vgpu/src/graphics/decode/library.rs
+index 8337c3d..a23bf7b 100644
+--- a/crates/reims-vgpu/src/graphics/decode/library.rs
++++ b/crates/reims-vgpu/src/graphics/decode/library.rs
+@@ -42,6 +42,7 @@ use reims_vgpu_graphics::wire::{
+     RgfxLibraryFromRegion, RgfxLibraryLookup, RgfxMsgHeader,
+ };
+ use reims_vgpu_vulkan::core::platform::device::GpuDevice;
++use reims_vgpu_vulkan::core::platform::types::NsErrorText;
+ use reims_vgpu_vulkan::core::platform::{Handle, Platform};
+ use reims_vgpu_vulkan::core::raise::RaiseResult;
+ use reims_vgpu_vulkan::core::sync::{Condvar, Mutex};
+@@ -534,8 +535,55 @@ pub(crate) fn make_library<P: Platform>(
+             device.new_library(bytes),
+         ),
+     };
++    library_result(job, key, made?)
++}
++
++/// A replay dependency whose contents were verified against the exact key in the pipeline entry.
++/// Keep proof and owned bytes together: no second digest on the warmup deadline.
++pub(crate) struct JournalLibrary {
++    key: (LibraryKey, u64),
++    bytes: Vec<u8>,
++}
++
++impl JournalLibrary {
++    pub(crate) fn checked(expected: LibraryKey, bytes: Vec<u8>) -> Option<Self> {
++        // The normal guest path permits an independently computed whole-key fallback.
++        // For replay that fallback must still equal the journal dependency.
++        let key = library_key(expected, &bytes).filter(|(actual, _)| *actual == expected)?;
++        Some(Self { key, bytes })
++    }
++
++    pub(crate) fn prepare<P: Platform>(
++        self,
++        decoder: &GraphicsDecoder<P>,
++        id: u64,
++    ) -> JournalLibraryJob<P> {
++        JournalLibraryJob {
++            job: decoder.prepare_library_bytes(id, self.bytes, Some(self.key.0)),
++            key: self.key,
++        }
++    }
++}
++
++pub(crate) struct JournalLibraryJob<P: Platform> {
++    job: LibraryJob<P>,
++    key: (LibraryKey, u64),
++}
++
++impl<P: Platform> JournalLibraryJob<P> {
++    pub(crate) fn make(self, device: &P::Device) -> RaiseResult<MadeLibrary<P>> {
++        let made = device.new_library(&self.job.bytes)?;
++        library_result(&self.job, Some(self.key), made)
++    }
++}
++
++fn library_result<P: Platform>(
++    job: &LibraryJob<P>,
++    key: Option<(LibraryKey, u64)>,
++    made: Result<Option<P::Library>, NsErrorText>,
++) -> RaiseResult<MadeLibrary<P>> {
+     // A nil library and a build failure both mean no usable library.
+-    let (library, refusal) = match made? {
++    let (library, refusal) = match made {
+         Ok(Some(library)) => (Some(library), None),
+         Ok(None) => (None, Some("the platform answered nil".to_owned())),
+         Err(e) => (
+@@ -968,6 +1016,22 @@ pub(crate) mod tests {
+         Sha256::digest(bytes).into()
+     }
+ 
++    #[test]
++    fn journal_library_validates_the_recorder_key_before_driver_make() {
++        let bits = b"first";
++        let covered = metallib(bits, &[(0, bits.len() as u64, sha(bits))]);
++        let content = verified_key(&covered).unwrap();
++        let other = b"other";
++        let swapped = metallib(other, &[(0, other.len() as u64, sha(other))]);
++        assert!(JournalLibrary::checked(content, swapped).is_none());
++        assert!(JournalLibrary::checked(content, covered).is_some());
++
++        let bytes = b"MTLB whole-key fallback".to_vec();
++        let whole = whole_key(&bytes).unwrap();
++        assert!(JournalLibrary::checked(whole, b"MTLB other blob".to_vec()).is_none());
++        assert!(JournalLibrary::checked(whole, bytes).is_some());
++    }
++
+     /// Two functions whose hashes match and whose bitcode covers the section: the key is the
+     /// digest of the prefix and the bytes around the section.
+     #[test]
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 68a9dc2..3cf567c 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -267,13 +267,13 @@ pub(crate) use lane::{DEFAULT_LANE_MOST, LANE_THREADS};
+ use lane::{Lane, Turn};
+ #[cfg(test)]
+ pub(crate) use library::KEY_BESIDE_MIN as TEST_KEY_BESIDE_MIN;
+-pub(crate) use library::LibraryKey;
+ #[cfg(test)]
+ pub(crate) use library::tests::{metallib as test_metallib, sha as test_sha};
+ #[cfg(test)]
+ pub(crate) use library::verified_key as test_key;
+ #[cfg(test)]
+ pub(crate) use library::whole_key as test_whole_key;
++pub(crate) use library::{JournalLibrary, LibraryKey};
+ pub(crate) use library::{
+     KeptLibrary, LibraryJob, LibraryStart, MadeLibrary, complete, make_library,
+ };
+@@ -7858,13 +7858,23 @@ impl<P: Platform> CompiledPipeline<P> {
+     /// making what the finish left again at their encode and, where that make fails too, failing
+     /// as an encode the platform refuses.
+     pub(crate) fn finish(&self, seqno: u64) -> bool {
++        self.finish_disposition(seqno).is_some()
++    }
++
++    /// Some(false) means deliberately deferred, distinct from a failed finish.
++    pub(crate) fn finish_disposition(&self, seqno: u64) -> Option<bool> {
+         let finished = match &self.handle {
+-            Some(ObjHandle::RenderPipeline(pipeline)) => refusing(|| Ok(pipeline.finish())),
+-            Some(ObjHandle::ComputePipeline(pipeline)) => refusing(|| Ok(pipeline.finish())),
+-            _ => return true,
++            Some(ObjHandle::RenderPipeline(pipeline)) => {
++                refusing(|| Ok(pipeline.finish_disposition()))
++            }
++            Some(ObjHandle::ComputePipeline(pipeline)) => {
++                refusing(|| Ok(pipeline.finish_disposition()))
++            }
++            _ => return Some(true),
+         };
+-        let Err(error) = finished.unwrap_or_else(|raise| Err(raise.to_string())) else {
+-            return true;
++        let error = match finished.unwrap_or_else(|raise| Err(raise.to_string())) {
++            Ok(ran) => return Some(ran),
++            Err(error) => error,
+         };
+         reims_vgpu_vulkan::answer::count_kind(FINISH_FAILED);
+         log::warn!(
+@@ -7874,7 +7884,7 @@ impl<P: Platform> CompiledPipeline<P> {
+              encode",
+             self.obj_id
+         );
+-        false
++        None
+     }
+ }
+ 
+diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
+index 6df4b8c..b4a0fac 100644
+--- a/crates/reims-vgpu/src/graphics/precompile.rs
++++ b/crates/reims-vgpu/src/graphics/precompile.rs
+@@ -2,10 +2,9 @@
+ 
+ //! Pipelines compiled ahead of their first use. With `REIMS_VGPU_PRECOMPILE` naming a directory,
+ //! each render or compute create the guest makes is kept there as an entry (the create with its
+-//! ids zeroed and its libraries' content keys) and each library's bytes once, by key. A `force`
+-//! file there makes the host make every entry again in the background
+-//! (`GraphicsControl::precompile`), so the store and the driver's cache are warm before the guest
+-//! asks; `stop` ends that early. `progress` says how far it got.
++//! ids zeroed and its libraries' content keys) and each library's bytes once, by key. A launcher
++//! request replays selected journal entries once in the background, until its deadline. The
++//! request-specific progress marker releases the launcher's wait.
+ //!
+ //! An entry is `MAGIC`, the form's length (u32), the form, the library count (u32), each library's
+ //! offset (u32) and key, then the first time it was seen (u64, milliseconds since the host
+@@ -13,14 +12,16 @@
+ //!
+ //! One writer thread owns the directory's contents: it writes what the host keeps, counts the
+ //! bytes, and prunes ([`prune`]) at its start, whenever a write takes the directory past
+-//! [`CAP_BYTES`], and when the replay asks. Each file a prune removes leaves the index the
++//! [`CAP_BYTES`]. Each file a prune removes leaves the index the
+ //! recording consults under the same lock, so a library or create removed is sent again the next
+ //! time it is seen; and every first sighting of a create in a run carries its bytes, so the writer
+ //! makes again an entry removed while it was on its way.
+ 
+ use std::collections::{HashMap, HashSet};
+ use std::fs;
++use std::io::{self, Read};
+ use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::sync::mpsc::{Sender, channel};
+ use std::sync::{Arc, Mutex, OnceLock};
+ use std::time::{Duration, Instant, SystemTime};
+@@ -31,12 +32,20 @@ use sha2::{Digest, Sha256};
+ use super::decode::LibraryKey;
+ 
+ pub(crate) const ENV_VAR: &str = "REIMS_VGPU_PRECOMPILE";
++pub(crate) const WARMUP_ID_ENV: &str = "REIMS_VGPU_WARMUP_ID";
++pub(crate) const WARMUP_DEADLINE_ENV: &str = "REIMS_VGPU_WARMUP_DEADLINE_NS";
++pub(crate) const PIPELINE_TRACE_ENV: &str = "REIMS_VGPU_PIPELINE_TRACE";
+ 
+ /// The context the replay's objects live in, which no guest process is given.
+ pub(crate) const CONTEXT: u32 = (1 << (64 - RGFX_CONTEXT_OBJ_ID_SHIFT)) - 1;
+ 
+ const MAGIC: &[u8; 8] = b"RVGPC001";
+ const CAP_BYTES: u64 = 128 << 20;
++const HOT_LIST_MAX_BYTES: u64 = 4096 * 66;
++const HOT_LIST_MAX_KEYS: usize = 4096;
++/// Charge each queued record for its channel node and fixed Rust headers, in
++/// addition to its payload and the retained entry-key vector.
++const QUEUE_OVERHEAD_BYTES: usize = 128;
+ const KEEP_BYTES: u64 = 96 << 20;
+ const LIMITS: Limits = Limits {
+     cap: CAP_BYTES,
+@@ -61,6 +70,7 @@ struct Limits {
+     in_flight: u64,
+ }
+ 
++#[derive(Clone)]
+ pub(crate) struct Entry {
+     pub(crate) hash: Hash,
+     pub(crate) form: Vec<u8>,
+@@ -68,9 +78,17 @@ pub(crate) struct Entry {
+     first_seen: u64,
+ }
+ 
+-pub(crate) enum Request {
+-    Force,
+-    Stop,
++pub(crate) struct Warmup {
++    pub(crate) id: String,
++    pub(crate) deadline_ns: u64,
++    pub(crate) selection: HotSelection,
++}
++
++#[derive(Default)]
++pub(crate) struct HotSelection {
++    pub(crate) entries: Vec<Entry>,
++    pub(crate) unavailable: Vec<(Hash, &'static str)>,
++    pub(crate) partial: bool,
+ }
+ 
+ enum Write {
+@@ -81,7 +99,61 @@ enum Write {
+         bytes: Vec<u8>,
+         keys: Vec<LibraryKey>,
+     },
+-    Prune,
++}
++
++/// The queue reservation lives through the writer's disk operation, so the
++/// cap covers queued and currently-written records, not just channel length.
++struct QueuedWrite {
++    write: Write,
++    _reservation: QueueReservation,
++}
++
++#[derive(Debug, Eq, PartialEq)]
++enum QueueError {
++    Full,
++    Closed,
++}
++
++struct QueueBudget {
++    limit: usize,
++    held: AtomicUsize,
++}
++
++impl QueueBudget {
++    fn new(limit: usize) -> Self {
++        Self {
++            limit,
++            held: AtomicUsize::new(0),
++        }
++    }
++
++    fn reserve(self: &Arc<Self>, bytes: usize) -> Option<QueueReservation> {
++        self.held
++            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
++                held.checked_add(bytes).filter(|next| *next <= self.limit)
++            })
++            .ok()?;
++        Some(QueueReservation {
++            budget: Arc::clone(self),
++            bytes,
++        })
++    }
++
++    #[cfg(test)]
++    fn held(&self) -> usize {
++        self.held.load(Ordering::Acquire)
++    }
++}
++
++struct QueueReservation {
++    budget: Arc<QueueBudget>,
++    bytes: usize,
++}
++
++impl Drop for QueueReservation {
++    fn drop(&mut self) {
++        self.budget.held.fetch_sub(self.bytes, Ordering::AcqRel);
++    }
+ }
+ 
+ struct Store {
+@@ -89,7 +161,8 @@ struct Store {
+     started: Instant,
+     quarantined: HashSet<Hash>,
+     index: Arc<Mutex<Index>>,
+-    writes: Sender<Write>,
++    writes: Sender<QueuedWrite>,
++    queue_budget: Arc<QueueBudget>,
+ }
+ 
+ /// What the recording consults to send each create and library once: the creates seen this run,
+@@ -124,10 +197,14 @@ static STORE: OnceLock<Option<Store>> = OnceLock::new();
+ 
+ fn store() -> Option<&'static Store> {
+     STORE
+-        .get_or_init(|| open(PathBuf::from(std::env::var_os(ENV_VAR)?)))
++        .get_or_init(|| open(configured_dir(std::env::var_os(ENV_VAR))?))
+         .as_ref()
+ }
+ 
++fn configured_dir(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
++    value.filter(|path| !path.is_empty()).map(PathBuf::from)
++}
++
+ /// Whether the host keeps entries.
+ pub(crate) fn on() -> bool {
+     store().is_some()
+@@ -152,13 +229,17 @@ fn open(dir: PathBuf) -> Option<Store> {
+         let list: String = quarantined.iter().map(|h| hex(h) + "\n").collect();
+         let _ = write_whole(&dir.join("quarantine"), list.as_bytes());
+         let _ = fs::remove_file(dir.join("current"));
+-        log::warn!(target: "reims_vgpu::graphics", "precompile: entry {} ended the host, quarantined", hex(&hash));
++        eprintln!(
++            "reims-vgpu: precompile: entry {} ended the host, quarantined",
++            hex(&hash)
++        );
+     }
+     let index = Arc::new(Mutex::new(Index {
+         seen: HashSet::new(),
+         blobs: names(&dir.join("blobs")),
+     }));
+-    let (writes, queue) = channel::<Write>();
++    let (writes, queue) = channel::<QueuedWrite>();
++    let queue_budget = Arc::new(QueueBudget::new(CAP_BYTES as usize));
+     let (at, writer_index) = (dir.clone(), Arc::clone(&index));
+     std::thread::Builder::new()
+         .name("reims-vgpu.precompile-w".into())
+@@ -170,20 +251,118 @@ fn open(dir: PathBuf) -> Option<Store> {
+         quarantined,
+         index,
+         writes,
++        queue_budget,
+     })
+ }
+ 
++impl Store {
++    fn queue_blob(&self, key: LibraryKey, bytes: &[u8]) -> Result<(), QueueError> {
++        if lock(&self.index).blobs.contains(&key) {
++            return Ok(());
++        }
++        let charge = blob_queue_charge(bytes.len()).ok_or(QueueError::Full)?;
++        let reservation = self.queue_budget.reserve(charge).ok_or(QueueError::Full)?;
++        if !lock(&self.index).blobs.insert(key) {
++            return Ok(());
++        }
++
++        if let Err(error) = self.enqueue(Write::Blob(key, bytes.to_vec()), reservation) {
++            lock(&self.index).blobs.remove(&key);
++            return Err(error);
++        }
++        Ok(())
++    }
++
++    fn queue_pipeline(
++        &self,
++        form: &[u8],
++        libraries: &[(u32, LibraryKey)],
++    ) -> Result<(), QueueError> {
++        let hash = pipeline_form_hash(form, libraries);
++        if self.quarantined.contains(&hash) || lock(&self.index).seen.contains(&hash) {
++            return Ok(());
++        }
++        let (capacity, charge) =
++            entry_queue_charge(form.len(), libraries.len()).ok_or(QueueError::Full)?;
++        let reservation = self.queue_budget.reserve(charge).ok_or(QueueError::Full)?;
++        if !lock(&self.index).seen.insert(hash) {
++            return Ok(());
++        }
++
++        let mut bytes = Vec::with_capacity(capacity);
++        bytes.extend_from_slice(MAGIC);
++        bytes.extend_from_slice(&(form.len() as u32).to_le_bytes());
++        bytes.extend_from_slice(form);
++        bytes.extend_from_slice(&(libraries.len() as u32).to_le_bytes());
++        for (at, key) in libraries {
++            bytes.extend_from_slice(&at.to_le_bytes());
++            bytes.extend_from_slice(key);
++        }
++        let ms = self.started.elapsed().as_millis() as u64;
++        bytes.extend_from_slice(&ms.to_le_bytes());
++        let keys = libraries.iter().map(|(_, key)| *key).collect();
++        if let Err(error) = self.enqueue(Write::Entry { hash, bytes, keys }, reservation) {
++            lock(&self.index).seen.remove(&hash);
++            return Err(error);
++        }
++        Ok(())
++    }
++
++    fn enqueue(&self, write: Write, reservation: QueueReservation) -> Result<(), QueueError> {
++        self.writes
++            .send(QueuedWrite {
++                write,
++                _reservation: reservation,
++            })
++            .map_err(|_| QueueError::Closed)
++    }
++}
++
++fn blob_queue_charge(bytes: usize) -> Option<usize> {
++    bytes.checked_add(QUEUE_OVERHEAD_BYTES)
++}
++
++/// Includes the entry's encoded allocation, its separately retained library
++/// keys, and fixed queue/header overhead. Rejected entries allocate no payload.
++fn entry_queue_charge(form: usize, libraries: usize) -> Option<(usize, usize)> {
++    let capacity = form
++        .checked_add(48)?
++        .checked_add(libraries.checked_mul(36)?)?;
++    let key_bytes = libraries.checked_mul(std::mem::size_of::<LibraryKey>())?;
++    let charge = capacity
++        .checked_add(key_bytes)?
++        .checked_add(QUEUE_OVERHEAD_BYTES)?;
++    Some((capacity, charge))
++}
++
++pub(crate) fn pipeline_form_hash(form: &[u8], libraries: &[(u32, LibraryKey)]) -> Hash {
++    let mut hasher = Sha256::new();
++    hasher.update(MAGIC);
++    hasher.update((form.len() as u32).to_le_bytes());
++    hasher.update(form);
++    hasher.update((libraries.len() as u32).to_le_bytes());
++    for (at, key) in libraries {
++        hasher.update(at.to_le_bytes());
++        hasher.update(key);
++    }
++    hasher.finalize().into()
++}
++
+ /// The writer: prunes, then carries out each write, counting what the directory holds and
+ /// pruning again whenever a write takes it past [`CAP_BYTES`].
+ fn write_all(
+     dir: &Path,
+     index: &Mutex<Index>,
+-    queue: std::sync::mpsc::Receiver<Write>,
++    queue: std::sync::mpsc::Receiver<QueuedWrite>,
+     limits: Limits,
+ ) {
+     let prune_here = |index: &Mutex<Index>| prune(dir, limits, index);
+     let mut total = prune_here(index);
+-    for write in queue {
++    for queued in queue {
++        let QueuedWrite {
++            write,
++            _reservation,
++        } = queued;
+         match write {
+             Write::Blob(key, bytes) => {
+                 let path = dir.join("blobs").join(hex(&key));
+@@ -214,8 +393,8 @@ fn write_all(
+                     }
+                 }
+             }
+-            Write::Prune => total = prune_here(index),
+         }
++        drop(_reservation);
+         if total > limits.cap {
+             total = prune_here(index);
+         }
+@@ -225,48 +404,211 @@ fn write_all(
+ /// Keeps the bytes of the library made under `key`, once.
+ pub(crate) fn note_library(key: LibraryKey, bytes: &[u8]) {
+     let Some(store) = store() else { return };
+-    if lock(&store.index).blobs.insert(key) {
+-        let _ = store.writes.send(Write::Blob(key, bytes.to_vec()));
+-    }
++    let _ = store.queue_blob(key, bytes);
+ }
+ 
+ /// Keeps a create's form and libraries ([`super::decode::precompile_form`]).
+ pub(crate) fn note_pipeline(form: &[u8], libraries: &[(u32, LibraryKey)]) {
+     let Some(store) = store() else { return };
+-    let mut bytes = Vec::with_capacity(form.len() + 48 + libraries.len() * 36);
+-    bytes.extend_from_slice(MAGIC);
+-    bytes.extend_from_slice(&(form.len() as u32).to_le_bytes());
+-    bytes.extend_from_slice(form);
+-    bytes.extend_from_slice(&(libraries.len() as u32).to_le_bytes());
+-    for (at, key) in libraries {
+-        bytes.extend_from_slice(&at.to_le_bytes());
+-        bytes.extend_from_slice(key);
++    let _ = store.queue_pipeline(form, libraries);
++}
++
++/// A request-scoped, one-pass selection. Do not accept a request the launcher did not reserve.
++pub(crate) fn warmup() -> Option<Warmup> {
++    let id = std::env::var(WARMUP_ID_ENV).ok()?;
++    let deadline_ns = std::env::var(WARMUP_DEADLINE_ENV).ok()?.parse().ok()?;
++    if id.len() != 40 || !id.bytes().all(|byte| byte.is_ascii_digit()) {
++        return None;
++    }
++    let store = store()?;
++    if !pending_request(&store.dir, &id) {
++        return None;
++    }
++    let unavailable = || HotSelection { partial: true, ..HotSelection::default() };
++    let selection = if monotonic_ns() >= deadline_ns {
++        unavailable()
++    } else {
++        match read_small_file(&store.dir.join("hot.list"), HOT_LIST_MAX_BYTES) {
++            Ok(list) => load_hot_entries(&store.dir, &store.quarantined, &list, deadline_ns, monotonic_ns)
++                .unwrap_or_else(|| {
++                    eprintln!("reims-vgpu: precompile request {id}: invalid hot.list");
++                    unavailable()
++                }),
++            Err(error) => {
++                eprintln!("reims-vgpu: precompile request {id}: hot.list unavailable ({})", error.kind());
++                unavailable()
++            }
++        }
++    };
++    Some(Warmup { id, deadline_ns, selection })
++}
++
++fn pending_request(directory: &Path, id: &str) -> bool {
++    read_small_file(&directory.join(format!("progress.{id}")), 256)
++        .is_ok_and(|marker| marker.trim() == format!("{id} pending"))
++}
++
++fn read_small_file(path: &Path, cap: u64) -> io::Result<String> {
++    String::from_utf8(read_warmup_file(path, cap)?)
++        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
++}
++
++fn read_warmup_file(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
++    let metadata = fs::symlink_metadata(path)?;
++    if !metadata.file_type().is_file() || metadata.len() > cap {
++        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid warmup file"));
++    }
++    let mut options = fs::OpenOptions::new();
++    options.read(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt;
++        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
++    }
++    let file = options.open(path)?;
++    if !file.metadata()?.is_file() {
++        return Err(io::Error::new(io::ErrorKind::InvalidData, "warmup file is no longer regular"));
++    }
++    let mut bytes = Vec::new();
++    file.take(cap + 1).read_to_end(&mut bytes)?;
++    if bytes.len() as u64 > cap {
++        return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized warmup file"));
+     }
+-    let hash: Hash = Sha256::digest(&bytes).into();
+-    if store.quarantined.contains(&hash) {
+-        return;
++    Ok(bytes)
++}
++
++fn load_hot_entries(
++    dir: &Path,
++    quarantined: &HashSet<Hash>,
++    hot_list: &str,
++    deadline_ns: u64,
++    mut now_ns: impl FnMut() -> u64,
++) -> Option<HotSelection> {
++    // Validate the whole bounded list before loading anything. Corruption is not a partial list.
++    let mut keys = Vec::new();
++    let mut seen = HashSet::new();
++    for (index, line) in hot_list.lines().enumerate() {
++        if index >= HOT_LIST_MAX_KEYS {
++            return None;
++        }
++        let key = parse_hot_key(line)?;
++        if seen.insert(key) {
++            keys.push(key);
++        }
++    }
++    let mut selection = HotSelection::default();
++    for key in keys {
++        let unavailable = if now_ns() >= deadline_ns {
++            "deadline_before_load"
++        } else if quarantined.contains(&key) {
++            "quarantined_entry"
++        } else {
++            match read_warmup_file(&entry_path(dir, &key), CAP_BYTES) {
++                Ok(bytes) => match parse(key, &bytes) {
++                    Some(entry) => {
++                        selection.entries.push(entry);
++                        continue;
++                    }
++                    None => "invalid_entry",
++                },
++                Err(error) if error.kind() == io::ErrorKind::NotFound => "missing_entry",
++                Err(_) => "unreadable_entry",
++            }
++        };
++        selection.unavailable.push((key, unavailable));
++    }
++    selection.partial = !selection.unavailable.is_empty() || now_ns() >= deadline_ns;
++    Some(selection)
++}
++
++fn parse_hot_key(line: &str) -> Option<Hash> {
++    if line.len() != 64
++        || !line
++            .bytes()
++            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
++    {
++        return None;
+     }
+-    if !lock(&store.index).seen.insert(hash) {
+-        return;
++    unhex(line)
++}
++
++pub(crate) fn trace_enabled() -> bool {
++    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
++        std::env::var_os(PIPELINE_TRACE_ENV).is_some_and(|value| value != "0" && !value.is_empty())
++    });
++    *ENABLED
++}
++
++fn emit_trace(enabled: bool, emit: impl FnOnce()) {
++    if enabled {
++        emit();
+     }
+-    let ms = store.started.elapsed().as_millis() as u64;
+-    bytes.extend_from_slice(&ms.to_le_bytes());
+-    let keys = libraries.iter().map(|(_, key)| *key).collect();
+-    let _ = store.writes.send(Write::Entry { hash, bytes, keys });
+ }
+ 
+-/// Every entry kept, the first seen first.
+-pub(crate) fn entries() -> Vec<Entry> {
+-    let Some(store) = store() else {
+-        return Vec::new();
++pub(crate) fn trace_pipeline(
++    hash: &Hash,
++    context: u32,
++    cache: Option<bool>,
++    wait_start_ns: u64,
++    wait_ns: u64,
++) {
++    emit_trace(trace_enabled(), || {
++        eprintln!(
++            "pipeline-trace at_ns={} key={} context={} cache={} cache_scope=journal_file driver_cache=unknown first_use_wait_start_ns={} first_use_wait_ns={}",
++            monotonic_ns(),
++            hex(hash),
++            context,
++            cache.map_or("unknown", |hit| if hit { "hit" } else { "miss" }),
++            wait_start_ns,
++            wait_ns
++        );
++    });
++}
++
++pub(crate) fn warmup_result_line(id: &str, hash: &Hash, result: &str, overrun_ns: u64) -> String {
++    format!("pipeline-warmup request={id} key={} result={result} overrun_ns={overrun_ns}", hex(hash))
++}
++
++pub(crate) fn request_progress(id: &str, state: &str, done: usize, total: usize, skipped: usize) {
++    if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) {
++        if let Some(store) = store() {
++            let mut line = format!("{id} {state} {done} {total} {skipped}");
++            line.push('\n');
++            let _ = write_whole(&store.dir.join(format!("progress.{id}")), line.as_bytes());
++        }
++    }
++}
++
++pub(crate) fn journal_contains(hash: &Hash) -> Option<bool> {
++    let store = store()?;
++    journal_entry_present(&entry_path(&store.dir, hash))
++}
++
++fn journal_entry_present(path: &Path) -> Option<bool> {
++    match fs::symlink_metadata(path) {
++        Ok(metadata) if metadata.file_type().is_file() => Some(true),
++        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
++        _ => None,
++    }
++}
++
++#[cfg(unix)]
++pub(crate) fn monotonic_ns() -> u64 {
++    let mut now = libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
+     };
+-    let mut out: Vec<Entry> = names(&store.dir.join("entries"))
+-        .into_iter()
+-        .filter(|h| !store.quarantined.contains(h))
+-        .filter_map(|h| parse(h, &fs::read(entry_path(&store.dir, &h)).ok()?))
+-        .collect();
+-    out.sort_by_key(|e| e.first_seen);
+-    out
++    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
++        return u64::MAX;
++    }
++    (now.tv_sec as u64)
++        .saturating_mul(1_000_000_000)
++        .saturating_add(now.tv_nsec as u64)
++}
++
++#[cfg(not(unix))]
++pub(crate) fn monotonic_ns() -> u64 {
++    u64::MAX
+ }
+ 
+ fn parse(hash: Hash, bytes: &[u8]) -> Option<Entry> {
+@@ -297,8 +639,13 @@ fn parse(hash: Hash, bytes: &[u8]) -> Option<Entry> {
+     })
+ }
+ 
+-pub(crate) fn blob(key: &LibraryKey) -> Option<Vec<u8>> {
+-    fs::read(store()?.dir.join("blobs").join(hex(key))).ok()
++pub(crate) fn blob(key: &LibraryKey) -> Option<super::decode::JournalLibrary> {
++    checked_blob(&store()?.dir, key)
++}
++
++fn checked_blob(dir: &Path, key: &LibraryKey) -> Option<super::decode::JournalLibrary> {
++    let bytes = read_warmup_file(&dir.join("blobs").join(hex(key)), CAP_BYTES).ok()?;
++    super::decode::JournalLibrary::checked(*key, bytes)
+ }
+ 
+ /// Marks `hash` as being made, or nothing (`None`) as being made.
+@@ -311,37 +658,6 @@ pub(crate) fn making(hash: Option<&Hash>) {
+     };
+ }
+ 
+-pub(crate) fn remove(hash: &Hash) {
+-    if let Some(store) = store() {
+-        remove_entry(&store.dir, &store.index, hash);
+-    }
+-}
+-
+-/// The app's `force` or `stop`, taken.
+-pub(crate) fn take_request() -> Option<Request> {
+-    let dir = &store()?.dir;
+-    if fs::remove_file(dir.join("stop")).is_ok() {
+-        return Some(Request::Stop);
+-    }
+-    fs::remove_file(dir.join("force"))
+-        .ok()
+-        .map(|_| Request::Force)
+-}
+-
+-pub(crate) fn progress(state: &str, done: usize, total: usize, skipped: usize) {
+-    if let Some(store) = store() {
+-        let line = format!("{state} {done} {total} {skipped}\n");
+-        let _ = write_whole(&store.dir.join("progress"), line.as_bytes());
+-    }
+-}
+-
+-/// Asks the writer to prune, after what it has queued.
+-pub(crate) fn prune_now() {
+-    if let Some(store) = store() {
+-        let _ = store.writes.send(Write::Prune);
+-    }
+-}
+-
+ /// Removes blobs no entry names that were not used for a week. Then, while the directory holds
+ /// more than `limits.cap` ([`CAP_BYTES`]), down to `limits.keep` ([`KEEP_BYTES`]): the other
+ /// blobs no entry names, the oldest first, but for the youngest of those younger than
+@@ -503,6 +819,140 @@ mod tests {
+         bytes[9] ^= 1;
+         assert!(parse(hash, &bytes).is_none());
+     }
++    #[test]
++    fn hot_list_preserves_order_deduplicates_and_ignores_missing_keys() {
++        let dir = scratch("hot-order");
++        let (first, first_bytes) = entry_bytes(&[1], &[]);
++        let (second, second_bytes) = entry_bytes(&[2], &[]);
++        fs::write(entry_path(&dir, &first), &first_bytes).unwrap();
++        fs::write(entry_path(&dir, &second), &second_bytes).unwrap();
++        let list = [hex(&second), hex(&first), hex(&second), hex(&[0x33; 32])].join("\n");
++        let selected = load_hot_entries(&dir, &HashSet::new(), &list, u64::MAX, || 0).unwrap();
++        assert!(selected.partial);
++        assert_eq!(selected.unavailable, [([0x33; 32], "missing_entry")]);
++        assert_eq!(selected.entries.iter().map(|entry| entry.hash).collect::<Vec<_>>(), vec![second, first]);
++        let _ = fs::remove_dir_all(dir);
++    }
++
++    #[test]
++    fn warmup_requires_the_launcher_pending_marker_for_this_id() {
++        let dir = scratch("warmup-pending");
++        let id = "4".repeat(40);
++        let path = dir.join(format!("progress.{id}"));
++        assert!(!pending_request(&dir, &id));
++        fs::write(&path, format!("{id} done 1 1 0\n")).unwrap();
++        assert!(!pending_request(&dir, &id));
++        fs::write(&path, format!("{} pending\n", "5".repeat(40))).unwrap();
++        assert!(!pending_request(&dir, &id));
++        fs::write(&path, format!("{id} pending\n")).unwrap();
++        assert!(pending_request(&dir, &id));
++        let _ = fs::remove_dir_all(dir);
++    }
++
++    #[test]
++    fn warmup_rejects_nonregular_files() {
++        let dir = scratch("warmup-file-types");
++        let path = dir.join("not-an-entry");
++        fs::create_dir(&path).unwrap();
++        assert_eq!(read_warmup_file(&path, 64).unwrap_err().kind(), io::ErrorKind::InvalidData);
++        let _ = fs::remove_dir_all(dir);
++    }
++
++    #[test]
++    fn invalid_or_quarantined_warmup_entry_is_never_loaded() {
++        let dir = scratch("warmup-invalid");
++        let (bad, _) = entry_bytes(&[1], &[]);
++        let (quarantined, bytes) = entry_bytes(&[2], &[]);
++        fs::write(entry_path(&dir, &bad), b"bad").unwrap();
++        fs::write(entry_path(&dir, &quarantined), bytes).unwrap();
++        let list = [hex(&bad), hex(&quarantined)].join("\n");
++        let selected = load_hot_entries(&dir, &HashSet::from([quarantined]), &list, u64::MAX, || 0).unwrap();
++        assert!(selected.partial);
++        assert!(selected.entries.is_empty());
++        assert_eq!(selected.unavailable, [(bad, "invalid_entry"), (quarantined, "quarantined_entry")]);
++        let _ = fs::remove_dir_all(dir);
++    }
++
++    #[test]
++    fn journal_hit_miss_does_not_guess_for_nonfiles() {
++        let dir = scratch("journal-presence");
++        let path = entry_path(&dir, &[0x42; 32]);
++        assert_eq!(journal_entry_present(&path), Some(false));
++        fs::write(&path, b"entry").unwrap();
++        assert_eq!(journal_entry_present(&path), Some(true));
++        fs::remove_file(&path).unwrap();
++        fs::create_dir(&path).unwrap();
++        assert_eq!(journal_entry_present(&path), None);
++        let _ = fs::remove_dir_all(dir);
++    }
++
++    #[test]
++    fn journal_blob_rejects_swapped_file_then_accepts_matching_bytes() {
++        let dir = scratch("matching-blob");
++        let bytes = b"MTLB test journal blob";
++        let key = super::super::decode::test_whole_key(bytes).unwrap();
++        let path = dir.join("blobs").join(hex(&key));
++        fs::create_dir_all(path.parent().unwrap()).unwrap();
++        fs::write(&path, b"MTLB different library").unwrap();
++        assert!(checked_blob(&dir, &key).is_none());
++        fs::write(&path, bytes).unwrap();
++        assert!(checked_blob(&dir, &key).is_some());
++        fs::File::options()
++            .write(true)
++            .open(&path)
++            .unwrap()
++            .set_len(CAP_BYTES + 1)
++            .unwrap();
++        assert!(checked_blob(&dir, &key).is_none());
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[test]
++    fn missing_hot_list_file_selects_no_entries() {
++        let dir = scratch("missing-hot-list");
++        assert_eq!(read_small_file(&dir.join("hot.list"), HOT_LIST_MAX_BYTES).unwrap_err().kind(), io::ErrorKind::NotFound);
++        assert!(load_hot_entries(&dir, &HashSet::new(), "nonsense", u64::MAX, || 0).is_none());
++        let _ = fs::remove_dir_all(dir);
++    }
++
++    #[test]
++    fn an_unrun_selected_entry_is_unchanged_after_deadline_cutoff() {
++        let dir = scratch("partial-preserves");
++        let (first, first_bytes) = entry_bytes(&[1], &[]);
++        let (unrun, unrun_bytes) = entry_bytes(&[2], &[]);
++        fs::write(entry_path(&dir, &first), &first_bytes).unwrap();
++        fs::write(entry_path(&dir, &unrun), &unrun_bytes).unwrap();
++        let list = [hex(&first), hex(&unrun)].join("\n");
++        let mut clock_calls = 0;
++        let selected = load_hot_entries(&dir, &HashSet::new(), &list, 10, || {
++            clock_calls += 1;
++            if clock_calls == 1 { 0 } else { 10 }
++        }).unwrap();
++        assert!(selected.partial);
++        assert_eq!(selected.unavailable, [(unrun, "deadline_before_load")]);
++        assert_eq!(selected.entries.iter().map(|entry| entry.hash).collect::<Vec<_>>(), vec![first]);
++        assert_eq!(fs::read(entry_path(&dir, &unrun)).unwrap(), unrun_bytes);
++        let _ = fs::remove_dir_all(dir);
++    }
++
++    #[test]
++    fn warmup_result_identifies_exact_key_and_distinguishes_outcomes() {
++        let key = [0x42; 32];
++        let full = "42".repeat(32);
++        for (result, overrun_ns) in [("made", 0), ("made", 7), ("skipped", 0), ("deadline", 9), ("not_attempted", 0)] {
++            assert_eq!(
++                warmup_result_line("123", &key, result, overrun_ns),
++                format!("pipeline-warmup request=123 key={full} result={result} overrun_ns={overrun_ns}"),
++            );
++        }
++    }
++
++    #[test]
++    fn disabled_trace_does_not_call_its_writer() {
++        let mut wrote = false;
++        emit_trace(false, || wrote = true);
++        assert!(!wrote);
++    }
+ 
+     /// A fresh directory with `entries` and `blobs`, removed by the caller.
+     fn scratch(name: &str) -> PathBuf {
+@@ -550,14 +1000,31 @@ mod tests {
+         limits: Limits,
+     ) -> (
+         Arc<Mutex<Index>>,
+-        Sender<Write>,
++        Sender<QueuedWrite>,
++        Arc<QueueBudget>,
+         std::thread::JoinHandle<()>,
+     ) {
+         let index = Arc::new(Mutex::new(Index::default()));
+         let (writes, queue) = channel();
++        let budget = Arc::new(QueueBudget::new(CAP_BYTES as usize));
+         let (at, writer_index) = (dir.to_path_buf(), Arc::clone(&index));
+         let thread = std::thread::spawn(move || write_all(&at, &writer_index, queue, limits));
+-        (index, writes, thread)
++        (index, writes, budget, thread)
++    }
++
++    fn send_write(
++        writes: &Sender<QueuedWrite>,
++        budget: &Arc<QueueBudget>,
++        write: Write,
++        charge: usize,
++    ) {
++        let reservation = budget.reserve(charge).expect("test queue budget");
++        writes
++            .send(QueuedWrite {
++                write,
++                _reservation: reservation,
++            })
++            .unwrap();
+     }
+ 
+     #[test]
+@@ -568,15 +1035,25 @@ mod tests {
+             keep: 12 << 10,
+             in_flight: 1 << 10,
+         };
+-        let (index, writes, thread) = writer(&dir, limits);
++        let (index, writes, budget, thread) = writer(&dir, limits);
+         for n in 0u32..200 {
+             let key: LibraryKey = Sha256::digest(n.to_le_bytes()).into();
+             lock(&index).blobs.insert(key);
+-            writes.send(Write::Blob(key, vec![n as u8; 300])).unwrap();
++            send_write(
++                &writes,
++                &budget,
++                Write::Blob(key, vec![n as u8; 300]),
++                blob_queue_charge(300).unwrap(),
++            );
+             let (hash, bytes) = entry_bytes(&[n as u8; 100], &[(24, key)]);
+             lock(&index).seen.insert(hash);
+             let keys = vec![key];
+-            writes.send(Write::Entry { hash, bytes, keys }).unwrap();
++            send_write(
++                &writes,
++                &budget,
++                Write::Entry { hash, bytes, keys },
++                entry_queue_charge(100, 1).unwrap().1,
++            );
+         }
+         drop(writes);
+         thread.join().unwrap();
+@@ -653,7 +1130,7 @@ mod tests {
+             keep: 1 << 19,
+             in_flight: 1 << 16,
+         };
+-        let (index, writes, thread) = writer(&dir, big);
++        let (index, writes, budget, thread) = writer(&dir, big);
+         let (hash, bytes) = entry_bytes(&[2; 40], &[(24, key)]);
+         let (lost, lost_bytes) = entry_bytes(&[4; 40], &[(24, [9; 32])]);
+         {
+@@ -670,17 +1147,25 @@ mod tests {
+             bytes: bytes.clone(),
+             keys: keys.clone(),
+         };
+-        writes.send(again).unwrap();
++        send_write(
++            &writes,
++            &budget,
++            again,
++            entry_queue_charge(40, 1).unwrap().1,
++        );
+         // One whose library has no bytes kept is not written, and is sent again at its next
+         // sighting.
+         let lost_keys = vec![[9; 32]];
+-        writes
+-            .send(Write::Entry {
++        send_write(
++            &writes,
++            &budget,
++            Write::Entry {
+                 hash: lost,
+                 bytes: lost_bytes,
+                 keys: lost_keys,
+-            })
+-            .unwrap();
++            },
++            entry_queue_charge(40, 1).unwrap().1,
++        );
+         drop(writes);
+         thread.join().unwrap();
+         assert_eq!(fs::read(entry_path(&dir, &hash)).unwrap(), bytes);
+@@ -699,8 +1184,157 @@ mod tests {
+         assert_eq!(unhex("xyz"), None);
+     }
+ 
++    fn recording_store(
++        dir: &Path,
++        limit: usize,
++    ) -> (Store, std::sync::mpsc::Receiver<QueuedWrite>) {
++        let index = Arc::new(Mutex::new(Index {
++            seen: HashSet::new(),
++            blobs: names(&dir.join("blobs")),
++        }));
++        let (writes, queue) = channel();
++        (
++            Store {
++                dir: dir.to_path_buf(),
++                started: Instant::now(),
++                quarantined: HashSet::new(),
++                index,
++                writes,
++                queue_budget: Arc::new(QueueBudget::new(limit)),
++            },
++            queue,
++        )
++    }
++
++    #[test]
++    fn oversized_blob_recording_is_not_marked_and_can_retry() {
++        let dir = scratch("bounded-blob");
++        let key = [0x44; 32];
++        let bytes = [0x55; 8];
++        let charge = blob_queue_charge(bytes.len()).unwrap();
++        let (store, queue) = recording_store(&dir, charge - 1);
++        assert_eq!(store.queue_blob(key, &bytes), Err(QueueError::Full));
++        assert!(!lock(&store.index).blobs.contains(&key));
++        assert_eq!(store.queue_budget.held(), 0);
++        drop(queue);
++        drop(store);
++
++        let (retry, queue) = recording_store(&dir, charge);
++        retry.queue_blob(key, &bytes).unwrap();
++        assert!(lock(&retry.index).blobs.contains(&key));
++        let queued = queue.recv().unwrap();
++        assert!(matches!(
++            &queued.write,
++            Write::Blob(got, data) if got == &key && data.as_slice() == &bytes
++        ));
++        drop(queued);
++        assert_eq!(retry.queue_budget.held(), 0);
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn entry_backlog_is_capped_and_an_overflowed_entry_can_retry() {
++        let dir = scratch("bounded-entry");
++        let first = [0x11; 16];
++        let second = [0x22; 16];
++        let (_, charge) = entry_queue_charge(first.len(), 0).unwrap();
++        let (store, queue) = recording_store(&dir, charge);
++        store.queue_pipeline(&first, &[]).unwrap();
++        let second_hash = pipeline_form_hash(&second, &[]);
++        let (recorded_hash, _) = entry_bytes(&second, &[]);
++        assert_eq!(second_hash, recorded_hash);
++        assert_eq!(store.queue_pipeline(&second, &[]), Err(QueueError::Full));
++        assert!(!lock(&store.index).seen.contains(&second_hash));
++        assert_eq!(store.queue_budget.held(), charge);
++
++        let first_queued = queue.recv().unwrap();
++        drop(first_queued);
++        store.queue_pipeline(&second, &[]).unwrap();
++        assert!(lock(&store.index).seen.contains(&second_hash));
++        drop(queue.recv().unwrap());
++        assert_eq!(store.queue_budget.held(), 0);
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn concurrent_reservations_never_exceed_the_journal_cap() {
++        use std::sync::Barrier;
++
++        let budget = Arc::new(QueueBudget::new(1024));
++        let gate = Arc::new(Barrier::new(8));
++        let reservations = std::thread::scope(|scope| {
++            let workers: Vec<_> = (0..8)
++                .map(|_| {
++                    let budget = Arc::clone(&budget);
++                    let gate = Arc::clone(&gate);
++                    scope.spawn(move || {
++                        gate.wait();
++                        budget.reserve(256)
++                    })
++                })
++                .collect();
++            workers
++                .into_iter()
++                .map(|worker| worker.join().unwrap())
++                .collect::<Vec<_>>()
++        });
++        assert_eq!(reservations.iter().filter(|r| r.is_some()).count(), 4);
++        assert_eq!(budget.held(), 1024);
++        drop(reservations);
++        assert_eq!(budget.held(), 0);
++    }
++
++    #[test]
++    fn disconnected_writer_clears_blob_and_entry_markers_for_retry() {
++        let blob_dir = scratch("closed-blob");
++        let key = [0x66; 32];
++        let (store, queue) = recording_store(&blob_dir, 1024);
++        drop(queue);
++        assert_eq!(store.queue_blob(key, &[0x77; 8]), Err(QueueError::Closed));
++        assert!(!lock(&store.index).blobs.contains(&key));
++        assert_eq!(store.queue_budget.held(), 0);
++        drop(store);
++        let (retry, queue) = recording_store(&blob_dir, 1024);
++        retry.queue_blob(key, &[0x77; 8]).unwrap();
++        drop(queue.recv().unwrap());
++        let _ = fs::remove_dir_all(&blob_dir);
++
++        let entry_dir = scratch("closed-entry");
++        let form = [0x88; 16];
++        let hash = pipeline_form_hash(&form, &[]);
++        let (store, queue) = recording_store(&entry_dir, 1024);
++        drop(queue);
++        assert_eq!(store.queue_pipeline(&form, &[]), Err(QueueError::Closed));
++        assert!(!lock(&store.index).seen.contains(&hash));
++        assert_eq!(store.queue_budget.held(), 0);
++        drop(store);
++        let (retry, queue) = recording_store(&entry_dir, 1024);
++        retry.queue_pipeline(&form, &[]).unwrap();
++        assert!(lock(&retry.index).seen.contains(&hash));
++        drop(queue.recv().unwrap());
++        assert_eq!(retry.queue_budget.held(), 0);
++        let _ = fs::remove_dir_all(&entry_dir);
++    }
++
+     #[test]
+     fn the_replay_context_is_the_last_one() {
+         assert_eq!(CONTEXT, 0x00ff_ffff);
+     }
+ }
++
++#[cfg(test)]
++mod configured_dir_tests {
++    use super::*;
++
++    #[test]
++    fn unset_and_empty_disable_but_relative_path_is_preserved() {
++        use std::ffi::OsString;
++
++        assert_eq!(configured_dir(None), None);
++        assert_eq!(configured_dir(Some(OsString::new())), None);
++        assert_eq!(
++            configured_dir(Some(OsString::from("relative/precompile"))),
++            Some(PathBuf::from("relative/precompile"))
++        );
++    }
++}
+diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
+index ebb87fd..f268f6d 100644
+--- a/crates/reims-vgpu/src/graphics/tests.rs
++++ b/crates/reims-vgpu/src/graphics/tests.rs
+@@ -27,6 +27,206 @@ mod settle;
+ mod stage;
+ mod trail;
+ 
++#[test]
++fn precompile_wait_stops_while_the_pool_stays_busy_until_deadline() {
++    let now = std::cell::Cell::new(10);
++    let continued = wait_for_precompile_pool_until(
++        60,
++        || now.get(),
++        |timeout| {
++            assert_eq!(timeout, Duration::from_nanos(50));
++            now.set(now.get() + timeout.as_nanos() as u64);
++            false
++        },
++    );
++    assert!(!continued);
++    assert_eq!(now.get(), 60);
++}
++
++#[test]
++fn precompile_wait_continues_when_the_pool_becomes_idle_before_deadline() {
++    let now = std::cell::Cell::new(10);
++    let continued = wait_for_precompile_pool_until(
++        100,
++        || now.get(),
++        |timeout| {
++            now.set(now.get() + timeout.as_nanos() as u64 / 2);
++            true
++        },
++    );
++    assert!(continued);
++    assert_eq!(now.get(), 55);
++}
++
++#[test]
++fn a_late_final_driver_call_is_partial_and_reports_overrun() {
++    let entries = [1];
++    let now = std::cell::Cell::new(0);
++    let (done, partial, overrun_ns) = replay_until_deadline(
++        &entries,
++        100,
++        || now.get(),
++        || true,
++        |_| {
++            now.set(150);
++            ReplayAttempt {
++                continue_pass: true,
++                driver_overrun_ns: 50,
++            }
++        },
++    );
++    assert_eq!(done, 1);
++    assert!(partial);
++    assert_eq!(overrun_ns, 50);
++}
++
++#[test]
++fn late_driver_does_not_start_the_second_entry() {
++    let entries = [1, 2];
++    let now = std::cell::Cell::new(0);
++    let mut started = Vec::new();
++    let (done, partial, overrun_ns) = replay_until_deadline(
++        &entries,
++        100,
++        || now.get(),
++        || true,
++        |entry| {
++            started.push(*entry);
++            now.set(150);
++            ReplayAttempt {
++                continue_pass: true,
++                driver_overrun_ns: 50,
++            }
++        },
++    );
++    assert_eq!(started, [1]);
++    assert_eq!(done, 1);
++    assert!(partial);
++    assert_eq!(overrun_ns, 50);
++}
++
++#[test]
++fn a_late_library_driver_call_does_not_start_its_pipeline() {
++    let entries = [1, 2];
++    let now = std::cell::Cell::new(0);
++    let mut library_started = false;
++    let mut pipeline_started = false;
++    let mut next_entry_started = false;
++    let (done, partial, overrun_ns) = replay_until_deadline(
++        &entries,
++        100,
++        || now.get(),
++        || true,
++        |entry| {
++            if *entry == 1 {
++                library_started = true;
++                now.set(150);
++                ReplayAttempt {
++                    continue_pass: false,
++                    driver_overrun_ns: 50,
++                }
++            } else {
++                pipeline_started = true;
++                next_entry_started = true;
++                ReplayAttempt {
++                    continue_pass: true,
++                    driver_overrun_ns: 0,
++                }
++            }
++        },
++    );
++    assert!(library_started);
++    assert!(!pipeline_started);
++    assert!(!next_entry_started);
++    assert_eq!(done, 0);
++    assert!(partial);
++    assert_eq!(overrun_ns, 50);
++}
++
++#[test]
++fn replay_does_not_count_deferred_driver_work_as_made() {
++    let outcome = |made, finished| finish_replayed_pipeline(made, 100, || 99, || finished);
++    assert!(matches!(outcome(true, Some(false)), Replayed::Deferred));
++    assert!(matches!(outcome(true, Some(true)), Replayed::Made));
++    assert!(matches!(outcome(true, None), Replayed::Unfinished));
++    assert!(matches!(outcome(false, Some(true)), Replayed::Unmade));
++}
++
++#[test]
++fn replay_finish_is_not_admitted_after_handle_compile_overruns() {
++    assert!(matches!(
++        finish_replayed_pipeline(true, 100, || 100, || panic!("late driver finish")),
++        Replayed::DeadlineBeforeFinish
++    ));
++}
++
++#[test]
++fn keyed_wait_ignores_pipeline_finished_before_lane_blocks() {
++    let pending = Pending::default();
++    let id = 9;
++    let ticket = pending.begin(id);
++    pending.finish(ticket);
++    assert_eq!(
++        pending.wait_on_lane(&[id], Some(|| panic!("clock used without a real wait"))),
++        None
++    );
++}
++
++#[test]
++fn keyed_wait_measures_pending_condvar_interval() {
++    let pending = Pending::default();
++    let id = 9;
++    let ticket = pending.begin(id);
++    let (started, start_received) = std::sync::mpsc::channel();
++    std::thread::scope(|scope| {
++        let pending_ref = &pending;
++        scope.spawn(move || {
++            start_received.recv().unwrap();
++            pending_ref.finish(ticket);
++        });
++        let mut first = true;
++        assert_eq!(
++            pending.wait_on_lane(
++                &[id],
++                Some(|| {
++                    if std::mem::take(&mut first) {
++                        started.send(()).unwrap();
++                        100
++                    } else {
++                        140
++                    }
++                })
++            ),
++            Some((100, 40))
++        );
++    });
++}
++
++#[test]
++fn singleton_wait_trace_uses_its_pipeline_key_and_context() {
++    let context = 7u64;
++    let obj_id = (context << RGFX_CONTEXT_OBJ_ID_SHIFT) | 9;
++    let key = [0xab; 32];
++    let traces = Mutex::new(HashMap::from([(obj_id, (key, Some(true)))]));
++    let (id, (traced_key, cache)) =
++        take_pipeline_trace_key(&traces, &[obj_id]).expect("singleton trace");
++    assert_eq!(id >> RGFX_CONTEXT_OBJ_ID_SHIFT, context);
++    assert_eq!(traced_key, key);
++    assert_eq!(cache, Some(true));
++}
++
++#[test]
++fn multi_pipeline_wait_is_not_attributed_to_one_key() {
++    let first = (1u64 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 3;
++    let second = first + 1;
++    let traces = Mutex::new(HashMap::from([
++        (first, ([1; 32], Some(false))),
++        (second, ([2; 32], Some(true))),
++    ]));
++    assert!(take_pipeline_trace_key(&traces, &[first, second]).is_none());
++    assert_eq!(traces.lock().len(), 2);
++}
++
+ /// A graphics device on the testkit's platform, with no window, raising through `raised`.
+ fn headless(raised: &Arc<AtomicU32>) -> GraphicsDevice<FakePlatform> {
+     let raised = Arc::clone(raised);
+-- 
+2.56.1
+

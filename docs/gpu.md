@@ -3785,3 +3785,14 @@ checks visibility queries across ordered input and sampled feedback. Both
 paths must return the same two sample counts (192 and 64), even though they
 split queries at different barriers. The 142-test runs on software and
 desktop hardware Vulkan passed, as did the reduced-capability runs.
+
+### Direct scanout on exynos-drm (Galaxy S24 Exynos, 24B156)
+
+The native direct window and KMS scanout on the Xclipse 940 and `exynos-drm` (2026-12-20, details and numbers in
+[s24-exynos.md](s24-exynos.md)). Samsung's gralloc refused the direct window's first allocation ("incompatible scanout
+buffer format or geometry"): `ikernel-gpuhost` now asks a refused buffer again as a CPU-readable linear one, which
+gralloc gives with 64-pixel-aligned rows (stride 4352 for 1080). The DPP then reads a linear framebuffer at width x 4
+bytes a row whatever its pitch, so the `galaxy-s24-exynos` row's `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1` makes the
+framebuffer as wide as the pitch (1088) and lets the plane's 1080-wide source rectangle crop the padding. Before the
+modeset the row also turns off the CRTC and the planes One UI's composer left on it. Phone-booted on an SM-S921B:
+a clean picture at 120 Hz on contributor builds that also included a separate memory experiment. This compatibility-only integration is not yet phone-tested.

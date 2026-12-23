@@ -4027,6 +4027,22 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         // `SETCRTC` can leave the DDIC stuck at idle One UI's 30 Hz/60 Hz VRR rate instead of switching to 120 Hz.
         // On Qualcomm 2-LM panels (`has_src_split=1`), `probe_atomic_modeset` also pairs two independent physical
         // SSPP planes (`0..w/2` + `w/2..w`) so single-SSPP 514 MHz fetch does not exceed the 8.32 ms 120 Hz TE.
+        // Galaxy S24 Exynos (exynos-drm, docs/s24-exynos.md): One UI's composer leaves the CRTC on with its layers on
+        // the other planes when the switch stops it, and the atomic modeset below sets only the primary plane. Without
+        // this the panel stayed black for a whole iKernel session with 60 frames a second committed (2026-12-20 04:42)
+        // until the power key cycled it; with it the first frame shows. The CRTC and every plane on it are turned off
+        // first (reset_crtc_for_modeset, the S26 Ultra's E2BIG recovery), then the modeset turns it on again.
+        if c.engine == config::Engine::Ikernel
+            && c.host.as_ref().is_some_and(|h| h.0.name == "galaxy-s24-exynos")
+            && res.count_connectors as usize <= connectors.len()
+        {
+            let ownership =
+                kms::exclusive_crtc_property(raw, *connector, crtc, &connectors[..res.count_connectors as usize]);
+            match ownership.and_then(|cc| kms::reset_crtc_for_modeset(raw, *connector, crtc, crtc_idx, cc)) {
+                Ok(()) => logi!("display: Exynos: CRTC {crtc} and its planes off before the modeset"),
+                Err(why) => loge!("display: Exynos: CRTC {crtc} not reset before the modeset: {why}"),
+            }
+        }
         match kms::probe_atomic_modeset(raw, *connector, crtc, crtc_idx, &mode, bufs[0].fb, src) {
             Ok((mut ms_props, primary_plane, split_note)) => {
                 if let Some(ref note) = split_note {

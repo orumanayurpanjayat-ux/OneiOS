@@ -564,6 +564,23 @@ thread_local! {
     static g_vm_read_buf: core::cell::UnsafeCell<Vec<u8>> = const { core::cell::UnsafeCell::new(Vec::new()) };
 }
 
+const kMaxRetainedReplyBuf: usize = 256 * 1024;
+
+/// Releases oversized thread-local MIG/IOKit reply buffers (> 256 KiB) after `kernel_send`
+/// has finished copying out any OOL payload, preventing permanent per-thread RSS retention.
+pub(crate) fn reclaim_oversized_reply_bufs() {
+    g_vm_read_buf.with(|cell| {
+        // SAFETY: called on the serving thread only after kernel_send has finished copying the reply.
+        let buf = unsafe { &mut *cell.get() };
+        if buf.capacity() > kMaxRetainedReplyBuf {
+            *buf = Vec::new();
+        } else {
+            buf.clear();
+        }
+    });
+    crate::iokit::reclaim_oversized_property_reply();
+}
+
 /// Builds the reply for a kernel-object request into out (capacity cap). Returns
 /// the MACH_MSG return code for the receive side (0 on success) and the reply size.
 pub fn serve(
@@ -645,7 +662,7 @@ pub fn serve(
             let which: i32 = arg(rq, 4);
             let mut kr = 0;
             if which == 3 {
-                name = ipc::kobject_port(Kobj::kIoMain, 0); // HOST_IO_MAIN_PORT
+                name = ipc::io_main_port(); // HOST_IO_MAIN_PORT (single boot-time port, iDroid #4295)
             } else {
                 kr = ipc::host_special_get(which, &mut name);
             }
@@ -824,8 +841,8 @@ pub fn serve(
             return 0;
         }
         MIG_host_get_io_main => {
-            // A new send right each time (names cached across fork would be stale).
-            let name = ipc::kobject_port(Kobj::kIoMain, 0);
+            // Single boot-time IOKit main port: a task that asks again gets its existing name + 1 ref (iDroid #4295).
+            let name = ipc::io_main_port();
             let disp = MACH_MSG_TYPE_MOVE_SEND;
             *n = r.ports(&[name], &[disp], 1, &[]);
             return 0;
@@ -994,12 +1011,19 @@ pub fn serve(
             }
             // SAFETY: this thread's own buffer; it is not touched again until the next mach_vm_read on this thread.
             let buf = unsafe { &mut *g_vm_read_buf.with(|b| b.get()) };
-            buf.clear();
+            if buf.capacity() > kMaxRetainedReplyBuf && (size as usize) <= kMaxRetainedReplyBuf {
+                *buf = Vec::new();
+            } else {
+                buf.clear();
+            }
             buf.resize(size as usize, 0);
             let l = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: size as usize };
             let rm = libc::iovec { iov_base: addr as *mut c_void, iov_len: size as usize };
             // SAFETY: process_vm_readv writes at most size bytes into buf.
             if unsafe { libc::process_vm_readv(hp, &l, 1, &rm, 1, 0) } != size as isize {
+                if buf.capacity() > kMaxRetainedReplyBuf {
+                    *buf = Vec::new();
+                }
                 *n = r.simple(1, &[]); // KERN_INVALID_ADDRESS
                 return 0;
             }
@@ -1246,6 +1270,82 @@ pub fn serve(
                     }
                 }
             }
+            *n = r.simple(kr, &[]);
+            return 0;
+        }
+        MIG_thread_policy if features::on(Feature::QosPolicy) => {
+            // (policy, baseCnt, base[baseCnt], set_limit) -> RetCode (used by pthread_setschedparam, iDroid #4428).
+            if kind != Kobj::kThread || rq.bits & MACH_MSGH_BITS_COMPLEX != 0 || rq.data_size < 12 {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            let policy: i32 = arg(rq, 0);
+            let count = arg::<u32>(rq, 4) as usize;
+            if count > qos::kPolicyBaseMax || (rq.data_size as usize) < 12 + 4 * count {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            let mut base = [0i32; qos::kPolicyBaseMax];
+            for (i, w) in base[..count].iter_mut().enumerate() {
+                *w = arg(rq, 8 + 4 * i as u32);
+            }
+            let kr = match qos::decode_thread_policy(policy, &base[..count]) {
+                Ok(change) => {
+                    threads::change_thread_state(rq.remote, change);
+                    KERN_SUCCESS
+                }
+                Err(err) => err,
+            };
+            *n = r.simple(kr, &[]);
+            return 0;
+        }
+        MIG_thread_set_policy if features::on(Feature::QosPolicy) => {
+            // (pset[port], policy, baseCnt, base[baseCnt], limitCnt, limit[limitCnt]) -> RetCode (iDroid #4428).
+            let dcnt = if rq.size >= 28 && !rq.body.is_null() {
+                // SAFETY: rq.body points to at least 4 bytes when rq.size >= 28.
+                unsafe { ptr::read_unaligned(rq.body.cast::<u32>()) }
+            } else {
+                0
+            };
+            if kind != Kobj::kThread
+                || rq.bits & MACH_MSGH_BITS_COMPLEX == 0
+                || dcnt != 1
+                || rq.nports != 1
+                || rq.ports[0] == 0
+                || rq.data_size < 12
+            {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            let policy: i32 = arg(rq, 0);
+            let base_count = arg::<u32>(rq, 4) as usize;
+            if base_count > qos::kPolicyBaseMax || (rq.data_size as usize) < 12 + 4 * base_count {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            let limit_off = 8 + 4 * base_count as u32;
+            let limit_count = arg::<u32>(rq, limit_off) as usize;
+            if limit_count > qos::kPolicyLimitMax
+                || (rq.data_size as usize) < (limit_off as usize) + 4 + 4 * limit_count
+            {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            let mut base = [0i32; qos::kPolicyBaseMax];
+            let mut limit = [0i32; qos::kPolicyLimitMax];
+            for (i, w) in base[..base_count].iter_mut().enumerate() {
+                *w = arg(rq, 8 + 4 * i as u32);
+            }
+            for (i, w) in limit[..limit_count].iter_mut().enumerate() {
+                *w = arg(rq, limit_off + 4 + 4 * i as u32);
+            }
+            let kr = match qos::decode_thread_set_policy(policy, &base[..base_count], &limit[..limit_count]) {
+                Ok(change) => {
+                    threads::change_thread_state(rq.remote, change);
+                    KERN_SUCCESS
+                }
+                Err(err) => err,
+            };
             *n = r.simple(kr, &[]);
             return 0;
         }
@@ -1550,11 +1650,18 @@ fn next_region(want: u64, start: u64, end: u64) -> Option<(u64, u64, u64, c_int,
     if want >= end {
         return None;
     }
-    if let Some((lo, hi)) = crate::regions::find(want.max(start), 1, true) {
+    let at = want.max(start);
+    if let Some((lo, hi)) = crate::regions::find(at, 1, true) {
         return Some((lo.max(start), hi.min(end), 0, libc::PROT_READ | libc::PROT_WRITE, false));
     }
-    let region = memobj::guest_region(c"/proc/self/maps", want.max(start), |r| r.prot != libc::PROT_NONE)??;
-    (region.lo < end).then_some((region.lo.max(start), region.hi.min(end), region.offset, region.prot, region.shared))
+    let (mut lo, mut hi, off, prot, shared) = memobj::host_region_fast(at, start, end)?;
+    if lo > at {
+        if let Some((nlo, nhi)) = crate::regions::find(lo, 1, true) {
+            return Some((nlo.max(start), nhi.min(end), 0, libc::PROT_READ | libc::PROT_WRITE, false));
+        }
+    }
+    crate::regions::clip(lo.max(at), &mut lo, &mut hi);
+    (lo < hi && lo < end).then_some((lo.max(start), hi.min(end), off, prot, shared))
 }
 
 /// The MIG_mach_vm_region case of serve().
@@ -1826,6 +1933,7 @@ mod tests {
                 assert!(vm::range_in_guest(p as u64, len));
                 let lo = vm::round_up(p as u64) + page;
                 assert_eq!(libc::mprotect(lo as *mut _, (2 * page) as usize, 3), 0);
+                memobj::bump_maps_gen_all();
                 for off in [4096, 8192, 2 * page - 1] {
                     ((lo + off) as *mut u8).write_volatile(1);
                 }
@@ -1849,6 +1957,7 @@ mod tests {
                     }
                 }
                 assert_eq!(libc::munmap(p, len as usize), 0);
+                memobj::bump_maps_gen_all();
             }
         }
     }
@@ -2247,5 +2356,21 @@ mod tests {
         assert_eq!(call_ti(Kobj::kThread, 0x1203, 3, 9).0, KERN_INVALID_ARGUMENT);
         assert_eq!(call_ti(Kobj::kThread, 0x1203, 99, 32).0, KERN_INVALID_ARGUMENT);
         assert_eq!(call_ti(Kobj::kTask, 0x1203, 3, 10).0, KERN_INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn reclaim_oversized_reply_bufs_shrinks_large_tls_buffers() {
+        g_vm_read_buf.with(|cell| {
+            // SAFETY: test thread exclusively owns its TLS buffer.
+            let buf = unsafe { &mut *cell.get() };
+            buf.resize(512 * 1024, 0xAB);
+            assert!(buf.capacity() > kMaxRetainedReplyBuf);
+        });
+        reclaim_oversized_reply_bufs();
+        g_vm_read_buf.with(|cell| {
+            // SAFETY: test thread exclusively owns its TLS buffer.
+            let buf = unsafe { &*cell.get() };
+            assert_eq!(buf.capacity(), 0);
+        });
     }
 }

@@ -100,6 +100,7 @@ Check the **model number and chipset**, not just the phone name. A device profil
 | [Galaxy S25](docs/s25.md) (`SM-S931B`) | 27.0.1 | Experimental. Fork boot reported; stability on current main is unverified. |
 | [Galaxy S25+](docs/s25.md) (`SM-S936B`) | 27.2.1 | Experimental. On-device sessions are documented; heat and graphics have been reported as problems. |
 | [Galaxy S26 Ultra](docs/s26.md) (`SM-S948B`) | 27.2.1 | Runs iOS 27.2.1 (24B156) with 3D acceleration through the OneOS switch and returns to One UI in place. Camera stills and 12 MP zoom, video with audio, S Pen, touch gestures, haptics, Privacy Display and thermal controls work. |
+| [Galaxy S24 Exynos](docs/s24-exynos.md) (`SM-S921B`, Exynos 2400) | 27.3, 27.2.1 (iKernel) | Experimental. Home Screen, touch and in-place return reported on contributor's builds; this compatibility-only integration has not been phone tested. Camera unverified; hosted XNU stays 2D. |
 | [Galaxy A56](docs/a56.md) (`SM-A566E`, Exynos 1580) | 16.5 | Experimental. Reached past the Lock Screen with touch on v0.1.24; stability is still limited. |
 | [Galaxy A55](docs/a55.md) (`SM-A556E`, Exynos 1480) | 16.5 | Experimental. A fork reached SpringBoard. The merged build tries Xclipse 3D by default (`gpu=auto`) and falls back to 2D; it still needs an on-device retest. |
 | [Galaxy A35](docs/a35.md) (`SM-A356B`, Exynos 1380) | 16.5 | Experimental hosted-only 2D. A fork reached the lock screen; touch and return to One UI remain unverified. |

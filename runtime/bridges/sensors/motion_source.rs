@@ -67,6 +67,7 @@ mod tests {
             found: Found { sensors: vec![(Kind::Accel, Default::default(), String::new())], ..Found::default() },
             sensors: Mutex::default(),
             hz: 20,
+            target_hz: std::sync::atomic::AtomicU32::new(0),
             coalesce_motion: false,
             batch_us: None,
             timeout: crate::sensors::Options::default().timeout,
