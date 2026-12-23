@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 /// The default build: its folder is `assets/kb/` (the one every APK since 0.5.46 has).
 pub const DEFAULT_BUILD: &str = "24A446";
 
+/// Every Apple build whose prelink pairing files are packed into `lib/kb/<BUILD>/` of the OneiOS runtime package.
+pub const BUILDS: &[&str] = &["24A446", "24B156", "24C69"];
+
 /// The folder of `build` in the fork, relative to the fork's checkout.
 pub fn folder(build: &str) -> String {
     if build == DEFAULT_BUILD {
@@ -42,7 +45,11 @@ pub fn sources(repo: &Path, build: &str) -> Result<Vec<(String, PathBuf)>> {
         .with_context(|| os.display().to_string())?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("ios-") && n.ends_with(&format!("-{build}"))))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("ios-") && n.ends_with(&format!("-{build}")))
+        })
         .collect();
     profiles.sort();
     let [profile] = profiles.as_slice() else {
@@ -57,25 +64,55 @@ pub fn sources(repo: &Path, build: &str) -> Result<Vec<(String, PathBuf)>> {
         ("pairs.json".to_string(), prelink.join(format!("pairs-{build}.json"))),
         ("stubs.json".to_string(), prelink.join(format!("stubs-{build}.json"))),
     ];
-    // kernel/prelink/build.sh's matcher folder: external/XnuPrelink, else the kernel base's submodule
-    let own = repo.join("external/XnuPrelink/fixtures");
-    let fixtures = if own.is_dir() { own } else { repo.join("external/Droid-VM-UniXNU/kits/XnuPrelink/fixtures") };
-    let mut found: Vec<PathBuf> = fs::read_dir(&fixtures)
-        .with_context(|| format!("{} (scripts/setup/get-references.sh XnuPrelink)", fixtures.display()))?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("fileset-") && n.ends_with("-symbols.json")))
-        .collect();
-    found.sort();
-    if found.is_empty() {
-        bail!("kb: no fileset-*-symbols.json in {}", fixtures.display());
+    // kernel/prelink/build.sh's matcher folder: external/XnuPrelink when there is one, else the kernel base's kit
+    // submodule. A file the first folder does not have is taken from the next (the base's submodule at b74ed7c knows
+    // two filesets, and the fork's assets carry a macOS build's third; the upstream reference's kit has it). A name
+    // found twice keeps the first copy: a kit's fileset of one build is not interchangeable with another kit's.
+    let dirs: Vec<PathBuf> = [
+        repo.join("external/XnuPrelink/fixtures"),
+        repo.join("external/Droid-VM-UniXNU/kits/XnuPrelink/fixtures"),
+        repo.join("external/UniXNU/kits/XnuPrelink/fixtures"),
+    ]
+    .into_iter()
+    .filter(|d| d.is_dir())
+    .collect();
+    if dirs.is_empty() {
+        bail!("kb: no matcher fixtures folder (scripts/setup/get-references.sh XnuPrelink)");
     }
-    for f in found {
-        out.push((format!("match/fixtures/{}", f.file_name().unwrap().to_string_lossy()), f));
+    let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for dir in &dirs {
+        for e in fs::read_dir(dir).with_context(|| dir.display().to_string())?.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("fileset-") && name.ends_with("-symbols.json") {
+                found.entry(name).or_insert_with(|| e.path());
+            }
+        }
+    }
+    if found.is_empty() {
+        bail!(
+            "kb: no fileset-*-symbols.json in {}",
+            dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
+        );
+    }
+    // Keep the prelink engine pinned independently of the supplemental
+    // reviewed fixture used by the KB package.
+    const SUPPLEMENT: &str = "fileset-26C5035r-symbols.json";
+    if !found.contains_key(SUPPLEMENT) {
+        let path = repo.join("external/XnuPrelink-kb-fixtures/fixtures").join(SUPPLEMENT);
+        if !path.is_file() {
+            bail!("kb: missing {SUPPLEMENT}; run scripts/setup/get-references.sh XnuPrelink");
+        }
+        found.insert(SUPPLEMENT.to_string(), path);
+    }
+    for (name, f) in found {
+        out.push((format!("match/fixtures/{name}"), f));
     }
     for (_, path) in &out {
         if !path.is_file() {
-            bail!("kb: {} is missing: the records of build {build} (kernel/prelink/README.md, \"Another build\")", path.display());
+            bail!(
+                "kb: {} is missing: the records of build {build} (kernel/prelink/README.md, \"Another build\")",
+                path.display()
+            );
         }
     }
     out.sort();
@@ -106,6 +143,23 @@ pub fn manifest(build: &str, files: &[(String, Vec<u8>)]) -> Result<String> {
     kb.set("kernelcache_sha256", get("kernelcache_sha256")?);
     kb.set("profile", "profile.toml");
     Ok(json::dumps(&kb, Some(1), false))
+}
+
+/// Stage `build`'s pairing files and `kb.json` into `dest` (used by `oneios-tool build package` for `lib/kb/<BUILD>/`).
+pub fn stage_to(repo: &Path, dest: &Path, build: &str) -> Result<usize> {
+    let mut files = Vec::new();
+    for (name, path) in sources(repo, build)? {
+        files.push((name, fs::read(&path).with_context(|| path.display().to_string())?));
+    }
+    let kb_json = manifest(build, &files)?;
+    files.push(("kb.json".to_string(), kb_json.into_bytes()));
+    fs::create_dir_all(dest).with_context(|| dest.display().to_string())?;
+    for (name, bytes) in &files {
+        let at = dest.join(name);
+        fs::create_dir_all(at.parent().unwrap()).with_context(|| at.display().to_string())?;
+        fs::write(&at, bytes).with_context(|| at.display().to_string())?;
+    }
+    Ok(files.len())
 }
 
 /// Write (or with `check`, compare) `build`'s folder in the fork. Prints one line per file that is (or would be)
@@ -152,9 +206,18 @@ pub fn run(repo: &Path, fork: &Path, build: &str, check: bool) -> Result<()> {
         bail!("kb: {} holds files that are not build {build}'s pairing files: {}", dir.display(), extra.join(", "));
     }
     if check && !differ.is_empty() {
-        bail!("kb: {} differs from this checkout's records of {build}: {} (oneios-tool app kb {build})", dir.display(), differ.join(", "));
+        bail!(
+            "kb: {} differs from this checkout's records of {build}: {} (oneios-tool app kb {build})",
+            dir.display(),
+            differ.join(", ")
+        );
     }
-    println!("kb: {} is build {build}'s ({} files{})", dir.display(), files.len(), if differ.is_empty() { ", none changed" } else { "" });
+    println!(
+        "kb: {} is build {build}'s ({} files{})",
+        dir.display(),
+        files.len(),
+        if differ.is_empty() { ", none changed" } else { "" }
+    );
     Ok(())
 }
 
@@ -167,21 +230,108 @@ mod tests {
         let profile = b"[ipsw]\nproduct = \"iPhone18,2\"\nbuild = \"24B156\"\n[kernel.prelink]\nkernelcache_sha256 = \"f6f3\" # pinned\n".to_vec();
         let files = vec![("pairs.json".to_string(), b"{}".to_vec()), ("profile.toml".to_string(), profile)];
         let text = manifest("24B156", &files).unwrap();
-        assert!(text.starts_with("{\n \"build\": \"24B156\",\n \"device\": \"iPhone18,2\",\n \"files\": {\n  \"pairs.json\": \"44136fa3"), "{text}");
+        assert!(
+            text.starts_with(
+                "{\n \"build\": \"24B156\",\n \"device\": \"iPhone18,2\",\n \"files\": {\n  \"pairs.json\": \"44136fa3"
+            ),
+            "{text}"
+        );
         assert!(text.ends_with("\"kernelcache_sha256\": \"f6f3\",\n \"profile\": \"profile.toml\"\n}"), "{text}");
         assert!(manifest("24A446", &files).unwrap_err().to_string().contains("build is 24B156"));
         assert_eq!(folder("24A446"), "app-android/app/src/full/assets/kb");
         assert_eq!(folder("24B156"), "app-android/app/src/full/assets/kb-24B156");
     }
 
-    /// This checkout's records make the fork's kb folders, when the fork is beside the checkout (app/).
+    // Use the tracked V54 records, but never depend on which optional checkouts are in external/.
+    fn fixture(tag: &str) -> oneios_common::job::Temp {
+        let root = std::env::temp_dir().join(format!("oneios-kb-{tag}-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let cleanup = oneios_common::job::temp(&root);
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        for (build, version) in [("24A446", "27.0.1"), ("24B156", "27.2.1"), ("24C69", "27.3")] {
+            for name in [
+                format!("kernel/unixnu/profiles/os/ios-{version}-{build}/profile.toml"),
+                format!("kernel/prelink/reviewed-{build}-v54.json"),
+                format!("kernel/prelink/lead/reviewed-lead-{build}-v54.json"),
+                format!("kernel/prelink/user/reviewed-user-{build}-v54.json"),
+                format!("kernel/prelink/pairs-{build}.json"),
+                format!("kernel/prelink/stubs-{build}.json"),
+            ] {
+                let dest = root.join(&name);
+                fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                fs::copy(checkout.join(name), dest).unwrap();
+            }
+        }
+        cleanup
+    }
+
     #[test]
     fn every_build_has_its_records() {
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
-        for build in ["24A446", "24B156"] {
-            let files = sources(&repo, build).unwrap();
-            assert!(files.iter().any(|(n, _)| n == "match/fixtures/fileset-24A446-symbols.json"), "{build}");
-            assert_eq!(files.len(), 9, "{build}: {files:?}");
+        let repo = fixture("pinned");
+        let primary = repo.path().join("external/XnuPrelink/fixtures");
+        fs::create_dir_all(&primary).unwrap();
+        // XnuPrelink 9b950f2 has two fixtures. A later revision adds a macOS fileset.
+        fs::write(primary.join("fileset-23F84-symbols.json"), b"{}").unwrap();
+        fs::write(primary.join("fileset-24A446-symbols.json"), b"{}").unwrap();
+        fs::write(primary.join("notes.txt"), b"ignored").unwrap();
+        let supplement = repo.path().join("external/XnuPrelink-kb-fixtures/fixtures");
+        fs::create_dir_all(&supplement).unwrap();
+        fs::write(supplement.join("fileset-26C5035r-symbols.json"), b"{}").unwrap();
+        // Only the reviewed supplement is eligible from this checkout.
+        fs::write(supplement.join("fileset-other-symbols.json"), b"ignored").unwrap();
+        for &build in BUILDS {
+            let dest = repo.path().join(build);
+            stage_to(repo.path(), &dest, build).unwrap();
+            let kb: serde_json::Value = serde_json::from_slice(&fs::read(dest.join("kb.json")).unwrap()).unwrap();
+            assert_eq!(kb["build"], build);
+            let names = kb["files"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>();
+            assert_eq!(
+                names,
+                [
+                    "lead.json",
+                    "match/fixtures/fileset-23F84-symbols.json",
+                    "match/fixtures/fileset-24A446-symbols.json",
+                    "match/fixtures/fileset-26C5035r-symbols.json",
+                    "pairs.json",
+                    "profile.toml",
+                    "reviewed.json",
+                    "stubs.json",
+                    "user.json"
+                ]
+            );
         }
+
+        let fallback = repo.path().join("external/UniXNU/kits/XnuPrelink/fixtures");
+        fs::create_dir_all(&fallback).unwrap();
+        fs::write(fallback.join("fileset-24A446-symbols.json"), b"duplicate").unwrap();
+        fs::write(fallback.join("fileset-26C5035r-symbols.json"), b"{}").unwrap();
+        for &build in BUILDS {
+            let files: BTreeMap<_, _> = sources(repo.path(), build).unwrap().into_iter().collect();
+            assert_eq!(
+                files["match/fixtures/fileset-24A446-symbols.json"],
+                primary.join("fileset-24A446-symbols.json")
+            );
+            assert_eq!(
+                files["match/fixtures/fileset-26C5035r-symbols.json"],
+                fallback.join("fileset-26C5035r-symbols.json")
+            );
+        }
+    }
+
+    #[test]
+    fn missing_pairing_inputs_are_reported() {
+        let repo = fixture("missing");
+        let error = || sources(repo.path(), DEFAULT_BUILD).unwrap_err().to_string();
+        assert!(error().contains("no matcher fixtures folder"));
+        let dir = repo.path().join("external/XnuPrelink/fixtures");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(error().contains("no fileset-*-symbols.json"));
+        fs::write(dir.join("fileset-24A446-symbols.json"), b"{}").unwrap();
+        let missing = error();
+        assert!(missing.contains("missing fileset-26C5035r-symbols.json"), "{missing}");
+        assert!(missing.contains("scripts/setup/get-references.sh XnuPrelink"), "{missing}");
+        fs::write(dir.join("fileset-26C5035r-symbols.json"), b"{}").unwrap();
+        fs::remove_file(repo.path().join("kernel/prelink/pairs-24A446.json")).unwrap();
+        assert!(error().contains("pairs-24A446.json is missing"));
     }
 }

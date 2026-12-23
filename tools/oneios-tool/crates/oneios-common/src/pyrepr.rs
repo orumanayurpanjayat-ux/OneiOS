@@ -60,7 +60,11 @@ pub fn repr_value(v: &Value) -> String {
             if f.is_nan() {
                 "nan".into()
             } else if f.is_infinite() {
-                if *f > 0.0 { "inf".into() } else { "-inf".into() }
+                if *f > 0.0 {
+                    "inf".into()
+                } else {
+                    "-inf".into()
+                }
             } else {
                 format!("{f:?}")
             }
@@ -99,4 +103,3 @@ pub fn truthy(v: Option<&Value>) -> bool {
         Some(Value::Dict(d)) => !d.is_empty(),
     }
 }
-

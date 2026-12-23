@@ -73,6 +73,10 @@ pub struct State {
 pub struct Stand {
     pub driver: &'static str,
     pub chunks: Chunks,
+    pub dev_info: InfoDevice,
+    pub gb_addr_config: u32,
+    pub gfx_ver: (u32, u32),
+    pub rings: Vec<(u32, u32)>,
     st: Mutex<State>,
     /// the stand-in's descriptors (one per open), closed when the renderer drops theirs: tracked by a dup each
     held: Mutex<HashMap<RawFd, OwnedFd>>,
@@ -106,13 +110,69 @@ pub fn device() -> InfoDevice {
     }
 }
 
+/// Real Galaxy A56 (SM-A566E, Exynos 1580 s5e8855, Samsung Xclipse 540) hardware values from Issue #98's xnuhost.log.
+pub fn a56_device() -> InfoDevice {
+    InfoDevice {
+        device_id: 0x73a0,
+        chip_rev: 0,
+        external_rev: 0,
+        pci_rev: 0,
+        family: AMDGPU_FAMILY_XCLIPSE, // 147 (0x93)
+        num_shader_engines: 1,
+        num_shader_arrays_per_engine: 1,
+        gpu_counter_freq: 100_000,
+        max_engine_clock: 1_300_000,
+        cu_active_number: 4,
+        cu_ao_mask: 0xf,
+        cu_bitmap: [[0xf, 0, 0, 0], [0; 4], [0; 4], [0; 4]],
+        num_rb_pipes: 4,
+        enabled_rb_pipes_mask: 0xf,
+        ids_flags: 1,
+        virtual_address_offset: 0x800_0000,
+        virtual_address_max: 0x8000_0000_0000,
+        virtual_address_alignment: 4096,
+        pte_fragment_size: 2 << 20,
+        gart_page_size: 4096,
+        vram_type: 8,
+        vram_bit_width: 64,
+        high_va_offset: 0xffff_8000_0000_0000,
+        high_va_max: 0xffff_ffff_f800_0000,
+        ..Default::default()
+    }
+}
+
 pub const GB_ADDR_CONFIG: u32 = 0x0000_0544;
+pub const A56_GB_ADDR_CONFIG: u32 = 0x0000_0142;
 /// GFX 1 ring, COMPUTE 4, DMA 2 (an RDNA3's shape): virtio rings 1, 2-5, 6-7
 pub const RINGS: [(u32, u32); 3] = [(0, 0x1), (1, 0xf), (2, 0x3)];
+/// Real Galaxy A56 Xclipse 540 rings: GFXx4 (0xf), COMPUTEx3 (0x7), 0 SDMA rings (7 virtio rings).
+pub const A56_RINGS: [(u32, u32); 2] = [(0, 0xf), (1, 0x7)];
 
 impl Stand {
     pub fn new(driver: &'static str, chunks: Chunks) -> Arc<Stand> {
-        Arc::new(Stand { driver, chunks, st: Mutex::new(State::default()), held: Mutex::new(HashMap::new()) })
+        Arc::new(Stand {
+            driver,
+            chunks,
+            dev_info: device(),
+            gb_addr_config: GB_ADDR_CONFIG,
+            gfx_ver: (11, 0),
+            rings: RINGS.to_vec(),
+            st: Mutex::new(State::default()),
+            held: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn new_a56(chunks: Chunks) -> Arc<Stand> {
+        Arc::new(Stand {
+            driver: "amdgpu",
+            chunks,
+            dev_info: a56_device(),
+            gb_addr_config: A56_GB_ADDR_CONFIG,
+            gfx_ver: (11, 0),
+            rings: A56_RINGS.to_vec(),
+            st: Mutex::new(State::default()),
+            held: Mutex::new(HashMap::new()),
+        })
     }
 
     pub fn st(&self) -> MutexGuard<'_, State> {
@@ -254,21 +314,25 @@ impl Dev for Stand {
                     let as_bytes = |p: *const u8, n: usize| std::slice::from_raw_parts(p, n).to_vec();
                     match q.query {
                         AMDGPU_INFO_DEV_INFO => {
-                            let d = device();
+                            let d = self.dev_info;
                             put(&as_bytes((&d as *const InfoDevice).cast(), std::mem::size_of::<InfoDevice>()));
                             Ok(())
                         }
-                        AMDGPU_INFO_HW_IP_INFO => match RINGS.iter().find(|r| r.0 == q.arg[0]) {
+                        AMDGPU_INFO_HW_IP_INFO => match self.rings.iter().find(|r| r.0 == q.arg[0]) {
                             Some(&(_, mask)) => {
-                                let h =
-                                    InfoHwIp { hw_ip_version_major: 11, available_rings: mask, ..Default::default() };
+                                let h = InfoHwIp {
+                                    hw_ip_version_major: self.gfx_ver.0,
+                                    hw_ip_version_minor: self.gfx_ver.1,
+                                    available_rings: mask,
+                                    ..Default::default()
+                                };
                                 put(&as_bytes((&h as *const InfoHwIp).cast(), std::mem::size_of::<InfoHwIp>()));
                                 Ok(())
                             }
                             None => einval,
                         },
                         AMDGPU_INFO_READ_MMR_REG if q.arg[0] == 0x263e => {
-                            put(&GB_ADDR_CONFIG.to_le_bytes());
+                            put(&self.gb_addr_config.to_le_bytes());
                             Ok(())
                         }
                         AMDGPU_INFO_VRAM_GTT => {

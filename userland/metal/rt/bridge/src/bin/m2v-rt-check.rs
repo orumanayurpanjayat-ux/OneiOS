@@ -18,7 +18,7 @@ static FIXTURE_AIR: &[u8] = include_bytes!(env!("NMB_FIXTURE_AIR"));
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let Some(path) = args.get(1) else {
-        eprintln!("usage: m2v-rt-check DRIVER.so|DRIVER.dylib [--floor-only]");
+        eprintln!("usage: m2v-rt-check DRIVER.so|DRIVER.dylib [--floor-only | --census FILE... [--census-threads WxHxD] | --pair LIB VERTEX FRAGMENT [FORMAT...] [--raw] | --selftest [--qc FILE]]");
         return ExitCode::from(2);
     };
     let floor_only = args.iter().any(|a| a == "--floor-only");
@@ -55,18 +55,33 @@ fn main() -> ExitCode {
         match physical.check() {
             Ok(caps) => {
                 println!("{name}: above the floor");
-                println!("  float16 {} storage_read_without_format {} int64 atomics buffer {} shared {} float64 {}",
-                    caps.float16, caps.storage_read_without_format, caps.buffer_int64_atomics,
-                    caps.shared_int64_atomics, caps.float64);
-                println!("  maximal_reconvergence {} subgroup_uniform_control_flow {} texel_offset_operand {} attachment_reads {} feedback_loop {}",
+                println!(
+                    "  float16 {} storage_read_without_format {} int64 atomics buffer {} shared {} float64 {}",
+                    caps.float16,
+                    caps.storage_read_without_format,
+                    caps.buffer_int64_atomics,
+                    caps.shared_int64_atomics,
+                    caps.float64
+                );
+                println!("  maximal_reconvergence {} subgroup_uniform_control_flow {} texel_offset_operand {} attachment_reads {} feedback_loop {} feedback_loop_dynamic {} dynamic_rendering_local_read {} rasterization_order_color_access {}",
                     caps.maximal_reconvergence, caps.subgroup_uniform_control_flow, caps.texel_offset_operand,
-                    caps.attachment_reads, caps.feedback_loop);
-                println!("  indirect command buffers (VK_EXT_device_generated_commands): {}",
-                    match caps.indirect_commands { Some(l) => format!("{l:?}"), None => "no: refused (IndirectCommandsKind::Extension)".into() });
+                    caps.attachment_reads, caps.feedback_loop, caps.feedback_loop_dynamic,
+                    caps.dynamic_rendering_local_read, caps.rasterization_order_color_access);
+                println!(
+                    "  indirect command buffers (VK_EXT_device_generated_commands): {}",
+                    match caps.indirect_commands {
+                        Some(l) => format!("{l:?}"),
+                        None => "no: refused (IndirectCommandsKind::Extension)".into(),
+                    }
+                );
                 let exts: Vec<String> = caps.extensions.iter().map(|e| e.to_string_lossy().into_owned()).collect();
                 println!("  device extensions enabled: {}", exts.join(" "));
                 for (i, t) in caps.memory.memory_types[..caps.memory.memory_type_count as usize].iter().enumerate() {
-                    println!("  memory type {i}: heap {} flags {:#x} (1 device-local, 2 host-visible, 4 coherent, 8 cached)", t.heap_index, t.property_flags.as_raw());
+                    println!(
+                        "  memory type {i}: heap {} flags {:#x} (1 device-local, 2 host-visible, 4 coherent, 8 cached)",
+                        t.heap_index,
+                        t.property_flags.as_raw()
+                    );
                 }
                 if chosen.is_none() {
                     chosen = Some(physical.clone());
@@ -83,7 +98,21 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if let Some(at) = args.iter().position(|a| a == "--census") {
-        return census_all(&physical, &args[at + 1..]);
+        let threads = match args.iter().position(|a| a == "--census-threads") {
+            Some(t) => match args.get(t + 1).and_then(|s| parse_size(s)) {
+                Some(size) => Some(size),
+                None => {
+                    eprintln!("m2v-rt-check: --census-threads WxHxD (e.g. 1024x1x1)");
+                    return ExitCode::from(2);
+                }
+            },
+            None => None,
+        };
+        let files: Vec<String> = args[at + 1..].iter().take_while(|a| !a.starts_with("--")).cloned().collect();
+        return census_all(&physical, &files, threads);
+    }
+    if let Some(at) = args.iter().position(|a| a == "--pair") {
+        return pair(&physical, &args[at + 1..]);
     }
     match compute(&physical) {
         Ok(0) => {
@@ -107,7 +136,8 @@ fn compute(physical: &rt::PhysicalDevice) -> Result<u32, String> {
     let device = rt::Device::new(physical, rt::DeviceOptions::default()).map_err(e)?;
     let library = rt::Library::from_air(FIXTURE_AIR).map_err(|x| format!("library: {x}"))?;
     let function = library.function("scale_and_offset").map_err(|x| format!("function: {x}"))?;
-    let descriptor = rt::ComputePipelineDescriptor::new(rt::StageSource::Function(rt::FunctionDescriptor::new(function)));
+    let descriptor =
+        rt::ComputePipelineDescriptor::new(rt::StageSource::Function(rt::FunctionDescriptor::new(function)));
     let state = device
         .new_compute_pipeline_state(&descriptor, |samplers| Ok(vec![0; samplers.len()]))
         .map_err(|x| format!("pipeline: {x}"))?;
@@ -142,13 +172,22 @@ fn compute(physical: &rt::PhysicalDevice) -> Result<u32, String> {
         return Err(format!("{:?} {:?}", command_buffer.status(), command_buffer.error()));
     }
     // SAFETY: the buffer holds COUNT floats and its work completed.
-    let values = unsafe { std::slice::from_raw_parts(output.contents().ok_or("no contents")?.cast::<f32>().as_ptr(), COUNT) };
+    let values =
+        unsafe { std::slice::from_raw_parts(output.contents().ok_or("no contents")?.cast::<f32>().as_ptr(), COUNT) };
     Ok(values.iter().enumerate().filter(|(i, v)| **v != 3.0 * *i as f32).count() as u32)
 }
 
-/// `--census FILE...`: each library's census on one device; every failure listed. Exit 0 when no
+/// `WxHxD` as a threadgroup size.
+fn parse_size(text: &str) -> Option<[u32; 3]> {
+    let mut parts = text.split('x').map(|p| p.parse::<u32>().ok().filter(|&n| n > 0));
+    let size = [parts.next()??, parts.next().unwrap_or(Some(1))?, parts.next().unwrap_or(Some(1))?];
+    parts.next().is_none().then_some(size)
+}
+
+/// `--census FILE...`: each library's census on one device; every failure listed. With `--census-threads
+/// WxHxD`, each kernel's pipeline at that threadgroup size too (`census::census`). Exit 0 when no
 /// kernel or pair failed.
-fn census_all(physical: &rt::PhysicalDevice, files: &[String]) -> ExitCode {
+fn census_all(physical: &rt::PhysicalDevice, files: &[String], threads: Option<[u32; 3]>) -> ExitCode {
     let mut options = rt::DeviceOptions::default();
     options.pipeline_cache_dir = std::env::var_os("M2V_CHECK_CACHE").map(Into::into);
     let device = match rt::Device::new(physical, options) {
@@ -175,14 +214,20 @@ fn census_all(physical: &rt::PhysicalDevice, files: &[String]) -> ExitCode {
                 continue;
             }
         };
-        match adreno_metal_bridge_rt::census::census(&device, &indices, &bytes) {
+        match adreno_metal_bridge_rt::census::census(&device, &indices, &bytes, threads) {
             Ok(c) => {
-                println!("census {file}: {} functions, kernels {} ok {} failed, pairs {} ok {} failed, tile functions {}, {} ms",
-                    c.functions, c.kernels_ok, c.kernels_failed, c.pairs_ok, c.pairs_failed, c.tiles, c.time.as_millis());
+                println!("census {file}: {} functions, kernels {} ok {} failed, pairs {} ok {} failed, tile functions {}, constants: {} declare, {} dictionaries refused, {} ms",
+                    c.functions, c.kernels_ok, c.kernels_failed, c.pairs_ok, c.pairs_failed, c.tiles, c.with_constants, c.dictionaries_failed, c.time.as_millis());
+                if let Some([x, y, z]) = threads {
+                    println!(
+                        "  at {x}x{y}x{z}: {} made, {} refused by the driver, {} with no pipeline of their own at that size",
+                        c.sized_ok, c.sized_failed, c.sized_none
+                    );
+                }
                 for (name, why) in &c.failures {
                     println!("  failed {name}: {why}");
                 }
-                failed += c.kernels_failed + c.pairs_failed;
+                failed += c.kernels_failed + c.pairs_failed + c.dictionaries_failed;
             }
             Err(why) => {
                 println!("census {file}: {why}");
@@ -190,7 +235,84 @@ fn census_all(physical: &rt::PhysicalDevice, files: &[String]) -> ExitCode {
             }
         }
     }
-    if failed == 0 { ExitCode::SUCCESS } else { ExitCode::from(1) }
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// `--pair LIB VERTEX FRAGMENT [FORMAT...]`: one pair of LIB made with each FORMAT (a Metal name,
+/// `MTLPixelFormatBGRA8Unorm`, or its number) as the one color attachment; with no FORMAT, every
+/// pixel format the runtime names. Each format as the plug-in holds it (`abi::stored`); with `--raw`, as rt is asked
+/// (its own refusals). Each answer printed whole. Exit 0 when every format asked for
+/// was made (with no FORMAT: when at least one was).
+fn pair(physical: &rt::PhysicalDevice, rest: &[String]) -> ExitCode {
+    let as_bridge = !rest.iter().any(|a| a == "--raw");
+    let rest: Vec<String> = rest.iter().filter(|a| *a != "--raw").cloned().collect();
+    let [lib, vertex, fragment, wanted @ ..] = rest.as_slice() else {
+        eprintln!("usage: m2v-rt-check DRIVER --pair LIB VERTEX FRAGMENT [FORMAT...] [--raw]");
+        return ExitCode::from(2);
+    };
+    let mut formats = Vec::new();
+    for w in wanted {
+        let found = w.parse::<u32>().ok().and_then(|n| rt::PixelFormat::try_from(n).ok()).or_else(|| {
+            rt::PixelFormat::from_name(w).or_else(|| rt::PixelFormat::from_name(&format!("MTLPixelFormat{w}")))
+        });
+        match found {
+            Some(f) => formats.push(f),
+            None => {
+                eprintln!("m2v-rt-check: no pixel format {w}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let all = formats.is_empty();
+    if all {
+        formats = rt::PixelFormat::ALL.to_vec();
+    }
+    let device = match rt::Device::new(physical, rt::DeviceOptions::default()) {
+        Ok(device) => device,
+        Err(why) => {
+            println!("device: {why}");
+            return ExitCode::from(1);
+        }
+    };
+    let indices = match adreno_metal_bridge_rt::indices::Indices::grant(&device) {
+        Ok(indices) => indices,
+        Err(why) => {
+            println!("grants: {why}");
+            return ExitCode::from(1);
+        }
+    };
+    let bytes = match std::fs::read(lib) {
+        Ok(bytes) => bytes,
+        Err(why) => {
+            println!("{lib}: {why}");
+            return ExitCode::from(1);
+        }
+    };
+    let answers =
+        match adreno_metal_bridge_rt::census::pair(&device, &indices, &bytes, vertex, fragment, &formats, as_bridge) {
+            Ok(answers) => answers,
+            Err(why) => {
+                println!("pair {vertex}+{fragment}: {why}");
+                return ExitCode::from(1);
+            }
+        };
+    let made = answers.iter().filter(|(_, _, r)| r.is_ok()).count();
+    for (format, variant, answer) in &answers {
+        match answer {
+            Ok(()) => println!("pair {vertex}+{fragment} {} ({}) {variant}: made", format.name(), format.as_raw()),
+            Err(why) => println!("pair {vertex}+{fragment} {} ({}) {variant}: {why}", format.name(), format.as_raw()),
+        }
+    }
+    println!("pair {vertex}+{fragment}: {made} of {} attachments made (each format plain, blended, alpha-masked, colour-masked)", answers.len());
+    if (all && made > 0) || (!all && made == answers.len()) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
 }
 
 /// `--selftest [--qc FILE]`: the plug-in's nmb_selftest steps through the bridge's own device open (compute, render, a render
@@ -213,5 +335,9 @@ fn selftest(path: &str, qc: Option<&String>) -> ExitCode {
     println!("selftest {:#x} ({} ms): compute_bad {} render_bad {} import_bad {} qc functions {} kernels {} ok {} failed, pairs {} ok {} failed{}",
              code, t.elapsed().as_millis(), out.compute_bad, out.render_bad, out.import_bad, out.qc_functions, out.qc_kernels_ok,
              out.qc_kernels_failed, out.qc_pairs_ok, out.qc_pairs_failed, if message.is_empty() { String::new() } else { format!(": {message}") });
-    if code == 0 && out.compute_bad == 0 && out.render_bad == 0 && out.import_bad == 0 { ExitCode::SUCCESS } else { ExitCode::from(1) }
+    if code == 0 && out.compute_bad == 0 && out.render_bad == 0 && out.import_bad == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
 }

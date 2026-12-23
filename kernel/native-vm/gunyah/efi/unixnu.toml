@@ -1,0 +1,15 @@
+version = 1
+
+[boot]
+timeout = 0
+
+[[driver]]
+path = "Payloads/DarwinBoot.efi"
+connect = false
+
+[[entry]]
+id = "oneos-ios"
+type = "xnu"
+title = "OneOS iOS 27.0.1 (Gunyah EL1 + Adreno 830)"
+path = "Payloads/kernel.kc"
+args = "serial=3 vgpu-3d=1 use_contiguous_hint=0 interrupt-masked-debug-mode=0 sched_preemption_disable_debug_mode=0 kt_fixed_zones=120 -no_slto_panic tlto_us=0 sheng-smp=1 armcpu-self-ipi=1 armcpu-spi-ipi=1 armcpu-spi-edge=1 native-source-storage=1 sheng-no-lc=1 owner-staged-apps=1 offline-legacy-unit-scale=3 sheng-vsync=120 sheng-vsync-grid=1 droidvm-timebase-hz=24000000 droidvm-cpufreq-hold=8000 droidvm-vt-paravirt=1 oneios-button-haptics=1 oneios-motion=15 oneios-als-spu=1 oneios-baro=1 oneios-prox=1 owner-hide-vmm=wifip2pd,airplayd oneios-malloc-reclaim=backboardd,SpringBoard oneios-disable-jobs-add=com.apple.analyticsd oneios-feature-off=CoreLocation/CLAutoCohort,Sharing/ni_estimator"

@@ -14,6 +14,9 @@
 //! No smaps or smaps_rollup: that read walks a process's page tables under its mmap lock, which would stall the iOS
 //! tasks' maps and unmaps in a session. The cost on the phone is three `ps`, one `cat`, one `grep` and one `getprop`.
 
+//! --threads PID uses a separate two-sample top read. Optional --sample uses
+//! a short-lived private simpleperf file for that native guest only.
+
 use crate::adb::{Adb, STAGE};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -93,6 +96,8 @@ pub struct Proc {
     pub comm: String,
     pub kernel: bool,
     pub threads: u64,
+    /// Kernel start ticks disambiguate a PID reused between snapshots.
+    pub start_ticks: Option<u64>,
     /// utime + stime + cutime + cstime at each snapshot: the process and the children it waited for
     pub ticks: [Option<u64>; 2],
     pub uid: Option<u32>,
@@ -143,7 +148,16 @@ fn parse_cpu_times(line: &str) -> Option<CpuTimes> {
         return None;
     }
     let g = |i: usize| n.get(i).copied().unwrap_or(0);
-    Some(CpuTimes { user: g(0), nice: g(1), system: g(2), idle: g(3), iowait: g(4), irq: g(5), softirq: g(6), steal: g(7) })
+    Some(CpuTimes {
+        user: g(0),
+        nice: g(1),
+        system: g(2),
+        idle: g(3),
+        iowait: g(4),
+        irq: g(5),
+        softirq: g(6),
+        steal: g(7),
+    })
 }
 
 /// What the phone's script printed, as a table. Lines that are not understood are skipped.
@@ -188,6 +202,11 @@ pub fn parse(out: &str) -> Capture {
                     }
                 } else if let Some((pid, comm, rest)) = parse_stat(line) {
                     let p = c.procs.entry(pid).or_default();
+                    let start = rest[19].parse::<u64>().ok();
+                    if snap == 1 && (start.is_none() || p.start_ticks != start) {
+                        p.ticks[0] = None;
+                    }
+                    p.start_ticks = start;
                     p.pid = pid;
                     p.comm = comm;
                     p.ppid = rest[1].parse().unwrap_or(0);
@@ -364,7 +383,25 @@ pub fn program(command: &str) -> &str {
 pub fn role(service: &str, name: &str) -> &'static str {
     let s = format!("{} {}", service.to_ascii_lowercase(), name.to_ascii_lowercase());
     let has = |words: &[&str]| words.iter().any(|w| s.contains(w));
-    if has(&["qseecom", "tzdaemon", "vaultkeeper", "keymint", "keymaster", "gatekeeper", "weaver", "tlc_", ".tlc", "secure_element", "strongbox", "authsecret", "hermes", "widevine", "hardware.drm", "ssgtzd", "spdaemon"]) {
+    if has(&[
+        "qseecom",
+        "tzdaemon",
+        "vaultkeeper",
+        "keymint",
+        "keymaster",
+        "gatekeeper",
+        "weaver",
+        "tlc_",
+        ".tlc",
+        "secure_element",
+        "strongbox",
+        "authsecret",
+        "hermes",
+        "widevine",
+        "hardware.drm",
+        "ssgtzd",
+        "spdaemon",
+    ]) {
         return "keep: keys and the TEE (never touched)";
     }
     if has(&["surfaceflinger"]) {
@@ -415,7 +452,22 @@ pub fn role(service: &str, name: &str) -> &'static str {
     if has(&["thermal", "health", "charger"]) {
         return "keep: thermal and charge limits";
     }
-    if has(&["servicemanager", "ueventd", "logd", "lmkd", "vold", "keystore", "apexd", "adbd", "ksud", "tombstoned", "watchdogd", "property"]) || name == "init" || name.starts_with("init ") {
+    if has(&[
+        "servicemanager",
+        "ueventd",
+        "logd",
+        "lmkd",
+        "vold",
+        "keystore",
+        "apexd",
+        "adbd",
+        "ksud",
+        "tombstoned",
+        "watchdogd",
+        "property",
+    ]) || name == "init"
+        || name.starts_with("init ")
+    {
         return "keep: the way back";
     }
     if has(&["ril", "radio", "ims", "netmgrd", "qmi", "modem", "atfwd", "port-bridge", "cnd"]) {
@@ -454,7 +506,9 @@ pub fn render(c: &Capture, sort: Sort, top: usize, kernel: bool) -> String {
     }
     // the CPU span: ticks of all CPUs between the two snapshots; one CPU's share of them is 100 %
     let span = match (c.cpu[0], c.cpu[1]) {
-        (Some(a), Some(b)) if b.total() > a.total() && c.ncpu > 0 => Some((a, b, (b.total() - a.total()) as f64 / c.ncpu as f64)),
+        (Some(a), Some(b)) if b.total() > a.total() && c.ncpu > 0 => {
+            Some((a, b, (b.total() - a.total()) as f64 / c.ncpu as f64))
+        }
         _ => None,
     };
     let share = |ticks: u64| span.map(|(_, _, one)| ticks as f64 * 100.0 / one);
@@ -479,7 +533,8 @@ pub fn render(c: &Capture, sort: Sort, top: usize, kernel: bool) -> String {
     match span {
         Some((a, b, one)) => {
             let d = |x: u64, y: u64| y.saturating_sub(x) as f64 * 100.0 / one;
-            let busy = (b.total() - a.total()).saturating_sub(b.idle.saturating_sub(a.idle) + b.iowait.saturating_sub(a.iowait));
+            let busy = (b.total() - a.total())
+                .saturating_sub(b.idle.saturating_sub(a.idle) + b.iowait.saturating_sub(a.iowait));
             text += &format!(
                 "host: CPU {:.0}% of {} (user {:.0}%, sys {:.0}%, irq {:.0}%), {} CPUs online\n",
                 busy as f64 * 100.0 / one,
@@ -498,7 +553,13 @@ pub fn render(c: &Capture, sort: Sort, top: usize, kernel: bool) -> String {
         if let (Some(st), Some(sf)) = (m("SwapTotal"), m("SwapFree")) {
             text += &format!(", swap {} of {} MiB used", st.saturating_sub(sf) / 1024, st / 1024);
         }
-        for (key, name) in [("Shmem", "Shmem"), ("Mlocked", "Mlocked"), ("PageTables", "page tables"), ("Slab", "slab"), ("KernelStack", "kernel stacks")] {
+        for (key, name) in [
+            ("Shmem", "Shmem"),
+            ("Mlocked", "Mlocked"),
+            ("PageTables", "page tables"),
+            ("Slab", "slab"),
+            ("KernelStack", "kernel stacks"),
+        ] {
             if let Some(v) = m(key) {
                 text += &format!(", {name} {} MiB", v / 1024);
             }
@@ -507,7 +568,10 @@ pub fn render(c: &Capture, sort: Sort, top: usize, kernel: bool) -> String {
     }
     // the groups
     text += "\n";
-    text += &format!("{:<50} {:>5} {:>7} {:>7} {:>9} {:>9} {:>9}\n", "group", "procs", "threads", "cpu%", "anon MiB", "swap MiB", "rss MiB");
+    text += &format!(
+        "{:<50} {:>5} {:>7} {:>7} {:>9} {:>9} {:>9}\n",
+        "group", "procs", "threads", "cpu%", "anon MiB", "swap MiB", "rss MiB"
+    );
     for g in [Group::Session, Group::Fork, Group::Adb, Group::Kernel, Group::Android] {
         let of: Vec<&Row> = rows.iter().filter(|r| group.get(&r.p.pid) == Some(&g)).collect();
         if of.is_empty() {
@@ -529,7 +593,21 @@ pub fn render(c: &Capture, sort: Sort, top: usize, kernel: bool) -> String {
     text += "  cpu%: of one CPU. anon: RssAnon, the process's own pages in RAM. swap: VmSwap, its pages in zram (compressed: a\n";
     text += "  stop frees about a third of that as RAM). rss: VmRSS, with file and shared pages, which several processes count.\n";
     // the services a session is about
-    let watch = ["zygote", "zygote_secondary", "surfaceflinger", "vendor.qti.hardware.display.composer", "vendor.hwcomposer-3", "audioserver", "cameraserver", "media", "netd", "wificond", "wpa_supplicant", "bootanim", "adbd"];
+    let watch = [
+        "zygote",
+        "zygote_secondary",
+        "surfaceflinger",
+        "vendor.qti.hardware.display.composer",
+        "vendor.hwcomposer-3",
+        "audioserver",
+        "cameraserver",
+        "media",
+        "netd",
+        "wificond",
+        "wpa_supplicant",
+        "bootanim",
+        "adbd",
+    ];
     let states: Vec<String> = watch.iter().filter_map(|n| c.svc_state.get(*n).map(|s| format!("{n} {s}"))).collect();
     if !states.is_empty() {
         let running = c.svc_state.values().filter(|s| *s == "running").count();
@@ -537,7 +615,9 @@ pub fn render(c: &Capture, sort: Sort, top: usize, kernel: bool) -> String {
     }
     // Android and the vendor, one line each
     let mut android: Vec<&Row> = rows.iter().filter(|r| group.get(&r.p.pid) == Some(&Group::Android)).collect();
-    let by_cpu = |a: &&Row, b: &&Row| b.cpu.unwrap_or(0.0).partial_cmp(&a.cpu.unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal);
+    let by_cpu = |a: &&Row, b: &&Row| {
+        b.cpu.unwrap_or(0.0).partial_cmp(&a.cpu.unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal)
+    };
     let by_mem = |a: &&Row, b: &&Row| b.private_kb().cmp(&a.private_kb());
     match sort {
         Sort::Cpu => android.sort_by(|a, b| by_cpu(a, b).then(by_mem(a, b)).then(a.p.pid.cmp(&b.p.pid))),
@@ -550,7 +630,10 @@ pub fn render(c: &Capture, sort: Sort, top: usize, kernel: bool) -> String {
         if shown < android.len() { format!(" (the first {shown})") } else { String::new() },
         if sort == Sort::Cpu { "CPU, then anon + swap" } else { "anon + swap, then CPU" }
     );
-    text += &format!("{:>7} {:>6} {:>8} {:>8} {:>8} {:>4}  {:<40} {:<36} {}\n", "pid", "cpu%", "anon MiB", "swap MiB", "rss MiB", "thr", "service", "command", "role");
+    text += &format!(
+        "{:>7} {:>6} {:>8} {:>8} {:>8} {:>4}  {:<40} {:<36} {}\n",
+        "pid", "cpu%", "anon MiB", "swap MiB", "rss MiB", "thr", "service", "command", "role"
+    );
     for r in &android[..shown] {
         let svc = service(c, r.p.pid);
         let name = if r.p.args.is_empty() { format!("({})", r.p.comm) } else { r.p.args.clone() };
@@ -584,11 +667,15 @@ pub fn render(c: &Capture, sort: Sort, top: usize, kernel: bool) -> String {
         }
         false
     };
-    let (tasks, mut own): (Vec<&Row>, Vec<&Row>) = rows.iter().filter(|r| group.get(&r.p.pid) == Some(&Group::Session)).partition(|r| is_task(r.p));
+    let (tasks, mut own): (Vec<&Row>, Vec<&Row>) =
+        rows.iter().filter(|r| group.get(&r.p.pid) == Some(&Group::Session)).partition(|r| is_task(r.p));
     if !own.is_empty() {
         own.sort_by(|a, b| by_cpu(a, b).then(by_mem(a, b)).then(a.p.pid.cmp(&b.p.pid)));
         text += "\nthe session's own processes:\n";
-        text += &format!("{:>7} {:>6} {:>8} {:>8} {:>8} {:>4}  {}\n", "pid", "cpu%", "anon MiB", "swap MiB", "rss MiB", "thr", "command");
+        text += &format!(
+            "{:>7} {:>6} {:>8} {:>8} {:>8} {:>4}  {}\n",
+            "pid", "cpu%", "anon MiB", "swap MiB", "rss MiB", "thr", "command"
+        );
         for r in &own {
             let name = if r.p.args.is_empty() { format!("({})", r.p.comm) } else { r.p.args.clone() };
             text += &format!(
@@ -617,11 +704,17 @@ pub fn render(c: &Capture, sort: Sort, top: usize, kernel: bool) -> String {
         }
     }
     // the kernel's threads: the busiest, or all
-    let mut kthreads: Vec<&Row> = rows.iter().filter(|r| group.get(&r.p.pid) == Some(&Group::Kernel) && (kernel || r.cpu.unwrap_or(0.0) >= 0.1)).collect();
+    let mut kthreads: Vec<&Row> = rows
+        .iter()
+        .filter(|r| group.get(&r.p.pid) == Some(&Group::Kernel) && (kernel || r.cpu.unwrap_or(0.0) >= 0.1))
+        .collect();
     kthreads.sort_by(|a, b| by_cpu(a, b).then(a.p.pid.cmp(&b.p.pid)));
     if !kthreads.is_empty() {
         let n = if kernel { kthreads.len() } else { kthreads.len().min(8) };
-        text += &format!("\nthe kernel's threads{}:\n", if kernel { "" } else { " at 0.1% of a CPU or more (the first 8; --kernel: all)" });
+        text += &format!(
+            "\nthe kernel's threads{}:\n",
+            if kernel { "" } else { " at 0.1% of a CPU or more (the first 8; --kernel: all)" }
+        );
         for r in &kthreads[..n] {
             text += &format!("{:>7} {:>6}  {}\n", r.p.pid, pct(r.cpu), r.p.comm);
         }
@@ -630,6 +723,59 @@ pub fn render(c: &Capture, sort: Sort, top: usize, kernel: bool) -> String {
         text += "\nnote: the phone's output ended before its last line (@end): the list may be short\n";
     }
     text
+}
+
+fn thread_script(pid: std::num::NonZeroU32, seconds: u64, top: usize, sample: bool) -> Result<String> {
+    if !(1..=if sample { 10 } else { 600 }).contains(&seconds) || top > 512 {
+        bail!("choose 1–600 seconds (1–10 for --sample) and at most 512 threads");
+    }
+    let mut script = format!(
+        r#"set -e
+p={pid}
+birth() {{
+    IFS= read -r entry < /proc/$p/stat || return 1
+    set -- ${{entry##*) }}
+    [ -n "${{20}}" ] && echo "${{20}}"
+}}
+start=$(birth)
+"#
+    );
+    if sample {
+        script += &format!(
+            r#"[ /proc/$p/exe -ef {STAGE}/runtime/bin/ikernel ] || exit 2
+umask 077
+d=$(mktemp -d {STAGE}/thread-sample.XXXXXXXX)
+trap 'rm -f "$d/cpu.data"; rmdir "$d"' EXIT
+simpleperf record -e cpu-clock:u -p "$p" --call-graph fp -f 99 --duration {seconds} -o "$d/cpu.data"
+simpleperf report -g --max-stack 16 --percent-limit 0.8 --sort dso,symbol -i "$d/cpu.data"
+"#
+        );
+    } else {
+        let limit = if top == 0 { 24 } else { top };
+        script += &format!("top -b -H -p \"$p\" -o TID,PID,%CPU,S,NAME -s 3 -m {limit} -d {seconds} -n 2\n");
+    }
+    script += "[ \"$(birth)\" = \"$start\" ]\n";
+    Ok(script)
+}
+
+fn interval_table(out: &str) -> Result<&str> {
+    let mut headers =
+        out.match_indices("TID ").filter(|(idx, _)| out[..*idx].rsplit('\n').next().unwrap_or("").trim().is_empty());
+    let _ = headers.next().context("missing initial top sample")?;
+    let (start, _) = headers.next().context("missing interval top sample")?;
+    let table = &out[start..];
+    if table.lines().nth(1).is_none_or(|s| s.trim().is_empty()) {
+        bail!("no live threads in the interval");
+    }
+    Ok(table)
+}
+
+pub fn threads(adb: &Adb, pid: std::num::NonZeroU32, seconds: u64, top: usize, sample: bool) -> Result<()> {
+    let script = thread_script(pid, seconds, top, sample)?;
+    adb.need_root()?;
+    let report = adb.root_ok(&script, "sampling busy threads, check PID and guest lifetime")?;
+    print!("{}", if sample { &report } else { interval_table(&report)? });
+    Ok(())
 }
 
 /// `phone procs`.
@@ -660,12 +806,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pids_are_matched_by_birth_not_thread_count_or_name() {
+        let first = stat(143, "sh )", 3, 0, 110, 0, 1);
+        let later = stat(143, "sh )", 3, 0, 7, 0, 1).replace(" 100 123456", " 103 123456");
+        let data = parse(&format!("@snap 1\n{first}@snap 2\n{later}@end\n"));
+        assert_eq!(data.procs[&143].ticks, [None, Some(7)]);
+        let same = parse(&format!("@snap 1\n{first}@snap 2\n{first}@end\n"));
+        assert_eq!(same.procs[&143].ticks, [Some(110), Some(110)]);
+    }
+
+    #[test]
+    fn thread_interval_requires_two_samples_and_one_lifetime() {
+        let pid = std::num::NonZeroU32::new(143).unwrap();
+        let script = thread_script(pid, 2, 3, false).unwrap();
+        assert!(script.contains("-m 3 -d 2 -n 2"));
+        assert!(script.contains("entry##*) ") && script.contains("start=$(birth)"));
+        assert!(!script.contains("simpleperf"));
+        let sample = thread_script(pid, 1, 0, true).unwrap();
+        assert!(sample.contains("-ef ") && sample.contains("umask 077") && sample.contains("trap 'rm"));
+        assert!(thread_script(pid, 11, 0, true).is_err());
+        assert!(thread_script(pid, 0, 3, false).is_err());
+        let first = "top\n TID   PID[%CPU]S NAME\n 1 1 100 S main\n";
+        assert!(interval_table(first).is_err());
+        let second = "TID   PID[%CPU]S NAME\n 1 1 5 S main\n";
+        assert_eq!(interval_table(&format!("{first}\n {second}")).unwrap(), second);
+    }
+
+    #[test]
     fn the_script_reads_named_files_only() {
         let s = procs_script(5);
         assert!(!s.contains('*'), "no glob");
         assert!(!s.contains("ls ") && !s.contains("find ") && !s.contains("du "), "no directory walk");
         assert!(!s.contains("smaps"), "no page-table walk of a process");
-        assert!(!s.contains(" > ") && !s.contains(">>") && !s.contains("rm ") && !s.contains("kill") && !s.contains("setprop"), "nothing written, nothing signalled");
+        assert!(
+            !s.contains(" > ")
+                && !s.contains(">>")
+                && !s.contains("rm ")
+                && !s.contains("kill")
+                && !s.contains("setprop"),
+            "nothing written, nothing signalled"
+        );
         assert!(s.contains("/proc/$p/stat\"") && s.contains("/proc/$p/status\"") && s.contains("ps -A -o PID="));
         assert!(s.contains("sleep 5\nsnap 2\n"));
         let one = procs_script(0);
@@ -683,7 +863,10 @@ mod tests {
     }
 
     fn stat(pid: u32, comm: &str, ppid: u32, flags: u64, utime: u64, stime: u64, threads: u64) -> String {
-        format!("{pid} ({comm}) S {ppid} {pid} 0 0 -1 {flags} 0 0 0 0 {utime} {stime} 0 0 20 0 {threads} 0 100 {} 2000 1\n", if flags & PF_KTHREAD != 0 { 0 } else { 123456 })
+        format!(
+            "{pid} ({comm}) S {ppid} {pid} 0 0 -1 {flags} 0 0 0 0 {utime} {stime} 0 0 20 0 {threads} 0 100 {} 2000 1\n",
+            if flags & PF_KTHREAD != 0 { 0 } else { 123456 }
+        )
     }
 
     /// A session: 5 s on 8 CPUs at 100 ticks a second is 4000 ticks, 500 a CPU.
@@ -738,7 +921,15 @@ mod tests {
             s += l;
         }
         s += "@status\n";
-        for (pid, anon, swap, rss) in [(100, 51200, 10240, 153600), (110, 20480, 0, 61440), (120, 30720, 5120, 71680), (130, 40960, 2048, 92160), (500, 5767168, 0, 5800000), (600, 102400, 0, 204800), (700, 1024, 0, 2048)] {
+        for (pid, anon, swap, rss) in [
+            (100, 51200, 10240, 153600),
+            (110, 20480, 0, 61440),
+            (120, 30720, 5120, 71680),
+            (130, 40960, 2048, 92160),
+            (500, 5767168, 0, 5800000),
+            (600, 102400, 0, 204800),
+            (700, 1024, 0, 2048),
+        ] {
             s += &format!("/proc/{pid}/status:Uid:\t1000\t1000\t1000\t1000\n/proc/{pid}/status:VmRSS:\t{rss} kB\n/proc/{pid}/status:RssAnon:\t{anon} kB\n/proc/{pid}/status:VmSwap:\t{swap} kB\n");
         }
         s += "@args\n    1 init second_stage\n  100 surfaceflinger\n  110 vendor.qti.hardware.display.composer-service\n  120 audioserver\n  130 cameraserver\n  140 adbd --root_seclabel=u:r:su:s0\n  141 sh -s\n  200 sh /data/local/tmp/oneios/oneios_switch.sh --keys\n  201 getevent -l /dev/input/event0\n  500 xnuhost --session-abi 1 --mode takeover\n  501 xnuhost-tasks\n  502 launchd\n  600 app_process /data/local/tmp/oneios/runtime/lib oneios.display.Main --session x\n  700 newborn\n";
@@ -755,7 +946,21 @@ mod tests {
         assert_eq!(c.display, vec![600]);
         assert_eq!(c.cpu[1].unwrap().total() - c.cpu[0].unwrap().total(), 4000);
         let g = groups(&c);
-        for (pid, want) in [(1, Group::Android), (2, Group::Kernel), (30, Group::Kernel), (100, Group::Android), (140, Group::Adb), (141, Group::Adb), (200, Group::Fork), (201, Group::Fork), (500, Group::Session), (501, Group::Session), (502, Group::Session), (600, Group::Session), (700, Group::Android)] {
+        for (pid, want) in [
+            (1, Group::Android),
+            (2, Group::Kernel),
+            (30, Group::Kernel),
+            (100, Group::Android),
+            (140, Group::Adb),
+            (141, Group::Adb),
+            (200, Group::Fork),
+            (201, Group::Fork),
+            (500, Group::Session),
+            (501, Group::Session),
+            (502, Group::Session),
+            (600, Group::Session),
+            (700, Group::Android),
+        ] {
             assert_eq!(g[&pid], want, "pid {pid}");
         }
         assert_eq!(c.procs[&100].anon_kb, Some(51200));
@@ -771,41 +976,106 @@ mod tests {
         assert!(text.contains("session: xnuhost pid 500\n"), "{text}");
         // 4000 ticks on 8 CPUs: 500 a CPU. busy = 4000 - 1400 idle - 100 iowait = 2500 -> 500 %; user 1000 -> 200 %; sys 1500 -> 300 %
         assert!(text.contains("host: CPU 500% of 800 (user 200%, sys 300%, irq 0%), 8 CPUs online"), "{text}");
-        assert!(text.contains("memory: MemTotal 11084 MiB, MemAvailable 1996 MiB, swap 656 of 12287 MiB used, page tables 361 MiB"), "{text}");
-        let line = |start: &str| text.lines().find(|l| l.trim_start().starts_with(start)).unwrap_or_else(|| panic!("no line {start}: {text}")).split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        assert!(
+            text.contains(
+                "memory: MemTotal 11084 MiB, MemAvailable 1996 MiB, swap 656 of 12287 MiB used, page tables 361 MiB"
+            ),
+            "{text}"
+        );
+        let line = |start: &str| {
+            text.lines()
+                .find(|l| l.trim_start().starts_with(start))
+                .unwrap_or_else(|| panic!("no line {start}: {text}"))
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
         // the session: xnuhost 1000 ticks + launchd 500 + the display helper 25 = 1525 -> 305.0 %
         let s = line("the session");
         assert_eq!(s[s.len() - 6..], ["4", "69", "305.0", "5732.0", "0.0", "5864.0"].map(String::from), "{text}");
         // Android: surfaceflinger 50 ticks -> 10 %, the composer 25 -> 5 %, cameraserver 4 -> 0.8 %, the newborn 5 -> 1.0 %
         let sf = line("100 ");
-        assert_eq!(sf[..7], ["100", "10.0", "50.0", "10.0", "150.0", "30", "surfaceflinger"].map(String::from), "{text}");
-        assert!(text.lines().any(|l| l.trim_start().starts_with("110 ") && l.contains("5.0") && l.contains("vendor.qti.hardware.display.composer ") && l.contains("bridge: display (holds the panel")), "{text}");
-        assert!(text.lines().any(|l| l.trim_start().starts_with("130 ") && l.contains("0.8") && l.contains("restart list; no bridge uses it in a session")), "{text}");
-        assert!(text.lines().any(|l| l.trim_start().starts_with("700 ") && l.contains(" 1.0 ")), "a process born inside the span: {text}");
+        assert_eq!(
+            sf[..7],
+            ["100", "10.0", "50.0", "10.0", "150.0", "30", "surfaceflinger"].map(String::from),
+            "{text}"
+        );
+        assert!(
+            text.lines().any(|l| l.trim_start().starts_with("110 ")
+                && l.contains("5.0")
+                && l.contains("vendor.qti.hardware.display.composer ")
+                && l.contains("bridge: display (holds the panel")),
+            "{text}"
+        );
+        assert!(
+            text.lines().any(|l| l.trim_start().starts_with("130 ")
+                && l.contains("0.8")
+                && l.contains("restart list; no bridge uses it in a session")),
+            "{text}"
+        );
+        assert!(
+            text.lines().any(|l| l.trim_start().starts_with("700 ") && l.contains(" 1.0 ")),
+            "a process born inside the span: {text}"
+        );
         // sorted by CPU: surfaceflinger, the composer, the newborn, cameraserver, then the idle ones by memory
-        let order: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("Android and the vendor:")).skip(2).map(|l| l.split_whitespace().next().unwrap_or("")).take(6).collect();
+        let order: Vec<&str> = text
+            .lines()
+            .skip_while(|l| !l.starts_with("Android and the vendor:"))
+            .skip(2)
+            .map(|l| l.split_whitespace().next().unwrap_or(""))
+            .take(6)
+            .collect();
         assert_eq!(order, ["100", "110", "700", "130", "120", "1"], "{text}");
         assert!(text.contains("init services: 5 running of 6; zygote stopped, surfaceflinger running, vendor.qti.hardware.display.composer running, audioserver running, cameraserver running, adbd running"), "{text}");
         // the session's own processes, the busiest first: xnuhost 200 %, the display helper 5 %, the factory 0 %;
         // iOS's task (launchd, 500 ticks) is one line
-        let own: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("the session's own processes:")).skip(2).map(|l| l.split_whitespace().next().unwrap_or("")).take(3).collect();
+        let own: Vec<&str> = text
+            .lines()
+            .skip_while(|l| !l.starts_with("the session's own processes:"))
+            .skip(2)
+            .map(|l| l.split_whitespace().next().unwrap_or(""))
+            .take(3)
+            .collect();
         assert_eq!(own, ["500", "600", "501"], "{text}");
-        assert!(text.lines().any(|l| l.trim_start().starts_with("600 ") && l.contains(" 5.0 ") && l.contains("100.0") && l.contains("app_process /data/local/tmp/oneios/runtime/lib oneios.display.Main")), "{text}");
-        assert!(text.lines().any(|l| l.trim_start().starts_with("100.0 ") && l.contains("iOS's tasks: 1 process(es)")), "{text}");
+        assert!(
+            text.lines().any(|l| l.trim_start().starts_with("600 ")
+                && l.contains(" 5.0 ")
+                && l.contains("100.0")
+                && l.contains("app_process /data/local/tmp/oneios/runtime/lib oneios.display.Main")),
+            "{text}"
+        );
+        assert!(
+            text.lines().any(|l| l.trim_start().starts_with("100.0 ") && l.contains("iOS's tasks: 1 process(es)")),
+            "{text}"
+        );
         // kswapd: 25 ticks -> 5 %
-        assert!(text.lines().any(|l| l.trim_start().starts_with("30 ") && l.contains("5.0") && l.contains("kswapd0")), "{text}");
+        assert!(
+            text.lines().any(|l| l.trim_start().starts_with("30 ") && l.contains("5.0") && l.contains("kswapd0")),
+            "{text}"
+        );
         assert!(!text.contains("note: the phone's output ended"));
         // by memory: cameraserver (42 MiB) before audioserver (35), after surfaceflinger (60)
         let text = render(&parse(&capture()), Sort::Mem, 3, false);
-        let order: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("Android and the vendor:")).skip(2).map(|l| l.split_whitespace().next().unwrap_or("")).take(3).collect();
+        let order: Vec<&str> = text
+            .lines()
+            .skip_while(|l| !l.starts_with("Android and the vendor:"))
+            .skip(2)
+            .map(|l| l.split_whitespace().next().unwrap_or(""))
+            .take(3)
+            .collect();
         assert_eq!(order, ["100", "130", "120"], "{text}");
-        assert!(text.contains("Android and the vendor: 6 processes (the first 3), by anon + swap, then CPU:"), "{text}");
+        assert!(
+            text.contains("Android and the vendor: 6 processes (the first 3), by anon + swap, then CPU:"),
+            "{text}"
+        );
     }
 
     #[test]
     fn no_session_one_snapshot_and_a_cut_output() {
         // a pid file left by an ended session names a process that is not an xnuhost: no session
-        let mut s = capture().replace("500 xnuhost --session-abi 1 --mode takeover", "500 sleep 100").replace("(xnuhost)", "(sleep)");
+        let mut s = capture()
+            .replace("500 xnuhost --session-abi 1 --mode takeover", "500 sleep 100")
+            .replace("(xnuhost)", "(sleep)");
         let c = parse(&s);
         assert_eq!(groups(&c)[&500], Group::Android);
         assert_eq!(groups(&c)[&600], Group::Android, "the display pid file counts only in a session");
@@ -816,18 +1086,25 @@ mod tests {
         s.replace_range(cut..end, "");
         let text = render(&parse(&s), Sort::Cpu, 0, false);
         assert!(text.contains("host: CPU not measured"), "{text}");
-        assert!(text.lines().any(|l| l.trim_start().starts_with("100 ") && l.split_whitespace().nth(1) == Some("-")), "{text}");
+        assert!(
+            text.lines().any(|l| l.trim_start().starts_with("100 ") && l.split_whitespace().nth(1) == Some("-")),
+            "{text}"
+        );
         // an output that ended early says so
         let text = render(&parse(&capture().replace("@end\n", "")), Sort::Cpu, 0, false);
         assert!(text.contains("note: the phone's output ended before its last line"), "{text}");
-        assert_eq!(render(&parse(""), Sort::Cpu, 0, false), "no process was read (the phone gave no /proc/PID/stat line)\n");
+        assert_eq!(
+            render(&parse(""), Sort::Cpu, 0, false),
+            "no process was read (the phone gave no /proc/PID/stat line)\n"
+        );
     }
 
     /// The fork's stop loop starts `getprop` three times every 0.2 s: the commands end between the readings, so
     /// their time shows only in the shell's cutime and cstime.
     #[test]
     fn a_shell_loop_is_charged_its_ended_commands() {
-        let line = |cu: u64, cs: u64| format!("200 (sh) S 1 200 0 0 -1 0 0 0 0 0 1 1 {cu} {cs} 20 0 1 0 100 123456 2000 1\n");
+        let line =
+            |cu: u64, cs: u64| format!("200 (sh) S 1 200 0 0 -1 0 0 0 0 0 1 1 {cu} {cs} 20 0 1 0 100 123456 2000 1\n");
         let s = format!(
             "@session \n@display \n@snap 1\ncpu  0 0 0 1000 0 0 0 0 0 0\ncpu0 0 0 0 1000 0 0 0 0\n{}@snap 2\ncpu  100 0 100 1300 0 0 0 0 0 0\ncpu0 100 0 100 1300 0 0 0 0\n{}@args\n200 sh /data/local/tmp/oneios/oneios_switch.sh --stop-loop\n@end\n",
             line(100, 200),
@@ -840,13 +1117,25 @@ mod tests {
 
     #[test]
     fn roles() {
-        assert_eq!(role("vendor.qti.hardware.display.composer", "x"), "bridge: display (holds the panel; the return restarts it)");
-        assert_eq!(role("surfaceflinger", "surfaceflinger"), "bridge: display (the helper's layer; the return restarts it)");
+        assert_eq!(
+            role("vendor.qti.hardware.display.composer", "x"),
+            "bridge: display (holds the panel; the return restarts it)"
+        );
+        assert_eq!(
+            role("surfaceflinger", "surfaceflinger"),
+            "bridge: display (the helper's layer; the return restarts it)"
+        );
         assert_eq!(role("audioserver", "audioserver"), "bridge: audio (AAudio); restart list");
-        assert_eq!(role("vendor.audio-hal", "android.hardware.audio.service"), "bridge: audio (the HAL, the DSP's routing)");
+        assert_eq!(
+            role("vendor.audio-hal", "android.hardware.audio.service"),
+            "bridge: audio (the HAL, the DSP's routing)"
+        );
         assert_eq!(role("wpa_supplicant", "wpa_supplicant"), "bridge: Wi-Fi (joins)");
         assert_eq!(role("wificond", "wificond"), "restart list; no bridge uses it (scans are nl80211)");
-        assert_eq!(role("vendor.keymint-qti", "android.hardware.security.keymint-service-qti"), "keep: keys and the TEE (never touched)");
+        assert_eq!(
+            role("vendor.keymint-qti", "android.hardware.security.keymint-service-qti"),
+            "keep: keys and the TEE (never touched)"
+        );
         assert_eq!(role("vold", "vold"), "keep: the way back");
         assert_eq!(role("-", "init"), "keep: the way back");
         assert_eq!(role("media", "mediaserver"), "restart list; encoder: not known if needed");

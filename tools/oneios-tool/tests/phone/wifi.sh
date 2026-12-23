@@ -57,10 +57,10 @@ ok
 EOF
 ;;
 wonder) for l in "wonder: wlan0 before: associated to 0c:01:02:03:04:05 on 5180 MHz, -55 dBm, 433 Mb/s" "wonder: radio: wiphy 1 (wonder)" \
-          "wonder: country GB (the driver's own)" "wonder: wondermon0: a monitor interface on wiphy 1 (NL80211_CMD_NEW_INTERFACE): ok" \
-          "wonder: wondermon0 up (Wonder's start: the provider's init opens the PASSTHRU vdev): ok" "wonder: counting wondermon0's frames for 30 s" \
+          "wonder: country GB (the driver's own)" "wonder: wonder0: a monitor interface on wiphy 1 (NL80211_CMD_NEW_INTERFACE): ok" \
+          "wonder: wonder0 up (Wonder's start: the provider's init opens the PASSTHRU vdev): ok" "wonder: counting wonder0's frames for 30 s" \
           "wonder: AWDL: 3 action frames (2 PSF, 1 MIF, 0 other subtypes), 0 data frames to AWDL's BSSID, from 2 peer(s)" \
-          "wonder: wondermon0 removed (NL80211_CMD_DEL_INTERFACE): ok" "wonder: wlan0: the same link as before"; do echo "  $l"; done
+          "wonder: wonder0 removed (NL80211_CMD_DEL_INTERFACE): ok" "wonder: wlan0: the same link as before"; do echo "  $l"; done
         echo "wonder: done: 4 frames, 3 AWDL action frames from 2 peer(s); wlan0 associated as before"
         echo ok ;;
 *) echo "unknown command"; exit 2 ;;

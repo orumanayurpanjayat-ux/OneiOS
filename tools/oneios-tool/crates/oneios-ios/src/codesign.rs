@@ -23,7 +23,11 @@ fn target(args: &[String]) -> Result<PathBuf> {
     if p.is_dir() {
         let info = p.join("Info.plist");
         let v = plist::Value::from_file(&info).with_context(|| info.display().to_string())?;
-        let exe = v.as_dictionary().and_then(|d| d.get("CFBundleExecutable")).and_then(|x| x.as_string()).ok_or_else(|| anyhow!("{}: no CFBundleExecutable", info.display()))?;
+        let exe = v
+            .as_dictionary()
+            .and_then(|d| d.get("CFBundleExecutable"))
+            .and_then(|x| x.as_string())
+            .ok_or_else(|| anyhow!("{}: no CFBundleExecutable", info.display()))?;
         return Ok(p.join(exe));
     }
     Ok(p)
@@ -36,7 +40,9 @@ pub fn run(args: &[String]) -> Result<i32> {
         if option(args, "--pagesize") != Some("4096") {
             bail!("codesign shim: only --pagesize 4096");
         }
-        let id = option(args, "--identifier").map(str::to_string).unwrap_or_else(|| file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        let id = option(args, "--identifier")
+            .map(str::to_string)
+            .unwrap_or_else(|| file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
         let ent = match option(args, "--entitlements") {
             Some(p) => Some(std::fs::read(p).with_context(|| p.to_string())?),
             None => None,
@@ -47,7 +53,11 @@ pub fn run(args: &[String]) -> Result<i32> {
     }
     let data = std::fs::read(&file).with_context(|| file.display().to_string())?;
     let describe = || -> Result<oneios_tweaks::macho::Slice> {
-        oneios_tweaks::macho::describe(&data).map_err(|e| anyhow!("{}: {e}", file.display()))?.into_iter().next().ok_or_else(|| anyhow!("{}: no slice", file.display()))
+        oneios_tweaks::macho::describe(&data)
+            .map_err(|e| anyhow!("{}: {e}", file.display()))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("{}: no slice", file.display()))
     };
     if has("--verify") {
         describe()?;
@@ -56,8 +66,12 @@ pub fn run(args: &[String]) -> Result<i32> {
     if has("--entitlements") {
         // -d --entitlements :-
         let m = MachO::parse(&data)?;
-        let sig = m.signature().and_then(|(o, l)| data.get(o as usize..(o as usize).checked_add(l as usize)?)).ok_or_else(|| anyhow!("codesign shim: not signed"))?;
-        let blob = signature_blob(sig, 0xFADE_7171).ok_or_else(|| anyhow!("codesign shim: no entitlements in the signature"))?;
+        let sig = m
+            .signature()
+            .and_then(|(o, l)| data.get(o as usize..(o as usize).checked_add(l as usize)?))
+            .ok_or_else(|| anyhow!("codesign shim: not signed"))?;
+        let blob = signature_blob(sig, 0xFADE_7171)
+            .ok_or_else(|| anyhow!("codesign shim: no entitlements in the signature"))?;
         std::io::stdout().write_all(&blob[8..])?;
         return Ok(0);
     }

@@ -1,0 +1,396 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 16 Dec 2026 12:25:00 +0530
+Subject: [PATCH] iOS: report refused private BGR10_XR_sRGB scratch textures at creation
+
+TEXTURE_CREATE is posted asynchronously. A platform refusal leaves the guest
+holding an object whose every use fails a command buffer with invalid-resource.
+On the S24 Ultra lock screen this included 480x1040 format 555, unknown usage.
+
+Check these device-placed single-level private 2D forms through the host's
+existing shape query. A cached IOSurface can create the same private image
+behind a Shared wire texture (surface_shapes::shape_image_desc). Require a
+refusal of that storage shape and of the original view's descriptor over
+its Private buffer before returning nil there. Metal2Vulkan checks the same format conversion gate there
+as at creation. Return no texture before reserving a resource id or address on
+an explicit refusal, allowing the client to choose a fallback. Cache a refusal
+for this preflight only, scoped to the serializer and exact wire descriptor.
+The public heap query still retries refusals. Other statuses, missing replies,
+and successful descriptors keep the original unmodified create path.
+
+---
+diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
+index ea50c461dfe58f695bcb29420dd005b4c14699f0..37189e72da42d4c20050b907d195ecef749c320f 100644
+--- a/guest/bundle/src/RgfxIOSurface.mm
++++ b/guest/bundle/src/RgfxIOSurface.mm
+@@ -1806,7 +1806,11 @@ void rgfxIOSurfaceNoteSurfaceSeeds(bool on)
+ 	}
+ 	RgfxCreated created = serializer->createTextureFromIOSurface(
+ 	    [(RgfxResource *)shadow->buffer rgfxObjId], p.offset + offset, p.pitch, shadow->surfaceId,
+-	    static_cast<uint32_t>(plane), hostDesc, shadow->writersAt, shadow->facts());
++	    static_cast<uint32_t>(plane), hostDesc, shadow->writersAt, shadow->facts(), shadow->cached);
++	if (!created.posted && created.status == RGFX_STATUS_REFUSED) {
++		logNoTexture(surface, "format", "the device refused the cached texture and its buffer view");
++		return nil;
++	}
+ 	if (created.resource_id == 0) {
+ 		// No resource id left: no texture, as Metal answers one it cannot make.
+ 		logNoTexture(surface, "resource id", "every texture resource id is taken");
+diff --git a/guest/bundle/src/RgfxSerializer.cpp b/guest/bundle/src/RgfxSerializer.cpp
+index c22ea0284eb1d30fe77c8a61fc4fac4966476182..d231c69e8f7a1fc00067cec024caec957ff550e2 100644
+--- a/guest/bundle/src/RgfxSerializer.cpp
++++ b/guest/bundle/src/RgfxSerializer.cpp
+@@ -186,6 +186,10 @@ void RgfxSerializer::setQueueCloser(QueueCloseFn close, void *context)
+ 
+ void RgfxSerializer::setAsker(AskFn ask, void *context)
+ {
++	if (ask != m_ask || context != m_askContext) {
++		std::lock_guard<std::mutex> guard(m_sizesLock);
++		m_sizes.clear();
++	}
+ 	m_ask = ask;
+ 	m_askContext = context;
+ }
+@@ -231,19 +235,27 @@ constexpr size_t kKeptSizes = 4096;
+ 
+ bool RgfxSerializer::heapTextureSizeAndAlign(const RgfxTextureDescriptor &desc, uint64_t *size,
+                                              uint64_t *align)
++{
++	return textureSizeStatus(desc, size, align, false) == RGFX_STATUS_OK;
++}
++
++uint32_t RgfxSerializer::textureSizeStatus(const RgfxTextureDescriptor &desc, uint64_t *size,
++                                           uint64_t *align, bool creating)
+ {
+ 	if (m_ask == nullptr)
+-		return false;
++		return kRgfxNoAnswer;
+ 	SizeKey key;
+ 	std::memcpy(key.data(), &desc, sizeof(desc));
+ 	{
+ 		std::lock_guard<std::mutex> guard(m_sizesLock);
+ 		auto it = m_sizes.find(key);
+-		if (it != m_sizes.end()) {
++		if (it != m_sizes.end() && !it->second.refused) {
+ 			*size = it->second.size;
+ 			*align = it->second.align;
+-			return true;
++			return RGFX_STATUS_OK;
+ 		}
++		if (it != m_sizes.end() && creating)
++			return RGFX_STATUS_REFUSED;
+ 	}
+ 	RgfxHeapTextureSizeAndAlign msg = {};
+ 	msg.header.type = RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN;
+@@ -253,16 +265,22 @@ bool RgfxSerializer::heapTextureSizeAndAlign(const RgfxTextureDescriptor &desc,
+ 	RgfxSizeAndAlign answer = {};
+ 	uint32_t length = 0;
+ 	if (!m_ask(m_askContext, &msg, sizeof(msg), &answer, sizeof(answer), &length) ||
+-	    length < sizeof(answer) || answer.header.type != RGFX_EVT_SIZE_AND_ALIGN ||
+-	    answer.status != RGFX_STATUS_OK)
+-		return false;
+-	*size = answer.size;
+-	*align = answer.align;
++	    length < sizeof(answer) || answer.header.type != RGFX_EVT_SIZE_AND_ALIGN)
++		return kRgfxNoAnswer;
++	const bool refused = creating && answer.status == RGFX_STATUS_REFUSED &&
++	                     length == sizeof(answer) && answer.header.size == sizeof(answer) &&
++	                     answer.size == 0 && answer.align == 0;
++	if (answer.status == RGFX_STATUS_OK) {
++		*size = answer.size;
++		*align = answer.align;
++	} else if (!refused) {
++		return kRgfxNoAnswer;
++	}
+ 	std::lock_guard<std::mutex> guard(m_sizesLock);
+ 	if (m_sizes.size() >= kKeptSizes)
+ 		m_sizes.clear();
+-	m_sizes[key] = {answer.size, answer.align};
+-	return true;
++	m_sizes[key] = {answer.size, answer.align, refused};
++	return answer.status;
+ }
+ 
+ // One ARGUMENT_LAYOUT through `ask`: the head, then its tail (the descriptors, or the name and
+@@ -708,10 +726,33 @@ bool RgfxSerializer::refused(const RgfxCreated &created)
+ 	return true;
+ }
+ 
++// The single-level BGR10_XR_sRGB shape for which Metal2Vulkan has no conversion,
++// either in a device texture or in the private image behind a cached IOSurface.
++static bool xrScratchShape(const RgfxTextureDescriptor &desc)
++{
++	constexpr uint32_t bgr10XrSrgb = 555, type2D = 2;
++	return desc.pixel_format == bgr10XrSrgb && desc.texture_type == type2D &&
++	       desc.width && desc.height && desc.depth == 1 && desc.array_length == 1 &&
++	       desc.mipmap_level_count == 1 && desc.sample_count == 1;
++}
++
+ RgfxCreated RgfxSerializer::createTexture(const RgfxTextureDescriptor &desc, RgfxObjId heap,
+                                           uint64_t heap_offset, uint64_t align, uint64_t span)
+ {
+ 	RgfxCreated out = {};
++	// A posted create the host refuses leaves a guest texture whose every use fails its
++	// command buffer (graphics/decode/refused.rs). For a private 2D BGR10_XR_sRGB scratch
++	// image, ask the same host format gate before allocating ids. Return nil only on a
++	// definite refusal. Both answers are cached per device and exact wire descriptor.
++	constexpr uint32_t storageMask = 0xf0, storagePrivate = 0x20;
++	if (heap == RGFX_OBJ_NONE && xrScratchShape(desc) &&
++	    (desc.options & storageMask) == storagePrivate && desc.usage == 0) {
++		uint64_t size = 0, alignment = 0;
++		if (textureSizeStatus(desc, &size, &alignment, true) == RGFX_STATUS_REFUSED) {
++			out.status = RGFX_STATUS_REFUSED;
++			return out;
++		}
++	}
+ 	// Device-placed: a picked GPU address, its range the texture's bytes; heap_obj_id stays 0. No
+ 	// address left for it: no object, as for a heap.
+ 	if (heap == RGFX_OBJ_NONE) {
+@@ -1079,9 +1120,31 @@ RgfxCreated RgfxSerializer::createTextureFromIOSurface(RgfxObjId buffer, uint64_
+                                                        uint32_t iosurface_id, uint32_t plane,
+                                                        const RgfxTextureDescriptor &desc,
+                                                        uint64_t writers_offset,
+-                                                       const RgfxSurfaceFacts &facts)
++                                                       const RgfxSurfaceFacts &facts, bool cached)
+ {
+ 	RgfxCreated out = {};
++	// TEXTURE_FROM_IOSURFACE carries Shared. On a cached surface the host makes a
++	// Private image first (decode/surface_shapes.rs, shape_image_desc): a storage
++	// shape takes Unknown usage and the swizzle belongs to its view. If that
++	// fails, decode/mod.rs also tries the requested view over the private buffer.
++	// Only a definite refusal of both descriptors warrants nil. Keep the create
++	// byte-for-byte identical when either might be made, including on newer hosts.
++	constexpr uint32_t storageMask = 0xf0, storagePrivate = 0x20, shaderWrite = 2, shaderAtomic = 0x20;
++	if (cached && xrScratchShape(desc) && (desc.options & storageMask) == 0 &&
++	    (desc.usage == 0 || (desc.usage & (shaderWrite | shaderAtomic)) != 0)) {
++		RgfxTextureDescriptor image = desc;
++		image.options = storagePrivate;
++		image.usage = 0;
++		image.swizzle = 0;
++		RgfxTextureDescriptor over = desc;
++		over.options |= storagePrivate;
++		uint64_t size = 0, alignment = 0;
++		if (textureSizeStatus(image, &size, &alignment, true) == RGFX_STATUS_REFUSED &&
++		    textureSizeStatus(over, &size, &alignment, true) == RGFX_STATUS_REFUSED) {
++			out.status = RGFX_STATUS_REFUSED;
++			return out;
++		}
++	}
+ 	out.resource_id = m_ids.allocResourceId();
+ 	if (out.resource_id == 0)
+ 		return out;
+diff --git a/guest/bundle/src/RgfxSerializer.hpp b/guest/bundle/src/RgfxSerializer.hpp
+index 6e9a5d23a11f1fa63e1f62b548f90d1984eb145d..87e2b302199afa9ac8394714c5bf4ce3d91058b0 100644
+--- a/guest/bundle/src/RgfxSerializer.hpp
++++ b/guest/bundle/src/RgfxSerializer.hpp
+@@ -683,8 +683,9 @@ public:
+ 	/// A texture of shape `desc`. When `heap` is RGFX_OBJ_NONE the texture is
+ 	/// device-placed at a picked GPU address, whose range holds `span` bytes (its
+ 	/// allocatedSize), as a buffer's holds its length; otherwise it lies at
+-	/// `heap_offset` in `heap`. A resource id is picked either way. No one waits for it: held
+-	/// where the control ring batches, as createBufferAtOffset's buffer is.
++	/// `heap_offset` in `heap`. The private BGR10_XR_sRGB preflight may answer REFUSED
++	/// before either id is picked. The create itself is unwaited and held where the
++	/// control ring batches, as createBufferAtOffset's buffer is.
+ 	RgfxCreated createTexture(const RgfxTextureDescriptor &desc, RgfxObjId heap = RGFX_OBJ_NONE,
+ 	                          uint64_t heap_offset = 0, uint64_t align = kDefaultAddressAlign,
+ 	                          uint64_t span = 1);
+@@ -746,12 +747,13 @@ public:
+ 	/// lying over the buffer `buffer` (this process's copy of the surface) from
+ 	/// `offset`, each row `bytes_per_row` apart, the copy's writers (RgfxSurfaceWriters)
+ 	/// `writers_offset` bytes into the buffer (RGFX_SURFACE_NO_WRITERS for none), the
+-	/// surface's `facts` after it (RgfxSurfaceTextureMessage). A resource id is picked.
++	/// surface's `facts` after it (RgfxSurfaceTextureMessage). For a cached surface the
++	/// host makes a private image behind the view, checked before taking a resource id.
+ 	RgfxCreated createTextureFromIOSurface(RgfxObjId buffer, uint64_t offset,
+ 	                                       uint64_t bytes_per_row, uint32_t iosurface_id,
+ 	                                       uint32_t plane, const RgfxTextureDescriptor &desc,
+ 	                                       uint64_t writers_offset,
+-	                                       const RgfxSurfaceFacts &facts);
++	                                       const RgfxSurfaceFacts &facts, bool cached = false);
+ 
+ 	// --- state objects --------------------------------------------------------
+ 
+@@ -1091,7 +1093,12 @@ private:
+ 	struct SizeAnswer {
+ 		uint64_t size;
+ 		uint64_t align;
++		bool refused;
+ 	};
++	// Only a create preflight can remember or consume an explicit shape refusal.
++	// The public heap size query still retries when it has no size.
++	uint32_t textureSizeStatus(const RgfxTextureDescriptor &desc, uint64_t *size,
++	                           uint64_t *align, bool creating);
+ 	std::mutex m_sizesLock;
+ 	std::unordered_map<SizeKey, SizeAnswer, SizeKeyHash> m_sizes;
+ 
+diff --git a/guest/bundle/tests/serializer_tests.cpp b/guest/bundle/tests/serializer_tests.cpp
+index 4701387d05b7d66f8bab6bd63b7b031836d76691..750f26641227154048a22a712bbbc1503f6c56ea 100644
+--- a/guest/bundle/tests/serializer_tests.cpp
++++ b/guest/bundle/tests/serializer_tests.cpp
+@@ -4346,6 +4346,7 @@ void test_heap_ranges()
+ struct SizeAsker {
+ 	RgfxHeapTextureSizeAndAlign asked = {};
+ 	uint32_t status = RGFX_STATUS_OK;
++	bool acceptWrittenView = false;
+ 	bool answers = true;
+ 	int calls = 0;
+ 
+@@ -4360,9 +4361,10 @@ struct SizeAsker {
+ 			return false;
+ 		RgfxSizeAndAlign answer = {};
+ 		answer.header = {RGFX_EVT_SIZE_AND_ALIGN, sizeof(answer), 9};
+-		answer.status = self->status;
+-		answer.size = self->status == RGFX_STATUS_OK ? 264192 : 0;
+-		answer.align = self->status == RGFX_STATUS_OK ? 128 : 0;
++		answer.status = self->acceptWrittenView && self->asked.desc.usage == 3 ? RGFX_STATUS_OK
++		                                                                    : self->status;
++		answer.size = answer.status == RGFX_STATUS_OK ? 264192 : 0;
++		answer.align = answer.status == RGFX_STATUS_OK ? 128 : 0;
+ 		CHECK(capacity >= sizeof(answer));
+ 		std::memcpy(reply, &answer, sizeof(answer));
+ 		*reply_size = sizeof(answer);
+@@ -4431,6 +4433,134 @@ void test_heap_texture_size_query()
+ 	CHECK(ser.heapTextureSizeAndAlign(other, &size, &align) && asker.calls == 5);
+ }
+ 
++// A refused private XR scratch texture must never become a guest object. Repeated
++// requests do not make a round trip per frame, or change the descriptor on success.
++void test_private_xr_texture_preflight()
++{
++	TestRing ring(0x4000);
++	RgfxRingWriter writer(ring.base(), ring.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell,
++	                      nullptr);
++	RgfxIdSpace ids;
++	RgfxSerializer ser(writer, ids);
++	SizeAsker asker;
++	ser.setAsker(&SizeAsker::ask, &asker);
++	RgfxTextureDescriptor desc = {};
++	desc.pixel_format = 555;
++	desc.options = 0x20;
++	desc.texture_type = 2;
++	desc.width = 480;
++	desc.height = 1040;
++	desc.depth = desc.array_length = desc.sample_count = desc.mipmap_level_count = 1;
++	asker.status = RGFX_STATUS_REFUSED;
++	auto rejected = ser.createTexture(desc);
++	CHECK(!rejected.posted && !rejected.obj_id && !rejected.resource_id && !rejected.gpu_address);
++	CHECK(rejected.status == RGFX_STATUS_REFUSED);
++	CHECK(!ser.createTexture(desc).posted && asker.calls == 1);
++	CHECK(std::memcmp(&desc, &asker.asked.desc, sizeof(desc)) == 0);
++	RgfxMsgHeader header = {};
++	std::vector<uint8_t> bytes;
++	CHECK(!ring.next(&header, &bytes));
++
++	auto posts = [&](RgfxTextureDescriptor d, RgfxObjId heap = RGFX_OBJ_NONE) {
++		CHECK(ser.createTexture(d, heap).posted);
++		auto posted = expectMessage<RgfxTextureCreate>(ring, RGFX_CMD_TEXTURE_CREATE);
++		CHECK(std::memcmp(&d, &posted.desc, sizeof(d)) == 0);
++	};
++	posts(desc, 7);
++	auto other = desc;
++	other.pixel_format = 554;
++	posts(other);
++	other = desc;
++	other.options = 0;
++	posts(other);
++	other = desc;
++	other.usage = 1;
++	posts(other);
++	CHECK(asker.calls == 1);
++
++	// No answer and other statuses are neither cached nor treated as a refusal.
++	other = desc;
++	other.height++;
++	asker.answers = false;
++	posts(other);
++	asker.answers = true;
++	asker.status = RGFX_STATUS_INVALID_ARGUMENT;
++	posts(other);
++	asker.status = RGFX_STATUS_OK;
++	posts(other);
++	posts(other);
++	CHECK(asker.calls == 4);
++	CHECK(!ser.createTexture(desc).posted && asker.calls == 4);
++	SizeAsker second;
++	ser.setAsker(&SizeAsker::ask, &second);
++	posts(desc);
++	CHECK(second.calls == 1);
++}
++
++// The cached IOSurface wire descriptor is Shared. Reims makes an unswizzled
++// private storage image, then on refusal tries the declared view over its buffer.
++void test_cached_xr_surface_preflight()
++{
++	TestRing ring(0x4000);
++	RgfxRingWriter writer(ring.base(), ring.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell,
++	                      nullptr);
++	RgfxIdSpace ids;
++	RgfxSerializer ser(writer, ids);
++	SizeAsker asker;
++	ser.setAsker(&SizeAsker::ask, &asker);
++	asker.status = RGFX_STATUS_REFUSED;
++	RgfxTextureDescriptor desc = {};
++	desc.pixel_format = 555;
++	desc.texture_type = 2;
++	desc.width = 480;
++	desc.height = 1040;
++	desc.depth = desc.array_length = desc.sample_count = desc.mipmap_level_count = 1;
++	auto make = [&](bool cached) {
++		return ser.createTextureFromIOSurface(7, 0, 2048, 123, 0, desc, 0, RgfxSurfaceFacts{}, cached);
++	};
++	auto posts = [&](bool cached) {
++		CHECK(make(cached).posted);
++		auto msg = expectMessage<RgfxSurfaceTextureMessage>(ring, RGFX_CMD_TEXTURE_FROM_IOSURFACE);
++		CHECK(std::memcmp(&desc, &msg.texture.desc, sizeof(desc)) == 0);
++	};
++	posts(false);
++	desc.usage = 1;
++	posts(true);
++	desc.usage = 0;
++	desc.pixel_format = 554;
++	posts(true);
++	CHECK(asker.calls == 0);
++	desc.pixel_format = 555;
++	auto refused = make(true);
++	CHECK(!refused.posted && refused.status == RGFX_STATUS_REFUSED && !refused.resource_id);
++	CHECK(asker.calls == 1 && asker.asked.desc.options == 0x20);
++	desc.usage = 3;
++	desc.swizzle = 0x05040302;
++	desc.options = 0x200;
++	CHECK(!make(true).posted && !make(true).posted && asker.calls == 2);
++	CHECK(asker.asked.desc.usage == 3 && asker.asked.desc.options == 0x220 &&
++	      asker.asked.desc.swizzle == desc.swizzle);
++	RgfxMsgHeader header = {};
++	std::vector<uint8_t> bytes;
++	CHECK(!ring.next(&header, &bytes));
++	// A supported over-buffer view, a supported backing image or no answer
++	// leaves the original surface request intact.
++	asker.acceptWrittenView = true;
++	desc.width++;
++	posts(true);
++	posts(true);
++	CHECK(asker.calls == 4);
++	desc.width++;
++	asker.status = RGFX_STATUS_OK;
++	posts(true);
++	CHECK(asker.calls == 5 && asker.asked.desc.usage == 0 && asker.asked.desc.options == 0x20 &&
++	      asker.asked.desc.swizzle == 0);
++	desc.width++;
++	asker.answers = false;
++	posts(true);
++	CHECK(asker.calls == 6);
++}
++
+ // The device's answers to the rate map messages, and what it was last asked.
+ struct RateMapAsker {
+ 	uint32_t calls = 0;
+@@ -6154,6 +6284,8 @@ int main(int argc, char **argv)
+ 	test_dynamic_library_messages();
+ 	test_heap_ranges();
+ 	test_heap_texture_size_query();
++	test_private_xr_texture_preflight();
++	test_cached_xr_surface_preflight();
+ 	test_rate_map_messages();
+ 	test_function_pointer_messages();
+ 	test_memory_shadow();

@@ -1,0 +1,470 @@
+diff --git a/devices/src/virtio/mod.rs b/devices/src/virtio/mod.rs
+index f7d6fb5..b7feea0 100644
+--- a/devices/src/virtio/mod.rs
++++ b/devices/src/virtio/mod.rs
+@@ -16,6 +16,7 @@ mod interrupt;
+ mod iommu;
+ #[cfg(feature = "net")]
+ pub mod net;
++mod oneios_bridge;
+ #[cfg(feature = "pvclock")]
+ pub mod pvclock;
+ mod queue;
+@@ -91,6 +92,7 @@ pub use self::queue::PeekedDescriptorChain;
+ pub use self::queue::Queue;
+ pub use self::queue::QueueConfig;
+ pub use self::gunyah_accept::GunyahAccept;
++pub use self::oneios_bridge::OneiosBridge;
+ pub use self::rng::Rng;
+ pub use self::scsi::Controller as ScsiController;
+ pub use self::scsi::DiskConfig as ScsiDiskConfig;
+@@ -190,6 +192,7 @@ pub enum DeviceType {
+     Pvclock = virtio_ids::VIRTIO_ID_PVCLOCK,
+     Media = virtio_ids::VIRTIO_ID_MEDIA,
+     GunyahAccept = virtio_ids::VIRTIO_ID_GUNYAH_ACCEPT,
++    OneiosBridge = virtio_ids::VIRTIO_ID_ONEIOS_BRIDGE,
+ }
+ 
+ impl DeviceType {
+@@ -222,6 +225,7 @@ impl DeviceType {
+             DeviceType::Pvclock => 1,       // request queue
+             DeviceType::Media => 2,         // commandq, eventq
+             DeviceType::GunyahAccept => 3,  // requestq, completionq, poolq
++            DeviceType::OneiosBridge => 2,  // txq, rxq
+         }
+     }
+ }
+@@ -253,6 +257,7 @@ impl std::fmt::Display for DeviceType {
+             DeviceType::Scmi => write!(f, "scmi"),
+             DeviceType::Media => write!(f, "media"),
+             DeviceType::GunyahAccept => write!(f, "gunyah-accept"),
++            DeviceType::OneiosBridge => write!(f, "oneios-bridge"),
+         }
+     }
+ }
+diff --git a/devices/src/virtio/oneios_bridge.rs b/devices/src/virtio/oneios_bridge.rs
+new file mode 100644
+index 0000000..123be05
+--- /dev/null
++++ b/devices/src/virtio/oneios_bridge.rs
+@@ -0,0 +1,321 @@
++// SPDX-License-Identifier: BSD-3-Clause
++//! Virtio-mmio transport for the OneiOS host<->guest hardware bridge (`/arm-io/bridge`,
++//! `device_id = 0x4f42`, `OB_PROTO_VERSION = 1`).
++//!
++//! Queue 0 (TX) carries guest->host messages (`<= 4096` bytes) forwarded verbatim as `SOCK_SEQPACKET`
++//! datagrams over a Unix domain socket to an out-of-process host bridge daemon (`oneos-hw-bridge`).
++//! Queue 1 (RX) delivers host->guest `SOCK_SEQPACKET` datagrams back into posted guest descriptors.
++
++use std::collections::BTreeMap;
++use std::collections::VecDeque;
++use std::io::ErrorKind;
++use std::io::Read;
++use std::io::Write;
++use std::path::PathBuf;
++
++use anyhow::anyhow;
++use anyhow::Context;
++use base::error;
++use base::warn;
++use base::AsRawDescriptor;
++use base::Event;
++use base::EventToken;
++use base::RawDescriptor;
++use base::UnixSeqpacket;
++use base::WaitContext;
++use base::WorkerThread;
++use snapshot::AnySnapshot;
++use vm_memory::GuestMemory;
++
++use super::copy_config;
++use super::DeviceType;
++use super::Interrupt;
++use super::Queue;
++use super::VirtioDevice;
++
++const OB_PROTO_VERSION: u32 = 1;
++const OB_MAX_MESSAGE: usize = 4096;
++const OB_RX_BACKLOG_CAP: usize = 256;
++const QUEUE_SIZE: u16 = 16;
++const QUEUE_SIZES: &[u16] = &[QUEUE_SIZE, QUEUE_SIZE];
++
++struct Worker {
++    tx_queue: Queue,
++    rx_queue: Queue,
++    sock: UnixSeqpacket,
++    rx_backlog: VecDeque<Vec<u8>>,
++}
++
++impl Worker {
++    fn process_tx(&mut self) {
++        let mut buf = [0u8; OB_MAX_MESSAGE];
++        let mut needs_interrupt = false;
++
++        while let Some(mut avail_desc) = self.tx_queue.pop() {
++            let len = avail_desc.reader.available_bytes().min(OB_MAX_MESSAGE);
++            if len > 0 {
++                if let Err(e) = avail_desc.reader.read_exact(&mut buf[..len]) {
++                    warn!("oneios-bridge: failed reading tx descriptor: {}", e);
++                } else if let Err(e) = self.sock.send(&buf[..len]) {
++                    if e.kind() != ErrorKind::WouldBlock {
++                        warn!("oneios-bridge: failed sending {} B to host daemon: {}", len, e);
++                    }
++                }
++            }
++            self.tx_queue.add_used(avail_desc, 0);
++            needs_interrupt = true;
++        }
++
++        if needs_interrupt {
++            self.tx_queue.trigger_interrupt();
++        }
++    }
++
++    fn drain_rx(&mut self) {
++        let mut needs_interrupt = false;
++
++        while !self.rx_backlog.is_empty() {
++            let Some(mut avail_desc) = self.rx_queue.pop() else {
++                break;
++            };
++            let msg = self.rx_backlog.pop_front().unwrap();
++            let to_write = msg.len().min(avail_desc.writer.available_bytes());
++            if let Err(e) = avail_desc.writer.write_all(&msg[..to_write]) {
++                warn!("oneios-bridge: failed writing rx descriptor: {}", e);
++            }
++            let written = avail_desc.writer.bytes_written() as u32;
++            self.rx_queue.add_used(avail_desc, written);
++            needs_interrupt = true;
++        }
++
++        if needs_interrupt {
++            self.rx_queue.trigger_interrupt();
++        }
++    }
++
++    fn read_socket(&mut self) -> bool {
++        let mut buf = [0u8; OB_MAX_MESSAGE];
++        let mut peer_closed = false;
++
++        loop {
++            match self.sock.recv(&mut buf) {
++                Ok(0) => {
++                    warn!("oneios-bridge: host daemon closed socket");
++                    peer_closed = true;
++                    break;
++                }
++                Ok(n) => {
++                    if self.rx_backlog.len() >= OB_RX_BACKLOG_CAP {
++                        self.rx_backlog.pop_front();
++                    }
++                    self.rx_backlog.push_back(buf[..n].to_vec());
++                }
++                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
++                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
++                Err(e) => {
++                    warn!("oneios-bridge: host socket recv error: {}", e);
++                    peer_closed = true;
++                    break;
++                }
++            }
++        }
++
++        self.drain_rx();
++        peer_closed
++    }
++
++    fn run(&mut self, kill_evt: Event) -> anyhow::Result<()> {
++        #[derive(EventToken)]
++        enum Token {
++            TxQueue,
++            RxQueue,
++            Socket,
++            Kill,
++        }
++
++        let wait_ctx = WaitContext::build_with(&[
++            (self.tx_queue.event(), Token::TxQueue),
++            (self.rx_queue.event(), Token::RxQueue),
++            (&self.sock, Token::Socket),
++            (&kill_evt, Token::Kill),
++        ])
++        .context("failed creating WaitContext")?;
++
++        self.process_tx();
++        self.drain_rx();
++
++        let mut sock_watching = true;
++        let mut exiting = false;
++        while !exiting {
++            let events = wait_ctx.wait().context("failed polling for events")?;
++            for event in events.iter() {
++                match event.token {
++                    Token::TxQueue if event.is_readable => {
++                        self.tx_queue
++                            .event()
++                            .wait()
++                            .context("failed reading tx queue Event")?;
++                        self.process_tx();
++                    }
++                    Token::RxQueue if event.is_readable => {
++                        self.rx_queue
++                            .event()
++                            .wait()
++                            .context("failed reading rx queue Event")?;
++                        self.drain_rx();
++                    }
++                    Token::Socket if sock_watching => {
++                        let mut closed = false;
++                        if event.is_readable {
++                            closed = self.read_socket();
++                        }
++                        if closed || event.is_hungup {
++                            let _ = wait_ctx.delete(&self.sock);
++                            sock_watching = false;
++                        }
++                    }
++                    Token::Kill if event.is_readable => exiting = true,
++                    _ => {}
++                }
++            }
++        }
++
++        Ok(())
++    }
++}
++
++/// Virtio-mmio bridge device forwarding OneiOS bridge messages over a Unix `SOCK_SEQPACKET` socket.
++pub struct OneiosBridge {
++    virtio_features: u64,
++    socket_path: PathBuf,
++    sock: Option<UnixSeqpacket>,
++    worker_thread: Option<WorkerThread<Worker>>,
++}
++
++impl OneiosBridge {
++    pub fn new(virtio_features: u64, socket_path: PathBuf) -> anyhow::Result<Self> {
++        let sock = UnixSeqpacket::connect(&socket_path).with_context(|| {
++            format!(
++                "failed connecting oneios-bridge socket {}",
++                socket_path.display()
++            )
++        })?;
++        sock.set_nonblocking(true)
++            .context("failed setting oneios-bridge socket nonblocking")?;
++        Ok(Self {
++            virtio_features,
++            socket_path,
++            sock: Some(sock),
++            worker_thread: None,
++        })
++    }
++}
++
++impl VirtioDevice for OneiosBridge {
++    fn keep_rds(&self) -> Vec<RawDescriptor> {
++        let mut rds = Vec::new();
++        if let Some(sock) = &self.sock {
++            rds.push(sock.as_raw_descriptor());
++        }
++        rds
++    }
++
++    fn device_type(&self) -> DeviceType {
++        DeviceType::OneiosBridge
++    }
++
++    fn queue_max_sizes(&self) -> &[u16] {
++        QUEUE_SIZES
++    }
++
++    fn features(&self) -> u64 {
++        self.virtio_features
++    }
++
++    fn read_config(&self, offset: u64, data: &mut [u8]) {
++        let version = OB_PROTO_VERSION.to_le_bytes();
++        copy_config(data, 0, &version, offset);
++    }
++
++    fn activate(
++        &mut self,
++        _mem: GuestMemory,
++        _interrupt: Interrupt,
++        mut queues: BTreeMap<usize, Queue>,
++    ) -> anyhow::Result<()> {
++        if queues.len() != 2 {
++            return Err(anyhow!("expected 2 queues, got {}", queues.len()));
++        }
++
++        let tx_queue = queues.remove(&0).unwrap();
++        let rx_queue = queues.remove(&1).unwrap();
++        let sock = match self.sock.take() {
++            Some(s) => s,
++            None => {
++                let s = UnixSeqpacket::connect(&self.socket_path).with_context(|| {
++                    format!(
++                        "failed reconnecting oneios-bridge socket {}",
++                        self.socket_path.display()
++                    )
++                })?;
++                s.set_nonblocking(true)
++                    .context("failed setting oneios-bridge socket nonblocking")?;
++                s
++            }
++        };
++
++        self.worker_thread = Some(WorkerThread::start("v_oneios_br", move |kill_evt| {
++            let mut worker = Worker {
++                tx_queue,
++                rx_queue,
++                sock,
++                rx_backlog: VecDeque::new(),
++            };
++            if let Err(e) = worker.run(kill_evt) {
++                error!("oneios-bridge worker thread failed: {:#}", e);
++            }
++            worker
++        }));
++
++        Ok(())
++    }
++
++    fn reset(&mut self) -> anyhow::Result<()> {
++        if let Some(worker_thread) = self.worker_thread.take() {
++            let worker = worker_thread.stop();
++            self.sock = Some(worker.sock);
++        }
++        Ok(())
++    }
++
++    fn virtio_sleep(&mut self) -> anyhow::Result<Option<BTreeMap<usize, Queue>>> {
++        if let Some(worker_thread) = self.worker_thread.take() {
++            let worker = worker_thread.stop();
++            self.sock = Some(worker.sock);
++            return Ok(Some(BTreeMap::from([
++                (0, worker.tx_queue),
++                (1, worker.rx_queue),
++            ])));
++        }
++        Ok(None)
++    }
++
++    fn virtio_wake(
++        &mut self,
++        queues_state: Option<(GuestMemory, Interrupt, BTreeMap<usize, Queue>)>,
++    ) -> anyhow::Result<()> {
++        if let Some((mem, interrupt, queues)) = queues_state {
++            self.activate(mem, interrupt, queues)?;
++        }
++        Ok(())
++    }
++
++    fn virtio_snapshot(&mut self) -> anyhow::Result<AnySnapshot> {
++        AnySnapshot::to_any(())
++    }
++
++    fn virtio_restore(&mut self, data: AnySnapshot) -> anyhow::Result<()> {
++        let () = AnySnapshot::from_any(data)?;
++        Ok(())
++    }
++}
+diff --git a/devices/src/virtio/virtio_pci_device.rs b/devices/src/virtio/virtio_pci_device.rs
+index 6e3ff1a..292855c 100644
+--- a/devices/src/virtio/virtio_pci_device.rs
++++ b/devices/src/virtio/virtio_pci_device.rs
+@@ -476,6 +476,10 @@ impl VirtioPciDevice {
+                 PciClassCode::BaseSystemPeripheral,
+                 &PciBaseSystemPeripheralSubclass::Other as &dyn PciSubclass,
+             ),
++            DeviceType::OneiosBridge => (
++                PciClassCode::BaseSystemPeripheral,
++                &PciBaseSystemPeripheralSubclass::Other as &dyn PciSubclass,
++            ),
+         };
+ 
+         let num_interrupts = device.num_interrupts();
+diff --git a/src/crosvm/cmdline.rs b/src/crosvm/cmdline.rs
+index a3fcc72..f787215 100644
+--- a/src/crosvm/cmdline.rs
++++ b/src/crosvm/cmdline.rs
+@@ -2924,6 +2924,12 @@ pub struct RunCommand {
+     /// gets one page of MMIO and one SPI, and a "virtio,mmio" device tree node.
+     virtio_mmio_block: Vec<DiskOptionWithId>,
+ 
++    #[argh(option, arg_name = "PATH")]
++    #[merge(strategy = overwrite_option)]
++    /// attach the OneiOS hardware bridge (virtio-mmio device_id 0x4f42) connected to a Unix
++    /// SOCK_SEQPACKET daemon at PATH (aarch64 only), after the virtio-mmio consoles.
++    virtio_mmio_bridge: Option<PathBuf>,
++
+     #[argh(switch)]
+     #[serde(skip)]
+     #[merge(strategy = overwrite_option)]
+@@ -3446,6 +3452,7 @@ impl TryFrom<RunCommand> for super::config::Config {
+         cfg.virtio_mmio_snd = cmd.virtio_mmio_snd.unwrap_or_default();
+         cfg.virtio_mmio_media = cmd.virtio_mmio_media.unwrap_or_default();
+         cfg.virtio_mmio_console = cmd.virtio_mmio_console.unwrap_or_default();
++        cfg.virtio_mmio_bridge = cmd.virtio_mmio_bridge;
+ 
+         cfg.pmems = cmd.pmem;
+         cfg.pre_alloc = cmd.pre_alloc.into_iter().reduce(PreAllocConfig::merge);
+diff --git a/src/crosvm/config.rs b/src/crosvm/config.rs
+index dfa3ffa..0a2c8aa 100644
+--- a/src/crosvm/config.rs
++++ b/src/crosvm/config.rs
+@@ -1574,6 +1574,8 @@ pub struct Config {
+     pub virtio_input: Vec<InputDeviceOption>,
+     #[cfg(feature = "media")]
+     pub virtio_media: Vec<MediaDeviceConfig>,
++    /// Optional Unix SOCK_SEQPACKET socket path for the OneiOS bridge (`--virtio-mmio-bridge`).
++    pub virtio_mmio_bridge: Option<PathBuf>,
+     /// The virtio-console devices (`--serial hardware=virtio-console`) go on the virtio-mmio
+     /// transport, after the media devices (`--virtio-mmio-console`).
+     pub virtio_mmio_console: bool,
+@@ -1842,6 +1844,7 @@ impl Default for Config {
+             virt_cpufreq: false,
+             virt_cpufreq_v2: false,
+             virtio_input: Vec::new(),
++            virtio_mmio_bridge: None,
+             virtio_mmio_console: false,
+             virtio_mmio_disks: Vec::new(),
+             virtio_mmio_edge_irq: false,
+diff --git a/src/crosvm/sys/linux.rs b/src/crosvm/sys/linux.rs
+index 48774ca..97cd3d4 100644
+--- a/src/crosvm/sys/linux.rs
++++ b/src/crosvm/sys/linux.rs
+@@ -1782,6 +1782,20 @@ fn create_devices(
+         devices.push((Box::new(dev) as Box<dyn BusDeviceObj>, None));
+     }
+ 
++    // --virtio-mmio-bridge: OneiOS hardware bridge (device_id 0x4f42), after consoles so adding it
++    // never renumbers earlier devices.
++    if let Some(socket_path) = &cfg.virtio_mmio_bridge {
++        let bridge = virtio::OneiosBridge::new(
++            virtio::base_features(cfg.protection_type),
++            socket_path.clone(),
++        )
++        .context("failed to create OneiOS bridge device")?;
++        let mut dev = VirtioMmioDevice::new(vm.get_memory().clone(), Box::new(bridge))
++            .context("failed to create virtio-mmio OneiOS bridge device")?;
++        dev.set_edge_irq(cfg.virtio_mmio_edge_irq);
++        devices.push((Box::new(dev) as Box<dyn BusDeviceObj>, None));
++    }
++
+     #[cfg(feature = "usb")]
+     if cfg.usb {
+         // Create xhci controller with the same MSI routing channel as other PCI devices.
+diff --git a/virtio_sys/src/virtio_ids.rs b/virtio_sys/src/virtio_ids.rs
+index 21d4184..a0a84e9 100644
+--- a/virtio_sys/src/virtio_ids.rs
++++ b/virtio_sys/src/virtio_ids.rs
+@@ -17,6 +17,8 @@ pub const VIRTIO_ID_PVCLOCK: u32 = 61;
+ // DroidVM: host->guest transport for Gunyah runtime memparcel accept (VmAccept::Sync).
+ // Nonstandard; must match the guest module (droidvm-guest-additions/virtio_gunyah_accept).
+ pub const VIRTIO_ID_GUNYAH_ACCEPT: u32 = 60;
++// OneiOS host<->guest hardware bridge (/arm-io/bridge, OB_VIRTIO_DEVICE_ID = 'OB').
++pub const VIRTIO_ID_ONEIOS_BRIDGE: u32 = 0x4f42;
+ // TODO: Remove this once the ID is included in the Linux headers.
+ pub const VIRTIO_ID_MEDIA: u32 = 48;
+ 

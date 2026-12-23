@@ -55,13 +55,9 @@ impl Catalog {
         };
         let path = dir.join("lib/switches.json");
         let text = std::fs::read_to_string(&path).map_err(|e| {
-            format!(
-                "{}: {e} (a runtime older than the switch catalog has none: leave --runtime out)",
-                path.display()
-            )
+            format!("{}: {e} (a runtime older than the switch catalog has none: leave --runtime out)", path.display())
         })?;
-        let json =
-            oneios_common::json::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let json = oneios_common::json::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         Catalog::from_json(json).map_err(|e| format!("{}: {e}", path.display()))
     }
 
@@ -70,11 +66,7 @@ impl Catalog {
             return Err(format!("not a switch catalog of version {VERSION}"));
         }
         let list = |name: &str| -> Result<Vec<Value>, String> {
-            Ok(json
-                .get(name)
-                .and_then(Value::as_list)
-                .ok_or(format!("no {name} list"))?
-                .to_vec())
+            Ok(json.get(name).and_then(Value::as_list).ok_or(format!("no {name} list"))?.to_vec())
         };
         let mut switches = Vec::new();
         for s in list("switches")? {
@@ -96,16 +88,8 @@ impl Catalog {
                 name,
             });
         }
-        let prefixes = list("key_prefixes")?
-            .iter()
-            .filter_map(|p| p.as_str().map(str::to_string))
-            .collect();
-        Ok(Catalog {
-            json,
-            switches,
-            keys,
-            prefixes,
-        })
+        let prefixes = list("key_prefixes")?.iter().filter_map(|p| p.as_str().map(str::to_string)).collect();
+        Ok(Catalog { json, switches, keys, prefixes })
     }
 
     pub fn switch(&self, name: &str) -> Option<&Entry> {
@@ -114,9 +98,7 @@ impl Catalog {
 
     /// The order of a boot-arg switch in the catalog (its words' order in boot-args-add=).
     pub fn order(&self, name: &str) -> Option<usize> {
-        self.switches
-            .iter()
-            .position(|s| s.name == name && s.rule.place == Place::BootArg)
+        self.switches.iter().position(|s| s.name == name && s.rule.place == Place::BootArg)
     }
 
     pub fn known(&self, key: &str) -> Known<'_> {
@@ -134,18 +116,13 @@ impl Catalog {
 }
 
 fn text(v: &Value, key: &str) -> Result<String, String> {
-    v.get(key)
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or(format!("no {key}"))
+    v.get(key).and_then(Value::as_str).map(str::to_string).ok_or(format!("no {key}"))
 }
 
 fn words(v: &Value, key: &str) -> Vec<String> {
-    v.get(key).and_then(Value::as_list).map_or(Vec::new(), |l| {
-        l.iter()
-            .filter_map(|w| w.as_str().map(str::to_string))
-            .collect()
-    })
+    v.get(key)
+        .and_then(Value::as_list)
+        .map_or(Vec::new(), |l| l.iter().filter_map(|w| w.as_str().map(str::to_string)).collect())
 }
 
 /// A rule from its JSON fields (the inverse of [`rule_json`]).
@@ -165,14 +142,7 @@ fn rule_of(v: &Value, place: Place) -> Result<Rule, String> {
     Ok(Rule {
         kind,
         place,
-        values: words(
-            v,
-            if kind == RuleKind::List {
-                "items"
-            } else {
-                "values"
-            },
-        ),
+        values: words(v, if kind == RuleKind::List { "items" } else { "values" }),
         min: num("min"),
         max: num("max"),
         also: words(v, "also"),
@@ -196,25 +166,9 @@ fn rule_json(kind: Kind) -> Vec<(&'static str, Value)> {
     let (name, values, range, items, max_len) = match kind {
         Kind::Bool => ("bool", None, None, None, None),
         Kind::Choice(v) => ("choice", Some(v), None, None, None),
-        Kind::Int { min, max } => (
-            "int",
-            None,
-            Some((i128::from(min), i128::from(max))),
-            None,
-            None,
-        ),
-        Kind::Size { min, max } => (
-            "size",
-            None,
-            Some((i128::from(min), i128::from(max))),
-            None,
-            None,
-        ),
-        Kind::List {
-            items,
-            unique,
-            trim,
-        } => ("text", None, None, Some((items, unique, trim)), None),
+        Kind::Int { min, max } => ("int", None, Some((i128::from(min), i128::from(max))), None, None),
+        Kind::Size { min, max } => ("size", None, Some((i128::from(min), i128::from(max))), None, None),
+        Kind::List { items, unique, trim } => ("text", None, None, Some((items, unique, trim)), None),
         Kind::Text { max_len } => ("text", None, None, None, Some(max_len)),
     };
     vec![
@@ -225,10 +179,7 @@ fn rule_json(kind: Kind) -> Vec<(&'static str, Value)> {
         ("items", items.map_or(Value::Null, |i| strs(i.0))),
         ("unique", items.map_or(Value::Null, |i| Value::Bool(i.1))),
         ("trim", items.map_or(Value::Null, |i| Value::Bool(i.2))),
-        (
-            "max_len",
-            max_len.map_or(Value::Null, |n| Value::Int(n as i128)),
-        ),
+        ("max_len", max_len.map_or(Value::Null, |n| Value::Int(n as i128))),
     ]
 }
 
@@ -240,12 +191,7 @@ pub fn builtin_json() -> Value {
     let mut list = Value::list();
     for s in SWITCHES {
         let rule = rule_json(s.kind);
-        let field = |name: &str| {
-            rule.iter()
-                .find(|(k, _)| *k == name)
-                .map(|(_, v)| v.clone())
-                .unwrap()
-        };
+        let field = |name: &str| rule.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone()).unwrap();
         let mut e = Value::dict();
         e.set("name", s.name);
         e.set("where", s.place.as_str());
@@ -303,16 +249,11 @@ mod tests {
             assert_eq!(e.default, s.default);
         }
         for (e, k) in c.keys.iter().zip(KEYS) {
-            assert_eq!(
-                (e.name.as_str(), &e.rule, e.many),
-                (k.name, &k.rule(), k.many)
-            );
+            assert_eq!((e.name.as_str(), &e.rule, e.many), (k.name, &k.rule(), k.many));
         }
         let text = oneios_common::json::dumps(&c.json, None, false);
         let again = Catalog::from_json(oneios_common::json::parse(&text).unwrap()).unwrap();
         assert_eq!(oneios_common::json::dumps(&again.json, None, false), text);
-        assert!(
-            Catalog::from_json(oneios_common::json::parse(r#"{"version": 2}"#).unwrap()).is_err()
-        );
+        assert!(Catalog::from_json(oneios_common::json::parse(r#"{"version": 2}"#).unwrap()).is_err());
     }
 }

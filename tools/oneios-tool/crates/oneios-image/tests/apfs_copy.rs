@@ -57,7 +57,11 @@ fn the_copy_in_threads_is_the_copy_one_by_one() {
     std::fs::write(src.join("System/Library/Caches/none"), b"").unwrap();
     std::fs::write(src.join("usr/lib/one"), pattern(5000, 1)).unwrap();
     for i in 0..600 {
-        std::fs::write(src.join(format!("System/Library/Frameworks/A.framework/f{i:03}")), pattern(100 + i * 37, i as u8)).unwrap();
+        std::fs::write(
+            src.join(format!("System/Library/Frameworks/A.framework/f{i:03}")),
+            pattern(100 + i * 37, i as u8),
+        )
+        .unwrap();
     }
     std::os::unix::fs::symlink("Library/Caches", src.join("System/link")).unwrap();
     std::os::unix::fs::symlink("/usr/lib/one", src.join("usr/lib/abs-link")).unwrap();
@@ -66,7 +70,8 @@ fn the_copy_in_threads_is_the_copy_one_by_one() {
     let image = image.to_str().unwrap();
     let want = tree(&src);
     let files = want.values().filter(|v| v.as_slice() != b"dir" && !v.starts_with(b"-> ")).count() as u64;
-    let bytes: u64 = want.values().filter(|v| v.as_slice() != b"dir" && !v.starts_with(b"-> ")).map(|v| v.len() as u64).sum();
+    let bytes: u64 =
+        want.values().filter(|v| v.as_slice() != b"dir" && !v.starts_with(b"-> ")).map(|v| v.len() as u64).sum();
     let counts = CopyResult { files, bytes, compressed: 0, skipped: 0 };
 
     let copy = |to: &str| copy_to(image, "/", dir.join(to).to_str().unwrap(), None, Pick::Block0);
@@ -89,7 +94,10 @@ fn the_copy_in_threads_is_the_copy_one_by_one() {
     assert_eq!(std::fs::read(dir.join("one-file")).unwrap(), pattern(5000, 1));
     assert_eq!(part("System/link", "one-link").files, 0);
     assert_eq!(std::fs::read_link(dir.join("one-link")).unwrap(), Path::new("Library/Caches"));
-    assert!(copy_to(image, "/no/such", dir.join("x").to_str().unwrap(), None, Pick::Block0).unwrap_err().to_string().contains("no /no/such in the volume"));
+    assert!(copy_to(image, "/no/such", dir.join("x").to_str().unwrap(), None, Pick::Block0)
+        .unwrap_err()
+        .to_string()
+        .contains("no /no/such in the volume"));
 
     // a stop of the running request ends the copy with an error (the caller removes what was written)
     oneios_common::job::cancel();

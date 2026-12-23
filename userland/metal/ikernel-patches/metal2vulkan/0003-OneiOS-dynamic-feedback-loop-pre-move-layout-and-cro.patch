@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 13 Dec 2026 23:23:59 +0530
+Subject: [PATCH] OneiOS: pre-move feedback attachments and order cross-pixel
+ reads
+
+Use upstream dynamic state, local-read support and pixel barriers. Keep the
+OneiOS feedback layout optimization, order the load clear before the first
+read, and retain global ordering for cross-pixel and unslotted reads.
+Choose feedback layouts before caching a render pass on devices that
+also support ordered input attachments.
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index f2be9428050a47cebff02e88ef31877526df5837..3e68e91c6b87772e219aaa075203bb0a426383cf 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1007,6 +1007,8 @@ struct Declarations {
+     /// draw tests it alone; once set it holds for the pass, whose declarations and moves last
+     /// until its end.
+     held: bool,
++    /// A read declaration covers a color attachment, including one already at home.
++    attachment_read: bool,
+ }
+ 
+ impl Declarations {
+@@ -1273,6 +1275,8 @@ impl CommandBuffer {
+                 command,
+                 visibility,
+                 can_upgrade_own_inputs,
++                moved,
++                clear_owed,
+             }) => {
+                 let [width, height] = pass.area;
+                 let discard_allowed = !pass.discard.is_empty();
+@@ -1337,10 +1341,10 @@ impl CommandBuffer {
+                     pass_drew: false,
+                     begun: false,
+                     took_back: false,
+-                    owed: false,
+-                    moved: Vec::new(),
++                    owed: clear_owed,
++                    moved,
+                     shadowed: Vec::new(),
+                     shadow_slots: Vec::new(),
+                     in_place: InPlace::default(),
+-                    pixel_owed: false,
++                    pixel_owed: clear_owed,
+                     in_place_first_pending: true,
+@@ -1375,6 +1379,8 @@ enum Deferred {
+ }
+ 
+ struct Recording {
++    moved: Vec<Moved>,
++    clear_owed: bool,
+     pass: Pass,
+     command: vk::CommandBuffer,
+     visibility: Option<Lent<Buffer>>,
+@@ -1508,6 +1514,40 @@ fn begin(
+             wider_clear |= t.load == vk::AttachmentLoadOp::CLEAR && y.reach != pass.reach;
+         }
+     }
++    // Select the layouts before creating any render pass object. Its initial and final
++    // layouts must agree with the barriers and descriptor writes for this pass.
++    let looped_layout = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
++    let mut moved = Vec::new();
++    let mut clear_owed = false;
++    if core.feedback_loop {
++        let hazards: Vec<u32> = pass.targets().map(|t| t.texture.hazard_id()).collect();
++        for t in pass.colors.iter_mut().flatten() {
++            if t.stand_in.is_some() || t.ycbcr.is_some() {
++                continue;
++            }
++            let hazard = t.texture.hazard_id();
++            let unique = hazards.iter().filter(|&&h| h == hazard).count() == 1;
++            let whole = t.texture.whole();
++            let single_subresource = whole.level_count == 1 && whole.layer_count == 1;
++            if pre_feedback_move(
++                true,
++                true,
++                t.texture.looped(),
++                unique,
++                t.attachment.home,
++                single_subresource,
++            ) {
++                t.layout = looped_layout;
++                clear_owed |= t.load == vk::AttachmentLoadOp::CLEAR;
++                moved.push(Moved {
++                    hazard,
++                    image: t.attachment.image,
++                    whole,
++                    home: t.attachment.home,
++                });
++            }
++        }
++    }
+     // When using render pass input attachments, the pass renders through render pass objects
+     // (`crate::render_pass`). On Adreno (`adreno_two_subpasses`), eligible inline passes defer
+     // choosing `own_inputs` (two subpasses) vs `no_inputs` (one subpass) until a draw actually
+@@ -1811,6 +1851,8 @@ fn begin(
+         command,
+         visibility,
+         can_upgrade_own_inputs,
++        moved,
++        clear_owed,
+     })
+ }
+ 
+@@ -3355,7 +3397,12 @@ impl RenderCommandEncoder {
+     }
+ 
+     fn barrier(&mut self, render_targets: bool) -> Result<(), Error> {
+-        let plan = barrier_plan(render_targets, self.wrote, self.drew, !self.moved.is_empty());
++        let plan = barrier_plan(
++            render_targets,
++            self.wrote,
++            self.drew,
++            !self.moved.is_empty(),
++        );
+         if plan.clear_shadows {
+             for shadowed in &mut self.shadowed {
+                 shadowed.barrier();
+@@ -4105,6 +4152,13 @@ impl RenderCommandEncoder {
+             access.reads() && (self.pass.held()).any(|attachment| attachment.hazard_id() == id[0]);
+         let declared = &mut self.declared;
+         declared.held |= held;
++        declared.attachment_read |= access.reads()
++            && self
++                .pass
++                .colors
++                .iter()
++                .flatten()
++                .any(|t| t.texture.hazard_id() == id[0]);
+         declared.host_write |= access.writes() && host;
+         if access.writes() && declared.unstored_write.is_none() {
+             declared.unstored_write = unstored;
+@@ -4146,6 +4200,12 @@ impl RenderCommandEncoder {
+             building.aliases(&uses, true)?;
+         }
+         if self.declared.heaps.insert(heap, index) {
++            self.declared.attachment_read |= self
++                .pass
++                .colors
++                .iter()
++                .flatten()
++                .any(|t| TextureObject::object(&t.texture).heap_block() == Some(heap));
+             // An attachment in the heap that the pass holds out of its home layout.
+             self.declared.held |= (self.pass.held())
+                 .any(|attachment| TextureObject::object(attachment).heap_block() == Some(heap));
+@@ -5113,7 +5173,10 @@ impl RenderCommandEncoder {
+         };
+         // Whether the draw reads an attachment through the feedback loop, which sets the loop's
+         // enable to the colour aspect, and every other draw to none.
+-        let looped = reads.as_ref().is_some_and(|reads| reads.looped);
++        let unslotted_read = self.core.feedback_loop
++            && self.declared.attachment_read
++            && (draws.reads_unbound || matches!(call, Call::Commands { .. }));
++        let looped = unslotted_read || reads.as_ref().is_some_and(|reads| reads.looped);
+         if !self.facts.held {
+             // A buffer argument bound to nothing reads the nil buffer (`Ring::nil`), and a checked
+             // load outside its buffer the zero range (`Ring::zero`). An execution's commands bind
+@@ -5264,6 +5327,14 @@ impl RenderCommandEncoder {
+         let read = [index_buffer, arguments, patch_indices, control_points];
+         self.vertex_waits(commands, read)?;
+         self.draw_aliases()?;
++        // A clear must execute before either kind of barrier can order it. A by-region
++        // barrier leaves the global debt intact for a later read of another pixel.
++        if self.owed && (unslotted_read || reads.as_ref().is_some_and(|r| r.reads)) {
++            self.rendering()?;
++            if unslotted_read {
++                self.ordered()?;
++            }
++        }
+         match each {
+             true => self.draw_reaches(reads, read, overs, commands)?,
+             false => {
+@@ -5406,6 +5477,10 @@ impl RenderCommandEncoder {
+             self.fetch_colors = fetch_colors;
+         }
+         self.fetch_tail = separate_fetches && !split_piece;
++        self.owed |= !self.moved.is_empty();
++        // A sampled own-pixel read also needs visibility after a normal draw.
++        // Paying it by region must leave the cross-pixel dependency outstanding.
++        self.pixel_owed |= !self.moved.is_empty();
+         let (bind, first) =
+             building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
+         // Set 2 before the first draw of the command buffer whose pipeline reads it.
+@@ -7297,6 +7372,7 @@ impl RenderCommandEncoder {
+                 .chain(
+                     moved
+                         .iter()
++                        .filter(|m| m.home != looped)
+                         .map(|m| layout_barrier(m.image, m.whole, looped, m.home)),
+                 ),
+         );
+@@ -8140,7 +8216,12 @@ pub(crate) struct BarrierPlan {
+ /// moved an image to the feedback layout (`moved`): of memory, a split where a draw wrote it;
+ /// of the render targets alone (`render_targets`, `textureBarrier`), never a split, as Metal
+ /// orders no buffer or storage write by it.
+-pub(crate) fn barrier_plan(render_targets: bool, wrote: bool, drew: bool, moved: bool) -> BarrierPlan {
++pub(crate) fn barrier_plan(
++    render_targets: bool,
++    wrote: bool,
++    drew: bool,
++    moved: bool,
++) -> BarrierPlan {
+     let split = wrote && !render_targets;
+     BarrierPlan {
+         clear_shadows: drew,
+@@ -8378,3 +8459,24 @@ mod scissor_tests {
+         }
+     }
+ }
++
++/// Whether a colour attachment should start the render pass already in
++/// `VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` (pre-moved in `begin()`) instead of
++/// waiting for a mid-pass `feedback_moves()` split on the first attachment read.
++pub(crate) fn pre_feedback_move(
++    feedback_loop_dynamic: bool,
++    dynamic_rendering_local_read: bool,
++    looped: bool,
++    unique_in_pass: bool,
++    home: vk::ImageLayout,
++    single_subresource: bool,
++) -> bool {
++    if !(feedback_loop_dynamic && dynamic_rendering_local_read && looped && unique_in_pass) {
++        return false;
++    }
++    match home {
++        vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT => true,
++        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL | vk::ImageLayout::GENERAL => single_subresource,
++        _ => false,
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
+index 22abe728fcaf76102a6027e8f773011f2774c04b..da9f91a7f08a3aa2b6ebe3cbdb66e6226ee1906e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
++++ b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
+@@ -39,3 +39,41 @@ fn a_memory_barrier_splits_after_a_draw_that_wrote_memory_as_before() {
+     let plan = barrier_plan(false, false, false, true);
+     assert!(!plan.split && !plan.clear_shadows && !plan.owe);
+ }
++
++#[test]
++fn pre_feedback_move_starts_eligible_color_attachments_in_feedback_layout() {
++    use crate::render_encoder::pre_feedback_move;
++    use ash::vk;
++    let layouts = [
++        vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
++        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++        vk::ImageLayout::GENERAL,
++        vk::ImageLayout::ATTACHMENT_OPTIMAL,
++    ];
++    for dynamic in [false, true] {
++        for local_read in [false, true] {
++            for looped in [false, true] {
++                for unique in [false, true] {
++                    for single in [false, true] {
++                        for home in layouts {
++                            let got = pre_feedback_move(
++                                dynamic, local_read, looped, unique, home, single,
++                            );
++                            let expected = dynamic
++                                && local_read
++                                && looped
++                                && unique
++                                && match home {
++                                    vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT => true,
++                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
++                                    | vk::ImageLayout::GENERAL => single,
++                                    _ => false,
++                                };
++                            assert_eq!(got, expected);
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index ed11d8d3f93868ba4bf479effb2c8053930cdfe7..faa26ab4ddf1ba192145eed9c446c3492d44cd86 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3066,6 +3066,10 @@ impl Device {
+                 shadow: Mutex::new(None),
+             })
+         });
++        // A looped render-only image has no sampled or storage layout to restore.
++        if attachment_reads && looped && home == vk::ImageLayout::ATTACHMENT_OPTIMAL {
++            home = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
++        }
+         // In place in the runtime's own memory with no attachment usage, where the plan's optimal
+         // image takes it, a pass resolves into such an image and copies it into the bytes.
+         let own = laid_over && matches!(laid, Some(Laid::Own));

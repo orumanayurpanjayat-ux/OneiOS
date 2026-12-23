@@ -1,0 +1,41 @@
+diff --git a/libkern/libclosure/runtime.cpp b/libkern/libclosure/runtime.cpp
+index 9fe6e7e..358292d 100644
+--- a/libkern/libclosure/runtime.cpp
++++ b/libkern/libclosure/runtime.cpp
+@@ -315,6 +315,18 @@ _Block_copy(const void *arg)
+ 		result->descriptor =
+ 		    ptrauth_auth_and_resign(aBlock->descriptor, ptrauth_key_asda, oldDesc,
+ 		    ptrauth_key_asda, newDesc);
++#elif __has_feature(ptrauth_calls)
++		if (ptrauth_strip(aBlock->descriptor, ptrauth_key_asda) != aBlock->descriptor) {
++			uintptr_t oldDesc =
++			    ptrauth_blend_discriminator(
++				&aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
++			uintptr_t newDesc =
++			    ptrauth_blend_discriminator(
++				&result->descriptor, _Block_descriptor_ptrauth_discriminator);
++			result->descriptor =
++			    ptrauth_auth_and_resign(aBlock->descriptor, ptrauth_key_asda, oldDesc,
++			    ptrauth_key_asda, newDesc);
++		}
+ #endif
+ #endif
+ 
+diff --git a/libkern/libkern/Block_private.h b/libkern/libkern/Block_private.h
+index d1f1a36..1653f72 100644
+--- a/libkern/libkern/Block_private.h
++++ b/libkern/libkern/Block_private.h
+@@ -440,6 +440,13 @@ _Block_get_descriptor(struct Block_layout *aBlock)
+ 	uintptr_t disc = ptrauth_blend_discriminator(
+ 		&aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
+ 	return ptrauth_auth_data(aBlock->descriptor, ptrauth_key_asda, disc);
++#elif __has_feature(ptrauth_calls)
++	/*
++	 * Stock Linux clang lacks ptrauth_signed_block_descriptors, while Apple's prelinked kexts
++	 * sign Block_layout->descriptor with key DA (0xC0BB blended with &block->descriptor).
++	 * Strip any PAC signature so both kernel (unsigned) and Apple kext (signed) blocks work.
++	 */
++	return ptrauth_strip(aBlock->descriptor, ptrauth_key_asda);
+ #else
+ 	return aBlock->descriptor;
+ #endif

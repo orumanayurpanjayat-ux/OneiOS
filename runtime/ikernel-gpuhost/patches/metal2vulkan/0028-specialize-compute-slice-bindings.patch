@@ -1,0 +1,397 @@
+From d63f9e81d510ab18f4ea2b42fa99f98b5b7ebb23 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 21 Dec 2026 12:10:10 +0300
+Subject: [PATCH] Specialize integer imageblock writes from compute texture
+ bindings
+
+Compile unsigned storage choices only for missing kernel texture types.
+Validate each binding and select signed or mixed variants through the
+existing compute cache. Keep other failures and storage checks intact.
+Exercise slot 3 rebinds, readback, refusals and cache reuse.
+---
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index c9769c94e648a7dc389da1479161fa40171801a0..7b1275ab54c4abacbe7a7263cf30d1e1d0ac026c 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1465,10 +1465,45 @@ impl ComputeCommandEncoder {
+             // the textures it reaches through handles, which the runtime does not make, the one
+             // without rows runs, and its slots keep the copies.
+             let mut rows = self.rows_slots(interface);
++            // Even a formatless integer slice needs its view's signedness. Only ordinary
++            // integer storage views qualify. The loop above checked their per-format access.
++            // Reuse the base module for all-unsigned bindings when nothing else varies.
++            if first.is_none() {
++                aliases.clear();
++            }
++            let mut signed = false;
++            let mut slices = interface.slice_slots;
++            while slices != 0 {
++                use metal2vulkan::pipeline::{SampledType, SlotClass, SlotRef};
++                let index = slices.trailing_zeros();
++                slices &= slices - 1;
++                let Some(Some(texture)) = self.textures.get(index as usize) else {
++                    use metal2vulkan::error::{Error as TranslationError, RuntimeInput};
++                    return Err(Error::translation(TranslationError::NeedsInput(
++                        RuntimeInput::StorageTextureFormat {
++                            slot: SlotRef {
++                                stage: Stage::Kernel,
++                                class: SlotClass::Texture,
++                                index,
++                            },
++                        },
++                    )));
++                };
++                let format = texture.descriptor().pixel_format;
++                let Some(numeric @ (SampledType::Sint | SampledType::Uint)) =
++                    metal2vulkan::metal::format::sampled_type(format)
++                        .filter(|_| texture.alias().is_none())
++                else {
++                    return Err(texture.conversion_gap());
++                };
++                signed |= numeric == SampledType::Sint;
++                aliases.push((index, crate::pipeline::slice_type(numeric)));
++            }
+             let aliases = Aliases {
+-                slots: [first.as_ref().map_or(Vec::new(), |_| aliases), Vec::new()],
++                slots: [aliases, Vec::new()],
+             };
+-            let needed = |rows: u128| first.is_some() || words != 0 || chroma.any() || rows != 0;
++            let needed =
++                |rows: u128| first.is_some() || words != 0 || chroma.any() || signed || rows != 0;
+             let mut found = match needed(rows) {
+                 true => state.variant(aliases.clone(), words, chroma, rows != 0),
+                 false => None,
+diff --git a/crates/metal2vulkan-runtime/src/kernel_map.rs b/crates/metal2vulkan-runtime/src/kernel_map.rs
+index 49f397e46e292ccef656a6c33ce4a7ec620b900a..a839cb84d282c90227c0b73a82e21646a2b08192 100644
+--- a/crates/metal2vulkan-runtime/src/kernel_map.rs
++++ b/crates/metal2vulkan-runtime/src/kernel_map.rs
+@@ -31,7 +31,7 @@ pub(crate) const KERNEL_ENTRIES: usize = 2048;
+ /// functions keyed as a kernel is; neither key decodes a function), and a compute descriptor's
+ /// `requiredThreadsPerThreadgroup`, which the state answers as its `maxTotalThreadsPerThreadgroup`
+ /// and the translator's key leaves out (`None` for a render pipeline); for a compute state's
+-/// variant, its texture slots bound to a texture written through its storage alias
++/// variant, its integer slice types and texture slots written through a storage alias
+ /// (`aliases`' first, [`Aliases`]) and its buffer slots bound at a multiple of 4 below their
+ /// argument's alignment, bit `i` slot `i`, and the constant-space slots it reads through storage buffers where no uniform range holds
+ /// what is bound there, bit `32 + i` of `words` slot `i` (`PipelineInner::variant`); for a render
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index bb00e2b190a497b541b1c18923b701aa66aac8cf..d0d70be3f6824c1b57d21fae90bab663c89204a7 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -77,7 +77,7 @@ use ash::vk;
+ use metal2vulkan::cache::Hash256;
+ use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
+ use metal2vulkan::error::{
+-    Cause, Error as TranslationError, Feature, PartialThreadgroupsCause, Unsupported,
++    Cause, Error as TranslationError, Feature, PartialThreadgroupsCause, RuntimeInput, Unsupported,
+ };
+ use metal2vulkan::library::{CompiledFunction, FunctionCompileKey};
+ use metal2vulkan::metal::{BindingAccess, BindingType, TextureType, TextureUsage};
+@@ -824,6 +824,8 @@ pub(crate) struct Interface {
+     /// `read_write` slot it reads), which takes no swizzle: a swizzled texture bound there is
+     /// `Gap::SwizzledReadWrite`.
+     pub(crate) storage_reads: Vec<u32>,
++    /// Integer imageblock slice slots whose signedness comes from their binding.
++    pub(crate) slice_slots: u128,
+     /// Whether the kernel is of OpenCL mode (`RuntimeFact::OpenClMode`), which reads each 1D image
+     /// as the 2D texture Apple's OpenCL binds for it: a 1D or 1D array texture bound at any of its
+     /// texture slots, which Apple's OpenCL never binds, is `Gap::OpenClLineTexture`.
+@@ -1288,11 +1290,9 @@ impl crate::Device {
+         let compiled = match core.kernels.find(&key) {
+             Some(compiled) => compiled,
+             None => {
+-                let compiled = Arc::new(Compiled::of(
+-                    core,
+-                    descriptor,
+-                    (&Aliases::default(), 0, Chroma::default(), false),
+-                )?);
++                let compiled = Arc::new(with_slice_types(|aliases| {
++                    Compiled::of(core, descriptor, (aliases, 0, Chroma::default(), false))
++                })?);
+                 core.kernels.keep(key.clone(), compiled, &core.counters)
+             }
+         };
+@@ -1311,6 +1311,49 @@ impl crate::Device {
+     }
+ }
+
++/// AIR integer slice writes omit signedness. Make the state's unsigned form for reflection
++/// and unsigned bindings. The encoder validates every such slot before using it, and keys
++/// signed bindings in the same storage choices as other compute variants. Retry at most once
++/// per kernel texture argument. Other inputs and repeated requests keep their original error.
++pub(crate) fn with_slice_types<T>(
++    mut compile: impl FnMut(&Aliases) -> Result<T, Error>,
++) -> Result<T, Error> {
++    let mut aliases = Aliases::default();
++    loop {
++        match compile(&aliases) {
++            Err(Error::Translation {
++                error:
++                    TranslationError::NeedsInput(RuntimeInput::StorageTextureFormat {
++                        slot:
++                            SlotRef {
++                                stage: Stage::Kernel,
++                                class: SlotClass::Texture,
++                                index,
++                            },
++                    }),
++                ..
++            }) if index < TEXTURE_SLOTS && !aliases.holds(0, index) => {
++                aliases.slots[0]
++                    .push((index, slice_type(metal2vulkan::pipeline::SampledType::Uint)));
++            }
++            result => return result,
++        }
++    }
++}
++
++/// The formatless storage declaration still has a typed SPIR-V image and texel conversion.
++pub(crate) fn slice_type(
++    numeric: metal2vulkan::pipeline::SampledType,
++) -> crate::texture::AliasForm {
++    use metal2vulkan::pipeline::{StorageImageChoice, StorageImageClass};
++    let mut choice = StorageImageChoice::new(
++        metal2vulkan::vk::Format::UNDEFINED,
++        StorageImageClass::Identity,
++    );
++    choice.numeric = Some(numeric);
++    crate::texture::AliasForm::Choice(choice)
++}
++
+ /// The texture slots of `stage` that `mask` names, bit `i` slot `i`: those a content lowers for
+ /// a 4:2:2 texture (`LoweringInputs::chroma_pairs`) or one held in two planes
+ /// (`LoweringInputs::two_plane_slots`).
+@@ -1488,6 +1531,16 @@ impl Compiled {
+                     translator.compile_compute_pipeline(descriptor, &budget)
+                 })
+                 .map_err(Error::translation)?;
++                // A precompiled kernel has no source to specialize for a different binding.
++                if let Some(dep) = pipeline
++                    .dependencies
++                    .iter()
++                    .find(|dep| matches!(dep.fact, RuntimeFact::StorageTextureNumericType { .. }))
++                {
++                    return Err(gap(KernelInputKind::RuntimeFact {
++                        fact: dep.fact.name(),
++                    }));
++                }
+                 // Only a non-observer's partial variant runs its grid in tiles. It has no
+                 // emulated variant: the kernel keeps the variant it was compiled under. The
+                 // translator links a compiled kernel only for its own profile
+@@ -1996,6 +2049,7 @@ pub(crate) fn interface(
+     let mut imageblock = None;
+     let mut own = OwnMemory::Static(pipeline.metal_info.static_threadgroup_memory_length);
+     let mut open_cl_mode = false;
++    let mut slice_slots = 0u128;
+     for dependency in &pipeline.dependencies {
+         match dependency.fact {
+             RuntimeFact::LocalSizeConstraint { multiple } => multiples.push(multiple),
+@@ -2046,6 +2100,14 @@ pub(crate) fn interface(
+             // the device reads; OpenCL mode decides which textures a dispatch takes.
+             RuntimeFact::CallStackDepth { .. } => {}
+             RuntimeFact::OpenClMode => open_cl_mode = true,
++            RuntimeFact::StorageTextureNumericType {
++                slot:
++                    SlotRef {
++                        stage: Stage::Kernel,
++                        class: SlotClass::Texture,
++                        index,
++                    },
++            } if index < TEXTURE_SLOTS => slice_slots |= 1u128 << index,
+             // `RuntimeFact` is non-exhaustive: a fact this match does not name is one the encoder
+             // does not supply, and the refusal names it.
+             fact => {
+@@ -2337,6 +2399,7 @@ pub(crate) fn interface(
+         textures,
+         usages,
+         storage_reads,
++        slice_slots,
+         open_cl_mode,
+         formatless,
+         rows,
+diff --git a/crates/metal2vulkan-runtime/src/tests/compute.rs b/crates/metal2vulkan-runtime/src/tests/compute.rs
+index a9ae2e79e6eb46e9e8f96ab1a64a1dcb3c5b8f19..39023f06af5ff0331bbeeebcca4610291499c349 100644
+--- a/crates/metal2vulkan-runtime/src/tests/compute.rs
++++ b/crates/metal2vulkan-runtime/src/tests/compute.rs
+@@ -54,6 +54,7 @@ pub(crate) mod on_device {
+             textures: Vec::new(),
+             usages: Vec::new(),
+             storage_reads: Vec::new(),
++            slice_slots: 0,
+             open_cl_mode: false,
+             formatless: Vec::new(),
+             rows: 0,
+diff --git a/crates/metal2vulkan-runtime/src/tests/imageblock.rs b/crates/metal2vulkan-runtime/src/tests/imageblock.rs
+index 9daeaed54d9b7412397c1695f61fd8b4f316fd8d..03e7c8e69e7e772d8181da3fe2abebdcb5a248aa 100644
+--- a/crates/metal2vulkan-runtime/src/tests/imageblock.rs
++++ b/crates/metal2vulkan-runtime/src/tests/imageblock.rs
+@@ -3,6 +3,58 @@
+ //! it sets, each dispatch at its own, every one a pipeline of its own made at its first use; the
+ //! setter refuses the sizes Metal's validation refuses; and a pre-pass's key follows the size.
+
++/// A missing format is a request for exactly one kernel texture. A second missing slot
++/// keeps the first choice. A repeated request must terminate rather than retrying forever.
++#[test]
++fn integer_slice_types_are_bounded_and_slot_specific() {
++    use crate::pipeline::with_slice_types;
++    use crate::Error;
++    use metal2vulkan::error::{Error as TranslationError, RuntimeInput};
++    use metal2vulkan::pipeline::{SampledType, SlotClass, SlotRef, Stage};
++
++    let slot = |index| SlotRef {
++        stage: Stage::Kernel,
++        class: SlotClass::Texture,
++        index,
++    };
++    let missing = |slot| {
++        Error::translation(TranslationError::NeedsInput(
++            RuntimeInput::StorageTextureFormat { slot },
++        ))
++    };
++    let mut count = 0;
++    let result = with_slice_types(|aliases| {
++        let choices = aliases.choices(0, Stage::Kernel);
++        count += 1;
++        match count {
++            1 => assert!(choices.is_empty()),
++            2 => assert_eq!(choices[&slot(3)].numeric, Some(SampledType::Uint)),
++            3 => assert_eq!(choices.len(), 2),
++            _ => panic!("repeated request"),
++        }
++        Err::<(), _>(missing(slot(if count == 2 { 7 } else { 3 })))
++    });
++    assert!(matches!(result, Err(Error::Translation { .. })));
++    assert_eq!(count, 3);
++    for other in [
++        slot(128),
++        SlotRef {
++            stage: Stage::Fragment,
++            ..slot(3)
++        },
++        SlotRef {
++            class: SlotClass::Buffer,
++            ..slot(3)
++        },
++    ] {
++        assert!(with_slice_types(|aliases| {
++            assert!(!aliases.any());
++            Err::<(), _>(missing(other))
++        })
++        .is_err());
++    }
++}
++
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod on_device {
+     use crate::tests::command::on_device::{each_device, finished, Arena};
+@@ -14,6 +66,98 @@ mod on_device {
+     use metal2vulkan::library::Library;
+     use metal2vulkan_devtools::{engine_dir, llvm_assemble, AssembleError};
+
++    /// Store a negative short into an integer imageblock slice. The same AIR must sign
++    /// extend it for R32Sint and zero extend it for R32Uint, even after a rebind.
++    #[test]
++    fn integer_slice_rebinds_slot_three() {
++        use crate::{
++            IndexClass, PixelFormat, Region, StorageMode, TextureDescriptor, TextureType,
++            TextureUsage,
++        };
++        let text = r#"
++%"struct.metal::_imageblock_base" = type { ptr addrspace(4) }
++define void @slice(%"struct.metal::_imageblock_base" %block, ptr addrspace(1) %out) {
++  %cell = call ptr addrspace(4) @air.imageblock_data(<2 x i16> zeroinitializer, i32 0, i16 0)
++  store <2 x i16> <i16 -2, i16 0>, ptr addrspace(4) %cell, align 4
++  call void @air.write_imageblock_slice_to_texture_2d.i16.v2i16(ptr addrspace(1) %out, ptr addrspace(4) %cell, i1 false, <2 x i16> zeroinitializer, <2 x i16> undef, <2 x i16> zeroinitializer, i16 0, i1 false, i32 2)
++  ret void
++}
++declare ptr addrspace(4) @air.imageblock_data(<2 x i16>, i32, i16)
++declare void @air.write_imageblock_slice_to_texture_2d.i16.v2i16(ptr addrspace(1), ptr addrspace(4), i1, <2 x i16>, <2 x i16>, <2 x i16>, i16, i1, i32)
++!air.kernel = !{!0}
++!0 = !{ptr @slice, !1, !2}
++!1 = !{}
++!2 = !{!3, !5}
++!3 = !{i32 0, !"air.imageblock", !"explicit", !"air.imageblock_data_size", i32 4, !"air.struct_type_info", !4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"imageblock<Cell, layout_explicit>", !"air.arg_name", !"block"}
++!4 = !{i32 0, i32 4, i32 0, !"short2", !"value"}
++!5 = !{i32 1, !"air.texture", !"air.location_index", i32 3, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<short, write>", !"air.arg_name", !"out"}
++"#;
++        let air = match metal2vulkan_devtools::llvm_assemble_text(text) {
++            Ok(air) => air,
++            Err(AssembleError::Missing(why)) => {
++                eprintln!("SKIPPED: {why}");
++                return;
++            }
++            Err(error) => panic!("{error:?}"),
++        };
++        let library = Library::from_air(&air).unwrap();
++        let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
++            FunctionDescriptor::new(library.function("slice").unwrap()),
++        ));
++        each_device(Label::ImageblockIntegerSlice, |name, _, device| {
++            let state = device
++                .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers)
++                .unwrap();
++            let _grant = device.grant_indices(IndexClass::Texture, 1, 3).unwrap();
++            let texture = |format, index| {
++                let mut d = TextureDescriptor::new(TextureType::Type2D, format, 1, 1);
++                d.usage = TextureUsage::SHADER_WRITE;
++                d.storage_mode = StorageMode::Shared;
++                device.new_texture(&d, Some(index)).unwrap()
++            };
++            let unsigned = texture(PixelFormat::R32Uint, 1);
++            let signed = texture(PixelFormat::R32Sint, 2);
++            let float = texture(PixelFormat::R32Float, 3);
++            let queue = device.new_command_queue(1).unwrap();
++            let buffer = queue.command_buffer().unwrap();
++            let mut encoder = buffer
++                .compute_command_encoder(DispatchType::Serial)
++                .unwrap();
++            encoder.set_compute_pipeline_state(&state).unwrap();
++            assert!(matches!(
++                encoder.dispatch_threadgroups([1; 3], [1; 3]),
++                Err(Error::Translation { .. })
++            ));
++            encoder.set_texture(Some(&float), 3).unwrap();
++            assert!(matches!(
++                encoder.dispatch_threadgroups([1; 3], [1; 3]),
++                Err(Error::Unsupported(Gap::TextureFormat { .. }))
++            ));
++            let before = device.counters().metrics().translations_at_encode;
++            for output in [&signed, &unsigned, &signed] {
++                encoder.set_texture(Some(output), 3).unwrap();
++                encoder.dispatch_threadgroups([1; 3], [1; 3]).unwrap();
++            }
++            encoder.end_encoding();
++            buffer.commit().unwrap();
++            finished(name, &buffer);
++            assert_eq!(buffer.error(), None);
++            assert_eq!(
++                device.counters().metrics().translations_at_encode - before,
++                1
++            );
++            for (out, want) in [(&unsigned, 65534), (&signed, -2)] {
++                let mut bytes = [0; 4];
++                let region = Region {
++                    origin: [0; 3],
++                    size: [1; 3],
++                };
++                out.get_bytes(&mut bytes, 4, 4, region, 0, 0).unwrap();
++                assert_eq!(i32::from_le_bytes(bytes), want, "{name}");
++            }
++        });
++    }
++
+     /// `a4_imageblock_extent`'s state, or None where `llvm-as` is missing: each thread stages its
+     /// cell at its position, then writes its right-hand neighbour's cell (wrapping at the
+     /// imageblock's width) and the extent it reads.
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 60a8b910f77b8f7ea2fdc6df6c09543d9da7f0d2..149a36849323c5b89dd2b9e0d9bf143ee01c2eed 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -626,6 +626,7 @@ labels! {
+     IdleQuietReserveBound = "idle_quiet_reserve_bound",
+     IdleQuietSeenLate = "idle_quiet_seen_late",
+     ImageReadsOutOfRange = "image_reads_out_of_range",
++    ImageblockIntegerSlice = "imageblock_integer_slice",
+     ImageblockNeverSized = "imageblock_never_sized",
+     ImageblockRefusals = "imageblock_refusals",
+     ImageblockTwoSizes = "imageblock_two_sizes",

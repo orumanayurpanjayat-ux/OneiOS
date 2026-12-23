@@ -2,11 +2,13 @@
 //! Python until 2026-11-21 (scripts/ios/ios-sign.py, macho-check.py, make-tbds.py, userland/metal/shim/codesign
 //! and userland/metal/build.sh's inline blocks): README "ios" has what each one was compared with.
 
+pub mod addon;
 pub mod check;
 pub mod codesign;
 pub mod diff;
 pub mod macho;
 pub mod metal;
+pub mod pac;
 pub mod sign;
 pub mod tbd;
 pub mod tbds;
@@ -54,14 +56,14 @@ pub enum Command {
         #[arg(required = true)]
         files: Vec<String>,
     },
-    /// Make .tbd stubs of the guest's own iOS 27 libraries from the dyld shared cache: every image (4696 in
-    /// 24A446) or the NAMEs (install names or their last component); stubs that exist are kept
+    /// Make .tbd stubs of the guest's own iOS 27 libraries from the dyld shared cache: every image
+    /// or the NAMEs (install names or their last component); stubs that exist are kept
     Tbds {
         /// The cache's folder or its main file. Default out/ios27-cache; when it is not there, the cache's folder is
         /// copied there out of --image first (our APFS reader: no mount)
         #[arg(long, value_name = "DIR")]
         cache: Option<PathBuf>,
-        /// Default out/image/24A446/systemos.img
+        /// Default out/image/24B156/systemos.img
         #[arg(long, value_name = "IMG")]
         image: Option<PathBuf>,
         /// Default out/ios27-tbd
@@ -121,9 +123,15 @@ pub enum Command {
         #[arg(long)]
         gl: Option<PathBuf>,
     },
+    /// Check boot add-on archives, CDHash lists, and kernel provenance on an unpacked release
+    CheckReleaseAddons {
+        stage: PathBuf,
+        #[arg(long)]
+        source: PathBuf,
+    },
     /// The boot addon (the kernel.kc.gpuaddon sidecar, NGPUADD2) with the Metal plug-in (addons/, hosted 0031), the
-    /// capture plug-in (camera/, hosted 0090) or both, and OUTPUT.cdhashes (its Mach-O files' CDHashes, for the
-    /// image's owner-trust.json; `phone addon OUTPUT` stages both)
+    /// capture plug-in (camera/, hosted 0090), OneiOS services (oneios/, hosted 0121), or a composition of them, and
+    /// OUTPUT.cdhashes (its Mach-O files' CDHashes, for the image's owner-trust.json; `phone addon OUTPUT` stages both)
     Addon {
         output: PathBuf,
         /// NativeAdrenoMetal.bundle (userland/metal/build.sh's)
@@ -135,6 +143,20 @@ pub enum Command {
         /// the Galaxy A56's OpenGL ES, OneiOSRadeonGL.bundle (userland/metal-amd/gl), beside the Metal plug-in
         #[arg(long)]
         gl: Option<PathBuf>,
+        /// compatibility shim dylibs directory (liboneios-{appleid,activation,location}.dylib) under addons/
+        #[arg(long, value_name = "DIR")]
+        compat: Option<PathBuf>,
+        /// an existing NGPUADD2 sidecar whose files are kept (Metal/camera behavior is not displaced)
+        #[arg(long)]
+        merge: Option<PathBuf>,
+        /// with --merge: the files of --metal, --gl, --camera, --compat and --service-tree replace the same paths of
+        /// the merged sidecar (and --camera all of its camera/), to rebuild one component of a staged addon; without it
+        /// a duplicate path is refused
+        #[arg(long, requires = "merge")]
+        replace: bool,
+        /// a TREE/oneios service addon layout: services.d, enabled, sapd payload and optional bin/oneios-init (0121)
+        #[arg(long, value_name = "DIR")]
+        service_tree: Option<PathBuf>,
     },
 }
 
@@ -147,7 +169,11 @@ pub fn repo() -> PathBuf {
         }
     }
     let up = |start: &Path| start.ancestors().find(|a| a.join("scripts/ios/env.sh").is_file()).map(Path::to_path_buf);
-    std::env::current_dir().ok().and_then(|d| up(&d)).or_else(|| std::env::current_exe().ok().and_then(|e| up(&e))).unwrap_or_else(|| PathBuf::from("."))
+    std::env::current_dir()
+        .ok()
+        .and_then(|d| up(&d))
+        .or_else(|| std::env::current_exe().ok().and_then(|e| up(&e)))
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn is_executable(p: &Path) -> bool {
@@ -158,26 +184,45 @@ pub fn is_executable(p: &Path) -> bool {
 fn run(command: Command) -> anyhow::Result<i32> {
     let repo = repo();
     match command {
-        Command::Sign { identifier, entitlements, json, files } => sign::run(identifier.as_deref(), entitlements.as_deref(), json, &files).map(|()| 0),
+        Command::Sign { identifier, entitlements, json, files } => {
+            sign::run(identifier.as_deref(), entitlements.as_deref(), json, &files).map(|()| 0)
+        }
         Command::Codesign { args } => codesign::run(&args),
-        Command::MachoCheck { tbd, sdk, local, arch, files } => check::run(&repo, &check::Options { tbd, sdk, local, arch, files }),
+        Command::MachoCheck { tbd, sdk, local, arch, files } => {
+            check::run(&repo, &check::Options { tbd, sdk, local, arch, files })
+        }
         Command::Tbds { cache, image, out, names } => tbds::run(
             &repo,
             &tbds::Options {
                 cache,
-                image: image.unwrap_or_else(|| repo.join("out/image/24A446/systemos.img")),
+                image: image.unwrap_or_else(|| repo.join("out/image/24B156/systemos.img")),
                 out: out.unwrap_or_else(|| repo.join("out/ios27-tbd")),
                 names,
             },
         ),
         Command::TbdDiff { a, b, a_listed, show } => diff::run(&a, &b, a_listed, show),
-        Command::MetalStageEdit { root, hooks, jobs, knows, rt } => metal::stage_edit(&root, &hooks, &jobs, knows == "1", rt).map(|()| 0),
-        Command::MetalRecord { root, bundle, record, hooks, target } => metal::record(&root, &bundle, &record, &hooks, &target).map(|()| 0),
-        Command::BundleRecord { root, bundle, record, target, sources } => metal::bundle_record(&root, &bundle, &record, &target, &sources).map(|()| 0),
-        Command::Gpuaddon { bundle, output, gl } => metal::gpuaddon(&bundle, &output, gl.as_deref()).map(|()| 0),
-        Command::Addon { output, metal, camera, gl } => {
-            metal::addon(&output, metal.as_deref(), camera.as_deref(), gl.as_deref()).map(|()| 0)
+        Command::MetalStageEdit { root, hooks, jobs, knows, rt } => {
+            metal::stage_edit(&root, &hooks, &jobs, knows == "1", rt).map(|()| 0)
         }
+        Command::MetalRecord { root, bundle, record, hooks, target } => {
+            metal::record(&root, &bundle, &record, &hooks, &target).map(|()| 0)
+        }
+        Command::BundleRecord { root, bundle, record, target, sources } => {
+            metal::bundle_record(&root, &bundle, &record, &target, &sources).map(|()| 0)
+        }
+        Command::Gpuaddon { bundle, output, gl } => metal::gpuaddon(&bundle, &output, gl.as_deref()).map(|()| 0),
+        Command::CheckReleaseAddons { stage, source } => addon::check_release(&stage, &source).map(|()| 0),
+        Command::Addon { output, metal, camera, gl, compat, merge, replace, service_tree } => metal::addon_with(
+            &output,
+            metal.as_deref(),
+            camera.as_deref(),
+            gl.as_deref(),
+            compat.as_deref(),
+            merge.as_deref(),
+            replace,
+            service_tree.as_deref(),
+        )
+        .map(|()| 0),
     }
 }
 
@@ -188,7 +233,12 @@ pub fn main(command: Command) -> i32 {
         Command::MachoCheck { .. } => "macho-check",
         Command::Tbds { .. } => "tbds",
         Command::TbdDiff { .. } => "tbd-diff",
-        Command::MetalStageEdit { .. } | Command::MetalRecord { .. } | Command::BundleRecord { .. } | Command::Gpuaddon { .. } | Command::Addon { .. } => "metal",
+        Command::CheckReleaseAddons { .. } => "check-release-addons",
+        Command::MetalStageEdit { .. }
+        | Command::MetalRecord { .. }
+        | Command::BundleRecord { .. }
+        | Command::Gpuaddon { .. }
+        | Command::Addon { .. } => "metal",
     };
     match run(command) {
         Ok(n) => n,

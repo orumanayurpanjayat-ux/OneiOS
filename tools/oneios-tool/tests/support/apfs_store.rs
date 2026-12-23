@@ -85,7 +85,8 @@ impl Store {
     }
     /// The block from `offset` on is the bytes `ff ff 00 00` over and over.
     pub fn half_pattern(&mut self, block: u64, offset: usize) {
-        for (i, byte) in self.data[block as usize * BLOCK + offset..(block as usize + 1) * BLOCK].iter_mut().enumerate() {
+        for (i, byte) in self.data[block as usize * BLOCK + offset..(block as usize + 1) * BLOCK].iter_mut().enumerate()
+        {
             *byte = if i % 4 < 2 { 0xFF } else { 0 };
         }
     }
@@ -99,7 +100,15 @@ fn entries(s: &Store, block: u64) -> (Vec<(usize, usize)>, usize, usize) {
     let toc = 56 + s.u16(block, 40) as usize;
     let keys = toc + s.u16(block, 42) as usize;
     let vals = BLOCK - if flags & 1 != 0 { 40 } else { 0 };
-    let list = (0..count).map(|i| if flags & 4 != 0 { (s.u16(block, toc + 4 * i) as usize, s.u16(block, toc + 4 * i + 2) as usize) } else { (s.u16(block, toc + 8 * i) as usize, s.u16(block, toc + 8 * i + 4) as usize) }).collect();
+    let list = (0..count)
+        .map(|i| {
+            if flags & 4 != 0 {
+                (s.u16(block, toc + 4 * i) as usize, s.u16(block, toc + 4 * i + 2) as usize)
+            } else {
+                (s.u16(block, toc + 8 * i) as usize, s.u16(block, toc + 8 * i + 4) as usize)
+            }
+        })
+        .collect();
     (list, keys, vals)
 }
 
@@ -273,7 +282,8 @@ pub fn add_history(s: &mut Store, old: &Layout, new: &Layout, index: usize) {
     let (oid, sb) = (new.volumes[index].oid, new.volumes[index].superblock);
     s.put64(sb, 16, 6);
     s.seal(sb);
-    let mut mappings: Vec<(u64, u64, u64)> = new.omap.mappings.iter().map(|m| if m.0 == oid { (oid, 6, m.2) } else { *m }).collect();
+    let mut mappings: Vec<(u64, u64, u64)> =
+        new.omap.mappings.iter().map(|m| if m.0 == oid { (oid, 6, m.2) } else { *m }).collect();
     mappings.push((oid, 5, old.volumes[index].superblock));
     mappings.sort();
     let leaf = new.omap.nodes[0];

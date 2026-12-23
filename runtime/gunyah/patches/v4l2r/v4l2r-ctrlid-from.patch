@@ -1,0 +1,15 @@
+--- a/lib/src/ioctl/queryctrl.rs
++++ b/lib/src/ioctl/queryctrl.rs
+@@ -30,6 +30,12 @@ impl CtrlId {
+     }
+ }
+ 
++impl From<CtrlId> for u32 {
++    fn from(id: CtrlId) -> Self {
++        id.0
++    }
++}
++
+ bitflags! {
+     #[derive(Clone, Copy, Debug)]
+     pub struct QueryCtrlFlags: u32 {

@@ -13,6 +13,7 @@ use crate::sys::{Errno, Result};
 use std::path::Path;
 
 pub mod buffers;
+pub mod child;
 pub mod direct;
 pub mod present;
 pub mod protocol;
@@ -188,14 +189,14 @@ pub fn copy(
 
 /// B,G,R,X pixels into R,G,B,X ones, alpha 0xff.
 pub fn swap_bgrx(to: &mut [u8], from: &[u8]) {
-    for (d, s) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+    for (d, s) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0) {
         d.copy_from_slice(&[s[2], s[1], s[0], 0xff]);
     }
 }
 
 /// The same in place: B,G,R,X pixels become R,G,B,X, alpha 0xff.
 pub fn swap_bgrx_in_place(p: &mut [u8]) {
-    for px in p.chunks_exact_mut(4) {
+    for px in p.as_chunks_mut::<4>().0.iter_mut() {
         px.swap(0, 2);
         px[3] = 0xff;
     }

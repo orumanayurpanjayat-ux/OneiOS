@@ -9,8 +9,16 @@
 use crate::wire_struct;
 
 pub const AU_START: u8 = 1;
+/// Flag in AU_START.reserved. Native 48 kHz stereo is already mixed and paced by CoreAudio.
+/// Zero keeps the hosted virtio-snd clock compensation. Other message layouts are unchanged.
+pub const AU_START_PASSTHROUGH: u8 = 1;
 pub const AU_STOP: u8 = 2;
 pub const AU_PCM: u8 = 3;
+/// Opt-in native stereo: unscaled S16LE, value = IDVL f32 bits; frame count from packet size.
+/// A distinct type prevents an older helper from playing raw samples at full scale.
+pub const AU_NATIVE_LEVEL_PCM: u8 = 16;
+/// Dedicated iKernel input helper. Open a stopped AudioRecord stream, without starting capture.
+pub const AU_PREPARE_INPUT: u8 = 17;
 pub const AU_STATE: u8 = 4;
 pub const AU_PROBE: u8 = 5;
 pub const AU_LATENCY: u8 = 6;
@@ -25,6 +33,8 @@ wire_struct! {
         /// 1 = the speaker stream, 0 = the microphone stream
         pub output: u8,
         pub channels: u8,
+        /// Native input START, PCM and STATE carry the same nonzero recording number.
+        /// Hosted input leaves this zero. Output START has its own flags.
         pub reserved: u8,
         /// START: sample rate; PCM: frames that follow; STATE: 0 ok, else errno
         pub value: u32,

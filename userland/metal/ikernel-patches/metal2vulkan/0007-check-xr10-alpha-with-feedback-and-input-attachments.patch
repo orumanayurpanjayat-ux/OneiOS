@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS contributors <akshaynexus@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 14:20:00 +0000
+Subject: [PATCH] Check XR10 alpha over feedback as well as input attachments
+
+Manifest 90 supplies an alpha descriptor for feedback on GPUs where
+a surface's row pitch needs an optimal image and both planes can be
+fetched. Count the extra descriptor from the alpha image's home layout.
+Keep the checks of both planes, the slot refusal and both row pitches.
+---
+diff --git a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
+index 785ead93a500a3fae76e434504e23552110af99d..18f6ee596fd00251c2a6791b2d47853cce465ef2 100644
+--- a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
++++ b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
+@@ -55,7 +55,7 @@ mod on_device {
+         StorageMode, Texture, TextureDescriptor, TexturePlace, TextureSwizzle,
+         TextureSwizzleChannels, TextureType, TextureUsage,
+     };
+-    use ash::vk::Handle;
++    use ash::vk::{self, Handle};
+     use metal2vulkan::metal::format::ExtendedRange;
+     use metal2vulkan::metal::BlendFactor;
+     use metal2vulkan_devtools::{engine_dir, fixtures_dir};
+@@ -1009,23 +1009,30 @@ mod on_device {
+     /// where the device's linear image lies at its pitch, and in an image of its own.
+     const FORMS: [(u32, bool); 2] = [(1, false), (2, true)];
+
++    fn alpha_feedback(color: &Texture) -> bool {
++        color
++            .object()
++            .alpha_plane()
++            .expect("an alpha plane")
++            .attachment(0, 0, None, 1)
++            .expect("alpha attachment")
++            .home
++            == vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
++    }
++
+     /// A surface's texture of the format of render-target usage alone, in each of [`FORMS`]
+     /// ([`surface_texture`]), which a guest gives a kernel anyway, though Metal reads a texture in
+-    /// a shader only where its usage has `ShaderRead`: the runtime does not emulate that read, and
+-    /// the read reaches no image. The texture has no sampled element of set 1, and its alpha
+-    /// plane is no element of set 2 (`Gauges::two_plane_textures` does not rise). Bound at a
++    /// a shader only where its usage has `ShaderRead`. Set 1 stays null. A plane at home in
++    /// the feedback layout also has a set 2 element for attachment fetches. Bound at a
+     /// slot that reads it (`fpv_swz_read`'s), its dispatch is `Refusal::TextureUsageAtSlot`, as
+     /// Metal's validation stops it, and records nothing. Reached through a handle
+     /// (`heap_samples`' `hs_sample`, both members of its argument buffer the texture's resource
+     /// ID, the texture declared by `use_resource`) while a texture whose alpha plane is its
+     /// element of set 2 lives, the content lowered to read set 2 there runs
+-    /// (`Metrics::two_plane_launches` rises) and each member's sample of every texel reads one
+-    /// value, the null elements', whatever the surface holds there, which the test prints. Under
+-    /// the validation layer, a job's synchronization validation among it, nothing raises a
+-    /// message.
++    /// (`Metrics::two_plane_launches` rises). The handle sees null colour and exactly
++    /// the alpha plane if published for feedback, through either sampler.
+     #[test]
+-    fn every_device_gives_a_kernel_no_element_of_a_surface_s_two_plane_target_shaders_do_not_read()
+-    {
++    fn every_device_keeps_render_only_xr10_rgb_null_and_exposes_only_feedback_alpha() {
+         let Some(reads) = library(&engine_dir().join("fpv_swizzled_reads.ll")) else {
+             return;
+         };
+@@ -1073,7 +1080,7 @@ mod on_device {
+                     surface_texture(name, &device, TextureUsage::RENDER_TARGET, form);
+                 assert_eq!(
+                     planed(),
+-                    before,
++                    before + u64::from(alpha_feedback(&surfaced)),
+                     "{name}: {form:?}: textures whose alpha plane is their element of set 2"
+                 );
+                 let command_buffer = queue.command_buffer().expect("a command buffer");
+@@ -1119,22 +1126,23 @@ mod on_device {
+                 let floats =
+                     unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<f32>(), 64) };
+                 let samples = floats.as_chunks::<4>().0.as_chunks::<4>().0;
+-                for (member, lanes) in [("half", [0, 2]), ("float", [1, 3])] {
+-                    let first = samples[0][lanes[0]].map(f32::to_bits);
+-                    assert!(
+-                        (samples.iter())
+-                            .flat_map(|texel| lanes.map(|lane| texel[lane]))
+-                            .all(|got| got.map(f32::to_bits) == first),
+-                        "{name}: {form:?}: every {member} sample reads one value: {samples:?}"
+-                    );
++                for (i, texel) in samples.iter().enumerate() {
++                    // hs_sample uses the centres of the four quadrants with nearest filtering.
++                    let x = (1 + 2 * (i as u32 % 2)) * SIDE / 4;
++                    let y = (1 + 2 * (i as u32 / 2)) * SIDE / 4;
++                    let alpha = if alpha_feedback(&surfaced) {
++                        surface_texel(x, y).1
++                    } else {
++                        0
++                    };
++                    for got in texel {
++                        // XR10 maps a null RGB word to three copies of -384 / 510.
++                        for c in &got[..3] {
++                            assert_eq!((c * 510.0 + 384.0).round(), 0.0, "{name}: {form:?}: {got:?}");
++                        }
++                        assert_eq!((got[3] * 255.0).round(), f32::from(alpha), "{name}: {form:?}: ({x}, {y})");
++                    }
+                 }
+-                println!(
+-                    "two_plane_surface_unread: {name}: a surface's RGB10A8_2P_XR10 texture of \
+-                     RenderTarget usage alone, planes apart from their pitch {}: at a slot \
+-                     {at_slot:?}; through a handle every sample reads {:?} (half) and {:?} \
+-                     (float), the null elements'",
+-                    form.1, samples[0][0], samples[0][1]
+-                );
+                 drop((command_buffer, surfaced, buffer));
+             }
+             drop((queue, reading, sample, nearest, readable, read_buffer));
+@@ -1142,11 +1150,11 @@ mod on_device {
+     }
+
+     /// `exf_fetch_blend` averages the loaded texel with `(position.xy, 1, -0.5)`.
+-    /// A render-only surface has no sampled alpha plane. It can still fetch both planes
+-    /// in place where the pass can use both as input attachments. Check both row pitches,
++    /// A render-only surface can fetch both planes through input attachments or through
++    /// feedback when both support it. Check both row pitches,
+     /// including the surface whose images require copies.
+     #[test]
+-    fn every_device_fetches_a_surface_s_two_plane_alpha_only_through_its_own_inputs() {
++    fn every_device_fetches_a_surface_s_two_plane_alpha_through_inputs_or_feedback() {
+         let Some(groups) = library(&engine_dir().join("color_groups.ll")) else {
+             return;
+         };
+@@ -1184,6 +1192,9 @@ mod on_device {
+                     && surfaced.takes_input()
+                     && alpha.takes_input()
+                     && extra.iter().all(|t| t.takes_input());
++                let feedback = device.core().feedback_loop
++                    && surfaced.looped()
++                    && alpha_feedback(&surfaced);
+                 let mut colors = vec![Some(&surfaced)];
+                 colors.extend(extra.iter().map(Some));
+                 let command_buffer = queue.command_buffer().expect("a command buffer");
+@@ -1192,7 +1203,7 @@ mod on_device {
+                 (encoder.set_render_pipeline_state(&state))
+                     .unwrap_or_else(|e| panic!("{name}: {e}"));
+                 let drew = encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0);
+-                if inputs {
++                if inputs || feedback {
+                     drew.unwrap_or_else(|e| panic!("{name}: {form:?}: fetch: {e}"));
+                 } else {
+                     assert!(
+@@ -1202,7 +1213,7 @@ mod on_device {
+                                 kind: DrawKind::FetchedAttachment
+                             }))
+                         ),
+-                        "{name}: {form:?}: a fetch without two inputs: {drew:?}"
++                        "{name}: {form:?}: a fetch without inputs or feedback: {drew:?}"
+                     );
+                 }
+                 encoder.end_encoding();
+@@ -1215,7 +1226,7 @@ mod on_device {
+                     let (color, top) = word(&words, i);
+                     assert_eq!(top, 0, "{name}: {form:?}: high bits at ({x}, {y})");
+                     let got = (color, u32::from(byte));
+-                    if inputs {
++                    if inputs || feedback {
+                         let [r, g, b] = d.map(|c| (c as f32 - 384.0) / 510.0);
+                         let want = codes([
+                             (x as f32 + 0.5 + r) * 0.5,
+@@ -1231,7 +1242,7 @@ mod on_device {
+                         assert_eq!(got, (d, u32::from(a)), "{name}: {form:?}: ({x}, {y})");
+                     }
+                 }
+-                println!("two_plane_surface_fetch: {name}: {form:?}: own inputs {inputs}, both planes checked");
++                println!("two_plane_surface_fetch: {name}: {form:?}: own inputs {inputs}, feedback {feedback}, both planes checked");
+                 drop((command_buffer, surfaced, buffer));
+             }
+             drop(queue);

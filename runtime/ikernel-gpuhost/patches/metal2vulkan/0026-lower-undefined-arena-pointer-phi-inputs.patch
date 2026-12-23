@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 16 Dec 2026 11:00:00 +0700
+Subject: [PATCH] Lower undefined arena pointer phi inputs to offset zero
+
+When a threadgroup pointer phi has an undef or poison incoming value on an
+arm that does not use it, lowering refused the phi with Access/ConstantOperand
+(the MPSNeuralNetwork cnnConvArray kernel with zThPerOutputChannel > 1).
+Materialize undefined/poison arena-offset phi inputs as offset 0, since any
+value is valid for them, while keeping a defined null allowed only in the
+private arena null word. Add a regression test.
+
+---
+diff --git a/crates/metal2vulkan/src/lower/access/local.rs b/crates/metal2vulkan/src/lower/access/local.rs
+index eec4a9146259cd1fff6d144efd77712cd7753e56..1107f6060325d6bc22452aff980f517b97b32714 100644
+--- a/crates/metal2vulkan/src/lower/access/local.rs
++++ b/crates/metal2vulkan/src/lower/access/local.rs
+@@ -30,7 +30,8 @@
+ //!   never null, so its unsigned or equality compare with the null constant is a constant; a
+ //!   private pointer that may be null compares its offset with 0, below every object as Metal's
+ //!   null is below every address;
+-//! - a `phi` takes a threadgroup global's planned offset, or 0 for a private null;
++//! - a `phi` takes a threadgroup global's planned offset; undefined or poison pointer
++//!   operands take offset 0, and a private null takes 0 where its arena keeps the null word;
+ //! - a non-atomic load or store of a scalar or 2–4-lane vector is one word-composed leaf
+ //!   (`memory::leaf`) in the arena's word memory (`memory::arena::ArenaMem`), or, in a typed
+ //!   object, an `OpLoad`/`OpStore` of the held form through an access chain whose dynamic indices
+@@ -101,7 +102,7 @@
+ //! Not lowered here (`Unsupported{Lowering(Access), NotImplemented}`): pointers into these homes
+ //! stored anywhere else or converted to integers, a compare of pointers into different homes or
+ //! of a threadgroup or typed pointer that may be null, a signed compare with null, a phi with a
+-//! constant pointer operand other than a private pointer's null or a threadgroup arena global,
++//! constant pointer operand other than a private pointer's null, a threadgroup arena global, or an undefined pointer,
+ //! a `select` on a constant condition, and aggregate accesses.
+ //!
+ //! **An integer threadgroup address** (`inttoptr` of an integer literal) names a byte of Metal's
+@@ -1204,7 +1205,7 @@ pub(super) fn plan_phi_offset(
+ 
+ /// The lowered representation of an arena or typed-object pointer `v`
+ /// (`DemoteTy::ArenaOffset`), `None` for any other pointer. Constant incoming pointers must have
+-/// a planned threadgroup global offset or the reserved private null offset.
++/// a planned threadgroup offset, the private null offset or an undefined value.
+ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>, Error> {
+     let Some(home) = home_of(cx, v) else {
+         return Ok(None);
+@@ -1215,7 +1216,9 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>,
+             Home::Arena(arena) => arena_null(cx, arena) && !i.not_null,
+             _ => false,
+         };
+-        if i.constant && !accepted {
++        // An undefined or poison incoming pointer may have any offset; materialize it as 0.
++        let undefined_only = i.constant && !i.not_null && !i.null;
++        if i.constant && !accepted && !undefined_only {
+             return Err(refuse(AccessCause::ConstantOperand));
+         }
+     }
+diff --git a/crates/metal2vulkan/src/lower/access/phis.rs b/crates/metal2vulkan/src/lower/access/phis.rs
+index 0db843ada8bf3bb5781745853bae9e441b4a85c7..b5904045fd48e47662d38f61d28c4820195280d3 100644
+--- a/crates/metal2vulkan/src/lower/access/phis.rs
++++ b/crates/metal2vulkan/src/lower/access/phis.rs
+@@ -14,7 +14,7 @@
+
+ use std::collections::BTreeMap;
+
+-use crate::air::ir::{InstId, InstKind, Type, Value};
++use crate::air::ir::{Const, InstId, InstKind, Type, Value};
+ use crate::budget::{tree_bytes, Meter};
+ use crate::error::{AccessCause, Error};
+ use crate::lower::select::SelectCx;
+@@ -39,6 +39,9 @@ pub(super) struct Incoming {
+     /// Some incoming value is a constant other than the null pointer (or an undefined one),
+     /// whatever its space.
+     pub(super) not_null: bool,
++    /// Some incoming value is a defined null pointer (`null`/`zeroinitializer`), not `undef` or
++    /// `poison`.
++    pub(super) null: bool,
+     /// The first incoming value, in order, that a static fat pointer refuses (a constant other
+     /// than null, or a blob pointer), or whose root set selection did not read.
+     pub(super) fat: Fat,
+@@ -91,6 +94,7 @@ fn fill(cx: &mut SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<()
+         let mut constant = false;
+         let mut tg_globals_only = true;
+         let mut not_null = false;
++        let mut defined_null = false;
+         let mut fat = None;
+         let mut not_wide = false;
+         for (x, _) in incoming.iter() {
+@@ -100,10 +104,19 @@ fn fill(cx: &mut SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<()
+             // (`pointer::phi_incoming`).
+             let null = pointer::null_constant(cx, *x) || pointer::null_load(cx, *x);
+             if let Value::Const(c) = *x {
+-                tg_globals_only &= local::plan_phi_offset(cx, c, m)?;
++                tg_globals_only &= matches!(
++                    cx.entry.module.consts().get(c).map(|k| &k.value),
++                    Some(Const::Undef | Const::Poison)
++                ) || local::plan_phi_offset(cx, c, m)?;
+             }
+             constant |= is_const;
+             not_null |= is_const && !pointer::null_pointer_constant(cx, *x);
++            if let Value::Const(c) = *x {
++                defined_null |= matches!(
++                    cx.entry.module.consts().get(c).map(|k| &k.value),
++                    Some(Const::Null)
++                );
++            }
+             not_wide |= !null && (is_const || !dynamic::is_wide(cx, *x));
+             if fat.is_none() {
+                 if is_const && !null {
+@@ -126,6 +139,7 @@ fn fill(cx: &mut SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<()
+                 constant,
+                 tg_globals_only,
+                 not_null,
++                null: defined_null,
+                 fat: fat.unwrap_or(Fat::Plain),
+                 not_wide,
+             },
+diff --git a/crates/metal2vulkan/src/lower/access/pointer.rs b/crates/metal2vulkan/src/lower/access/pointer.rs
+index 8639b1e70b22690f409f3afab6fe3e6ff6c1edbd..873316f2f528f9d3ee28bd935856203b77bf67e2 100644
+--- a/crates/metal2vulkan/src/lower/access/pointer.rs
++++ b/crates/metal2vulkan/src/lower/access/pointer.rs
+@@ -705,20 +705,21 @@ fn phi_ty(cx: &EmitCx<'_>, phi: ValueId) -> Option<DemoteTy> {
+         .map(|(_, t)| t.clone())
+ }
+ 
+-/// A threadgroup global's planned offset or the private arena's reserved null word
++/// A planned threadgroup offset, an undefined pointer or the private arena null word
+ /// (`access::local::lowered_pointer`).
+ fn arena_constant(cx: &EmitCx<'_>, v: ValueId) -> Option<u32> {
+     let Value::Const(c) = cx.plan.values.value(v)? else {
+         return None;
+     };
+     let k = cx.entry.module.consts().get(c)?;
+-    if matches!(k.value, Const::Null | Const::Undef | Const::Poison)
+-        && matches!(
+-            cx.entry.module.types().get(k.ty),
+-            Some(Type::Ptr {
+-                space: crate::air::ir::AddrSpace::Thread
+-            })
+-        )
++    if matches!(k.value, Const::Undef | Const::Poison)
++        || matches!(k.value, Const::Null)
++            && matches!(
++                cx.entry.module.types().get(k.ty),
++                Some(Type::Ptr {
++                    space: crate::air::ir::AddrSpace::Thread
++                })
++            )
+     {
+         return Some(0);
+     }
+diff --git a/crates/metal2vulkan/src/tests/engine_arena.rs b/crates/metal2vulkan/src/tests/engine_arena.rs
+index f263c173ac5cf6488ff9a91eab57199b41d816f6..60f02b7437e87788446466c2b9d7ebeddb369d48 100644
+--- a/crates/metal2vulkan/src/tests/engine_arena.rs
++++ b/crates/metal2vulkan/src/tests/engine_arena.rs
+@@ -969,6 +969,55 @@ join:
+     }
+ }
+ 
++/// A threadgroup pointer phi whose incoming value on the other edge is `undef` compiles:
++/// `undef` may be any offset (0 here), and only the edge with the defined pointer reaches the
++/// store through the phi. Every thread first stores its own element, so both outcomes are
++/// deterministic under either scheduling order.
++#[test]
++fn a_threadgroup_phi_takes_an_undefined_incoming_pointer() {
++    let globals = "@g = internal addrspace(3) global [64 x i32] undef, align 4";
++    let body = r#"  %r = getelementptr inbounds [64 x i32], ptr addrspace(3) @g, i32 0, i32 %t
++  store i32 %t, ptr addrspace(3) %r, align 4
++  %odd = trunc i32 %t to i1
++  br i1 %odd, label %a, label %b
++a:
++  %pa = getelementptr inbounds [64 x i32], ptr addrspace(3) @g, i32 0, i32 %t
++  br label %join
++b:
++  br label %join
++join:
++  %p = phi ptr addrspace(3) [ %pa, %a ], [ undef, %b ]
++  br i1 %odd, label %use, label %skip
++use:
++  %v = add i32 %t, 100
++  store i32 %v, ptr addrspace(3) %p, align 4
++  br label %skip
++skip:
++  %q = getelementptr inbounds [64 x i32], ptr addrspace(3) @g, i32 0, i32 %t
++  %w = load i32, ptr addrspace(3) %q, align 4
++  %v0 = add i32 %w, 1
++  %v1 = add i32 %t, 0"#;
++    let Some(bc) = assemble(
++        "tg_undef_phi",
++        &two_word_kernel("tg_undef_phi", globals, body),
++    ) else {
++        return;
++    };
++    for stem in PROFILES {
++        let prof = p(stem);
++        l3(&bc, "tg_undef_phi", &prof, stem);
++        let (plan, m) = typed_module(&bc, "tg_undef_phi", &prof).expect("module");
++        let res = resources(&plan, 0, 32, 16, &[]);
++        let want: Vec<u32> = (0..16u32)
++            .flat_map(|t| {
++                let stored = if t % 2 == 1 { t + 100 } else { t };
++                [stored + 1, t]
++            })
++            .collect();
++        assert_eq!(run_both(&m, &res).expect("run"), want, "{stem}");
++    }
++}
++
+ /// The two constant globals the blob-select kernels read: `@a` holds 1 to 8, `@b` 0x11 to 0x18.
+ /// A `select` between their addresses merges them, so both are in the blob.
+ const BLOB_PAIR: &str = "@a = internal addrspace(2) constant [8 x i8] c\"\\01\\02\\03\\04\\05\\06\\07\\08\", align 1\n\

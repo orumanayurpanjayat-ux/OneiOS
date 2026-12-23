@@ -24,8 +24,11 @@ static void put(const char *path, const void *a, size_t na, const void *b, size_
 int main(void)
 {
   enum { W = 64, H = 48, STRIDE = 80 };                       // a host picture with row padding
-  char dir[] = "/tmp/oneios-reader-XXXXXX", path[64];
+  const char *tmp = getenv("TMPDIR");
+  char dir[256], path[300];
   static uint8_t picture[STRIDE * H * 3 / 2], y[H][72], cbcr[H / 2][96];
+  if (!tmp || !tmp[0]) tmp = "/tmp";
+  snprintf(dir, sizeof dir, "%s/oneios-reader-XXXXXX", tmp);
   if (!mkdtemp(dir)) return 2;
   snprintf(path, sizeof path, "%s/node", dir);
   for (unsigned i = 0; i < sizeof picture; i++) picture[i] = (uint8_t)(i % STRIDE < W ? i * 31 + i / STRIDE : 0xee);
@@ -54,19 +57,32 @@ int main(void)
   CHECK(oneios_camera_reader_next(&r, &h, &got) == -EAGAIN);  // the file's end stands for "no frame in time"
   oneios_camera_reader_close(&r);
 
-  // The commands reach the node as the ABI's 24 bytes.
+  // The commands reach the node as the ABI's 24 bytes (including ONEIOS_CAMERA_TORCH with clamping to 1000).
   put(path, "", 0, NULL, 0);
-  CHECK(oneios_camera_reader_open(&r, path) == 0 && oneios_camera_reader_select(&r, ONEIOS_CAMERA_FRONT, 1280, 720, 0) == 0);
+  CHECK(oneios_camera_reader_open(&r, path) == 0 && oneios_camera_reader_select(&r, ONEIOS_CAMERA_FRONT, 1280, 720, 0) == 0 &&
+        oneios_camera_reader_set_torch(&r, ONEIOS_CAMERA_WIDE, 1500) == 0 &&
+        oneios_camera_reader_set_torch(&r, ONEIOS_CAMERA_WIDE, 0) == 0);
   oneios_camera_reader_close(&r);
-  struct oneios_camera_command sent[2];
+  struct oneios_camera_command sent[4];
   int fd = open(path, O_RDONLY);
   CHECK(read(fd, sent, sizeof sent) == (ssize_t)sizeof sent);
   close(fd);
   CHECK(sent[0].command == ONEIOS_CAMERA_SENSOR && sent[0].a == ONEIOS_CAMERA_FRONT && sent[1].command == ONEIOS_CAMERA_FORMAT && sent[1].a == 1280 && sent[1].b == 720);
-  // And the kernel's command code takes them.
+  CHECK(sent[2].command == ONEIOS_CAMERA_TORCH && sent[2].a == ONEIOS_CAMERA_WIDE && sent[2].b == 1000);
+  CHECK(sent[3].command == ONEIOS_CAMERA_TORCH && sent[3].a == ONEIOS_CAMERA_WIDE && sent[3].b == 0);
+  // And the kernel's command code takes them (including torch validation & role selection).
   struct oca_state state;
+  struct oc_request req;
   oca_defaults(&state);
   CHECK(oca_command(&state, &sent[0]) == 0 && oca_command(&state, &sent[1]) == 0 && state.sensor == ONEIOS_CAMERA_FRONT && state.fps == 30);
+  CHECK(oca_command(&state, &sent[2]) == 0 && oca_command(&state, &sent[3]) == 0);
+  oca_torch_request(&state, &sent[2], &req);
+  CHECK(req.code == OC_CMD_TORCH && req.role == OC_ROLE_WIDE && req.width == 1000);
+  struct oneios_camera_command default_torch = { .command = ONEIOS_CAMERA_TORCH, .a = 0, .b = 400 };
+  oca_torch_request(&state, &default_torch, &req);
+  CHECK(req.code == OC_CMD_TORCH && req.role == OC_ROLE_NONE && req.width == 400);  // front sensor active -> host default rear
+  oca_torch_request(NULL, &default_torch, &req);
+  CHECK(req.code == OC_CMD_TORCH && req.role == OC_ROLE_NONE && req.width == 400);
 
   // What is not a frame is refused: a short read, another magic, a raw-sensor frame, sizes that do not fit.
   struct oneios_camera_frame bad = made;

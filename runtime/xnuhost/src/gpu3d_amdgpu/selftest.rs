@@ -3,17 +3,20 @@
 //! and gpu=3d on an amdgpu host), and what `gpuctl amdgpu` runs alone. Two parts, each line "gpu: self-test: PASS
 //! ..." or one "gpu: self-test: FAIL at ...: why":
 //!   1. the A56 fork's steps (Musicalista/OneiOS-A56 c83b9ca src/gpu3d_xclipse.c; PASS on the A56 2026-11-13/14 in
-//!      its record), by raw ioctls: a udmabuf of a sealed memfd imported into the render node (PRIME), mapped at a GPU
+//!      its record), by raw ioctls: a udmabuf of a sealed memfd (or, ram-heap=1, a dma-buf of /dev/dma_heap/system,
+//!      trading an A55's panic for the kernel: docs/a55.md) imported into the render node (PRIME), mapped at a GPU
 //!      address (GEM_VA), an amdgpu context, a BO list, an IB of eight GFX NOPs (0x80000000, the fork's PACKET2 NOP)
 //!      submitted (CS) and its fence waited for (WAIT_CS, 1 s);
 //!   2. the same through the renderer's own Gpu3d calls, as a guest's Mesa drives them (K1, K2): the capset, a
 //!      context, its shmem from the pool, QUERY_INFO answered there, GEM_NEW and a HOST3D_GUEST blob of three
-//!      udmabufs (one per guest page, three pages apart), CREATE_CTX, BO_VA_OP over the three, a CS_SUBMIT of the NOP
-//!      IB (in the BO's last chunk) with the BO in its list, and its virtio fence retired through the retire callback.
+//!      udmabufs (one per guest page, three pages apart; ram-heap: three runs of the RAM's dma-buf), CREATE_CTX,
+//!      BO_VA_OP over the three, a CS_SUBMIT of the NOP IB (in the BO's last chunk) with the BO in its list, and its
+//!      virtio fence retired through the retire callback.
 //!
-//! Nothing outlives it: its memfd, its renderer (and the renderer's fence thread), its DRM files go when it returns.
+//! Nothing outlives it: its RAM file, its renderer (and the renderer's fence thread), its DRM files go when it
+//! returns.
 //! It never waits more than 2 s for the GPU.
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use xh_core::bytes::le;
@@ -37,7 +40,7 @@ fn pass(log: LogFn, what: &str) {
     log(1, &format!("gpu: self-test: PASS {what}"));
 }
 
-/// A sealed memfd of `size` bytes mapped here (udmabuf takes no other).
+/// The self-test's RAM: a sealed memfd mapped here (udmabuf takes no other), or its dma-buf (ram-heap).
 struct Ram {
     fd: OwnedFd,
     ptr: *mut u8,
@@ -45,10 +48,16 @@ struct Ram {
 }
 
 impl Ram {
-    fn new(size: u64) -> Result<Ram, String> {
-        let fd = xh_core::fd::sealed_memfd(c"oneios-amdgpu-selftest", libc::MFD_CLOEXEC, size)
-            .map_err(|e| format!("a sealed memfd: {}", xh_core::sys::error_text(&e)))?;
-        // SAFETY: a shared map of our memfd, unmapped in Drop.
+    fn new(size: u64, heap: bool) -> Result<Ram, String> {
+        let fd = if heap {
+            let raw = crate::mem::dma_heap_buffer(size).map_err(|e| format!("a dma-heap buffer: {e}"))?;
+            // SAFETY: the dma-heap's new descriptor, ours.
+            unsafe { OwnedFd::from_raw_fd(raw) }
+        } else {
+            xh_core::fd::sealed_memfd(c"oneios-amdgpu-selftest", libc::MFD_CLOEXEC, size)
+                .map_err(|e| format!("a sealed memfd: {}", xh_core::sys::error_text(&e)))?
+        };
+        // SAFETY: a shared map of our file, unmapped in Drop.
         let p = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -88,31 +97,41 @@ fn gpu_va(d: &InfoDevice, size: u64) -> Option<u64> {
 }
 
 /// Part 1: the fork's steps, by raw ioctls.
-fn raw(dev: &dyn Dev, node: &str, log: LogFn) -> Result<(), String> {
-    let ram = Ram::new(2 * PAGE).map_err(|e| fail(log, "the memfd", e))?;
+fn raw(dev: &dyn Dev, node: &str, heap: bool, log: LogFn) -> Result<(), String> {
+    let ram = Ram::new(2 * PAGE, heap).map_err(|e| fail(log, "the RAM", e))?;
     ram.words(0, &[NOP; 8]);
-    let chunks = dev
-        .chunks(ram.fd.as_raw_fd(), PHYS, ram.size, &[Entry::new(PHYS, PAGE as u32)])
-        .map_err(|e| fail(log, "a udmabuf of the memfd", e))?;
+    let chunks = if heap {
+        None
+    } else {
+        Some(
+            dev.chunks(ram.fd.as_raw_fd(), PHYS, ram.size, &[Entry::new(PHYS, PAGE as u32)])
+                .map_err(|e| fail(log, "a udmabuf of the memfd", e))?,
+        )
+    };
     let fd = dev.open(node).map_err(|e| fail(log, node, e))?;
     let fd = fd.as_raw_fd();
-    let handle = prime_import(dev, fd, chunks[0].fd.as_raw_fd()).map_err(|e| fail(log, "PRIME_FD_TO_HANDLE", e))?;
+    let (dmabuf, map_size) = match &chunks {
+        Some(c) => (c[0].fd.as_raw_fd(), PAGE),
+        None => (ram.fd.as_raw_fd(), 2 * PAGE),
+    };
+    let handle = prime_import(dev, fd, dmabuf).map_err(|e| fail(log, "PRIME_FD_TO_HANDLE", e))?;
     let mut d = InfoDevice::default();
     info(dev, fd, AMDGPU_INFO_DEV_INFO, [0; 4], &mut d).map_err(|e| fail(log, "AMDGPU_INFO_DEV_INFO", e))?;
-    let va = gpu_va(&d, PAGE).ok_or_else(|| fail(log, "the GPU address range", "too small"))?;
+    let va = gpu_va(&d, map_size).ok_or_else(|| fail(log, "the GPU address range", "too small"))?;
     let mut m = GemVa {
         handle,
         operation: AMDGPU_VA_OP_MAP,
         flags: AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_EXECUTABLE,
         va_address: va,
-        map_size: PAGE,
+        map_size,
         ..Default::default()
     };
     call(dev, fd, DRM_IOCTL_AMDGPU_GEM_VA, &mut m).map_err(|e| fail(log, "GEM_VA", e))?;
     pass(
         log,
         &format!(
-            "raw: guest memory (a udmabuf of a sealed memfd) imported into {node} and mapped at GPU address 0x{va:x}"
+            "raw: guest memory ({}) imported into {node} and mapped at GPU address 0x{va:x}",
+            if heap { "a dma-heap dma-buf" } else { "a udmabuf of a sealed memfd" }
         ),
     );
     let mut c = Ctx { op: AMDGPU_CTX_OP_ALLOC_CTX, ..Default::default() };
@@ -343,11 +362,11 @@ struct Retired {
     cond: Condvar,
 }
 
-/// Part 2: the same through the renderer (Amdgpu over a memfd of its own as the guest's RAM).
-fn renderer(dev: Arc<dyn Dev>, node: &str, log: LogFn) -> Result<(), String> {
+/// Part 2: the same through the renderer (Amdgpu over a RAM file of its own as the guest's RAM).
+fn renderer(dev: Arc<dyn Dev>, node: &str, heap: bool, log: LogFn) -> Result<(), String> {
     const RAM_BYTES: u64 = 8 << 20;
     const POOL_BYTES: u64 = 4 << 20;
-    let ram = Ram::new(RAM_BYTES).map_err(|e| fail(log, "the memfd", e))?;
+    let ram = Ram::new(RAM_BYTES, heap).map_err(|e| fail(log, "the RAM", e))?;
     let pool_off = RAM_BYTES - POOL_BYTES;
     // SAFETY: inside the mapping.
     let pool_host = unsafe { ram.ptr.add(pool_off as usize) };
@@ -357,9 +376,13 @@ fn renderer(dev: Arc<dyn Dev>, node: &str, log: LogFn) -> Result<(), String> {
         ram.fd.as_raw_fd(),
         PHYS,
         RAM_BYTES,
+        // its RAM is one file: a dma-buf for heap (chunk 0, no chunk shift), else the memfd
+        &[ram.fd.as_raw_fd()],
+        0,
         pool_host,
         PHYS + pool_off,
         POOL_BYTES,
+        heap,
         log,
     )
     .map_err(|e| fail(log, "opening the renderer", e))?;
@@ -437,7 +460,8 @@ fn renderer(dev: Arc<dyn Dev>, node: &str, log: LogFn) -> Result<(), String> {
     if le::u32(&rsp, RSP_RET) != 0 {
         return Err(fail(log, "BO_VA_OP", Errno(-(le::u32(&rsp, RSP_RET) as i32))));
     }
-    pass(log, &format!("renderer: GEM_NEW and a guest blob of 3 udmabufs, mapped as one BO at GPU address 0x{va:x}"));
+    let pages = if heap { "3 runs of the RAM's dma-buf" } else { "3 udmabufs" };
+    pass(log, &format!("renderer: GEM_NEW and a guest blob of {pages}, mapped as one BO at GPU address 0x{va:x}"));
     let ring = gfx_ring(g.probe()).ok_or_else(|| fail(log, "the rings", "no GFX ring"))?;
     let cs = body::cs(
         amd_ctx,
@@ -478,8 +502,8 @@ fn renderer(dev: Arc<dyn Dev>, node: &str, log: LogFn) -> Result<(), String> {
     Ok(())
 }
 
-/// Both parts on `node`; Err(the FAIL line).
-pub fn run(dev: Arc<dyn Dev>, node: &str, log: LogFn) -> Result<(), String> {
-    raw(&*dev, node, log)?;
-    renderer(dev, node, log)
+/// Both parts on `node`; Err(the FAIL line). `heap`: the RAM is a dma-buf from /dev/dma_heap/system (ram-heap=1).
+pub fn run(dev: Arc<dyn Dev>, node: &str, heap: bool, log: LogFn) -> Result<(), String> {
+    raw(&*dev, node, heap, log)?;
+    renderer(dev, node, heap, log)
 }

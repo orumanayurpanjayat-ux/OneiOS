@@ -28,7 +28,10 @@
 //! bound to the kernel's stub _unixnu_fileset_unmapped (a panic that names the caller) and listed in the report.
 //! ```
 
-use crate::image::{cstr_at, hex, put32, put64, scan, signed, u16_at, u32_at, u64_at, unhex, Fix, Image, RefKind, LC_DYLD_CHAINED_FIXUPS, LC_FILESET_ENTRY, LC_SEGMENT_64, LC_SYMTAB, LC_UNIXTHREAD};
+use crate::image::{
+    cstr_at, hex, put32, put64, scan, signed, u16_at, u32_at, u64_at, unhex, Fix, Image, RefKind,
+    LC_DYLD_CHAINED_FIXUPS, LC_FILESET_ENTRY, LC_SEGMENT_64, LC_SYMTAB, LC_UNIXTHREAD,
+};
 use crate::layout::{align, encode_uleb, relocate_native, relocate_original_stubs, Layout, PAGE};
 use crate::matcher::{matcher_signature, reviewed_records, MATCHER_VERSION};
 use crate::prelink_xml::Plist;
@@ -52,7 +55,8 @@ const FILESET_MATH_POOLS: [(&str, usize, &str); 4] = [
     ("0000c1c00000807f1f2003d5ff799f50", 1092, "08b778c55cf3169dbc5cd4729430069adfbe5a75a422fd5233ab9f2f60174fda"),
 ];
 // Constant pools that are not bracketed by RETAB/NOP (the SHA-256 round constants).
-const FILESET_DATA_POOLS: [(&str, usize, &str); 1] = [("982f8a42", 256, "74ef7306e7452d6859b6463ce496b8df30925f69e1b2969e1f3f34bbc9c6af04")];
+const FILESET_DATA_POOLS: [(&str, usize, &str); 1] =
+    [("982f8a42", 256, "74ef7306e7452d6859b6463ce496b8df30925f69e1b2969e1f3f34bbc9c6af04")];
 
 #[derive(clap::Args, Debug)]
 pub struct Args {
@@ -102,7 +106,12 @@ fn inline_data_ranges(blob: &[u8]) -> Vec<(usize, usize)> {
     for (prefix, size, digest) in FILESET_MATH_POOLS {
         let (needle, mut search) = (unhex_bytes(prefix), 0);
         while let Some(at) = find(blob, &needle, search) {
-            if at >= 4 && at % 4 == 0 && blob[at - 4..at] == [0xff, 0x0f, 0x5f, 0xd6] && blob.get(at + size..at + size + 4) == Some(&[0x7f, 0x23, 0x03, 0xd5]) && sha256_hex(&blob[at..at + size]) == digest {
+            if at >= 4
+                && at % 4 == 0
+                && blob[at - 4..at] == [0xff, 0x0f, 0x5f, 0xd6]
+                && blob.get(at + size..at + size + 4) == Some(&[0x7f, 0x23, 0x03, 0xd5])
+                && sha256_hex(&blob[at..at + size]) == digest
+            {
                 result.push((at, at + size));
             }
             search = at + 4;
@@ -130,28 +139,35 @@ fn inside<T: PartialOrd + Copy>(items: &[(T, T)], address: T) -> bool {
 }
 
 fn prelink_info(cache: &Image) -> Result<(crate::image::Segment, Plist)> {
-    let segment = cache.segment("__PRELINK_INFO").ok_or_else(|| anyhow!("the kernelcache has no __PRELINK_INFO"))?.clone();
+    let segment =
+        cache.segment("__PRELINK_INFO").ok_or_else(|| anyhow!("the kernelcache has no __PRELINK_INFO"))?.clone();
     let raw = &cache.data[segment.fileoff as usize..(segment.fileoff + segment.filesize) as usize];
     let raw = &raw[..raw.iter().position(|b| *b == 0).unwrap_or(raw.len())];
     Ok((segment, Plist::load(raw)?))
 }
 
 fn bundle(entry: &Plist) -> Result<&str> {
-    entry.get("CFBundleIdentifier").and_then(Plist::as_str).ok_or_else(|| anyhow!("a prelink entry has no CFBundleIdentifier"))
+    entry
+        .get("CFBundleIdentifier")
+        .and_then(Plist::as_str)
+        .ok_or_else(|| anyhow!("a prelink entry has no CFBundleIdentifier"))
 }
 
 fn dependency_closure(metadata: &Plist, roots: &[String]) -> Result<Option<HashSet<String>>> {
     if roots.is_empty() {
         return Ok(None);
     }
-    let Some(Plist::Array(list)) = metadata.get("_PrelinkInfoDictionary") else { bail!("__PRELINK_INFO has no _PrelinkInfoDictionary") };
+    let Some(Plist::Array(list)) = metadata.get("_PrelinkInfoDictionary") else {
+        bail!("__PRELINK_INFO has no _PrelinkInfoDictionary")
+    };
     let mut entries: HashMap<&str, &Plist> = HashMap::new();
     for e in list {
         entries.insert(bundle(e)?, e);
     }
     // A root written !bundle.id leaves that dependency out.
     let excluded: HashSet<&str> = roots.iter().filter_map(|r| r.strip_prefix('!')).collect();
-    let (mut closure, mut pending): (HashSet<String>, Vec<String>) = (HashSet::new(), roots.iter().filter(|r| !r.starts_with('!')).cloned().collect());
+    let (mut closure, mut pending): (HashSet<String>, Vec<String>) =
+        (HashSet::new(), roots.iter().filter(|r| !r.starts_with('!')).cloned().collect());
     while let Some(identifier) = pending.pop() {
         if closure.contains(&identifier) || excluded.contains(identifier.as_str()) {
             continue;
@@ -173,7 +189,14 @@ fn signed64(value: u64) -> i128 {
 
 /// Move collection metadata to XNU's link address; chain targets stay relative. Returns the rebased bytes, the
 /// slide and the dependencies whose personalities were dropped.
-fn rebase_collection(cache: &Image, mut metadata: Plist, base: u64, closure: Option<&HashSet<String>>, early: &IndexMap<String, u64>, roots: &[String]) -> Result<(Vec<u8>, u64, Vec<String>)> {
+fn rebase_collection(
+    cache: &Image,
+    mut metadata: Plist,
+    base: u64,
+    closure: Option<&HashSet<String>>,
+    early: &IndexMap<String, u64>,
+    roots: &[String],
+) -> Result<(Vec<u8>, u64, Vec<String>)> {
     let delta = base.wrapping_sub(cache.base);
     let mut data = cache.data.to_vec();
     let add = |data: &mut [u8], at: usize| {
@@ -211,7 +234,9 @@ fn rebase_collection(cache: &Image, mut metadata: Plist, base: u64, closure: Opt
     }
     let segment = cache.segment("__PRELINK_INFO").unwrap().clone();
     let (mut retained, mut dropped_personalities) = (Vec::new(), Vec::new());
-    let Some(Plist::Array(list)) = metadata.remove("_PrelinkInfoDictionary") else { bail!("__PRELINK_INFO has no _PrelinkInfoDictionary") };
+    let Some(Plist::Array(list)) = metadata.remove("_PrelinkInfoDictionary") else {
+        bail!("__PRELINK_INFO has no _PrelinkInfoDictionary")
+    };
     let int = |entry: &Plist, key: &str| (entry.get(key).and_then(Plist::as_int).unwrap_or(0) & MASK64) as u64;
     for mut entry in list {
         let identifier = bundle(&entry)?.to_string();
@@ -235,7 +260,10 @@ fn rebase_collection(cache: &Image, mut metadata: Plist, base: u64, closure: Opt
                 entry.set(key, Plist::Int(signed64(value.wrapping_add(delta))));
             }
         }
-        if !roots.is_empty() && !roots.contains(&identifier) && entry.remove("IOKitPersonalities").is_some_and(|p| p.truthy()) {
+        if !roots.is_empty()
+            && !roots.contains(&identifier)
+            && entry.remove("IOKitPersonalities").is_some_and(|p| p.truthy())
+        {
             // A dependency is loaded for its code; its drivers would match this board's device tree.
             dropped_personalities.push(identifier.clone());
         }
@@ -289,7 +317,10 @@ fn chain_word(pointer: &Fix, target_offset: u64, step: u64) -> Result<u64> {
     }
     let mut value = (target_offset & 0x3fff_ffff) | ((step & 0xfff) << 51);
     if pointer.auth {
-        value |= 1 << 63 | ((pointer.key as u64 & 3) << 49) | ((pointer.diversity as u64) << 32) | ((pointer.addr_div as u64) << 48);
+        value |= 1 << 63
+            | ((pointer.key as u64 & 3) << 49)
+            | ((pointer.diversity as u64) << 32)
+            | ((pointer.addr_div as u64) << 48);
     }
     Ok(value)
 }
@@ -298,7 +329,8 @@ fn chain_word(pointer: &Fix, target_offset: u64, step: u64) -> Result<u64> {
 /// page, (offset in page, value).
 fn chain_pages(image: &Image) -> Result<Vec<(usize, Vec<(u64, Vec<(u64, u64)>)>)>> {
     let data = image.data;
-    let (found, _) = image.command(LC_DYLD_CHAINED_FIXUPS).ok_or_else(|| anyhow!("the collection has no chained fixups"))?;
+    let (found, _) =
+        image.command(LC_DYLD_CHAINED_FIXUPS).ok_or_else(|| anyhow!("the collection has no chained fixups"))?;
     let dataoff = u32_at(data, found + 8) as usize;
     if u32_at(data, dataoff + 16) != 0 {
         bail!("Chained fixup imports are not supported");
@@ -311,11 +343,16 @@ fn chain_pages(image: &Image) -> Result<Vec<(usize, Vec<(u64, Vec<(u64, u64)>)>)
             continue;
         }
         let at = table + relative;
-        let (page_size, fmt, segment_offset, pages) = (u16_at(data, at + 4) as u64, u16_at(data, at + 6), u64_at(data, at + 8), u16_at(data, at + 20) as usize);
+        let (page_size, fmt, segment_offset, pages) =
+            (u16_at(data, at + 4) as u64, u16_at(data, at + 6), u64_at(data, at + 8), u16_at(data, at + 20) as usize);
         if fmt != 8 || page_size != PAGE {
             bail!("Unsupported chain table: format {fmt}, page {page_size}");
         }
-        let segment = image.segments.iter().find(|s| s.va.wrapping_sub(image.base) == segment_offset).ok_or_else(|| anyhow!("Chain table outside known segments: {segment_offset:#x}"))?;
+        let segment = image
+            .segments
+            .iter()
+            .find(|s| s.va.wrapping_sub(image.base) == segment_offset)
+            .ok_or_else(|| anyhow!("Chain table outside known segments: {segment_offset:#x}"))?;
         tables.insert(&segment.name, (at, pages));
     }
     let mut out = Vec::new();
@@ -507,7 +544,13 @@ impl Emit<'_> {
                     if (value >> 30) & 3 != 0 {
                         bail!("Only kernel cache level 0 is supported");
                     }
-                    let mut pointer = Fix { target: base + (value & 0x3fff_ffff), auth: value >> 63 != 0, key: ((value >> 49) & 3) as u8, diversity: ((value >> 32) & 0xffff) as u16, addr_div: (value >> 48) & 1 != 0 };
+                    let mut pointer = Fix {
+                        target: base + (value & 0x3fff_ffff),
+                        auth: value >> 63 != 0,
+                        key: ((value >> 49) & 3) as u8,
+                        diversity: ((value >> 32) & 0xffff) as u16,
+                        addr_div: (value >> 48) & 1 != 0,
+                    };
                     if self.mapped(pointer.target) {
                         match self.rebind(pointer.target, site)? {
                             None => self.report.inc("closure_pointers_unmapped", 1),
@@ -551,7 +594,8 @@ impl Emit<'_> {
             piece.extend_from_slice(&(count as u16).to_le_bytes());
             piece.resize(22 + count as usize * 2, 0xff);
             for (page, sites) in pages {
-                piece[22 + *page as usize * 2..24 + *page as usize * 2].copy_from_slice(&(sites[0].0 as u16).to_le_bytes());
+                piece[22 + *page as usize * 2..24 + *page as usize * 2]
+                    .copy_from_slice(&(sites[0].0 as u16).to_le_bytes());
                 for (n, (offset, pointer)) in sites.iter().enumerate() {
                     let step = sites.get(n + 1).map_or(0, |next| (next.0 - offset) / 4);
                     let word = chain_word(pointer, pointer.target.wrapping_sub(base), step)?;
@@ -565,7 +609,12 @@ impl Emit<'_> {
         let mut table: Vec<u8> = [0u32, 28, 28, 28, 0, 1, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
         table.extend(blob);
         self.fixups = (self.append_table(&table)?, table.len() as u64);
-        let mut addresses = self.native.function_starts()?.into_iter().map(|a| self.layout.translate(a)).collect::<Result<Vec<u64>>>()?;
+        let mut addresses = self
+            .native
+            .function_starts()?
+            .into_iter()
+            .map(|a| self.layout.translate(a))
+            .collect::<Result<Vec<u64>>>()?;
         addresses.sort_unstable();
         let (mut previous, mut starts) = (self.layout.placed("__TEXT")?, Vec::new());
         for address in addresses {
@@ -580,7 +629,14 @@ impl Emit<'_> {
         Ok(())
     }
 
-    fn patch_adrp_pair(&mut self, segment: &crate::image::Segment, adrp_offset: u64, use_offset: u64, rebound: u64, size: u32) -> Result<()> {
+    fn patch_adrp_pair(
+        &mut self,
+        segment: &crate::image::Segment,
+        adrp_offset: u64,
+        use_offset: u64,
+        rebound: u64,
+        size: u32,
+    ) -> Result<()> {
         let at = (segment.fileoff + adrp_offset) as usize;
         let word = u32_at(&self.data, at);
         let pc = segment.va + adrp_offset;
@@ -676,7 +732,11 @@ impl Emit<'_> {
                     }
                     let immediate = immediate as u32;
                     let word = u32_at(&self.data, file(r.site));
-                    put32(&mut self.data, file(r.site), (word & 0x9f00_001f) | (((immediate >> 2) & 0x7ffff) << 5) | ((immediate & 3) << 29));
+                    put32(
+                        &mut self.data,
+                        file(r.site),
+                        (word & 0x9f00_001f) | (((immediate >> 2) & 0x7ffff) << 5) | ((immediate & 3) << 29),
+                    );
                     self.report.inc("adr_rebound", 1);
                 }
                 for (producer, uses) in &groups {
@@ -744,7 +804,11 @@ impl Emit<'_> {
             if seals.len() != 1 || seals[0].size != 32 || code.len() != 1 {
                 bail!("{name}: unexpected FIPS HMAC layout");
             }
-            let (code_at, seal_at, size) = (self.cache.offset_of(code[0].va, code[0].size)?, self.cache.offset_of(seals[0].va, 32)?, code[0].size as usize);
+            let (code_at, seal_at, size) = (
+                self.cache.offset_of(code[0].va, code[0].size)?,
+                self.cache.offset_of(seals[0].va, 32)?,
+                code[0].size as usize,
+            );
             if hmac_zero(&self.cache.data[code_at..code_at + size]) != self.cache.data[seal_at..seal_at + 32] {
                 bail!("{name}: original FIPS HMAC does not cover its __text");
             }
@@ -759,7 +823,8 @@ impl Emit<'_> {
     /// The kernel's own header inside the collection: every address and file offset moved by the layout.
     fn patch_entry_header(&mut self) -> Result<()> {
         let (native, base) = (self.native, self.cache.base);
-        let u32_of = |v: u64| u32::try_from(v).map_err(|_| anyhow!("a file offset of the kernel does not fit 32 bits: {v:#x}"));
+        let u32_of =
+            |v: u64| u32::try_from(v).map_err(|_| anyhow!("a file offset of the kernel does not fit 32 bits: {v:#x}"));
         let (mut rebuilt, mut count, mut section_index) = (Vec::new(), 0u32, 0u64);
         for &(command, offset, length) in &native.commands {
             let mut blob = native.data[offset..offset + length].to_vec();
@@ -789,7 +854,12 @@ impl Emit<'_> {
                     }
                 }
                 LC_SYMTAB => {
-                    let (symoff, nsyms, stroff, strsize) = (u32_at(&blob, 8) as u64, u32_at(&blob, 12) as u64, u32_at(&blob, 16) as u64, u32_at(&blob, 20) as u64);
+                    let (symoff, nsyms, stroff, strsize) = (
+                        u32_at(&blob, 8) as u64,
+                        u32_at(&blob, 12) as u64,
+                        u32_at(&blob, 16) as u64,
+                        u32_at(&blob, 20) as u64,
+                    );
                     let at = self.layout.file(symoff, nsyms * 16)?;
                     put32(&mut blob, 8, u32_of(at)?);
                     put32(&mut blob, 16, u32_of(self.layout.file(stroff, strsize)?)?);
@@ -802,7 +872,8 @@ impl Emit<'_> {
                                 bail!("N_SECT symbol has invalid section ordinal");
                             }
                             let section = &native.sections[ordinal as usize - 1];
-                            let moved = self.layout.section_address(ordinal, value as i128 - section.va as i128, true)?;
+                            let moved =
+                                self.layout.section_address(ordinal, value as i128 - section.va as i128, true)?;
                             put64(&mut self.data, symbol + 8, moved);
                         }
                     }
@@ -854,7 +925,11 @@ impl Emit<'_> {
         let flags = u32_at(&self.data, at + 24);
         put32(&mut self.data, at + 24, flags | MH_DYLIB_IN_CACHE);
         // corecrypto authenticates the relocated __text bytes in a fileset.
-        let code = native.sections.iter().find(|s| s.segment == "__TEXT_EXEC" && s.name == "__text").ok_or_else(|| anyhow!("the kernel has no __TEXT_EXEC,__text"))?;
+        let code = native
+            .sections
+            .iter()
+            .find(|s| s.segment == "__TEXT_EXEC" && s.name == "__text")
+            .ok_or_else(|| anyhow!("the kernel has no __TEXT_EXEC,__text"))?;
         let seals: Vec<_> = native.sections.iter().filter(|s| s.name == "__fips_hmacs").collect();
         if seals.is_empty() {
             // OneiOS: a kernel built with ONEIOS_CRYPTO=original links no source corecrypto, so it has no POST
@@ -886,7 +961,8 @@ impl Emit<'_> {
                     let name = String::from_utf8_lossy(&blob[8..24]).trim_end_matches('\0').to_string();
                     let Some(segment) = self.layout.roots.get(&name) else { continue };
                     let old_address = u64_at(&blob, 24);
-                    for (i, v) in [segment.va, segment.size, segment.fileoff, segment.filesize].into_iter().enumerate() {
+                    for (i, v) in [segment.va, segment.size, segment.fileoff, segment.filesize].into_iter().enumerate()
+                    {
                         put64(&mut blob, 24 + 8 * i, v);
                     }
                     let delta = segment.va as i128 - old_address as i128;
@@ -896,7 +972,12 @@ impl Emit<'_> {
                         put64(&mut blob, s + 32, (address as i128 + delta) as u64);
                         let fileoff = u32_at(&blob, s + 48);
                         if fileoff != 0 {
-                            put32(&mut blob, s + 48, u32::try_from(fileoff as i128 + delta).map_err(|_| anyhow!("a section of {name} moved past 32 bits of file offset"))?);
+                            put32(
+                                &mut blob,
+                                s + 48,
+                                u32::try_from(fileoff as i128 + delta)
+                                    .map_err(|_| anyhow!("a section of {name} moved past 32 bits of file offset"))?,
+                            );
                         }
                     }
                 }
@@ -966,8 +1047,13 @@ type Side = IndexMap<String, (u64, Option<String>)>;
 
 fn load_side(payload: &Value, kind: &str) -> Result<Side> {
     let mut out = IndexMap::new();
-    for (key, value) in payload.get(kind).and_then(Value::as_dict).ok_or_else(|| anyhow!("the pairing has no \"{kind}\""))? {
-        out.insert(key.clone(), (unhex(text(value, "native")?)?, value.get("name").and_then(Value::as_str).map(str::to_string)));
+    for (key, value) in
+        payload.get(kind).and_then(Value::as_dict).ok_or_else(|| anyhow!("the pairing has no \"{kind}\""))?
+    {
+        out.insert(
+            key.clone(),
+            (unhex(text(value, "native")?)?, value.get("name").and_then(Value::as_str).map(str::to_string)),
+        );
     }
     Ok(out)
 }
@@ -977,7 +1063,14 @@ fn row(items: &[(&str, Value)]) -> Value {
 }
 
 fn counts_value(counts: &Counts) -> Value {
-    Value::Dict(counts.iter().map(|(owner, targets)| (owner.clone(), Value::Dict(targets.iter().map(|(t, c)| (hex(*t), Value::Int(*c))).collect()))).collect())
+    Value::Dict(
+        counts
+            .iter()
+            .map(|(owner, targets)| {
+                (owner.clone(), Value::Dict(targets.iter().map(|(t, c)| (hex(*t), Value::Int(*c))).collect()))
+            })
+            .collect(),
+    )
 }
 
 /// Python's `str(Path(p).resolve())`: the folder made real, the last name kept (the file may not exist yet).
@@ -988,7 +1081,11 @@ fn resolved(path: &str) -> Result<String> {
     }
     let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = p.file_name().ok_or_else(|| anyhow!("{path} names no file"))?;
-    Ok(std::fs::canonicalize(parent).with_context(|| format!("{}", parent.display()))?.join(name).to_string_lossy().into_owned())
+    Ok(std::fs::canonicalize(parent)
+        .with_context(|| format!("{}", parent.display()))?
+        .join(name)
+        .to_string_lossy()
+        .into_owned())
 }
 
 /// A file written through a temporary name in its folder, readable by its owner only (Python's
@@ -1008,8 +1105,10 @@ pub fn run(args: Args) -> Result<()> {
     let native_data = oneios_common::Map::open(&args.native)?;
     let payload = json::load(&args.map)?;
     let reviewed = json::load(&args.reviewed)?;
-    let roots_value = json::load(&args.roots)?.get("roots").cloned().ok_or_else(|| anyhow!("{}: no roots", args.roots))?;
-    let roots: Vec<String> = roots_value.as_list().unwrap_or(&[]).iter().filter_map(|r| r.as_str().map(str::to_string)).collect();
+    let roots_value =
+        json::load(&args.roots)?.get("roots").cloned().ok_or_else(|| anyhow!("{}: no roots", args.roots))?;
+    let roots: Vec<String> =
+        roots_value.as_list().unwrap_or(&[]).iter().filter_map(|r| r.as_str().map(str::to_string)).collect();
     let reviewed_sha = text(&reviewed, "kernelcache_sha256")?;
     if sha256_hex(&original_raw) != reviewed_sha {
         bail!("the reviewed records are for another kernelcache");
@@ -1020,7 +1119,10 @@ pub fn run(args: Args) -> Result<()> {
             bail!("a reviewed record needs its evidence: {}", json::dumps(record, None, false));
         }
         if let Some(pin) = record.get("check").filter(|p| truthy(Some(p))) {
-            let (address, size) = (text(pin, "address")?, pin.get("size").and_then(Value::as_u64).ok_or_else(|| anyhow!("a check has no size"))?);
+            let (address, size) = (
+                text(pin, "address")?,
+                pin.get("size").and_then(Value::as_u64).ok_or_else(|| anyhow!("a check has no size"))?,
+            );
             if sha256_hex(original.read_of(unhex(address)?, size)?) != text(pin, "sha256")? {
                 bail!("the original bytes at {address} are not the reviewed ones");
             }
@@ -1031,9 +1133,26 @@ pub fn run(args: Args) -> Result<()> {
     let native = Image::new(&native_data, 0)?;
     let names = native.names_by_definition()?;
     let (mut functions, mut data) = (load_side(&payload, "functions")?, load_side(&payload, "data")?);
-    let list = |record: &Value, key: &str| -> Vec<Value> { record.get(key).and_then(Value::as_list).map(<[Value]>::to_vec).unwrap_or_default() };
-    let was = |previous: &Option<(u64, Option<String>)>| -> Value { previous.as_ref().and_then(|p| p.1.clone()).into() };
-    let mut applied: IndexMap<&str, Vec<Value>> = ["functions", "functions_absent", "data", "data_inferred", "sites", "aligned", "known_good", "known_good_replaced", "known_good_absent", "stub_list"].into_iter().map(|k| (k, Vec::new())).collect();
+    let list = |record: &Value, key: &str| -> Vec<Value> {
+        record.get(key).and_then(Value::as_list).map(<[Value]>::to_vec).unwrap_or_default()
+    };
+    let was =
+        |previous: &Option<(u64, Option<String>)>| -> Value { previous.as_ref().and_then(|p| p.1.clone()).into() };
+    let mut applied: IndexMap<&str, Vec<Value>> = [
+        "functions",
+        "functions_absent",
+        "data",
+        "data_inferred",
+        "sites",
+        "aligned",
+        "known_good",
+        "known_good_replaced",
+        "known_good_absent",
+        "stub_list",
+    ]
+    .into_iter()
+    .map(|k| (k, Vec::new()))
+    .collect();
     for path in &args.aligned {
         let record = json::load(path)?;
         for pair in list(&record, "data") {
@@ -1047,7 +1166,11 @@ pub fn run(args: Args) -> Result<()> {
             let (orig, symbol) = (text(&pair, "original")?, text(&pair, "native_symbol")?);
             let Some(address) = names.get(symbol).filter(|_| !functions.contains_key(orig)) else { continue };
             functions.insert(orig.to_string(), (*address, Some(symbol.to_string())));
-            applied["aligned"].push(row(&[("original", orig.into()), ("native_symbol", symbol.into()), ("score", pair.get("score").cloned().ok_or_else(|| anyhow!("{path}: a pair has no score"))?)]));
+            applied["aligned"].push(row(&[
+                ("original", orig.into()),
+                ("native_symbol", symbol.into()),
+                ("score", pair.get("score").cloned().ok_or_else(|| anyhow!("{path}: a pair has no score"))?),
+            ]));
         }
     }
     for record in list(&reviewed, "functions") {
@@ -1062,7 +1185,11 @@ pub fn run(args: Args) -> Result<()> {
             bail!("{symbol} is not in this kernel");
         };
         let previous = functions.insert(orig.to_string(), (*address, Some(symbol.to_string())));
-        applied["functions"].push(row(&[("original", orig.into()), ("native_symbol", symbol.into()), ("replaced", was(&previous))]));
+        applied["functions"].push(row(&[
+            ("original", orig.into()),
+            ("native_symbol", symbol.into()),
+            ("replaced", was(&previous)),
+        ]));
     }
     for record in list(&reviewed, "data") {
         check(&record)?;
@@ -1091,7 +1218,11 @@ pub fn run(args: Args) -> Result<()> {
                 let Some(found) = names.get(name) else {
                     if truthy(entry.get("absent")) {
                         let previous = side.shift_remove(orig);
-                        applied["known_good_absent"].push(row(&[("original", orig.into()), ("native", full.into()), ("was", was(&previous))]));
+                        applied["known_good_absent"].push(row(&[
+                            ("original", orig.into()),
+                            ("native", full.into()),
+                            ("was", was(&previous)),
+                        ]));
                         continue;
                     }
                     bail!("{name} (known-good pair of {orig}) is not in this kernel");
@@ -1106,8 +1237,15 @@ pub fn run(args: Args) -> Result<()> {
                 if previous.as_ref().is_some_and(|p| p.0 == address) {
                     continue;
                 }
-                side.insert(orig.to_string(), (address, Some(if kind == "functions" { name } else { full }.to_string())));
-                applied[if previous.is_some() { "known_good_replaced" } else { "known_good" }].push(row(&[("original", orig.into()), ("native", full.into()), ("was", was(&previous))]));
+                side.insert(
+                    orig.to_string(),
+                    (address, Some(if kind == "functions" { name } else { full }.to_string())),
+                );
+                applied[if previous.is_some() { "known_good_replaced" } else { "known_good" }].push(row(&[
+                    ("original", orig.into()),
+                    ("native", full.into()),
+                    ("was", was(&previous)),
+                ]));
             }
         }
     }
@@ -1133,11 +1271,17 @@ pub fn run(args: Args) -> Result<()> {
     let (raw_sha, native_sha) = (sha256_hex(&raw), sha256_hex(&native_data));
     let inputs = payload.get("inputs");
     let input = |key: &str| inputs.and_then(|i| i.get(key)).and_then(Value::as_str);
-    if inputs.and_then(Value::as_dict).map(<[_]>::len) != Some(3) || input("kernelcache_sha256") != Some(&raw_sha) || input("native_sha256") != Some(&native_sha) || input("entry") != Some(KERNEL) {
+    if inputs.and_then(Value::as_dict).map(<[_]>::len) != Some(3)
+        || input("kernelcache_sha256") != Some(&raw_sha)
+        || input("native_sha256") != Some(&native_sha)
+        || input("entry") != Some(KERNEL)
+    {
         bail!("Pairing inputs do not match these images; rerun the match step");
     }
     let signature = matcher_signature(xnuprelink)?;
-    if payload.get("matcher_version").and_then(Value::as_int) != Some(MATCHER_VERSION) || payload.get("matcher_signature").and_then(Value::as_str) != Some(&signature) {
+    if payload.get("matcher_version").and_then(Value::as_int) != Some(MATCHER_VERSION)
+        || payload.get("matcher_signature").and_then(Value::as_str) != Some(&signature)
+    {
         bail!("Pairing predates the current matching checks; rerun the match step");
     }
     let cache0 = Image::new(&raw, 0)?;
@@ -1158,9 +1302,11 @@ pub fn run(args: Args) -> Result<()> {
             bail!("Early security initializer {address:#x} is outside {identifier} code");
         }
     }
-    let (rebased, collection_slide, dropped_personalities) = rebase_collection(&cache0, metadata, native.base, closure.as_ref(), &early, &roots)?;
+    let (rebased, collection_slide, dropped_personalities) =
+        rebase_collection(&cache0, metadata, native.base, closure.as_ref(), &early, &roots)?;
     let cache = Image::new(&rebased, 0)?;
-    let pairs: HashMap<u64, u64> = pairs.into_iter().map(|(address, target)| (address.wrapping_add(collection_slide), target)).collect();
+    let pairs: HashMap<u64, u64> =
+        pairs.into_iter().map(|(address, target)| (address.wrapping_add(collection_slide), target)).collect();
     // Reviewed per-site bindings: XnuPrelink's fixtures for this kernelcache, then OneiOS's reviewed "sites".
     let mut site_pairs: HashMap<u64, u64> = HashMap::new();
     let native_symbols = native.symbols()?;
@@ -1176,7 +1322,9 @@ pub fn run(args: Args) -> Result<()> {
                 bail!("Reviewed site requires recorded evidence");
             }
             let symbol = text(&entry, "native_symbol")?;
-            let Some(address) = last_names.get(symbol) else { bail!("Reviewed site names a missing native symbol: {symbol}") };
+            let Some(address) = last_names.get(symbol) else {
+                bail!("Reviewed site names a missing native symbol: {symbol}")
+            };
             site_pairs.insert(unhex(text(&entry, "site")?)?.wrapping_add(collection_slide), *address);
         }
     }
@@ -1187,7 +1335,8 @@ pub fn run(args: Args) -> Result<()> {
         site_pairs.insert(unhex(site)?.wrapping_add(collection_slide), *address);
         applied["sites"].push(row(&[("site", site.into()), ("native_symbol", symbol.into())]));
     }
-    let stubs: Vec<u64> = native_symbols.iter().filter(|(_, names)| names.iter().any(|n| n == STUB)).map(|(a, _)| *a).collect();
+    let stubs: Vec<u64> =
+        native_symbols.iter().filter(|(_, names)| names.iter().any(|n| n == STUB)).map(|(a, _)| *a).collect();
     if stubs.len() != 1 {
         bail!("Native kernel has no unique {STUB}");
     }
@@ -1200,7 +1349,13 @@ pub fn run(args: Args) -> Result<()> {
     }
     owner_ranges.sort();
     let native_fixups = native.fixups()?;
-    let layout = Layout::new(&cache, &native, closure.as_ref(), cache.fixups()?.len() + native_fixups.len(), native.function_starts()?.len())?;
+    let layout = Layout::new(
+        &cache,
+        &native,
+        closure.as_ref(),
+        cache.fixups()?.len() + native_fixups.len(),
+        native.function_starts()?.len(),
+    )?;
     let moved = layout.moved;
     let mut emit = Emit {
         data: rebased.clone(),
@@ -1239,15 +1394,25 @@ pub fn run(args: Args) -> Result<()> {
 
     let mut report = Value::dict();
     report.set("format", "MH_FILESET");
-    report.set("inputs", row(&[("kernelcache_sha256", raw_sha.as_str().into()), ("native_sha256", native_sha.as_str().into()), ("entry", KERNEL.into())]));
+    report.set(
+        "inputs",
+        row(&[
+            ("kernelcache_sha256", raw_sha.as_str().into()),
+            ("native_sha256", native_sha.as_str().into()),
+            ("entry", KERNEL.into()),
+        ]),
+    );
     report.set("matcher_version", Value::Int(MATCHER_VERSION));
     report.set("matcher_signature", &signature);
     report.set("reference_sha256", payload.get("reference_sha256").cloned().unwrap_or(Value::Null));
-    report.set("closure", closure.as_ref().map(|c| {
-        let mut sorted: Vec<String> = c.iter().cloned().collect();
-        sorted.sort();
-        sorted
-    }));
+    report.set(
+        "closure",
+        closure.as_ref().map(|c| {
+            let mut sorted: Vec<String> = c.iter().cloned().collect();
+            sorted.sort();
+            sorted
+        }),
+    );
     report.set("collection_base", hex(cache.base));
     report.set("collection_slide", hex(collection_slide));
     report.set("native_link_address", hex(native.base));
@@ -1257,24 +1422,40 @@ pub fn run(args: Args) -> Result<()> {
     report.set("stubbed", counts_value(&stubbed));
     report.set("stub_symbol", STUB);
     report.set("personalities_dropped", dropped_personalities);
-    report.set("early_security_init", Value::Dict(early.iter().map(|(k, v)| (k.clone(), Value::Str(hex(*v)))).collect()));
+    report
+        .set("early_security_init", Value::Dict(early.iter().map(|(k, v)| (k.clone(), Value::Str(hex(*v)))).collect()));
     report.set("missing_address_space", "output collection");
     report.set("mapping_complete", missing.is_empty());
     report.set("runtime_qualified", false);
     report.set("loadable", false);
     report.set("candidate_bytes", Value::Int(image.len() as i128));
     report.set("candidate_sha256", sha256_hex(&image));
-    report.set("collection_cpusubtype", row(&[("original", hex(collection_subtype as u64).into()), ("written", hex(native_subtype as u64).into())]));
+    report.set(
+        "collection_cpusubtype",
+        row(&[("original", hex(collection_subtype as u64).into()), ("written", hex(native_subtype as u64).into())]),
+    );
     report.set("kernelcache", resolved(&args.kernelcache)?);
     report.set("native", resolved(&args.native)?);
     report.set("map", resolved(&args.map)?);
     report.set("roots", roots_value);
     report.set("reviewed", resolved(&args.reviewed)?);
-    report.set("reviewed_applied", Value::Dict(applied.into_iter().map(|(k, v)| (k.to_string(), Value::List(v))).collect()));
-    report.set("kernel_data_moved", moved.map(|(size, room, address)| row(&[("size", hex(size).into()), ("room", hex(room).into()), ("address", hex(address).into())])));
+    report.set(
+        "reviewed_applied",
+        Value::Dict(applied.into_iter().map(|(k, v)| (k.to_string(), Value::List(v))).collect()),
+    );
+    report.set(
+        "kernel_data_moved",
+        moved.map(|(size, room, address)| {
+            row(&[("size", hex(size).into()), ("room", hex(room).into()), ("address", hex(address).into())])
+        }),
+    );
     report.set("original_kernelcache_sha256", reviewed_sha);
-    report.set("stubbed_functions", Value::Int(stubbed.values().flat_map(|t| t.keys()).collect::<HashSet<_>>().len() as i128));
-    report.set("missing_data", Value::Int(missing.values().flat_map(|t| t.keys()).collect::<HashSet<_>>().len() as i128));
+    report.set(
+        "stubbed_functions",
+        Value::Int(stubbed.values().flat_map(|t| t.keys()).collect::<HashSet<_>>().len() as i128),
+    );
+    report
+        .set("missing_data", Value::Int(missing.values().flat_map(|t| t.keys()).collect::<HashSet<_>>().len() as i128));
     // fileset_emit.write_candidate(allow_missing=True)
     report.set("output", resolved(&args.output)?);
     private_write(&args.output, &image)?;

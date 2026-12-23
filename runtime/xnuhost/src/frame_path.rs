@@ -10,6 +10,11 @@
 //!   3 flushes with no GPU work before them
 //! ```
 //!
+//! `frame-gap-probe` (opt-in, `docs/switches.md`) bins vCPU wall between consecutive flushes by iOS turns,
+//! guest idle and the remaining time. It also reports vCPU host runqueue wait, which can overlap those
+//! bins. A category is counted when it exceeds a third of aggregate vCPU wall. Compare with the `frame:`
+//! line's pre-submission interval to assess which render stage incurred the delay.
+//!
 //! The events, each from where it happens: a fenced submission of the render server's context and its retirement
 //! (gpu3d_kgsl.rs), the guest's flush of its scanout (virtio_gpu.rs: what its display driver sends once the frame's
 //! GPU work is done, DroidVMVirtioGpuDisplay.cpp), the helper's answer (display.rs) and each touch frame sent to the
@@ -19,15 +24,94 @@
 //! intervals under BURST_US count in it (a frame after a pause is no frame rate). The helper's own line
 //! (`oneios-display: 10 s: ...`, control/display.log) has the rest: its read, its buffer wait, its post.
 //!
+//! The helper's answer is when the guest's flush stopped waiting: with `display-ack=send` (the default is `done`),
+//! that is the frame's send to the helper (sub-millisecond), and the helper's copy shows in the 10 s display line
+//! instead ("the helper's copies confirmed after").
+//!
 //! Cost: a lock and a few stores per event (about 2000 a second at most), no allocation, nothing when idle.
 use crate::perf::Hist;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 use xh_core::logi;
+
+/// Whether the frame-gap probe samples and reports (off: the default; session.rs, `frame-gap-probe`).
+static PROBE: AtomicBool = AtomicBool::new(false);
+
+/// session.rs: turn the frame-gap probe on.
+pub fn set_probe(on: bool) {
+    PROBE.store(on, Relaxed);
+}
 
 /// Two flushes further apart than this are a pause, not a frame interval.
 pub const BURST_US: u64 = 500_000;
 /// The report's period.
 pub const PERIOD_US: u64 = 10_000_000;
+/// Reference budget, not the measured panel cadence. Slower guest content may intentionally exceed it.
+const BUDGET_120HZ_US: u64 = 1_000_000 / 120;
+
+#[derive(Clone, Copy)]
+struct SlowFlush {
+    start: u64,
+    interval: u64,
+    first_submit: Option<u64>,
+    observed_retire: Option<u64>,
+}
+impl SlowFlush {
+    /// Offsets within one guest flush interval, in microseconds. A fence is observational, not a frame ID.
+    fn sample(start: u64, end: u64, submit: u64, fence_start: u64, retire: u64) -> Option<Self> {
+        let interval = end.checked_sub(start)?;
+        if start == 0 || !(BUDGET_120HZ_US + 1..BURST_US).contains(&interval) {
+            return None;
+        }
+        let first_submit = (submit >= start && submit <= end).then(|| submit - start);
+        let observed_retire =
+            (first_submit.is_some() && fence_start >= submit && retire >= fence_start && retire <= end)
+                .then(|| retire - start);
+        Some(Self { start, interval, first_submit, observed_retire })
+    }
+}
+
+#[derive(Default)]
+struct SlowFlushes {
+    before: u64,
+    after: u64,
+    unattributed: u64,
+    worst: Option<SlowFlush>,
+}
+impl SlowFlushes {
+    fn record(&mut self, sample: SlowFlush) {
+        match sample.first_submit {
+            Some(before) if before >= sample.interval - before => self.before += 1,
+            Some(_) => self.after += 1,
+            None => self.unattributed += 1,
+        }
+        if self.worst.is_none_or(|previous| sample.interval > previous.interval) {
+            self.worst = Some(sample);
+        }
+    }
+
+    fn line(&self) -> Option<String> {
+        let s = self.worst?;
+        let stage = |us: Option<u64>| us.map_or_else(|| "-".into(), |n| n.to_string());
+        let after = s.first_submit.map(|n| s.interval - n);
+        let since_submit = s.first_submit.zip(s.observed_retire).map(|(submit, retire)| retire - submit);
+        let since_fence = s.observed_retire.map(|n| s.interval - n);
+        Some(format!(
+            "frame-slow: guest intervals over {BUDGET_120HZ_US} us: mostly pre-submit {}, mostly submit-to-flush {}, \
+             no in-window submit {}; worst: start_mono_us={} flush_interval_us={} pre_submit_us={} \
+             submit_to_flush_us={} submit_to_observed_fence_us={} observed_fence_to_flush_us={}",
+            self.before,
+            self.after,
+            self.unattributed,
+            s.start,
+            s.interval,
+            stage(s.first_submit),
+            stage(after),
+            stage(since_submit),
+            stage(since_fence)
+        ))
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -37,6 +121,8 @@ struct State {
     first_submit: u64,
     /// its latest retirement
     last_retire: u64,
+    last_fence_start: u64,
+    slow: SlowFlushes,
     /// the first touch frame sent since the last flush (0: none)
     touch: u64,
     flushes: u64,
@@ -50,6 +136,14 @@ struct State {
     retired_to_flush: Hist,
     answer: Hist,
     touch_to_flush: Hist,
+    /// frame-gap-probe: how many gaps, and the gap lengths by their dominant attribution, plus the waited share.
+    gaps: u64,
+    gap_ms: Hist,
+    gap_busy: (u64, Hist),
+    gap_trap: (u64, Hist),
+    gap_idle: (u64, Hist),
+    gap_wait: (u64, Hist),
+    waited_pct: Hist,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -76,6 +170,7 @@ impl State {
 
     fn retired(&mut self, now: u64, took: u64) {
         self.last_retire = now;
+        self.last_fence_start = now.saturating_sub(took);
         add(&mut self.gpu, took);
     }
 
@@ -85,7 +180,60 @@ impl State {
         }
     }
 
+    /// The flush's own counts (tests drive it directly; the session's path is [`Self::flush_and_gap`]).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn flush(&mut self, now: u64) {
+        self.flush_and_gap(now, None);
+    }
+    /// The flush's counts, then the frame-gap-probe's attribution of the wall since the last flush (`sample`, None
+    /// off, None on the first flush of a session or a vCPU): busy (iOS turns), trap (host kernel), idle and
+    /// runnable-on-the-host shares over all started vCPUs; a category owns the gap when it holds over a third.
+    fn flush_and_gap(&mut self, now: u64, sample: Option<crate::cpu::GapSample>) {
+        let last = self.last_flush;
+        if let Some(slow) = sample
+            .as_ref()
+            .and_then(|_| SlowFlush::sample(last, now, self.first_submit, self.last_fence_start, self.last_retire))
+        {
+            self.slow.record(slow);
+        }
+        self.flush_counts(now);
+        let Some(sample) = sample else { return };
+        let Some(gap) = now.checked_sub(last) else { return };
+        if last == 0 || gap == 0 || gap >= BURST_US {
+            return; // a pause is no frame gap
+        }
+        let (mut wall, mut busy, mut trap, mut idle, mut wait) = (0u64, 0, 0, 0, 0);
+        for p in &sample.part {
+            wall += p.busy + p.idle + p.kernel;
+            busy += p.busy;
+            trap += p.kernel;
+            idle += p.idle;
+            wait += p.wait;
+        }
+        if wall == 0 {
+            return;
+        }
+        self.gaps += 1;
+        add(&mut self.gap_ms, gap);
+        // Runqueue wait can overlap the guest-state counters, so report it separately.
+        self.waited_pct.add(wait.saturating_mul(100_000_000) / wall);
+        // A category owns the gap when it holds over a third of the wall.
+        for (share, tally) in [(busy, &mut self.gap_busy), (trap, &mut self.gap_trap)] {
+            if share * 3 > wall {
+                tally.0 += 1;
+                add(&mut tally.1, gap);
+            }
+        }
+        for (share, tally) in [(idle, &mut self.gap_idle), (wait, &mut self.gap_wait)] {
+            if share * 3 > wall {
+                tally.0 += 1;
+                add(&mut tally.1, gap);
+            }
+        }
+    }
+
+    /// The flush's own counts, as before.
+    fn flush_counts(&mut self, now: u64) {
         self.flushes += 1;
         if self.since == 0 {
             self.since = now;
@@ -135,7 +283,8 @@ pub fn touch(scan: u64) {
 
 /// The guest flushed its scanout: a frame.
 pub fn flush(now: u64) {
-    with(|s| s.flush(now));
+    let snap = PROBE.load(Relaxed).then(crate::cpu::gap_sample);
+    with(|s| s.flush_and_gap(now, snap));
     report(now);
 }
 
@@ -153,28 +302,59 @@ fn three(h: &Hist) -> String {
     format!("{:.1}/{:.1}/{:.1}", ms(h.quantile(0.5)), ms(h.quantile(0.95)), ms(h.max_ns))
 }
 
-/// The 10 s line, when 10 s have passed since the period's first flush (no timer: called at each flush and by the
-/// display's reader). The period's figures are reset.
+/// The 10 s lines, when 10 s have passed since the period's first flush (no timer: called at each flush and by the
+/// display's reader). The period's figures are reset. Returns the `frame:` line and, with the probe on and gaps in
+/// the period, the `frame-gap:` and `frame-slow:` lines.
 pub fn report(now: u64) {
-    let line = state().as_mut().and_then(|s| s.take(now));
-    if let Some(line) = line {
+    let (frame, gap, slow) = state().as_mut().map_or((None, None, None), |s| s.take(now));
+    for line in [frame, gap, slow].into_iter().flatten() {
         logi!("{}", line);
     }
 }
 
 impl State {
-    /// The line once the period is over (None before, or with no flush in it), and a new period that keeps what spans
-    /// two (the last flush, a submission or touch not flushed yet, the last retirement).
-    fn take(&mut self, now: u64) -> Option<String> {
+    /// The lines once the period is over (None before, or with no flush in it), and a new period that keeps what
+    /// spans two (the last flush, a submission or touch not flushed yet, the last retirement).
+    fn take(&mut self, now: u64) -> (Option<String>, Option<String>, Option<String>) {
         if self.since == 0 || now < self.since + PERIOD_US {
-            return None;
+            return (None, None, None);
         }
-        let line = format_line(self, (now - self.since) as f64 / 1e6);
-        let (last_flush, first_submit, last_retire, touch) =
-            (self.last_flush, self.first_submit, self.last_retire, self.touch);
-        *self = State { last_flush, first_submit, last_retire, touch, ..State::default() };
-        line
+        let secs = (now - self.since) as f64 / 1e6;
+        let line = format_line(self, secs);
+        let gap_line = (self.gaps != 0).then(|| format_gap_line(self, secs));
+        let slow_line = self.slow.line();
+        *self = State {
+            last_flush: self.last_flush,
+            first_submit: self.first_submit,
+            last_retire: self.last_retire,
+            last_fence_start: self.last_fence_start,
+            touch: self.touch,
+            ..State::default()
+        };
+        (line, gap_line, slow_line)
     }
+}
+
+/// p50/p95/max of a probe tally's gap lengths in ms, or "-" with none.
+fn tally_three(t: &(u64, Hist)) -> String {
+    three(&t.1)
+}
+
+/// The `frame-gap:` line: the gaps' length, how many belong to each attribution (a category owns a gap when it
+/// holds over a third of all started vCPUs' wall), and the waited share. Only with the probe on and gaps seen.
+fn format_gap_line(s: &State, secs: f64) -> String {
+    format!(
+        "frame-gap: {} s: {} gaps (ms p50/p95/max {}) between flushes: iOS turns {}, other vCPU time {}, guest idle {}, \
+         host runqueue wait {}; waited for a host CPU, % of wall p50/p95/max {}",
+        secs,
+        s.gaps,
+        three(&s.gap_ms),
+        tally_three(&s.gap_busy),
+        tally_three(&s.gap_trap),
+        tally_three(&s.gap_idle),
+        tally_three(&s.gap_wait),
+        three(&s.waited_pct)
+    )
 }
 
 fn format_line(s: &State, secs: f64) -> Option<String> {
@@ -243,6 +423,27 @@ mod tests {
         assert!(line.contains("the helper's answer -"), "{line}");
     }
 
+    #[test]
+    fn slow_flush_attribution_without_claiming_fence_ownership() {
+        let begin = 1_000_000;
+        let mut slow = SlowFlushes::default();
+        assert!(SlowFlush::sample(begin, begin - 1, 0, 0, 0).is_none());
+        assert!(SlowFlush::sample(begin, begin + BUDGET_120HZ_US, 0, 0, 0).is_none());
+        assert!(SlowFlush::sample(begin, begin + BURST_US, 0, 0, 0).is_none());
+        let before = SlowFlush::sample(begin, begin + 11_000, begin + 9_000, begin + 9_000, begin + 10_000).unwrap();
+        let stale = SlowFlush::sample(begin, begin + 20_000, begin + 2_000, begin - 10, begin + 5_000).unwrap();
+        assert_eq!(stale.observed_retire, None);
+        let unknown = SlowFlush::sample(begin, begin + 9_000, begin - 1, begin, begin + 4_000).unwrap();
+        assert_eq!(unknown.first_submit, None);
+        slow.record(before);
+        slow.record(stale);
+        slow.record(unknown);
+        let line = slow.line().unwrap();
+        assert!(line.contains("mostly pre-submit 1, mostly submit-to-flush 1, no in-window submit 1"), "{line}");
+        assert!(line.contains("flush_interval_us=20000 pre_submit_us=2000 submit_to_flush_us=18000"), "{line}");
+        assert!(line.ends_with("submit_to_observed_fence_us=- observed_fence_to_flush_us=-"), "{line}");
+    }
+
     /// A period is reported once 10 s have passed since its first flush, and the next starts empty but for what spans
     /// the two.
     #[test]
@@ -254,15 +455,59 @@ mod tests {
         s.retired(t0 + 6000, 4000);
         s.flush(t0 + 8000);
         add(&mut s.answer, 5000);
-        assert!(s.take(t0 + PERIOD_US - 1).is_none());
+        assert!(s.take(t0 + PERIOD_US - 1).0.is_none());
         s.submit(t0 + 9000);
-        let line = s.take(t0 + PERIOD_US).unwrap();
-        assert!(line.contains("the helper's answer 5.0/5.0/5.0"), "{line}");
+        let (line, gap, slow) = s.take(t0 + PERIOD_US);
+        assert!(slow.is_none(), "slow logging is off without the probe");
+        assert!(line.unwrap().contains("the helper's answer 5.0/5.0/5.0"));
+        assert!(gap.is_none(), "{gap:?}"); // the probe was never fed: no gap line
         assert!(
             s.flushes == 0 && s.gpu.n == 0 && s.since == 0 && s.last_flush == t0 + 8000 && s.first_submit == t0 + 9000
         );
-        assert!(s.take(t0 + 3 * PERIOD_US).is_none()); // nothing since: no line
+        assert!(s.take(t0 + 3 * PERIOD_US).0.is_none()); // nothing since: no line
         s.flush(t0 + 3 * PERIOD_US);
         assert!(s.before_gpu.n == 1 && s.interval.n == 0); // submitted 1 ms after a flush; the flush 30 s later: a pause
+    }
+
+    /// The gap probe: a gap attributed to where the vCPUs' wall went. Two vCPUs of 30 ms of wall in one 30 ms
+    /// (30000 us) gap: the first all busy (iOS turns), the second 20 ms in the host's kernel (trap service) and 10 ms
+    /// idle. Busy holds over a third (10/30) and the kernel too (20/30); idle does not. A second, all-idle 20 ms gap
+    /// counts alone; a pause of a second counts no gap. The period's line names the tallies.
+    #[test]
+    fn gap_probe() {
+        let mut s = State::default();
+        let part = |busy: u64, idle: u64, kernel: u64, wait: u64| crate::cpu::GapPart { busy, idle, kernel, wait };
+        let sample = |a: crate::cpu::GapPart, b: crate::cpu::GapPart| {
+            let mut parts = [crate::cpu::GapPart::default(); crate::cpu::MAX_GAP_PARTS];
+            parts[0] = a;
+            parts[1] = b;
+            crate::cpu::GapSample { part: parts }
+        };
+        let t0 = 1_000_000u64;
+        // The first flush has no preceding gap.
+        s.flush(t0);
+        // a 30 ms gap: vCPU0 busy 30 ms; vCPU1 trap 25 ms + idle 5 ms (wall 60 ms over two vCPUs)
+        s.flush_and_gap(t0 + 30_000, Some(sample(part(30_000, 0, 0, 30_000), part(0, 5_000, 25_000, 0))));
+        // a 20 ms gap: one vCPU, all idle
+        s.flush_and_gap(t0 + 50_000, Some(sample(part(0, 20_000, 0, 0), part(0, 0, 0, 0))));
+        s.flush_and_gap(t0 + 1_050_000, Some(sample(part(50_000, 0, 0, 0), part(0, 0, 0, 0)))); // a pause: no gap
+        assert_eq!(s.gaps, 2);
+        assert_eq!(s.gap_busy.0, 1);
+        assert_eq!(s.gap_trap.0, 1);
+        assert_eq!(s.gap_idle.0, 1);
+        assert_eq!(s.gap_wait.0, 1);
+        assert_eq!(s.gap_ms.n, 2);
+        // the reported period carries the gap line; the reset keeps the last flush only
+        s.since = t0;
+        let (_, gap_line, slow_line) = s.take(t0 + 30_000 + PERIOD_US);
+        assert!(slow_line.unwrap().contains("no in-window submit 2"));
+        assert!(s.slow.worst.is_none(), "reporting resets the slow window");
+        let line = gap_line.expect("a gap line with gaps in the period");
+        assert!(line.starts_with("frame-gap:"), "{line}");
+        assert!(line.contains("2 gaps"), "{line}");
+        assert!(line.ends_with("/50.0"), "{line}");
+        // the last flush survives into the new period (the pause's flush updates it)
+        assert_eq!(s.last_flush, t0 + 1_050_000);
+        assert_eq!(s.gaps, 0);
     }
 }

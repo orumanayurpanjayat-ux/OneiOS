@@ -1019,7 +1019,12 @@ mod tests {
                 libc::close(ready[0]);
             }
             let s2 = shmem_now();
-            back = held && s1 + 32 * M >= s0 + big && s2 + 32 * M <= s1 && s2 <= s0 + 32 * M;
+            // The child's 256 MiB appeared (s1 over s0) and went back whole (s2 at least `big` under s1, within 32 MiB);
+            // and what the host holds after it is within 128 MiB of before: with the other tests of this binary
+            // running at the same time (the GPU's blobs, the display's) Shmem drifts by 50-100 MiB between the
+            // samples (NoNameBuilder/OneiOS 95215c9e: 89, 83 and 76 MiB in three tries). The fall is measured from
+            // the peak, so the full drop is still proven.
+            back = held && s1 + 32 * M >= s0 + big && s2 + big <= s1 + 32 * M && s2 <= s0 + 128 * M;
             if back {
                 break;
             }

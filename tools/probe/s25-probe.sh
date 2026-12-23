@@ -1,10 +1,13 @@
 #!/system/bin/sh
-# s25-probe.sh: read-only facts of a Galaxy S25 (SM-S931B, pa1q, SM8750) that OneiOS needs and that cannot be
-# looked up: CPU (Oryon) ids and capacities, kernel config (page size, VA bits, KGSL, udmabuf), the GPU,
-# the panel and the touch screen, haptics, battery, light sensor, Bluetooth HAL kind, SELinux labels.
+# s25-probe.sh [s25|s25-plus]: read-only facts of a Galaxy S25 (SM-S931B, pa1q) or S25+ (SM-S936B, pa2q), both
+# SM8750, that OneiOS needs and that cannot be looked up: CPU (Oryon) ids and capacities, kernel config (page size,
+# VA bits, KGSL, udmabuf), the GPU, the panel and the touch screen, haptics, battery, light sensor, Bluetooth HAL
+# kind, SELinux labels.
 #
 # Run it as root with One UI running (KernelSU): from adb,
 #   adb push tools/probe/s25-probe.sh /data/local/tmp/ && adb shell su -c 'sh /data/local/tmp/s25-probe.sh'
+# (for the S25+: `sh /data/local/tmp/s25-probe.sh s25-plus`; the argument names the output folder and archive only:
+# every step is the same, from Clysmic590/OneIOS-s25plus diagnostics/s25-plus-probe.sh)
 # or from a root terminal on the phone. It writes nothing but its own output folder and a .tar.gz of it, changes no
 # setting, takes no serial number, IMEI, account or name (only the property keys listed below), and prints the path
 # of the archive at the end. Send that archive (or the folder's files) back: docs/s25.md, "What the probe answers".
@@ -14,8 +17,14 @@
 #
 # Every step is time-limited; a step that fails writes its error to the file and the probe goes on.
 
-OUT=/data/local/tmp/oneios-s25-probe
+TARGET=${1:-s25}
+case "$TARGET" in
+  s25|s25-plus) ;;
+  *) echo "usage: $0 [s25|s25-plus]" >&2; exit 2 ;;
+esac
 STAMP=$(date +%Y%m%d-%H%M%S 2>/dev/null || echo now)
+# A folder per run (its time in the name): an earlier run's answers stay until they are sent back.
+OUT=/data/local/tmp/oneios-$TARGET-probe-$STAMP
 rm -rf "$OUT"
 mkdir -p "$OUT" || { echo "s25-probe: cannot make $OUT"; exit 1; }
 [ "$(id -u)" = 0 ] || echo "s25-probe: not root: many files will be unreadable (run it through su)" >&2
@@ -105,6 +114,9 @@ run gpu_dmesg sh -c 'dmesg 2>&1 | grep -i -E "kgsl|adreno|a8[0-9][0-9]|gmu|udmab
 GPUCTL=/data/local/tmp/oneios/bin/gpuctl
 if [ -x "$GPUCTL" ]; then
   { echo "# $GPUCTL"; timeout 60 "$GPUCTL" 2>&1; echo "# exit $?"; } > "$OUT/gpu_gpuctl.txt" 2>&1
+  # A SIGSEGV after the buffer import does not say whether the renderer, KGSL or the submit path faulted: the
+  # crash buffer's gpuctl lines and gpuctl's own tombstones (their backtraces), nothing else.
+  run gpu_crash sh -c 'logcat -b crash -d -t 2000 2>&1 | grep -i -B8 -A32 -E "gpuctl|SIGSEGV" | tail -120; for f in /data/tombstones/tombstone_*; do [ -f "$f" ] || continue; grep -q -E "Cmdline:.*gpuctl|name: gpuctl" "$f" || continue; echo "--- $f"; grep -n -E -B3 -A18 "Cmdline:|name: gpuctl|signal 11|SIGSEGV|backtrace:|#[0-9]+" "$f" | head -160; done'
 else
   echo "no $GPUCTL (the OneiOS runtime is not staged): skipped" > "$OUT/gpu_gpuctl.txt"
 fi
@@ -142,7 +154,12 @@ run mem sh -c 'head -5 /proc/meminfo; cat /proc/sys/vm/overcommit_memory /proc/s
 run thermal sh -c 'for z in /sys/class/thermal/thermal_zone*; do echo "$(cat $z/type 2>&1): $(cat $z/temp 2>&1)"; done | head -40'
 
 # ---- pack ----
-ARCHIVE=/data/local/tmp/oneios-s25-probe-$STAMP.tar.gz
+ARCHIVE=/data/local/tmp/oneios-$TARGET-probe-$STAMP.tar.gz
 tar -czf "$ARCHIVE" -C "$(dirname "$OUT")" "$(basename "$OUT")" 2>/dev/null || ARCHIVE="(tar failed: send the files of $OUT)"
-[ -d /sdcard/Download ] && cp "$ARCHIVE" /sdcard/Download/ 2>/dev/null && echo "copy: /sdcard/Download/$(basename "$ARCHIVE")"
-echo "s25-probe: done: $ARCHIVE ($(ls "$OUT" | wc -l) files in $OUT)"
+copied=
+for d in /storage/emulated/0/Download /sdcard/Download; do
+  [ -d "$d" ] || continue
+  if cp "$ARCHIVE" "$d/" 2>/dev/null; then copied="$d/$(basename "$ARCHIVE")"; break; fi
+done
+if [ -n "$copied" ]; then echo "copy: $copied"; else echo "copy: none (no Download folder could take it): the archive is $ARCHIVE"; fi
+echo "$TARGET-probe: done: $ARCHIVE ($(ls "$OUT" | wc -l) files in $OUT)"

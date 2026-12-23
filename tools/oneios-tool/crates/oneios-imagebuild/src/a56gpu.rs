@@ -6,12 +6,12 @@
 //!
 //! Two callers: `oneios-tool image a56-gpu-place --stage STAGE --out DIR` (the app's root script, at Update the
 //! kernel's `finish kernel`: the three files in DIR, the script moves them in and rewrites image.sha256 and image.ids),
-//! and Make iOS image (`build` here, after the manifest: the set gets them before its lists are made). Only a set whose
+//! and Make iOS image (`build` here, after the manifest: owner-trust.json and manifest.json before the verify, the
+//! sidecar after it, before its lists are made: [`place_listed`], [`write_sidecar`]). Only a set whose
 //! manifest names the build the plug-ins are for (`iPhone10,3 20F66`); an iOS 27 set (24A446) never takes them, and
 //! nothing is written for it.
 
 use oneios_common::json::{self, Value};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 /// The sidecar's name in the set (xnuhost: `<kernel>.gpuaddon`, the kernel being the set's kernel.kc).
@@ -59,7 +59,8 @@ pub fn runtime_plugins(runtime: &Path) -> Result<Option<Plugins>, String> {
     };
     let metal = below(entry.get("metal"))?.ok_or("runtime.json metal_a56 names no Metal bundle")?;
     let gl = below(entry.get("gl"))?;
-    let target = entry.get("target").and_then(Value::as_str).ok_or("runtime.json metal_a56 names no target")?.to_string();
+    let target =
+        entry.get("target").and_then(Value::as_str).ok_or("runtime.json metal_a56 names no target")?.to_string();
     Ok(Some(Plugins { metal, gl, target }))
 }
 
@@ -82,7 +83,7 @@ pub fn trust_with(text: &str, add: &[String]) -> Result<(String, usize), String>
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+    oneios_common::sha256_hex(data)
 }
 
 /// The image a set is (`<device> <build>` of its manifest.json).
@@ -95,7 +96,7 @@ fn set_image(manifest: &Value) -> String {
 /// nothing to place (no plug-ins, another image), Ok(Ok(placed)) with the three new files, Err on a fault.
 pub fn for_set(set: &Path, plugins: Option<&Plugins>) -> Result<Result<Placed, String>, String> {
     let mpath = set.join(MANIFEST);
-    let mut manifest = json::load(&mpath).map_err(|e| format!("{}: {e:#}", mpath.display()))?;
+    let manifest = json::load(&mpath).map_err(|e| format!("{}: {e:#}", mpath.display()))?;
     let image = set_image(&manifest);
     let Some(p) = plugins else {
         return Ok(Err("the staged runtime carries no A56 GPU plug-ins (runtime.json metal_a56)".into()));
@@ -103,31 +104,52 @@ pub fn for_set(set: &Path, plugins: Option<&Plugins>) -> Result<Result<Placed, S
     if image != p.target {
         return Ok(Err(format!("the image is {image}, the A56 GPU plug-ins are for {}", p.target)));
     }
-    let (addon, cdhashes) = oneios_ios::metal::a56_addon(&p.metal, p.gl.as_deref()).map_err(|e| format!("the A56 addon: {e:#}"))?;
-    let tpath = set.join(TRUST);
-    let text = std::fs::read_to_string(&tpath).map_err(|e| format!("{}: {e}", tpath.display()))?;
-    let (trust, new) = trust_with(&text, &cdhashes)?;
-    let files = manifest.get_mut("files").ok_or("manifest.json has no \"files\" list")?;
-    let Value::List(list) = files else { return Err("manifest.json \"files\" is not a list".into()) };
-    let entry = list
-        .iter_mut()
-        .find(|f| f.get("path").and_then(Value::as_str) == Some(TRUST))
-        .ok_or("manifest.json lists no overlay/userland/owner-trust.json: the addon's code would not be trusted")?;
-    entry.set("size", trust.len() as u64);
-    entry.set("sha256", sha256_hex(trust.as_bytes()));
+    let (addon, cdhashes) =
+        oneios_ios::metal::a56_addon(&p.metal, p.gl.as_deref()).map_err(|e| format!("the A56 addon: {e:#}"))?;
+    let (trust, manifest, new) = crate::addonmerge::finish_trust(set, manifest, &cdhashes)?;
     let manifest = json::dumps(&manifest, Some(2), false) + "\n";
     Ok(Ok(Placed { addon, trust, manifest, cdhashes: cdhashes.len(), new }))
+}
+
+fn put_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    let part = path.with_extension("part");
+    std::fs::write(&part, data)
+        .and_then(|()| std::fs::rename(&part, path))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Write a placing's three files under `dir` (DIR/kernel.kc.gpuaddon, DIR/owner-trust.json, DIR/manifest.json for
 /// the root script; the set's own paths for Make iOS image: `flat` false).
 pub fn write(placed: &Placed, dir: &Path, flat: bool) -> Result<(), String> {
+    write_sidecar(placed, dir)?;
+    write_listed(placed, dir, flat)
+}
+
+/// The two files of a placing that manifest.json lists: owner-trust.json and manifest.json itself.
+pub fn write_listed(placed: &Placed, dir: &Path, flat: bool) -> Result<(), String> {
     let trust_at = if flat { dir.join("owner-trust.json") } else { dir.join(TRUST) };
-    for (path, data) in [(dir.join(ADDON), placed.addon.as_slice()), (trust_at, placed.trust.as_bytes()), (dir.join(MANIFEST), placed.manifest.as_bytes())] {
-        let part = path.with_extension("part");
-        std::fs::write(&part, data).and_then(|()| std::fs::rename(&part, &path)).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    Ok(())
+    put_file(&trust_at, placed.trust.as_bytes())?;
+    put_file(&dir.join(MANIFEST), placed.manifest.as_bytes())
+}
+
+/// The sidecar of a placing, `kernel.kc.gpuaddon`, which manifest.json does not list (oneios-phone `SIDECARS`;
+/// the lists image.sha256 and image.ids name it); its SHA-256.
+pub fn write_sidecar(placed: &Placed, dir: &Path) -> Result<String, String> {
+    put_file(&dir.join(ADDON), &placed.addon)?;
+    Ok(sha256_hex(&placed.addon))
+}
+
+/// Make iOS image's placing, part one (before the set's verify): the owner-trust.json and manifest.json of the
+/// placing written into the set. The sidecar goes in only after the verify ([`write_sidecar`]): `image verify`
+/// refuses a file its manifest does not list, and kernel.kc.gpuaddon is not listed (issue #87: the A56's Make iOS
+/// image stopped at "not in the manifest: kernel.kc.gpuaddon" when all three went in before the verify).
+pub fn place_listed(set: &Path, plugins: Option<&Plugins>) -> Result<Result<Placed, String>, String> {
+    let placed = match for_set(set, plugins)? {
+        Ok(placed) => placed,
+        Err(why) => return Ok(Err(why)),
+    };
+    write_listed(&placed, set, false)?;
+    Ok(Ok(placed))
 }
 
 /// The line of a placing: the root script reads it as the tool's last line, word for word (the app's `a56_gpu_place`):

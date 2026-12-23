@@ -67,6 +67,16 @@ image)
 	{
 		echo "set -e; cd $STAGE"
 		for p in $list; do
+			case "$p" in
+			xnuhost.conf|overlay/userland/xnuhost.conf)
+				echo "f=image/$p; mkdir -p \"\$(dirname \"\$f\")\""
+				echo "cp $TMP/$p \"\$f.part\" && chown root:root \"\$f.part\" && chmod 0644 \"\$f.part\" && mv -f \"\$f.part\" \"\$f\""
+				echo "s=\$(sha256sum \"\$f\" | cut -d' ' -f1); i=\$(stat -c '%d:%i:%s:%Y' \"\$f\")"
+				echo "awk -v p='$p' -v s=\"\$s\" '\$2 == p { print s \"  \" p; d = 1; next } { print } END { if (!d) print s \"  \" p }' image.sha256 > image.sha256.new && mv -f image.sha256.new image.sha256"
+				echo "awk -v p='$p' -v i=\"\$i\" '\$2 == p { print i \" \" p; d = 1; next } { print } END { if (!d) print i \" \" p }' image.ids > image.ids.new && mv -f image.ids.new image.ids"
+				echo "echo \"staged \$s  \$f\""
+				continue ;;
+			esac
 			echo "f=image/$p; [ -f \"\$f\" ] || { echo \"not staged: \$f\"; exit 1; }"
 			echo "cp $TMP/$p \"\$f.part\" && chown root:root \"\$f.part\" && chmod 0644 \"\$f.part\" && mv -f \"\$f.part\" \"\$f\""
 			echo "s=\$(sha256sum \"\$f\" | cut -d' ' -f1); i=\$(stat -c '%d:%i:%s:%Y' \"\$f\")"
@@ -78,7 +88,7 @@ image)
 	} | root
 	;;
 sums)
-	printf '%s\n' "cd $STAGE && sha256sum image/kernel.kc image/kernel.kc.hashes image/manifest.json image/overlay/userland/xnuhost.conf && grep ' data.seed\$' image.sha256 && cat runtime.conf && cat runtime.sha256" | root
+	printf '%s\n' "cd $STAGE && sha256sum image/kernel.kc image/kernel.kc.hashes image/manifest.json && { [ ! -f image/overlay/userland/xnuhost.conf ] || sha256sum image/overlay/userland/xnuhost.conf; } && { [ ! -f config/xnuhost.conf ] || sha256sum config/xnuhost.conf; } && grep ' data.seed\$' image.sha256 && cat runtime.conf && cat runtime.sha256" | root
 	;;
 *) sed -n '2,15p' "$0"; exit 2 ;;
 esac

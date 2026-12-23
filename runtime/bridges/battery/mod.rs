@@ -60,6 +60,29 @@ pub struct Units {
     pub current_fixed: bool,
 }
 
+impl Units {
+    pub fn for_current(unit: Option<char>) -> Self {
+        Self { current_fixed: matches!(unit, Some('u' | 'm')), current_ua: unit == Some('u') }
+    }
+
+    pub fn current_override() -> Option<char> {
+        std::env::var("ONEIOS_BATTERY_CURRENT_UNIT").ok().and_then(|v| v.chars().next())
+    }
+
+    /// Convert a sysfs sample to mA without changing its sign. Once a
+    /// microamp sample identifies the unit, retain it for later idle samples.
+    pub fn current_ma(&mut self, current: i64) -> i64 {
+        if !self.current_fixed && current.unsigned_abs() >= CURRENT_UA_MIN as u64 {
+            self.current_ua = true;
+        }
+        if self.current_ua {
+            current / 1000
+        } else {
+            current
+        }
+    }
+}
+
 /// What iOS is told.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sample {
@@ -117,15 +140,12 @@ impl Raw {
 
         out.current_ma = UNKNOWN;
         if let Some(current) = self.current {
-            if !units.current_fixed && current.abs() >= CURRENT_UA_MIN {
-                units.current_ua = true;
-            }
-            let ma = if units.current_ua { current / 1000 } else { current };
+            let ma = units.current_ma(current);
             // The kernel's sign convention differs between drivers: the status says which way it flows.
             let ma = if is_charging {
-                ma.abs()
+                ma.saturating_abs()
             } else if discharging {
-                -ma.abs()
+                -ma.saturating_abs()
             } else {
                 ma
             };
@@ -203,13 +223,13 @@ fn read_number(dir: &str, supply: &str, name: &str) -> Option<i64> {
     read_text(dir, supply, name, 39).filter(|t| !t.is_empty()).and_then(|t| parse_c_int(&t))
 }
 
-/// dir/battery/{capacity,status,...} and dir/<supply>/online for each of `supplies`. None when there is no readable
+/// dir/<battery>/{capacity,status,...} and dir/<supply>/online for each of `supplies`. None when there is no readable
 /// capacity.
-pub fn read_raw(dir: &str, supplies: &[impl AsRef<str>]) -> Option<Raw> {
-    let num = |name: &str| read_number(dir, "battery", name);
+pub fn read_raw_for(dir: &str, battery: &str, supplies: &[impl AsRef<str>]) -> Option<Raw> {
+    let num = |name: &str| read_number(dir, battery, name);
     let capacity = Some(num("capacity")?);
     Some(Raw {
-        status: read_text(dir, "battery", "status", 23).unwrap_or_default(),
+        status: read_text(dir, battery, "status", 23).unwrap_or_default(),
         capacity,
         present: num("present"),
         temp: num("temp"),
@@ -220,4 +240,19 @@ pub fn read_raw(dir: &str, supplies: &[impl AsRef<str>]) -> Option<Raw> {
         cycles: num("cycle_count").or_else(|| num("battery_cycle")), // Samsung's name
         plugged: supplies.iter().any(|s| read_number(dir, s.as_ref(), "online").is_some_and(|online| online > 0)),
     })
+}
+
+/// dir/battery/{capacity,status,...} and dir/<supply>/online for each of `supplies`. None when there is no readable
+/// capacity.
+pub fn read_raw(dir: &str, supplies: &[impl AsRef<str>]) -> Option<Raw> {
+    read_raw_for(dir, "battery", supplies)
+}
+
+/// Generic Project Treble power_supply discovery and read: locates the primary battery node (by `"battery"`, known
+/// fuel-gauge names, or `type == "Battery"`) and charger `online` supplies (by `type`, excluding OTG/reverse/dc).
+pub fn read_raw_treble(dir: &str) -> Option<(String, Vec<String>, Raw)> {
+    let ps = crate::hw::treble::discover_power_supplies(std::path::Path::new(dir));
+    let battery = ps.battery?;
+    let raw = read_raw_for(dir, &battery, &ps.chargers)?;
+    Some((battery, ps.chargers, raw))
 }

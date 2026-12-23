@@ -13,6 +13,7 @@
 //! And every radio and Wonder's session for `wifictl p2p` and `wifictl wonder` ([`radios`], [`PhoneWonder`]).
 //! C: wifi/wlan.c.
 
+use super::awdl::{self, AwdlBridge};
 use super::frames::{self, DhcpWho};
 use super::nl;
 use super::p2p::{Radios, OUI_GOOGLE};
@@ -42,6 +43,11 @@ const NETLINK_GENERIC: i32 = 16;
 const NLM_F_REQUEST: u16 = 1;
 const NLM_F_MULTI: u16 = 2;
 const NLM_F_ACK: u16 = 4;
+/// Maximum nl80211 generic-netlink request length (fits Wonder 1.6 16-slot channel schedules, ~600 B).
+const GENL_REQUEST_MAX: usize = 2048;
+/// Buffer and payload ceiling for `PhoneWonder::vendor` (16-slot `SET_CHANNEL_SCHEDULE_REQ` is ~520 B).
+const VENDOR_NL_BUF: usize = 1088;
+const VENDOR_DATA_MAX: usize = VENDOR_NL_BUF - 48;
 const NLM_F_DUMP: u16 = 0x300;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
@@ -104,16 +110,30 @@ const ETH_P_ALL: u16 = 3;
 const SOL_PACKET: i32 = 263;
 const PACKET_ADD_MEMBERSHIP: i32 = 1;
 const PACKET_VNET_HDR: i32 = 15;
+const PACKET_QDISC_BYPASS: i32 = 20;
 const PACKET_IGNORE_OUTGOING: i32 = 23;
+const RX_BATCH: usize = 64;
+const MAX_RX_BATCHES_PER_TURN: usize = 8;
+const RX_SLOT_LEN: usize = VNET_HDR + 65536;
 const PACKET_MR_ALLMULTI: u16 = 2;
 const VNET_HDR: usize = 10; // struct virtio_net_hdr
 const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
 const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
+const VIRTIO_NET_HDR_GSO_UDP_L4: u8 = frames::GSO_UDP_L4; // Linux 6.2 and later write it (UDP GRO, the driver's own)
+const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
+/// The frames for iOS not handed on that get a line of their own (what the receive path gave), the first of a session.
+const DROPS_SAID: u32 = 8;
 const SIOCETHTOOL: u32 = 0x8946;
 const SIOCGIFFLAGS: u32 = 0x8913;
 const SIOCSIFFLAGS: u32 = 0x8914;
+const ETHTOOL_GSTRINGS: u32 = 0x1b;
 const ETHTOOL_GGRO: u32 = 0x2b;
 const ETHTOOL_SGRO: u32 = 0x2c;
+const ETHTOOL_GSSET_INFO: u32 = 0x37;
+const ETHTOOL_GFEATURES: u32 = 0x3a;
+const ETHTOOL_SFEATURES: u32 = 0x3b;
+const ETH_SS_FEATURES: u32 = 4;
+const ETH_GSTRING_LEN: usize = 32;
 
 const CT_QUEUE: usize = 32;
 const JOIN_TIMEOUT_MS: u64 = 25000; // the guest's driver gives up at 30 s
@@ -123,13 +143,13 @@ const TRAFFIC_REPORT_S: u64 = 60; // the `wifi: 60 s:` line
 /// The AF_PACKET socket's receive buffer: what comes from wlan0 while the guest's ring is full waits here
 /// (devices::virtio_net waits for the guest's buffers). The default (rmem_default, about 200 KiB) holds about 80
 /// coalesced-and-cut frames; 4 MiB holds a TCP window of a fast link.
-const PACKET_RCVBUF: i32 = 4 << 20;
+const PACKET_RCVBUF: i32 = 8 << 20;
 /// Its send buffer: the guest's frames that wlan0's driver has not sent yet count against it (each about 1-2 KiB
 /// of the kernel's memory, a TCP ACK too: an estimate), and a send past it is EAGAIN. The default (wmem_default,
 /// about 200 KiB) held about 100 of them: the phone's session of 2026-11-23 19:40 had 1624 such sends a minute while
-/// a download ran. 1 MiB asked (the kernel doubles it) holds about 1000; a frame that still finds it full waits
+/// a download ran. 4 MiB asked (the kernel doubles it) holds bursts cleanly; a frame that still finds it full waits
 /// (wifi::uplink).
-const PACKET_SNDBUF: i32 = 1 << 20;
+const PACKET_SNDBUF: i32 = 4 << 20;
 /// Scans iOS asks while joined are answered from the last scan's networks for this long after it (station.rs,
 /// [`Radio::joined_scan_reuse`]): wifid asks one about every 35 s while joined, and each takes the radio off the
 /// network's channel for about 5 s on this phone, whose driver takes neither low-priority flag (2026-11-23 19:40:
@@ -146,18 +166,14 @@ fn socket(domain: i32, kind: i32, protocol: i32) -> Result<OwnedFd, i32> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Waits up to `ms` (-1: for ever) for any of `fds` to be readable: their revents, None on an error but EINTR (then
-/// all zero).
-fn poll(fds: &[RawFd], ms: i32) -> Result<Vec<i16>, i32> {
-    let mut p: Vec<libc::pollfd> =
-        fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
-    // SAFETY: our pollfds.
-    let n = unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, ms) };
-    if n < 0 {
-        let rc = last_errno();
-        return if rc == -libc::EINTR { Ok(vec![0; fds.len()]) } else { Err(rc) };
+/// Waits up to `ms` (-1: for ever) for any of `fds` to be readable: their revents, or all-zero on EINTR.
+fn poll<const N: usize>(fds: [RawFd; N], ms: i32) -> Result<[i16; N], i32> {
+    let mut p = fds.map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+    match xh_core::fd::poll_slice(&mut p, ms, false) {
+        Ok(_) => Ok(p.map(|x| x.revents)),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok([0; N]),
+        Err(e) => Err(-e.raw_os_error().unwrap_or(libc::EIO)),
     }
-    Ok(p.iter().map(|p| p.revents).collect())
 }
 
 fn recv(fd: RawFd, buf: &mut [u8], flags: i32) -> Result<usize, i32> {
@@ -168,6 +184,81 @@ fn recv(fd: RawFd, buf: &mut [u8], flags: i32) -> Result<usize, i32> {
     } else {
         Ok(n as usize)
     }
+}
+
+/// One nonblocking socket batch. Derive the iovecs from a mutable borrow
+/// for the syscall; only read the packet slots once the kernel has returned.
+fn recv_packet_batch(fd: RawFd, buffers: &mut [u8]) -> Result<(usize, impl Iterator<Item = &[u8]>), i32> {
+    let (slots, _) = buffers.as_chunks_mut::<RX_SLOT_LEN>();
+    let mut slots = slots.iter_mut();
+    let mut iovecs: [libc::iovec; RX_BATCH] = std::array::from_fn(|_| {
+        let buffer = slots.next().expect("RX_BATCH packet slots");
+        libc::iovec { iov_base: buffer.as_mut_ptr().cast(), iov_len: buffer.len() }
+    });
+    // SAFETY: zeroed mmsghdr fields represent an empty message. Each message
+    // gets one distinct writable slot, vlen is the full array's length, and
+    // MSG_DONTWAIT keeps the frames thread responsive.
+    let mut msgs: [libc::mmsghdr; RX_BATCH] = unsafe { std::mem::zeroed() };
+    for (msg, iovec) in msgs.iter_mut().zip(&mut iovecs) {
+        msg.msg_hdr.msg_iov = iovec;
+        msg.msg_hdr.msg_iovlen = 1;
+    }
+    // SAFETY: all messages and their writable iovecs stay valid until return,
+    // and the packet storage is not accessed through any other reference here.
+    let n = unsafe {
+        libc::recvmmsg(fd, msgs.as_mut_ptr(), RX_BATCH as libc::c_uint, libc::MSG_DONTWAIT, std::ptr::null_mut())
+    };
+    if n < 0 {
+        return Err(last_errno());
+    }
+    let count = n as usize;
+    Ok((
+        count,
+        buffers.as_chunks::<RX_SLOT_LEN>().0.iter().zip(msgs).take(count).filter_map(|(slot, msg)| {
+            if msg.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
+                return None;
+            }
+            slot.get(..msg.msg_len as usize)
+        }),
+    ))
+}
+
+/// Service one level-triggered poll turn. Stop wins over all I/O; a queue kick
+/// gets a send attempt before RX even if there was no deadline at poll entry.
+fn poll_frame_turn(
+    packet: RawFd,
+    stop: RawFd,
+    kick: RawFd,
+    deadline: Option<Instant>,
+    flush: impl FnOnce(Instant),
+    receive_batch: impl FnOnce(),
+) -> std::io::Result<bool> {
+    let out = if deadline.is_some() { libc::POLLOUT } else { 0 };
+    let mut fds = [
+        libc::pollfd { fd: packet, events: libc::POLLIN | out, revents: 0 },
+        libc::pollfd { fd: stop, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: kick, events: libc::POLLIN, revents: 0 },
+    ];
+    xh_core::fd::poll_slice(&mut fds, uplink::poll_ms(Instant::now(), deadline), false)?;
+    if fds[1].revents != 0 {
+        return Ok(false);
+    }
+    let kicked = fds[2].revents & libc::POLLIN != 0;
+    if kicked {
+        let mut v = [0u8; 8];
+        // SAFETY: kick is the caller's eventfd and the buffer fits its count.
+        let _ = unsafe { libc::read(kick, v.as_mut_ptr().cast(), v.len()) };
+    }
+    let now = Instant::now();
+    if kicked || fds[0].revents & libc::POLLOUT != 0 || deadline.is_some_and(|d| now >= d) {
+        flush(now);
+    }
+    // Remaining packets keep the socket readable for the next turn. A read
+    // on POLLERR consumes the pending socket error.
+    if fds[0].revents & (libc::POLLIN | libc::POLLERR) != 0 {
+        receive_batch();
+    }
+    Ok(true)
 }
 
 /// Each netlink message of a datagram: (type, flags, seq, the message).
@@ -254,7 +345,7 @@ impl Nl80211 {
 
     fn request(&mut self, family: u16, cmd: u8, flags: u16, attrs: &[u8]) -> Result<(), i32> {
         let len = NLMSG_HDRLEN + GENL_HDRLEN + attrs.len();
-        if len > 512 {
+        if len > GENL_REQUEST_MAX {
             return Err(-libc::E2BIG);
         }
         self.seq = self.seq.wrapping_add(1);
@@ -277,7 +368,7 @@ impl Nl80211 {
     /// attributes.
     fn replies(&mut self, mut each: impl FnMut(&[u8])) -> Result<(), i32> {
         loop {
-            if poll(&[self.genl.as_raw_fd()], 3000)?[0] == 0 {
+            if poll([self.genl.as_raw_fd()], 3000)?[0] == 0 {
                 return Err(-libc::ETIMEDOUT);
             }
             let got = match recv(self.genl.as_raw_fd(), &mut self.buffer, 0) {
@@ -460,6 +551,11 @@ fn interface(ifname: &str) -> Option<(u32, [u8; 6])> {
     (index != 0 && parts.len() == 6).then(|| (index, parts.try_into().expect("6 bytes")))
 }
 
+/// The interface exists (its index and address readable): the chip's HAL starts the one that does not.
+pub fn present(ifname: &str) -> bool {
+    interface(ifname).is_some()
+}
+
 /// The interface and nl80211, with their failure logged (C: wlan_new).
 fn open_interface(ifname: &str) -> Option<(String, u32, [u8; 6], Nl80211, OwnedFd)> {
     let name: String = if ifname.is_empty() { "wlan0".into() } else { ifname.chars().take(15).collect() };
@@ -527,6 +623,8 @@ struct Wlan {
     joined_scan_flags: AtomicUsize, // the index in JOINED_SCAN_FLAGS of the flags the driver took last
     dhcp_said: AtomicU32,           // iOS's DHCP messages logged since the last join (the first of them)
     dhcp_others: AtomicU32,         // other stations' DHCP messages seen since the last join (the first is logged)
+    drops_said: AtomicU32,          // frames for iOS not handed on that had a line (the first DROPS_SAID)
+    awdl: Option<AwdlBridge>,       // Wonder 1.5 AirDrop/AWDL bridge (opened lazily on OW_AWDL_ENABLE)
 }
 
 impl Wlan {
@@ -653,7 +751,13 @@ impl Wlan {
             match m {
                 Some(Ct::Quit) => break,
                 Some(Ct::Guest(mut frame)) => {
+                    let is_hello = awdl::parse_guest_control(&frame).is_some_and(|(t, _)| t == OW_HELLO);
                     self.station.message(&frame);
+                    if is_hello {
+                        if let Some(a) = &self.awdl {
+                            a.probe();
+                        }
+                    }
                     frame.fill(0); // a join's message carried the key
                 }
                 Some(Ct::ScanReady) => self.finish_scan(0),
@@ -732,7 +836,7 @@ impl Wlan {
     fn events_loop(&self) {
         let mut buffer = vec![0u8; 8192];
         while self.running.load(Ordering::Acquire) {
-            let Ok(r) = poll(&[self.events.as_raw_fd(), self.wake.0.as_raw_fd()], -1) else { break };
+            let Ok(r) = poll([self.events.as_raw_fd(), self.wake.0.as_raw_fd()], -1) else { break };
             if r[1] != 0 {
                 break;
             }
@@ -773,92 +877,136 @@ impl Wlan {
         br_info!("wifi: DHCP: {line}");
     }
 
-    /// wlan0's frames to the guest, and the guest's frames that wait for the socket's send buffer (wifi::uplink):
-    /// while any waits, the poll also watches POLLOUT and ends at the oldest one's bound.
+    /// wlan0's frames to the guest, and the guest's frames that wait for the socket's send buffer.
     fn frames_loop(&self) {
-        let mut buffer = vec![0u8; VNET_HDR + 65536];
+        let mut buffers = vec![0u8; RX_BATCH * RX_SLOT_LEN];
         while self.running.load(Ordering::Acquire) {
-            let deadline = self.uplink.deadline();
-            let out = if deadline.is_some() { libc::POLLOUT } else { 0 };
-            let mut fds = [
-                libc::pollfd { fd: self.packet.as_raw_fd(), events: libc::POLLIN | out, revents: 0 },
-                libc::pollfd { fd: self.wake.0.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                libc::pollfd { fd: self.kick.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            ];
-            // SAFETY: our pollfds.
-            let n = unsafe { libc::poll(fds.as_mut_ptr(), 3, uplink::poll_ms(Instant::now(), deadline)) };
-            if n < 0 {
-                if last_errno() == -libc::EINTR {
-                    continue;
-                }
-                break;
-            }
-            if fds[1].revents != 0 {
-                break;
-            }
-            if fds[2].revents & libc::POLLIN != 0 {
-                let mut v = [0u8; 8];
-                // SAFETY: our eventfd and an 8-byte buffer (its count, reset by the read).
-                let _ = unsafe { libc::read(self.kick.as_raw_fd(), v.as_mut_ptr().cast(), 8) };
-            }
-            if let Some(d) = deadline {
-                let now = Instant::now();
-                if fds[0].revents & libc::POLLOUT != 0 || now >= d {
+            match poll_frame_turn(
+                self.packet.as_raw_fd(),
+                self.wake.0.as_raw_fd(),
+                self.kick.as_raw_fd(),
+                self.uplink.deadline(),
+                |now| {
                     self.uplink.flush(now, VNET_HDR, &self.traffic, |p| self.packet_send(p));
-                }
-            }
-            // POLLERR too: a recv takes the socket's error (ENETDOWN when wlan0 went down), or poll would answer at
-            // once again and again
-            if fds[0].revents & (libc::POLLIN | libc::POLLERR) != 0 {
-                self.receive(&mut buffer);
+                },
+                || self.receive_turn(&mut buffers),
+            ) {
+                Ok(true) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                _ => break,
             }
         }
     }
 
-    /// One frame of wlan0's for the guest (cut when the kernel coalesced it).
-    fn receive(&self, buffer: &mut [u8]) {
-        let got = match recv(self.packet.as_raw_fd(), buffer, libc::MSG_DONTWAIT) {
-            Ok(n) if n >= VNET_HDR + 14 => n,
-            Ok(_) => return,
-            Err(rc) if rc == -libc::EAGAIN || rc == -libc::EINTR => return,
-            Err(rc) => {
-                // EINVAL: the kernel could not describe a coalesced frame in a virtio_net_hdr and the frame is lost:
-                // One UI's 6.1 kernel writes one only for TCP (virtio_net_hdr_from_skb; UDP_L4 came in 6.2), and
-                // GRO is off on wlan0 (no TCP frame came coalesced in the session of 2026-11-23 19:40: `0 cut`), so
-                // these are UDP frames the driver itself joined [I: Qualcomm's FISA, the driver's own UDP
-                // aggregation, which ethtool's GRO switch does not turn off; QUIC]. Counted for the 60 s line.
-                Traffic::add(&self.traffic.rx_errors, 1);
-                self.traffic.rx_last_errno.store(-rc, Ordering::Relaxed);
+    /// Drains up to `MAX_RX_BATCHES_PER_TURN` AF_PACKET batches per poll turn without extra `poll()` syscalls,
+    /// coalescing virtio-net RX interrupts to one per batch while checking stop and flushing queued sends between
+    /// batches so outgoing ACKs never starve under high-rate downloads.
+    fn receive_turn(&self, buffers: &mut [u8]) {
+        let mut einval_skips = 0usize;
+        for _ in 0..MAX_RX_BATCHES_PER_TURN {
+            if !self.running.load(Ordering::Acquire) {
                 return;
             }
+            if self.uplink.has_pending() {
+                self.uplink.flush(Instant::now(), VNET_HDR, &self.traffic, |p| self.packet_send(p));
+            }
+            let got = self.receive_batch(buffers);
+            match got {
+                Ok(n) if n >= RX_BATCH => continue,
+                Ok(_) => return,
+                Err(rc) if rc == -libc::EINVAL && einval_skips < RX_BATCH => {
+                    // Linux 6.1 Qualcomm FISA UDP aggregation error: count it and keep draining queued frames.
+                    einval_skips += 1;
+                    continue;
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn receive_batch(&self, buffers: &mut [u8]) -> Result<usize, i32> {
+        let (raw_count, packets) = match recv_packet_batch(self.packet.as_raw_fd(), buffers) {
+            Ok(packets) => packets,
+            Err(rc) => {
+                if rc != -libc::EAGAIN && rc != -libc::EINTR {
+                    Traffic::add(&self.traffic.rx_errors, 1);
+                    self.traffic.rx_last_errno.store(-rc, Ordering::Relaxed);
+                }
+                return Err(rc);
+            }
         };
-        let (flags, gso_type, gso_size) = (buffer[0], buffer[1], u16::from_ne_bytes([buffer[4], buffer[5]]));
-        let frame = &buffer[VNET_HDR..got];
-        if !frames::to_guest(frame, &self.mac) {
+        let t = &self.traffic;
+        let (mut total_taken, mut total_bytes, mut total_full) = (0u64, 0u64, 0u64);
+        {
+            let _irq_batch = crate::devices::virtio_net::RxBatch::new();
+            for buffer in packets {
+                if buffer.len() < VNET_HDR + 14 {
+                    continue;
+                }
+                let (flags, gso_type, gso_size) = (buffer[0], buffer[1], u16::from_ne_bytes([buffer[4], buffer[5]]));
+                let frame = &buffer[VNET_HDR..];
+                if !frames::to_guest(frame, &self.mac) {
+                    continue;
+                }
+                self.say_dhcp(frame, false);
+                // A frame the receive path coalesced (GRO was on, or came back on) has no checksum of its own any more.
+                let gso = gso_type & !VIRTIO_NET_HDR_GSO_ECN;
+                let coalesced = gso != VIRTIO_NET_HDR_GSO_NONE || flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0;
+                let mut take = |f: &[u8]| {
+                    if self.deliver(f) {
+                        total_taken += 1;
+                        total_bytes += f.len() as u64;
+                    } else {
+                        total_full += 1;
+                    }
+                };
+                let udp = gso == VIRTIO_NET_HDR_GSO_UDP_L4;
+                let n = if udp {
+                    frames::segment_udp(frame, gso_size, &mut take)
+                } else {
+                    let mss = if gso != VIRTIO_NET_HDR_GSO_NONE { gso_size } else { 1448 };
+                    frames::segment(frame, mss, coalesced, &mut take)
+                };
+                if n == 0 {
+                    self.dropped(frame, flags, gso_type, gso_size);
+                } else if n > 1 {
+                    Traffic::add(&t.rx_cut, 1);
+                    if udp {
+                        Traffic::add(&t.rx_udp_cut, 1);
+                    }
+                }
+            }
+        }
+        if total_taken > 0 {
+            Traffic::add(&t.rx_frames, total_taken);
+            Traffic::add(&t.rx_bytes, total_bytes);
+        }
+        if total_full > 0 {
+            Traffic::add(&t.rx_ring_full, total_full);
+        }
+        Ok(raw_count)
+    }
+
+    /// A frame for iOS that could not be handed on: counted by kind (frames::RxDrop, the `wifi: 60 s:` line), and the
+    /// first DROPS_SAID of the session each with a line of what the receive path gave (the take17 session of
+    /// YumikoHayamato/OneiOS dropped 15 % of the frames for iOS and no line said which they were).
+    fn dropped(&self, frame: &[u8], flags: u8, gso_type: u8, gso_size: u16) {
+        let kind = frames::drop_kind(frame, gso_type & !VIRTIO_NET_HDR_GSO_ECN);
+        Traffic::add(&self.traffic.rx_drops[kind as usize], 1);
+        let said = self.drops_said.fetch_add(1, Ordering::Relaxed);
+        if said >= DROPS_SAID {
+            self.drops_said.store(DROPS_SAID, Ordering::Relaxed); // no wrap
             return;
         }
-        self.say_dhcp(frame, false);
-        // A frame the receive path coalesced (GRO was on, or came back on) has no checksum of its own any more.
-        let coalesced = gso_type != VIRTIO_NET_HDR_GSO_NONE || flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0;
-        let mss = if gso_type != VIRTIO_NET_HDR_GSO_NONE { gso_size } else { 1448 };
-        let (mut taken, mut bytes, mut full) = (0u64, 0u64, 0u64);
-        let n = frames::segment(frame, mss, coalesced, |f| {
-            if self.deliver(f) {
-                taken += 1;
-                bytes += f.len() as u64;
-            } else {
-                full += 1;
-            }
-        });
-        let t = &self.traffic;
-        if n == 0 {
-            Traffic::add(&t.rx_too_long, 1);
-        } else if n > 1 {
-            Traffic::add(&t.rx_cut, 1);
-        }
-        Traffic::add(&t.rx_frames, taken);
-        Traffic::add(&t.rx_bytes, bytes);
-        Traffic::add(&t.rx_ring_full, full);
+        br_info!(
+            "wifi: a frame for iOS not handed on ({} of the first {DROPS_SAID}): {} bytes, {} (ethertype {:04x}, \
+             protocol {}), gso type {gso_type} size {gso_size}, flags {flags:#x}",
+            said + 1,
+            frame.len(),
+            kind.name(),
+            frames::ethertype(frame),
+            frames::ip_protocol(frame)
+        );
     }
 
     /// One packet (the virtio_net_hdr and the frame) on the AF_PACKET socket, never waiting. Errors are positive
@@ -876,6 +1024,15 @@ impl Wlan {
     /// A frame that finds the send buffer full waits in [`Wlan::uplink`] (Ok): the vCPU does not wait.
     fn send(&self, frame: &[u8]) -> Result<(), i32> {
         if frames::ethertype(frame) == CONTROL_TYPE {
+            if awdl::parse_guest_control(frame).is_some_and(|(t, _)| awdl::is_awdl_msg(t)) {
+                if frame.len() > OW_AWDL_FRAME_MAX {
+                    return Err(libc::EMSGSIZE);
+                }
+                if let Some(a) = &self.awdl {
+                    a.guest_message(frame);
+                }
+                return Ok(());
+            }
             if frame.len() > 256 {
                 return Err(libc::EMSGSIZE);
             }
@@ -931,7 +1088,10 @@ impl Radio for WlanRadio {
             if w.joined_scan_flags.swap(at, Ordering::Relaxed) != at
                 || w.traffic.joined_scans.load(Ordering::Relaxed) == 0
             {
-                br_info!("wifi: scans while joined: flags 0x{:x} (low priority 0x1, low span 0x100; the ones the driver takes)", JOINED_SCAN_FLAGS[at]);
+                br_info!(
+                    "wifi: scans while joined: flags 0x{:x} (low priority 0x1, low span 0x100; the ones the driver takes)",
+                    JOINED_SCAN_FLAGS[at]
+                );
             }
             Traffic::add(&w.traffic.joined_scans, 1);
             w.traffic.joined_scan_flags.store(u64::from(JOINED_SCAN_FLAGS[at]), Ordering::Relaxed);
@@ -1067,10 +1227,96 @@ fn gro(ifname: &str, set: Option<bool>) -> Result<bool, i32> {
     Ok(v[1] != 0)
 }
 
-/// The state file: (ifname, disable_ipv6, gro); None when it is missing (Err(true)) or not one (Err(false)).
-fn read_state(path: &str, mut v6: i32, mut g: i32) -> Result<(String, i32, i32), bool> {
+/// Look up a netdev feature index by ethtool feature string name (e.g. "rx-lro", "rx-gro-hw") via
+/// ETHTOOL_GSSET_INFO + ETHTOOL_GSTRINGS(ETH_SS_FEATURES).
+fn ethtool_feature_index(ifname: &str, name: &str) -> Result<Option<(usize, usize)>, i32> {
+    // struct ethtool_sset_info { u32 cmd; u32 reserved; u64 sset_mask; u32 data[1]; } (20 bytes)
+    let mut info = [0u8; 20];
+    info[0..4].copy_from_slice(&ETHTOOL_GSSET_INFO.to_ne_bytes());
+    info[8..16].copy_from_slice(&(1u64 << ETH_SS_FEATURES).to_ne_bytes());
+    let mut r = ifreq(ifname);
+    r[16..24].copy_from_slice(&(info.as_mut_ptr() as u64).to_ne_bytes());
+    ioctl_ifreq(SIOCETHTOOL, &mut r)?;
+    let mask = u64::from_ne_bytes(info[8..16].try_into().unwrap());
+    if mask & (1u64 << ETH_SS_FEATURES) == 0 {
+        return Ok(None);
+    }
+    let count = u32::from_ne_bytes(info[16..20].try_into().unwrap()) as usize;
+    if count == 0 || count > 1024 {
+        return Ok(None);
+    }
+    // struct ethtool_gstrings { u32 cmd; u32 string_set; u32 len; u8 data[count * ETH_GSTRING_LEN]; }
+    let mut buf = vec![0u8; 12 + count * ETH_GSTRING_LEN];
+    buf[0..4].copy_from_slice(&ETHTOOL_GSTRINGS.to_ne_bytes());
+    buf[4..8].copy_from_slice(&ETH_SS_FEATURES.to_ne_bytes());
+    buf[8..12].copy_from_slice(&(count as u32).to_ne_bytes());
+    let mut r = ifreq(ifname);
+    r[16..24].copy_from_slice(&(buf.as_mut_ptr() as u64).to_ne_bytes());
+    ioctl_ifreq(SIOCETHTOOL, &mut r)?;
+    let target = name.as_bytes();
+    for i in 0..count {
+        let off = 12 + i * ETH_GSTRING_LEN;
+        let raw = &buf[off..off + ETH_GSTRING_LEN];
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        if &raw[..end] == target {
+            return Ok(Some((i, count)));
+        }
+    }
+    Ok(None)
+}
+
+/// Read (`set: None`) or set (`set: Some(on)`) a named ethtool netdev feature (`rx-lro`, `rx-gro-hw`). Returns
+/// `Ok(None)` when the interface does not expose or allow changing the feature. Used to turn off hardware receive
+/// aggregation (such as Qualcomm FISA on Linux 6.1, which triggers `EINVAL` in `AF_PACKET` `PACKET_VNET_HDR` for
+/// coalesced UDP/QUIC frames) for the session and restore it cleanly on return.
+fn ethtool_feature(ifname: &str, name: &str, set: Option<bool>) -> Result<Option<bool>, i32> {
+    let Some((idx, count)) = ethtool_feature_index(ifname, name)? else { return Ok(None) };
+    let blocks = count.div_ceil(32);
+    let block = idx / 32;
+    let bit = 1u32 << (idx % 32);
+    // struct ethtool_gfeatures { u32 cmd; u32 size; struct ethtool_get_features_block features[blocks]; }
+    // Each block is 4 * u32: available, requested, active, never_changed.
+    let mut gf = vec![0u32; 2 + blocks * 4];
+    gf[0] = ETHTOOL_GFEATURES;
+    gf[1] = blocks as u32;
+    let mut r = ifreq(ifname);
+    r[16..24].copy_from_slice(&(gf.as_mut_ptr() as u64).to_ne_bytes());
+    ioctl_ifreq(SIOCETHTOOL, &mut r)?;
+    let avail = gf[2 + block * 4];
+    let active = gf[2 + block * 4 + 2];
+    if avail & bit == 0 {
+        return Ok(None);
+    }
+    let Some(want) = set else {
+        return Ok(Some(active & bit != 0));
+    };
+    // struct ethtool_sfeatures { u32 cmd; u32 size; struct ethtool_set_features_block features[blocks]; }
+    // Each block is 2 * u32: valid, requested.
+    let mut sf = vec![0u32; 2 + blocks * 2];
+    sf[0] = ETHTOOL_SFEATURES;
+    sf[1] = blocks as u32;
+    sf[2 + block * 2] = bit;
+    sf[2 + block * 2 + 1] = if want { bit } else { 0 };
+    let mut r = ifreq(ifname);
+    r[16..24].copy_from_slice(&(sf.as_mut_ptr() as u64).to_ne_bytes());
+    ioctl_ifreq(SIOCETHTOOL, &mut r)?;
+    Ok(Some(want))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostState {
+    ifname: String,
+    disable_ipv6: i32,
+    gro: i32,
+    lro: Option<i32>,
+    gro_hw: Option<i32>,
+}
+
+/// The state file: (ifname, disable_ipv6, gro, optional lro/gro_hw); Err(true) when missing, Err(false) when invalid.
+fn read_state(path: &str, mut v6: i32, mut g: i32) -> Result<HostState, bool> {
     let text = std::fs::read_to_string(path).map_err(|e| e.kind() == std::io::ErrorKind::NotFound)?;
     let mut ifname = String::new();
+    let (mut lro, mut gro_hw) = (None, None);
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("ifname=") {
             ifname = v.split_whitespace().next().unwrap_or("").chars().take(15).collect();
@@ -1078,43 +1324,70 @@ fn read_state(path: &str, mut v6: i32, mut g: i32) -> Result<(String, i32, i32),
             v6 = v.trim().parse().unwrap_or(v6);
         } else if let Some(v) = line.strip_prefix("gro=") {
             g = v.trim().parse().unwrap_or(g);
+        } else if let Some(v) = line.strip_prefix("lro=") {
+            lro = v.trim().parse().ok();
+        } else if let Some(v) = line.strip_prefix("gro_hw=") {
+            gro_hw = v.trim().parse().ok();
         }
     }
     if ifname.is_empty() || ifname.contains('/') {
         return Err(false);
     }
-    Ok((ifname, v6, g))
+    Ok(HostState { ifname, disable_ipv6: v6, gro: g, lro, gro_hw })
 }
 
 /// What One UI left, written before anything changes; [`restore`] (the stop, and `wifictl restore` after a killed
-/// xnuhost) reads it. Two settings only, and neither breaks One UI's Wi-Fi when it is never put back: IPv6 off is
-/// how the framework itself leaves wlan0 between networks (it turns it on when it joins), GRO off only costs
-/// receive speed.
+/// xnuhost) reads it. Settings changed here never break One UI's Wi-Fi even if never put back: IPv6 off is how the
+/// framework itself leaves wlan0 between networks (it turns it on when it joins), GRO/LRO/GRO-HW off only trades
+/// host receive coalescing for clean per-datagram delivery to iOS.
 fn host_take(ifname: &str, state_path: Option<&str>) {
     let p = format!("/proc/sys/net/ipv6/conf/{ifname}/disable_ipv6");
     let mut v6 = read_int(&p, 0);
     let mut g = gro(ifname, None).map_or(1, i32::from);
+    let mut lro = ethtool_feature(ifname, "rx-lro", None).ok().flatten().map(i32::from);
+    let mut gro_hw = ethtool_feature(ifname, "rx-gro-hw", None).ok().flatten().map(i32::from);
     // A file that is there already is a start after a restart in place: its values are One UI's, the current ones ours.
-    let kept = state_path.and_then(|s| read_state(s, v6, g).ok()).filter(|(old, _, _)| old == ifname);
+    let kept = state_path.and_then(|s| read_state(s, v6, g).ok()).filter(|old| old.ifname == ifname);
     match (&kept, state_path) {
-        (Some((_, ov6, og)), _) => {
-            v6 = *ov6;
-            g = *og;
+        (Some(old), _) => {
+            v6 = old.disable_ipv6;
+            g = old.gro;
+            if old.lro.is_some() {
+                lro = old.lro;
+            }
+            if old.gro_hw.is_some() {
+                gro_hw = old.gro_hw;
+            }
         }
         (None, Some(path)) => {
-            let _ = std::fs::write(path, format!("ifname={ifname}\ndisable_ipv6={v6}\ngro={g}\n"));
+            let mut text = format!("ifname={ifname}\ndisable_ipv6={v6}\ngro={g}\n");
+            if let Some(v) = lro {
+                text.push_str(&format!("lro={v}\n"));
+            }
+            if let Some(v) = gro_hw {
+                text.push_str(&format!("gro_hw={v}\n"));
+            }
+            let _ = std::fs::write(path, text);
         }
         (None, None) => {}
     }
     write_int(&p, 1);
     let _ = gro(ifname, Some(false));
+    let lro_off = if lro == Some(1) { ethtool_feature(ifname, "rx-lro", Some(false)).is_ok() } else { false };
+    let gro_hw_off = if gro_hw == Some(1) { ethtool_feature(ifname, "rx-gro-hw", Some(false)).is_ok() } else { false };
     // One IP stack on the link: One UI's IPv4 addresses on wlan0 go (its framework adds them again after the return).
     let _ = std::process::Command::new("sh")
         .arg("-c")
         .arg(format!("PATH=/system/bin:$PATH ip -4 addr flush dev {ifname} >/dev/null 2>&1"))
         .status();
+    let hw_note = match (lro_off, gro_hw_off) {
+        (true, true) => ", rx-lro off, rx-gro-hw off",
+        (true, false) => ", rx-lro off",
+        (false, true) => ", rx-gro-hw off",
+        (false, false) => "",
+    };
     br_info!(
-        "wifi: {ifname} is iOS's for the session: IPv4 addresses removed, IPv6 off (was {}), GRO off (was {}); the old values are in {}",
+        "wifi: {ifname} is iOS's for the session: IPv4 addresses removed, IPv6 off (was {}), GRO off (was {}){hw_note}; the old values are in {}",
         if v6 != 0 { "off" } else { "on" },
         if g != 0 { "on" } else { "off" },
         state_path.unwrap_or("(nowhere: no session folder)")
@@ -1124,15 +1397,21 @@ fn host_take(ifname: &str, state_path: Option<&str>) {
 /// wlan0's settings back from a state file (the stop; `wifictl restore` after a killed xnuhost). -ENOENT: nothing to
 /// give back; -EINVAL: not a state file.
 pub fn restore(state_path: &str) -> Result<(), i32> {
-    let (ifname, v6, g) =
-        read_state(state_path, 0, 1).map_err(|missing| if missing { -libc::ENOENT } else { -libc::EINVAL })?;
-    write_int(&format!("/proc/sys/net/ipv6/conf/{ifname}/disable_ipv6"), v6);
-    let _ = gro(&ifname, Some(g != 0));
+    let st = read_state(state_path, 0, 1).map_err(|missing| if missing { -libc::ENOENT } else { -libc::EINVAL })?;
+    write_int(&format!("/proc/sys/net/ipv6/conf/{}/disable_ipv6", st.ifname), st.disable_ipv6);
+    let _ = gro(&st.ifname, Some(st.gro != 0));
+    if let Some(v) = st.lro {
+        let _ = ethtool_feature(&st.ifname, "rx-lro", Some(v != 0));
+    }
+    if let Some(v) = st.gro_hw {
+        let _ = ethtool_feature(&st.ifname, "rx-gro-hw", Some(v != 0));
+    }
     let _ = std::fs::remove_file(state_path);
     br_info!(
-        "wifi: {ifname} given back: IPv6 {}, GRO {}",
-        if v6 != 0 { "off" } else { "on" },
-        if g != 0 { "on" } else { "off" }
+        "wifi: {} given back: IPv6 {}, GRO {}",
+        st.ifname,
+        if st.disable_ipv6 != 0 { "off" } else { "on" },
+        if st.gro != 0 { "on" } else { "off" }
     );
     Ok(())
 }
@@ -1147,6 +1426,9 @@ fn packet_open(ifname: &str, ifindex: u32) -> Result<OwnedFd, i32> {
             return Err(last_errno());
         }
     }
+    // Best-effort: bypass host qdisc queueing on outgoing guest frames/ACKs for lower 5 GHz TX latency.
+    // SAFETY: an int option of our socket.
+    let _ = unsafe { libc::setsockopt(fd.as_raw_fd(), SOL_PACKET, PACKET_QDISC_BYPASS, (&on as *const i32).cast(), 4) };
     bind_packet(&fd, ifindex)?;
     // Deep buffers (PACKET_RCVBUF, PACKET_SNDBUF): SO_RCVBUFFORCE and SO_SNDBUFFORCE as root, past rmem_max and
     // wmem_max; SO_RCVBUF and SO_SNDBUF (capped) otherwise. What the kernel gave is logged.
@@ -1246,13 +1528,7 @@ impl NetBackend for WlanNet {
 }
 
 fn pipe() -> Result<(OwnedFd, OwnedFd), i32> {
-    let mut fds = [0 as RawFd; 2];
-    // SAFETY: pipe2 writes two fds, owned below.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(last_errno());
-    }
-    // SAFETY: two new fds of ours.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    xh_core::fd::pipe(libc::O_CLOEXEC).map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))
 }
 
 /// The phone's Wi-Fi as the virtio-net device's back end: wlan0 is iOS's for the session. Takes the interface
@@ -1260,6 +1536,24 @@ fn pipe() -> Result<(OwnedFd, OwnedFd), i32> {
 /// which the guest's en0 must use. None: no such interface or no access: iOS gets no Wi-Fi (logged).
 pub fn prepare(ifname: &str, session_dir: Option<&str>) -> Option<(NetOpen, [u8; 6])> {
     if lock(&THE_WLAN).is_some() {
+        return None; // one session has it: its chip, started or adopted, is that session's
+    }
+    let prepared = prepare_wlan(ifname, session_dir);
+    if prepared.is_none() {
+        // A chip this attempt started (and no session uses) goes down again: no half-taken radio.
+        super::chip::give_back();
+    }
+    prepared
+}
+
+fn prepare_wlan(ifname: &str, session_dir: Option<&str>) -> Option<(NetOpen, [u8; 6])> {
+    // One UI's Wi-Fi off at the switch: its chip is stopped and init never started the Wi-Fi stack, so wlan0 is not
+    // there. The HAL can start it, as One UI's framework would (docs/hardware.md section 3, "Wi-Fi off in One UI").
+    let name: String = if ifname.is_empty() { "wlan0".into() } else { ifname.chars().take(15).collect() };
+    if interface(&name).is_none() && !super::chip::ensure(&name, super::chip::START_MS, || interface(&name).is_some()) {
+        br_error!(
+            "wifi: off: no {name} (One UI's Wi-Fi was off at the switch, and the chip did not start): iOS gets no Wi-Fi"
+        );
         return None;
     }
     let (ifname, ifindex, mac, nl, events) = open_interface(ifname)?;
@@ -1278,6 +1572,13 @@ pub fn prepare(ifname: &str, session_dir: Option<&str>) -> Option<(NetOpen, [u8;
     host_take(&ifname, state_path.as_deref());
     let wlan = Arc::new_cyclic(|me: &Weak<Wlan>| {
         let deliver = me.clone();
+        let awdl_deliver = me.clone();
+        let awdl = AwdlBridge::spawn(
+            ifname.clone(),
+            mac,
+            Arc::new(move |f: &[u8]| awdl_deliver.upgrade().is_some_and(|w| w.deliver(f))),
+            PhoneWonder::open,
+        );
         Wlan {
             station: Station::new(
                 Box::new(WlanRadio(me.clone())),
@@ -1310,6 +1611,8 @@ pub fn prepare(ifname: &str, session_dir: Option<&str>) -> Option<(NetOpen, [u8;
             joined_scan_flags: AtomicUsize::new(0),
             dhcp_said: AtomicU32::new(0),
             dhcp_others: AtomicU32::new(0),
+            drops_said: AtomicU32::new(0),
+            awdl,
         }
     });
     *lock(&THE_WLAN) = Some(Session { wlan: wlan.clone(), threads: Vec::new() });
@@ -1343,8 +1646,19 @@ pub fn prepare(ifname: &str, session_dir: Option<&str>) -> Option<(NetOpen, [u8;
 
 /// The stop: the network left, the supplicant as it was found, wlan0's settings back.
 pub fn close() {
-    let Some(s) = lock(&THE_WLAN).take() else { return };
+    if let Some(s) = lock(&THE_WLAN).take() {
+        close_session(s);
+    }
+    // One UI's Wi-Fi off: the chip this session started goes down again, as its switch had it.
+    super::chip::give_back();
+}
+
+fn close_session(s: Session) {
     let w = &s.wlan;
+    // Tear down Wonder (wonder0 / wondertap0) before restoring wlan0 so One UI's Wi-Fi and Quick Share stay clean.
+    if let Some(a) = &w.awdl {
+        a.close();
+    }
     if !s.threads.is_empty() {
         w.running.store(false, Ordering::Release);
         // SAFETY: one byte to our wake pipe.
@@ -1364,15 +1678,20 @@ pub fn close() {
     }
     let t = w.traffic.read();
     br_info!(
-        "wifi: closed ({} frames to the guest ({} bytes), {} from it ({} bytes), {} cut from coalesced frames; dropped: {} with the guest's ring full, {} too long, {} receive errors; {} of the guest's refused, {} sends failed; {} waited for the send buffer: {} sent, {} dropped after the wait, {} dropped with the waiting list full)",
+        "wifi: closed ({} frames to the guest ({} bytes), {} from it ({} bytes), {} cut from coalesced frames ({} of them UDP); dropped: {} with the guest's ring full, {} receive errors, not handed on: {}; {} of the guest's refused, {} sends failed; {} waited for the send buffer: {} sent, {} dropped after the wait, {} dropped with the waiting list full)",
         t.rx_frames,
         t.rx_bytes,
         t.tx_frames,
         t.tx_bytes,
         t.rx_cut,
+        t.rx_udp_cut,
         t.rx_ring_full,
-        t.rx_too_long,
         t.rx_errors,
+        frames::RxDrop::ALL
+            .iter()
+            .map(|k| format!("{} {}", t.rx_drops[*k as usize], k.name()))
+            .collect::<Vec<_>>()
+            .join(", "),
         t.tx_refused,
         t.tx_failed,
         t.tx_waited,
@@ -1398,7 +1717,7 @@ pub fn scan_once(ifname: &str, wait_ms: u32, each: impl FnMut(&OwBss, &[u8])) ->
             let until = Instant::now() + Duration::from_millis(u64::from(wait_ms));
             let mut done = false;
             while !done && Instant::now() < until {
-                if poll(&[events.as_raw_fd()], 250).map_or(true, |r| r[0] == 0) {
+                if poll([events.as_raw_fd()], 250).map_or(true, |r| r[0] == 0) {
                     continue;
                 }
                 let Ok(got) = recv(events.as_raw_fd(), &mut buffer, libc::MSG_DONTWAIT) else { continue };
@@ -1448,8 +1767,12 @@ impl WonderOps for PhoneWonder {
     }
 
     /// The wiphy's own regulatory domain (a self-managed one), else the kernel's: both answer GET_REG with the wiphy
-    /// named.
+    /// named. Falls back to global GET_REG if the per-wiphy query fails or returns a non-country code such as `"00"`.
     fn country(&mut self, wiphy: u32) -> Result<String, i32> {
+        let valid = |s: &str| {
+            let b = s.as_bytes();
+            b.len() >= 2 && b[0].is_ascii_uppercase() && b[1].is_ascii_uppercase()
+        };
         let mut cc = String::new();
         let get = |nl: &mut Nl80211, attrs: &[u8], cc: &mut String| {
             nl.call(CMD_GET_REG, 0, attrs, |a| {
@@ -1461,8 +1784,15 @@ impl WonderOps for PhoneWonder {
         let mut w = nl::Writer::new(8);
         w.u32(ATTR_WIPHY, wiphy);
         let mut rc = get(&mut self.nl, w.finish().unwrap_or_default(), &mut cc);
-        if rc.is_err() || cc.is_empty() {
-            rc = get(&mut self.nl, &[], &mut cc);
+        if rc.is_err() || !valid(&cc) {
+            let mut global = String::new();
+            let grc = get(&mut self.nl, &[], &mut global);
+            if grc.is_ok() && (valid(&global) || cc.is_empty()) {
+                cc = global;
+                rc = grc;
+            } else if rc.is_err() {
+                rc = grc;
+            }
         }
         rc?;
         if cc.is_empty() {
@@ -1509,10 +1839,10 @@ impl WonderOps for PhoneWonder {
     }
 
     fn vendor(&mut self, ifindex: u32, subcmd: u32, data: &[u8]) -> Result<Vec<u8>, i32> {
-        if data.len() > 256 - 48 {
+        if data.len() > VENDOR_DATA_MAX {
             return Err(-libc::E2BIG);
         }
-        let mut w = nl::Writer::new(256);
+        let mut w = nl::Writer::new(VENDOR_NL_BUF);
         w.u32(ATTR_IFINDEX, ifindex).u32(ATTR_VENDOR_ID, OUI_GOOGLE).u32(ATTR_VENDOR_SUBCMD, subcmd);
         if !data.is_empty() {
             w.attr(ATTR_VENDOR_DATA, data); // raw: Wonder parses it
@@ -1535,10 +1865,18 @@ impl WonderOps for PhoneWonder {
     }
 
     fn receive(&mut self, handle: i32, buffer: &mut [u8], wait_ms: u32) -> Result<usize, i32> {
-        if poll(&[handle], wait_ms as i32)?[0] == 0 {
+        if wait_ms > 0 && poll([handle], wait_ms as i32)?[0] == 0 {
             return Ok(0);
         }
         recv(handle, buffer, libc::MSG_DONTWAIT)
+    }
+
+    fn send_frame(&mut self, handle: i32, frame: &[u8]) -> Result<(), i32> {
+        // SAFETY: our AF_PACKET socket and frame slice.
+        if unsafe { libc::send(handle, frame.as_ptr().cast(), frame.len(), libc::MSG_DONTWAIT) } < 0 {
+            return Err(last_errno());
+        }
+        Ok(())
     }
 
     fn close_frames(&mut self, handle: i32) {
@@ -1568,6 +1906,59 @@ impl WonderOps for PhoneWonder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_turn_services_the_first_tx_kick_and_stops_during_an_rx_burst() {
+        use std::cell::RefCell;
+        use std::os::unix::net::UnixDatagram;
+
+        let (tx, rx) = UnixDatagram::pair().unwrap();
+        let (stop_tx, stop_rx) = UnixDatagram::pair().unwrap();
+        // SAFETY: creates a new eventfd; checked and owned below.
+        let fd = unsafe { libc::eventfd(1, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        assert!(fd >= 0);
+        // SAFETY: fd is a newly owned descriptor from eventfd.
+        let kick = unsafe { OwnedFd::from_raw_fd(fd) };
+        for n in 0..RX_BATCH as u8 + 2 {
+            tx.send(&[n]).unwrap();
+        }
+
+        let mut storage = vec![0; RX_BATCH * RX_SLOT_LEN];
+        let actions = RefCell::new(Vec::new());
+        let mut first = Vec::new();
+        assert!(poll_frame_turn(
+            rx.as_raw_fd(),
+            stop_rx.as_raw_fd(),
+            kick.as_raw_fd(),
+            None,
+            |_| actions.borrow_mut().push("tx"),
+            || {
+                actions.borrow_mut().push("rx");
+                first.extend(recv_packet_batch(rx.as_raw_fd(), &mut storage).unwrap().1.map(|packet| packet[0]));
+            },
+        )
+        .unwrap());
+        assert_eq!(actions.into_inner(), ["tx", "rx"]);
+        assert_eq!(first, (0..RX_BATCH as u8).collect::<Vec<_>>());
+        assert_eq!(poll([rx.as_raw_fd(), kick.as_raw_fd()], 0).unwrap(), [libc::POLLIN, 0]);
+
+        stop_tx.send(&[1]).unwrap();
+        let one = 1u64.to_ne_bytes();
+        // SAFETY: kick is a live eventfd and one has exactly the eight bytes it reads.
+        assert_eq!(unsafe { libc::write(kick.as_raw_fd(), one.as_ptr().cast(), one.len()) }, 8);
+        assert!(!poll_frame_turn(
+            rx.as_raw_fd(),
+            stop_rx.as_raw_fd(),
+            kick.as_raw_fd(),
+            None,
+            |_| panic!("stop must preempt send"),
+            || panic!("stop must preempt the next receive batch"),
+        )
+        .unwrap());
+        let remaining: Vec<u8> =
+            recv_packet_batch(rx.as_raw_fd(), &mut storage).unwrap().1.map(|packet| packet[0]).collect();
+        assert_eq!(remaining, [RX_BATCH as u8, RX_BATCH as u8 + 1]);
+    }
 
     /// nl80211's, netlink's and AF_PACKET's numbers above against the build host's headers.
     #[test]
@@ -1618,9 +2009,14 @@ mod tests {
             ("PACKET_VNET_HDR", PACKET_VNET_HDR.into()), ("PACKET_IGNORE_OUTGOING", PACKET_IGNORE_OUTGOING.into()),
             ("PACKET_MR_ALLMULTI", v(PACKET_MR_ALLMULTI)), ("ETH_P_ALL", v(ETH_P_ALL)),
             ("sizeof(struct virtio_net_hdr)", VNET_HDR as i64), ("VIRTIO_NET_HDR_F_NEEDS_CSUM", c(VIRTIO_NET_HDR_F_NEEDS_CSUM)),
-            ("VIRTIO_NET_HDR_GSO_NONE", c(VIRTIO_NET_HDR_GSO_NONE)), ("SIOCETHTOOL", SIOCETHTOOL as i64),
-            ("SIOCGIFFLAGS", SIOCGIFFLAGS as i64), ("SIOCSIFFLAGS", SIOCSIFFLAGS as i64), ("ETHTOOL_GGRO", ETHTOOL_GGRO.into()),
-            ("ETHTOOL_SGRO", ETHTOOL_SGRO.into()), ("sizeof(struct ifreq)", 40), ("sizeof(struct packet_mreq)", 16),
+            ("VIRTIO_NET_HDR_GSO_NONE", c(VIRTIO_NET_HDR_GSO_NONE)),
+            ("VIRTIO_NET_HDR_GSO_UDP_L4", c(VIRTIO_NET_HDR_GSO_UDP_L4)), ("VIRTIO_NET_HDR_GSO_ECN", c(VIRTIO_NET_HDR_GSO_ECN)), ("SIOCETHTOOL", SIOCETHTOOL as i64),
+            ("SIOCGIFFLAGS", SIOCGIFFLAGS as i64), ("SIOCSIFFLAGS", SIOCSIFFLAGS as i64),
+            ("ETHTOOL_GSTRINGS", ETHTOOL_GSTRINGS.into()), ("ETHTOOL_GGRO", ETHTOOL_GGRO.into()),
+            ("ETHTOOL_SGRO", ETHTOOL_SGRO.into()), ("ETHTOOL_GSSET_INFO", ETHTOOL_GSSET_INFO.into()),
+            ("ETHTOOL_GFEATURES", ETHTOOL_GFEATURES.into()), ("ETHTOOL_SFEATURES", ETHTOOL_SFEATURES.into()),
+            ("ETH_SS_FEATURES", ETH_SS_FEATURES.into()), ("ETH_GSTRING_LEN", ETH_GSTRING_LEN as i64),
+            ("sizeof(struct ifreq)", 40), ("sizeof(struct packet_mreq)", 16),
         ];
         crate::hal::test_c::check(
             "nl80211",
@@ -1694,10 +2090,41 @@ mod tests {
         let path = p.to_str().unwrap();
         assert_eq!(restore(path), Err(-libc::ENOENT));
         std::fs::write(&p, "ifname=wlan0\ndisable_ipv6=1\ngro=0\n").unwrap();
-        assert_eq!(read_state(path, 0, 1), Ok(("wlan0".into(), 1, 0)));
+        assert_eq!(
+            read_state(path, 0, 1),
+            Ok(HostState { ifname: "wlan0".into(), disable_ipv6: 1, gro: 0, lro: None, gro_hw: None })
+        );
+        std::fs::write(&p, "ifname=wlan0\ndisable_ipv6=0\ngro=1\nlro=1\ngro_hw=0\n").unwrap();
+        assert_eq!(
+            read_state(path, 0, 1),
+            Ok(HostState { ifname: "wlan0".into(), disable_ipv6: 0, gro: 1, lro: Some(1), gro_hw: Some(0) })
+        );
         std::fs::write(&p, "ifname=../x\n").unwrap();
         assert_eq!(read_state(path, 0, 1), Err(false));
         assert_eq!(restore(path), Err(-libc::EINVAL));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wonder_16_slot_channel_schedule_fits_vendor_and_genl_limits() {
+        use super::super::wonder::{set_channel_schedule, ChannelScheduleReq, WonderScheduleEntry};
+        let entries = [WonderScheduleEntry::nop_20mhz(5745); 16];
+        let payload = set_channel_schedule(
+            1024,
+            &ChannelScheduleReq {
+                next_idx: 0,
+                dwell_time_tu: 64,
+                switch_time_tsf: Some(123_456),
+                tsf_offset_us: None,
+                entries: &entries,
+            },
+        )
+        .expect("16-slot Wonder schedule encodes");
+        assert!(payload.len() <= VENDOR_DATA_MAX, "payload {} > VENDOR_DATA_MAX {VENDOR_DATA_MAX}", payload.len());
+        let mut w = nl::Writer::new(VENDOR_NL_BUF);
+        w.u32(ATTR_IFINDEX, 10).u32(ATTR_VENDOR_ID, OUI_GOOGLE).u32(ATTR_VENDOR_SUBCMD, 6);
+        w.attr(ATTR_VENDOR_DATA, &payload);
+        let attrs = w.finish().expect("vendor nl80211 attrs fit in VENDOR_NL_BUF");
+        assert!(NLMSG_HDRLEN + GENL_HDRLEN + attrs.len() <= GENL_REQUEST_MAX);
     }
 }

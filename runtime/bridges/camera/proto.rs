@@ -19,12 +19,16 @@ pub const OC_QUEUE_CONTROL: u32 = 0;
 pub const OC_QUEUE_FRAME: u32 = 1;
 
 /// The largest picture the transport carries (NV12: 12 bits a pixel).
-pub const OC_MAX_WIDTH: u32 = 1920;
-pub const OC_MAX_HEIGHT: u32 = 1080;
+pub const OC_MAX_WIDTH: u32 = 3840;
+pub const OC_MAX_HEIGHT: u32 = 2160;
 /// The picture's offset in a frame buffer.
 pub const OC_FRAME_DATA: u32 = 64;
 pub const OC_FRAME_BYTES_MAX: u32 = OC_MAX_WIDTH * OC_MAX_HEIGHT * 3 / 2;
 pub const OC_BUFFER_BYTES: u32 = OC_FRAME_DATA + OC_FRAME_BYTES_MAX;
+/// Helper-to-host ring capacity; the guest VirtIO frame ABI carries up to UHD.
+pub const CAM_HELPER_PREVIEW_MAX_WIDTH: u32 = 4096;
+pub const CAM_HELPER_PREVIEW_MAX_HEIGHT: u32 = 2160;
+pub const CAM_HELPER_PREVIEW_BYTES_MAX: u32 = CAM_HELPER_PREVIEW_MAX_WIDTH * CAM_HELPER_PREVIEW_MAX_HEIGHT * 3 / 2;
 pub const OC_MAX_CAMERAS: u32 = 8;
 
 /// Which camera (`OC_ROLE_*`). The S24 Ultra's five: S5KHP2 wide, S5K3LU front, IMX564 ultra-wide, IMX754 3x,
@@ -49,6 +53,26 @@ impl Role {
     /// The role of a wire value; `None` for one that is not a role.
     pub fn from_wire(value: u32) -> Option<Role> {
         Role::ALL.get(value as usize).copied()
+    }
+
+    /// Optical baseline relative to the wide lens. Use the same rounded 35 mm
+    /// equivalents on the socket and inside the helper's logical-camera retry.
+    /// Keep native framing for small differences from a nominal zoom stop.
+    pub fn tele_base_zoom(self, wide_equiv_mm: u32, lens_equiv_mm: u32) -> f32 {
+        let nominal = match self {
+            Role::Tele3 => 3.0,
+            Role::Tele5 => 5.0,
+            _ => return 1.0,
+        };
+        if wide_equiv_mm == 0 || lens_equiv_mm <= wide_equiv_mm {
+            return nominal;
+        }
+        let measured = lens_equiv_mm as f32 / wide_equiv_mm as f32;
+        if (nominal * 0.9..=nominal * 1.1).contains(&measured) {
+            nominal
+        } else {
+            measured
+        }
     }
 
     /// The name camctl and the logs use (`cam_role_name`): "none", "wide", ... "other".
@@ -78,6 +102,11 @@ pub const OC_ROLE_OTHER: u32 = Role::Other as u32;
 
 /// Y plane, then interleaved CbCr at half size; rows `stride` apart.
 pub const OC_FMT_NV12: u32 = 1;
+/// Opt-in still lane only. RAW1 calibration followed by packed little-endian Bayer samples.
+pub const OC_FMT_RAW16: u32 = 2;
+pub const OC_RAW_HEADER_BYTES: usize = 128;
+pub const OC_RAW_STILL_BYTES_MAX: usize =
+    OC_RAW_HEADER_BYTES + crate::meta::CAM_STILL_MAX_WIDTH as usize * crate::meta::CAM_STILL_MAX_HEIGHT as usize * 2;
 pub const OC_FACING_FRONT: i32 = 0;
 pub const OC_FACING_BACK: i32 = 1;
 pub const OC_FACING_EXTERNAL: i32 = 2;
@@ -85,6 +114,8 @@ pub const OC_FACING_EXTERNAL: i32 = 2;
 pub const OC_CMD_INFO: u32 = 1;
 pub const OC_CMD_START: u32 = 2;
 pub const OC_CMD_STOP: u32 = 3;
+/// Torch / flashlight control: `role` (0 = default rear wide), `width` = level in 0..=1000 milli-units (0 = off).
+pub const OC_CMD_TORCH: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -145,7 +176,7 @@ pub struct OcFrame {
     pub height: u32,
     /// bytes from one row to the next, both planes
     pub stride: u32,
-    /// OC_FMT_NV12
+    /// OC_FMT_NV12 or OC_FMT_RAW16 in a negotiated native still slot.
     pub format: u32,
     /// stride * height * 3 / 2
     pub bytes: u32,
@@ -154,6 +185,30 @@ pub struct OcFrame {
     /// what the camera was asked for
     pub fps: u32,
     pub reserved: [u32; 2],
+}
+
+impl OcFrame {
+    /// Still capture request tag stored in `reserved[0]` (`0` for preview frames, non-zero for stills).
+    /// Keeps `OcFrame`'s 64-byte C wire layout (`drivers/camera/oneios_camera_proto.h`) unchanged.
+    pub fn still_tag(&self) -> u32 {
+        self.reserved[0]
+    }
+
+    /// Stores the still capture request tag in `reserved[0]`.
+    pub fn set_still_tag(&mut self, tag: u32) {
+        self.reserved[0] = tag;
+    }
+
+    /// Still exposure bias in milli-EV. On the preview ring only, this
+    /// word carries ResultAe::preview_feedback instead.
+    pub fn exposure_bias_milli(&self) -> i32 {
+        self.reserved[1] as i32
+    }
+
+    /// Stores exposure bias in milli-EV in `reserved[1]`.
+    pub fn set_exposure_bias_milli(&mut self, bias_milli: i32) {
+        self.reserved[1] = bias_milli as u32;
+    }
 }
 
 // SAFETY: repr(C), u32/u64 fields only, laid out without padding (the static asserts below and tests/headers.rs).
@@ -191,6 +246,8 @@ pub const ONEIOS_CAMERA_SENSOR: u32 = 3;
 pub const ONEIOS_CAMERA_FOCUS: u32 = 4;
 pub const ONEIOS_CAMERA_MODE: u32 = 5;
 pub const ONEIOS_CAMERA_FORMAT: u32 = 6;
+/// Torch / flashlight command: `a` = role (0 = rear wide), `b` = level in 0..=1000 milli-units (0 = off).
+pub const ONEIOS_CAMERA_TORCH: u32 = 7;
 
 /// The 120-byte frame header `read()` gives (NCFRAME1), then the picture.
 #[repr(C)]
@@ -253,6 +310,17 @@ mod tests {
         assert_eq!(Role::name_of(99), "other");
         assert_eq!(Role::from_wire(6), Some(Role::Other));
         assert_eq!(Role::from_wire(7), None);
+    }
+
+    #[test]
+    fn tele_baseline_preserves_native_stops_and_handles_other_lenses() {
+        assert_eq!(Role::Tele3.tele_base_zoom(22, 61), 3.0);
+        assert_eq!(Role::Tele5.tele_base_zoom(22, 113), 5.0);
+        assert_eq!(Role::Tele3.tele_base_zoom(0, 60), 3.0);
+        assert_eq!(Role::Tele5.tele_base_zoom(24, 0), 5.0);
+        assert_eq!(Role::Tele3.tele_base_zoom(24, 48), 2.0);
+        assert_eq!(Role::Tele5.tele_base_zoom(24, 96), 4.0);
+        assert_eq!(Role::Tele5.tele_base_zoom(24, 144), 6.0);
     }
 
     #[test]

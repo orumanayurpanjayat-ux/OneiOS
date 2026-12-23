@@ -209,3 +209,163 @@ fn filter() {
     assert_eq!(POWER_PRESSES.load(Ordering::Relaxed), 1); // a release (and a resync) is no press
     set_power_key(None);
 }
+
+#[test]
+fn power_key_autorepeat_dropped() {
+    let mut g = Guest::new(46);
+    let (hz, counter, now) = (19_200_000u64, 1_000_000_000u64, 100_000_000_000i64);
+    let mut k = Source::new(g.dev.clone(), "keys", false);
+    POWER_PRESSES.store(0, Ordering::Relaxed);
+    set_power_key(Some(count_power_press));
+    k.feed(
+        &[
+            ev(now, EV_KEY, KEY_POWER, 1),
+            ev(now, EV_SYN, SYN_REPORT, 0),
+            ev(now + 10_000_000, EV_KEY, KEY_POWER, 2),
+            ev(now + 10_000_000, EV_SYN, SYN_REPORT, 0),
+            ev(now + 20_000_000, EV_KEY, KEY_POWER, 2),
+            ev(now + 20_000_000, EV_SYN, SYN_REPORT, 0),
+            ev(now + 30_000_000, EV_KEY, KEY_POWER, 0),
+            ev(now + 30_000_000, EV_SYN, SYN_REPORT, 0),
+        ],
+        now + 30_000_000,
+        counter,
+        hz,
+    );
+    assert_eq!(POWER_PRESSES.load(Ordering::Relaxed), 1);
+    assert_eq!(k.sent_keys, 0);
+    let got = g.take();
+    assert!(!got.contains(&(EV_KEY, KEY_POWER, 2)), "power autorepeat must be dropped: {got:?}");
+    let keys: Vec<_> = got.iter().copied().filter(|e| e.0 == EV_KEY).collect();
+    assert_eq!(keys, vec![(EV_KEY, KEY_POWER, 1), (EV_KEY, KEY_POWER, 0)]);
+    // Volume key autorepeat continues to pass unchanged.
+    k.feed(
+        &[ev(now + 40_000_000, EV_KEY, KEY_VOLUMEUP, 2), ev(now + 40_000_000, EV_SYN, SYN_REPORT, 0)],
+        now,
+        counter,
+        hz,
+    );
+    let got = g.take();
+    assert!(got.contains(&(EV_KEY, KEY_VOLUMEUP, 2)), "volume autorepeat stays forwarded: {got:?}");
+    set_power_key(None);
+}
+
+#[test]
+fn touch_log_reports_merged_counter() {
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let dev = virtio_input::create(0, 47).unwrap();
+    // Guest has no posted buffers yet, so queued motion reports coalesce while keeping the swipe-start sample.
+    let _d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0, 2, 16, ram.pa(0x10000)).unwrap();
+    let (hz, counter, now) = (19_200_000u64, 1_000_000_000u64, 100_000_000_000i64);
+    let mut s = Source::new(dev.clone(), "touch", true);
+    let ((), lines) = xh_core::log::capture(|| {
+        s.feed(
+            &[
+                ev(now, EV_ABS, ABS_MT_TRACKING_ID, 7),
+                ev(now, EV_ABS, ABS_MT_POSITION_X, 100),
+                ev(now, EV_ABS, ABS_MT_POSITION_Y, 200),
+                ev(now, EV_KEY, BTN_TOUCH, 1),
+                ev(now, EV_SYN, SYN_REPORT, 0),
+                // First motion (preserved for edge-swipe start)
+                ev(now + 8_000_000, EV_ABS, ABS_MT_POSITION_X, 110),
+                ev(now + 8_000_000, EV_ABS, ABS_MT_POSITION_Y, 205),
+                ev(now + 8_000_000, EV_SYN, SYN_REPORT, 0),
+                // Three subsequent motion reports: 120 and 130 coalesce into 140 (2 merged)
+                ev(now + 16_000_000, EV_ABS, ABS_MT_POSITION_X, 120),
+                ev(now + 16_000_000, EV_ABS, ABS_MT_POSITION_Y, 210),
+                ev(now + 16_000_000, EV_SYN, SYN_REPORT, 0),
+                ev(now + 24_000_000, EV_ABS, ABS_MT_POSITION_X, 130),
+                ev(now + 24_000_000, EV_ABS, ABS_MT_POSITION_Y, 215),
+                ev(now + 24_000_000, EV_SYN, SYN_REPORT, 0),
+                ev(now + 32_000_000, EV_ABS, ABS_MT_POSITION_X, 140),
+                ev(now + 32_000_000, EV_ABS, ABS_MT_POSITION_Y, 220),
+                ev(now + 32_000_000, EV_SYN, SYN_REPORT, 0),
+                // Lift
+                ev(now + 40_000_000, EV_ABS, ABS_MT_TRACKING_ID, -1),
+                ev(now + 40_000_000, EV_KEY, BTN_TOUCH, 0),
+                ev(now + 40_000_000, EV_SYN, SYN_REPORT, 0),
+            ],
+            now + 40_500_000,
+            counter,
+            hz,
+        );
+    });
+    assert!(
+        lines.iter().any(|(_, l)| l.starts_with("input: touch: 6 frames") && l.contains("; merged 2")),
+        "expected input: touch: line with merged 2, got: {lines:?}"
+    );
+}
+
+#[test]
+fn native_wake_requires_the_selected_exclusive_touchscreen_and_real_evdev_capability() {
+    let mut keys = [0; 96];
+    keys[usize::from(KEY_WAKEUP) / 8] = 1 << (KEY_WAKEUP % 8);
+    assert!(native_wake_source(true, true, true, true, "sec_touchscreen", &keys));
+    assert!(!native_wake_source(false, true, true, true, "sec_touchscreen", &keys));
+    assert!(!native_wake_source(true, false, true, true, "sec_touchscreen", &keys));
+    assert!(!native_wake_source(true, true, false, true, "sec_touchscreen", &keys));
+    assert!(!native_wake_source(true, true, true, false, "sec_touchscreen", &keys));
+    assert!(!native_wake_source(true, true, true, true, "external-touch", &keys));
+    assert!(!native_wake_source(true, true, true, true, "sec_touchscreen", &[0; 96]));
+}
+
+#[test]
+fn native_wake_maps_one_power_pair_only_with_panel_off() {
+    let mut g = Guest::new(54);
+    let mut s = Source::new(g.dev.clone(), "touch", true);
+    let burst = [ev(0, EV_KEY, KEY_WAKEUP, 1), ev(0, EV_KEY, KEY_WAKEUP, 2), ev(0, EV_KEY, KEY_WAKEUP, 0)];
+    s.feed_with_display(&burst, 1, 1, 1_000_000_000, false);
+    assert!(g.take().is_empty());
+    s.wake_gesture = true;
+    s.feed_with_display(&burst, 2, 2, 1_000_000_000, true);
+    assert!(g.take().is_empty());
+    s.feed_with_display(&burst, 3, 3, 1_000_000_000, false);
+    assert_eq!(
+        g.take(),
+        vec![(EV_KEY, KEY_POWER, 1), (EV_SYN, SYN_REPORT, 0), (EV_KEY, KEY_POWER, 0), (EV_SYN, SYN_REPORT, 0)]
+    );
+    s.feed_with_display(&burst, 4, 4, 1_000_000_000, false);
+    assert!(g.take().is_empty());
+    s.feed_with_display(&burst, WAKE_REPEAT_NS + 4, 5, 1_000_000_000, false);
+    assert_eq!(g.take().len(), 4);
+}
+
+#[test]
+fn input_poll_unwatches_disconnected_fd_and_keeps_live_source() {
+    let stop = stop_event().unwrap();
+    let (live, live_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (dead, dead_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut fds = [&stop as &dyn AsRawFd, &dead, &live].map(|fd| libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    drop(dead_peer);
+    assert!(matches!(poll_input(&mut fds, 0).unwrap(), PollInput::Continue));
+    assert_eq!(fds[1].fd, -1, "do not poll a disconnected source again");
+    assert_eq!(fds[1].revents, 0);
+    assert_eq!(fds[2].fd, live.as_raw_fd());
+    std::io::Write::write_all(&mut &live_peer, &[1]).unwrap();
+    assert!(matches!(poll_input(&mut fds, 0).unwrap(), PollInput::Continue));
+    assert_ne!(fds[2].revents & libc::POLLIN, 0);
+    signal_stop(&stop).unwrap();
+    assert!(matches!(poll_input(&mut fds, 0).unwrap(), PollInput::Stop), "shutdown beats queued input");
+}
+
+#[test]
+fn input_stop_wakes_indefinite_poll_with_no_events() {
+    let stop = Arc::new(stop_event().unwrap());
+    let reader_stop = Arc::clone(&stop);
+    let (started, start) = std::sync::mpsc::channel();
+    let (finished, done) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut fds = [libc::pollfd { fd: reader_stop.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        started.send(()).unwrap();
+        finished.send(matches!(poll_input(&mut fds, -1).unwrap(), PollInput::Stop)).unwrap();
+    });
+    start.recv().unwrap();
+    signal_stop(&stop).unwrap();
+    assert!(done.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+    reader.join().unwrap();
+}

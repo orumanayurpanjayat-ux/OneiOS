@@ -13,6 +13,19 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include "oneios_bt.h"
+#include "oneios_bt_coex.h"
+
+__attribute__((weak)) int
+oneios_awdl_active(void)
+{
+	return 0;
+}
+
+__attribute__((weak)) uint32_t
+oneios_awdl_infra_freq(void)
+{
+	return 0;
+}
 
 void
 obt_h4_reset(struct obt_h4 *p)
@@ -185,6 +198,15 @@ obt_local_answer(struct obt_shim *s, const uint8_t *cmd, size_t n, uint8_t ev[OB
 		return 0;
 	}
 	op = obt_le16(cmd + 1);
+	if (op == 0x0c03) {
+		s->dup_bypass = false;          /* HCI Reset clears controller duplicate-filter state */
+	}
+	/* Broadcom LE duplicate-filter bypass (0xfce2 sub-op 0x1e, 4-byte mask at offset 8): bluetoothd sends this
+	 * for AirDrop / Continuity BLE discovery so repeated adverts reach sharingd. Qualcomm WCN785x lacks 0xfce2;
+	 * record the state here and clear Filter_Duplicates in LE Set [Extended] Scan Enable (obt_fix_command). */
+	if (op == 0xfce2 && n >= 12 && cmd[4] == 0x1e) {
+		s->dup_bypass = (cmd[8] | cmd[9] | cmd[10] | cmd[11]) != 0;
+	}
 	bzero(ev, OBT_LOCAL_EVENT_MAX);
 	ev[0] = 4;
 	ev[1] = 0x0e;
@@ -245,13 +267,41 @@ obt_fix_event(struct obt_shim *s, uint8_t *e, size_t n)
 	return r;
 }
 
-/* Write LE Host Support: Simultaneous_LE_Host must be 0x00 since Core 4.1 (negroni 0337) */
+/*
+ * Host -> chip command fixes (in place):
+ *  - 0x0c6d Write LE Host Support: Simultaneous_LE_Host must be 0x00 since Core 4.1 (negroni 0337).
+ *  - 0x200c LE Set Scan Enable / 0x2042 LE Set Extended Scan Enable: clear Filter_Duplicates while bluetoothd has
+ *    requested Broadcom's 0xfce2 sub-op 0x1e duplicate-filter bypass for AirDrop BLE discovery.
+ *  - 0x200b LE Set Scan Parameters / 0x2041 LE Set Extended Scan Parameters: 3-mode coex clamping
+ *    (NONE; AWDL_5G <=10 ms, <=25% passive / <=33% active when 5 GHz or unassociated + AWDL active;
+ *    2G <=10 ms, <=10% passive / <=20% active on 2.4 GHz Wi-Fi infra).
+ */
 int
-obt_fix_command(uint8_t *c, size_t n)
+obt_fix_command(const struct obt_shim *s, uint8_t *c, size_t n)
 {
-	if (n >= 6 && c[0] == 1 && obt_le16(c + 1) == 0x0c6d && c[3] >= 2 && c[5] != 0) {
+	uint16_t op;
+
+	if (n < 4 || c[0] != 1) {
+		return 0;
+	}
+	op = obt_le16(c + 1);
+	if (op == 0x0c6d && n >= 6 && c[3] >= 2 && c[5] != 0) {
 		c[5] = 0;
 		return 1;
+	}
+	if (s != NULL && s->dup_bypass && (op == 0x200c || op == 0x2042) && n >= 6 && c[3] >= 2 && c[5] != 0) {
+		c[5] = 0;
+		return 1;
+	}
+	if ((op == ONEIOS_COEX_OP_LE_SCAN_PARAMS || op == ONEIOS_COEX_OP_LE_EXT_SCAN_PARAMS) &&
+	    (size_t)c[3] + 4u == n) {
+		const bool awdl_active = (s != NULL && s->awdl_active) || oneios_awdl_active() != 0;
+		const uint32_t infra_freq =
+		    (s != NULL && s->infra_freq_mhz != 0) ? s->infra_freq_mhz : oneios_awdl_infra_freq();
+		const unsigned mode = oneios_bt_coex_le_scan_clamp_mode(awdl_active, infra_freq);
+		if (mode != ONEIOS_COEX_LE_CLAMP_NONE) {
+			return oneios_bt_coex_le_scan_shape_mode(mode, op, c + 4, c[3]) ? 1 : 0;
+		}
 	}
 	return 0;
 }

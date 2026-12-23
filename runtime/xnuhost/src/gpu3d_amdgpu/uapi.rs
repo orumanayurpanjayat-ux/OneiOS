@@ -300,6 +300,23 @@ pub struct InfoVramGtt {
     pub gtt_size: u64,
 }
 
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct HeapInfo {
+    pub total_heap_size: u64,
+    pub usable_heap_size: u64,
+    pub heap_usage: u64,
+    pub max_allocation: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct MemoryInfo {
+    pub vram: HeapInfo,
+    pub cpu_accessible_vram: HeapInfo,
+    pub gtt: HeapInfo,
+}
+
 pub const DRM_IOCTL_AMDGPU_CTX: u32 = iowr(b'd', BASE + 0x02, size_of::<Ctx>());
 pub const DRM_IOCTL_AMDGPU_BO_LIST: u32 = iowr(b'd', BASE + 0x03, size_of::<BoListIn>());
 pub const DRM_IOCTL_AMDGPU_CS: u32 = iowr(b'd', BASE + 0x04, size_of::<Cs>());
@@ -343,8 +360,11 @@ pub const AMDGPU_INFO_VRAM_GTT: u32 = 0x14;
 pub const AMDGPU_INFO_READ_MMR_REG: u32 = 0x15;
 pub const AMDGPU_INFO_DEV_INFO: u32 = 0x16;
 pub const AMDGPU_INFO_VIS_VRAM_USAGE: u32 = 0x17;
+pub const AMDGPU_INFO_MEMORY: u32 = 0x19;
 pub const AMDGPU_FAMILY_AI: u32 = 141;
 pub const AMDGPU_FAMILY_CI: u32 = 120;
+/// Samsung Exynos Xclipse family reported by SM-A566E (s5e8855, Xclipse 540).
+pub const AMDGPU_FAMILY_XCLIPSE: u32 = 147;
 /// libdrm's amdgpu.h and amdgpu_internal.h
 pub const AMDGPU_TIMEOUT_INFINITE: u64 = u64::MAX;
 pub const AMDGPU_QUERY_FENCE_TIMEOUT_IS_ABSOLUTE: u64 = 1;

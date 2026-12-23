@@ -1,0 +1,59 @@
+# OneOS Gunyah: inject BT_HCI_TRANSPORT=H4:POSIX into /usr/sbin/bluetoothd's environment
+# (ported from OneiOS hosted 0087-bluetoothd-hci-transport.patch for native-EL1 XNU).
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6825,6 +6825,42 @@
+ 
+ 
+ /*
++ * OneOS Gunyah (ported from OneiOS hosted 0087): bluetoothd's HCI transport, by its environment.
++ * In a VM (/defaults/vmm-present), 24A446's /usr/sbin/bluetoothd powers on with transport-encoding 10,
++ * and BT_HCI_TRANSPORT=H4:POSIX keeps its HCI on /dev/btwake + com.apple.uart.sk.bluetooth.
++ */
++char oneios_bluetoothd_env[64];
++
++static int
++oneios_bluetoothd_env_add(struct image_params *imgp, int ptr_size)
++{
++	static const char path[] = "/usr/sbin/bluetoothd";
++	static const char key[] = "BT_HCI_TRANSPORT=";
++	int error;
++
++	if (oneios_bluetoothd_env[0] == '\0' || strcmp(imgp->ip_strings + strlen(EXECUTABLE_KEY), path) != 0) {
++		return 0;
++	}
++	for (char *s = imgp->ip_endargv; s < imgp->ip_strendp; s += strlen(s) + 1) {
++		if (strncmp(s, key, sizeof(key) - 1) == 0) {
++			printf("oneios-bt: bluetoothd's environment names it already, kept: %s\n", s);
++			return 0;
++		}
++	}
++	if ((error = exec_add_user_string(imgp, CAST_USER_ADDR_T(oneios_bluetoothd_env), UIO_SYSSPACE, TRUE)) != 0) {
++		printf("oneios-bt: %s not added to bluetoothd's environment: %d\n", oneios_bluetoothd_env, error);
++		return error;
++	}
++	if (imgp->ip_argspace < ptr_size) {
++		return E2BIG;
++	}
++	imgp->ip_argspace -= ptr_size;
++	imgp->ip_envc++;
++	printf("oneios-bt: bluetoothd gets %s (native Gunyah)\n", oneios_bluetoothd_env);
++	return 0;
++}
++
++/*
+  * exec_extract_strings
+  *
+  * Copy arguments and environment from user space into work area; we may
+@@ -7028,6 +7064,11 @@
+ 	if (error) {
+ 		goto bad;
+ 	}
++
++	error = oneios_bluetoothd_env_add(imgp, new_ptr_size);
++	if (error) {
++		goto bad;
++	}
+ 
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {

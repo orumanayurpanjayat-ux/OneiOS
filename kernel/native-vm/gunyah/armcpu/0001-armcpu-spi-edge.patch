@@ -1,0 +1,83 @@
+From: OneOS <oneos@local>
+Subject: [PATCH] ArmCpu: armcpu-spi-edge=1 for Gunyah edge SPIs and lock armcpu_spi_attach
+
+Serialize concurrent armcpu_spi_attach calls across parallel IOKit matching
+threads (preventing gSpi[used] / GICD_IGROUPR / GICD_ICFGR races), expand
+ARMCPU_SPI_SLOTS to 32, and honor boot-arg armcpu-spi-edge=1 so virtio-mmio
+SPIs are configured edge-triggered to match Gunyah --virtio-mmio-edge-irq.
+
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -32,6 +32,7 @@
+ volatile uint32_t armcpu_gic_boot[8];
+ volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];   // per logical core: architectural timer interrupts and SGI 0 taken
+ static bool gSpiIpi = false;                // boot-arg armcpu-spi-ipi=1: IPIs are software-pended SPIs 1008+core routed to that core (ICC_SGI1R_EL1 generates nothing on this board)
++static bool gSpiEdge = false;               // boot-arg armcpu-spi-edge=1: force attached device SPIs edge-triggered (Gunyah --virtio-mmio-edge-irq)
+ static bool gSelfIpi = false;               // boot-arg armcpu-self-ipi=1: every core sends itself SGI 0 from initCPU
+ volatile uint32_t armcpu_irq_phase = 0,armcpu_irq_id = 1023;
+ // IRQ drains (ArmCpu::interrupt takes interrupts until none is pending) that took more than 128, and the most one took. A burst
+@@ -218,10 +219,11 @@
+ // Group 1 non-secure, priority 0xa0, the given trigger and routed to the boot CPU (GICD_IROUTER, affinity routing is on),
+ // then enabled. The handler runs in the primary interrupt context, before the EOI, and must clear a level source.
+ // An SPI without a handler is counted and disabled instead of being acknowledged forever.
+-#define ARMCPU_SPI_SLOTS 16
++#define ARMCPU_SPI_SLOTS 32
+ struct ArmCpuSpi {uint32_t id; void (*handler) (void *); void *context; volatile uint64_t count;};
+ static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];
+ static volatile uint32_t gSpiUsed = 0;
++static uint32_t gSpiAttachLock = 0;
+ static uint64_t gBootAffinity = 0;
+ extern "C" {
+ volatile uint64_t armcpu_spi_unhandled = 0;
+@@ -423,6 +425,9 @@
+   unsigned spiIpi = 0;
+   PE_parse_boot_argn ("armcpu-spi-ipi", &spiIpi, sizeof (spiIpi));
+   gSpiIpi = spiIpi == 1;
++  unsigned spiEdge = 0;
++  PE_parse_boot_argn ("armcpu-spi-edge", &spiEdge, sizeof (spiEdge));
++  gSpiEdge = spiEdge == 1;
+   unsigned diagnostic = 0;
+   PE_parse_boot_argn("armcpu-diagnostics", &diagnostic, sizeof(diagnostic));
+   diagnosePower=diagnostic==1;
+@@ -878,18 +883,29 @@
+   if (gDist == 0 || armcpu_gic_ready == 0 || handler == nullptr) { return kIOReturnNotReady; }
+   const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
+   if (intid < 32 || intid >= 1020 || intid >= interrupts) { return kIOReturnBadArgument; }
++  while (__atomic_exchange_n (&gSpiAttachLock, 1U, __ATOMIC_ACQUIRE) != 0) { __asm__ volatile ("yield"); }
+   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+   for (uint32_t slot = 0; slot < used; slot++) {
+-    if (gSpi[slot].id == intid) { return kIOReturnExclusiveAccess; }
++    if (gSpi[slot].id == intid) {
++      __atomic_store_n (&gSpiAttachLock, 0U, __ATOMIC_RELEASE);
++      return kIOReturnExclusiveAccess;
++    }
++  }
++  if (used >= ARMCPU_SPI_SLOTS) {
++    __atomic_store_n (&gSpiAttachLock, 0U, __ATOMIC_RELEASE);
++    return kIOReturnNoResources;
+   }
+-  if (used >= ARMCPU_SPI_SLOTS) { return kIOReturnNoResources; }
+   const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32);
+   write32 (gDist, 0x180 + word, bit); // ICENABLER while it is reconfigured
+-  if (!waitClear (gDist, 0, 1U << 31)) { return kIOReturnTimeout; }
++  if (!waitClear (gDist, 0, 1U << 31)) {
++    __atomic_store_n (&gSpiAttachLock, 0U, __ATOMIC_RELEASE);
++    return kIOReturnTimeout;
++  }
+   write32 (gDist, 0x80 + word, read32 (gDist, 0x80 + word) | bit); // IGROUPR: group 1 (RAZ/WI if secure owns it)
+   *reinterpret_cast<volatile uint8_t *> (gDist + 0x400 + intid) = 0xa0;
++  const bool isEdge = edge || gSpiEdge;
+   const unsigned cfg = 0xc00 + (intid / 16) * 4, shift = (intid % 16) * 2 + 1;
+-  write32 (gDist, cfg, (read32 (gDist, cfg) & ~(1U << shift)) | ((edge ? 1U : 0U) << shift));
++  write32 (gDist, cfg, (read32 (gDist, cfg) & ~(1U << shift)) | ((isEdge ? 1U : 0U) << shift));
+   *reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid) = gBootAffinity;
+   gSpi[used] = {intid, handler, context, 0};
+   __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
+@@ -901,6 +917,7 @@
+                 (static_cast<uint32_t> (*reinterpret_cast<volatile uint8_t *> (gDist + 0x400 + intid)) << 8);
+   }
+   if (router != nullptr) { *router = *reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid); }
++  __atomic_store_n (&gSpiAttachLock, 0U, __ATOMIC_RELEASE);
+   return kIOReturnSuccess;
+ }
+ 

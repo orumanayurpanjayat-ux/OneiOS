@@ -22,7 +22,13 @@ fn jobs() -> Vec<(&'static str, Vec<(&'static str, P)>)> {
     let t = || P::Bool(true);
     vec![
         ("com.apple.SpringBoard", vec![("_PanicOnCrash", t())]),
-        ("com.apple.backboardd", vec![("_PanicOnCrash", t()), ("EnvironmentVariables", P::Dict(vec![("CA_EXAMPLE".into(), P::Str("1".into()))]))]),
+        (
+            "com.apple.backboardd",
+            vec![
+                ("_PanicOnCrash", t()),
+                ("EnvironmentVariables", P::Dict(vec![("CA_EXAMPLE".into(), P::Str("1".into()))])),
+            ],
+        ),
         ("com.apple.runningboardd", vec![]),
         ("com.apple.CommCenter", vec![]),
         ("com.apple.CommCenterMobileHelper", vec![]),
@@ -46,7 +52,13 @@ fn jobs() -> Vec<(&'static str, Vec<(&'static str, P)>)> {
         ("com.apple.example.unknownd", vec![]),
     ]
 }
-const FORCED: [&str; 5] = ["com.apple.analyticsd", "com.apple.OTATaskingAgent", "com.apple.mobile.softwareupdated", "com.apple.mobileactivationd", "com.apple.logd"];
+const FORCED: [&str; 5] = [
+    "com.apple.analyticsd",
+    "com.apple.OTATaskingAgent",
+    "com.apple.mobile.softwareupdated",
+    "com.apple.mobileactivationd",
+    "com.apple.logd",
+];
 
 fn put(path: &Path, data: &[u8]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -61,12 +73,28 @@ fn s(text: &str) -> P {
 }
 
 fn version_plist(build: &str, version: &str) -> Vec<u8> {
-    plist::dumps_xml(&d(vec![("ProductBuildVersion", s(build)), ("ProductName", s("iPhone OS")), ("ProductVersion", s(version))])).unwrap()
+    plist::dumps_xml(&d(vec![
+        ("ProductBuildVersion", s(build)),
+        ("ProductName", s("iPhone OS")),
+        ("ProductVersion", s(version)),
+    ]))
+    .unwrap()
 }
 
 /// fakeroot.make(top): the OS volume; its Data volume is top/private/var.
 fn make_root(top: &Path) {
-    for dir in ["System/Library/LaunchDaemons", "System/Library/Extensions", "System/Library/xpc", "System/Library/CoreServices", "sbin", "usr/libexec", "private/var/mobile/Library/Preferences", "private/var/root", "private/var/db", "private/preboot"] {
+    for dir in [
+        "System/Library/LaunchDaemons",
+        "System/Library/Extensions",
+        "System/Library/xpc",
+        "System/Library/CoreServices",
+        "sbin",
+        "usr/libexec",
+        "private/var/mobile/Library/Preferences",
+        "private/var/root",
+        "private/var/db",
+        "private/preboot",
+    ] {
         fs::create_dir_all(top.join(dir)).unwrap();
     }
     std::os::unix::fs::symlink("private/var", top.join("var")).unwrap();
@@ -74,14 +102,18 @@ fn make_root(top: &Path) {
     let mut daemons = P::dict();
     for (label, extra) in jobs() {
         let short = label.rsplit('.').next().unwrap();
-        let mut job = d(vec![("Label", s(label)), ("ProgramArguments", P::Array(vec![s(&format!("/usr/libexec/{short}"))]))]);
+        let mut job =
+            d(vec![("Label", s(label)), ("ProgramArguments", P::Array(vec![s(&format!("/usr/libexec/{short}"))]))]);
         for (k, v) in extra {
             job.set(k, v);
         }
         put(&top.join(format!("System/Library/LaunchDaemons/{label}.plist")), &plist::dumps_xml(&job).unwrap());
         daemons.set(&format!("/System/Library/LaunchDaemons/{label}.plist"), job);
     }
-    let cache = d(vec![("LaunchDaemons", daemons), ("Boot", d(vec![("/System/Library/xpc/boot.plist", d(vec![("Label", s("com.apple.example.boot"))]))]))]);
+    let cache = d(vec![
+        ("LaunchDaemons", daemons),
+        ("Boot", d(vec![("/System/Library/xpc/boot.plist", d(vec![("Label", s("com.apple.example.boot"))]))])),
+    ]);
     put(&top.join("System/Library/xpc/launchd.plist"), &plist::dumps_binary(&cache).unwrap());
     put(&top.join("sbin/launchd"), b"not a real launchd\n");
     let mut over = P::dict();
@@ -93,13 +125,32 @@ fn make_root(top: &Path) {
     }
     let jetsam = d(vec![(
         "Version4",
-        d(vec![("Daemon", d(vec![("Override", over), ("Default", P::dict())])), ("XPCService", d(vec![("Override", d(vec![("com.apple.example.xpc", d(vec![("DisableAllowed", P::Bool(false))]))]))]))]),
+        d(vec![
+            ("Daemon", d(vec![("Override", over), ("Default", P::dict())])),
+            (
+                "XPCService",
+                d(vec![("Override", d(vec![("com.apple.example.xpc", d(vec![("DisableAllowed", P::Bool(false))]))]))]),
+            ),
+        ]),
     )]);
-    put(&top.join(format!("System/Library/LaunchDaemons/com.apple.jetsamproperties.{TARGET}.plist")), &plist::dumps_binary(&jetsam).unwrap());
+    put(
+        &top.join(format!("System/Library/LaunchDaemons/com.apple.jetsamproperties.{TARGET}.plist")),
+        &plist::dumps_binary(&jetsam).unwrap(),
+    );
 }
 
 /// fakeroot.signed_macho: a minimal arm64 Mach-O with an embedded signature and one SHA-256 code directory.
 fn signed_macho(identifier: &str, arm64e: bool, page_shift: u8, payload: &[u8]) -> (Vec<u8>, String) {
+    signed_with_commands(identifier, arm64e, page_shift, payload, &[&[0x32, 24, 2, 27 << 16, 27 << 16, 0]])
+}
+
+fn signed_with_commands(
+    identifier: &str,
+    arm64e: bool,
+    page_shift: u8,
+    payload: &[u8],
+    commands: &[&[u32]],
+) -> (Vec<u8>, String) {
     let mut ident = identifier.as_bytes().to_vec();
     ident.push(0);
     let hash_offset = 44 + ident.len() as u32;
@@ -122,14 +173,16 @@ fn signed_macho(identifier: &str, arm64e: bool, page_shift: u8, payload: &[u8]) 
     }
     superblob.extend_from_slice(&directory);
     let mut build = Vec::new();
-    for v in [0x32u32, 24, 2, 27 << 16, 27 << 16, 0] {
-        build.extend_from_slice(&v.to_le_bytes());
+    for command in commands {
+        for word in *command {
+            build.extend_from_slice(&word.to_le_bytes());
+        }
     }
     let commands_size = build.len() as u32 + 16;
     let signature_offset = 32 + commands_size + payload.len() as u32;
     let mut data = Vec::new();
     let subtype = if arm64e { 0x8000_0002u32 } else { 0 };
-    for v in [0xFEEDFACFu32, 0x0100000C, subtype, 2, 2, commands_size, 0, 0] {
+    for v in [0xFEEDFACFu32, 0x0100000C, subtype, 2, commands.len() as u32 + 1, commands_size, 0, 0] {
         data.extend_from_slice(&v.to_le_bytes());
     }
     data.extend_from_slice(&build);
@@ -165,7 +218,8 @@ impl Drop for Case {
 fn tmpdir(name: &str) -> PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let base = std::env::temp_dir().canonicalize().unwrap();
-    let dir = base.join(format!("oneios-tweaks-test-{}-{}-{name}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let dir =
+        base.join(format!("oneios-tweaks-test-{}-{}-{name}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -203,7 +257,11 @@ impl Case {
 
     /// `apply`, as cli.main(argv); the status (0, or 1 with the error in `log`).
     fn apply_in(&mut self, layout: &str, args: &[&str]) -> i32 {
-        let mut argv: Vec<String> = ["--root", &self.root.to_string_lossy(), "--out", &self.out.to_string_lossy(), "--layout", layout].iter().map(|s| s.to_string()).collect();
+        let mut argv: Vec<String> =
+            ["--root", &self.root.to_string_lossy(), "--out", &self.out.to_string_lossy(), "--layout", layout]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
         if layout == "sealed" {
             argv.extend(["--data".to_string(), self.data.to_string_lossy().into_owned()]);
         }
@@ -236,7 +294,15 @@ impl Case {
     }
     fn entry(&self, volume: &str, path: &str) -> Value {
         let m = self.read("tweaks.manifest.json");
-        let found: Vec<Value> = m.get("entries").unwrap().as_list().unwrap().iter().filter(|e| str_of(e, "volume") == volume && str_of(e, "path") == path).cloned().collect();
+        let found: Vec<Value> = m
+            .get("entries")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .filter(|e| str_of(e, "volume") == volume && str_of(e, "path") == path)
+            .cloned()
+            .collect();
         assert_eq!(found.len(), 1, "{volume}:{path}");
         found.into_iter().next().unwrap()
     }
@@ -303,18 +369,46 @@ fn policy_the_policy_does_not_contradict_itself() {
     assert!(!chosen.iter().any(|l| d.keep.contains(l)));
     assert!(!chosen.iter().any(|l| d.idle.iter().any(|(i, _)| i == l)));
     // vphone's base list of 134, less generativeexperiencesd (kept) and the four OTA jobs (replace)
-    // analyticsd (2026-11-12), navd (2026-11-22) and duetexpertd (2026-11-23) went to keep; 16 to telemetry (2026-11-23), with
+    // analyticsd (2026-11-12), navd (2026-11-22), duetexpertd (2026-11-23) and email.maild (2026-11-29) went to keep;
+    // 16 to telemetry (2026-11-23), with
     // osanalyticshelper and its second job, osanalyticshelper.agent (0094)
-    assert_eq!(d.group("base").unwrap().labels.len(), 110);
+    assert_eq!(d.group("base").unwrap().labels.len(), 109);
     assert_eq!(d.group("telemetry").unwrap().labels.len(), 18);
-    for label in ["com.apple.SpringBoard", "com.apple.backboardd", "com.apple.CommCenter", "com.apple.sleepd", "com.apple.generativeexperiencesd", "com.apple.bluetoothd", "com.apple.locationd", "com.apple.navd", "com.apple.duetexpertd"] {
+    for label in [
+        "com.apple.SpringBoard",
+        "com.apple.backboardd",
+        "com.apple.CommCenter",
+        "com.apple.sleepd",
+        "com.apple.generativeexperiencesd",
+        "com.apple.bluetoothd",
+        "com.apple.locationd",
+        "com.apple.navd",
+        "com.apple.duetexpertd",
+        "com.apple.email.maild",
+    ] {
         assert!(d.keep.contains(label), "{label}");
     }
     // on by default: replace, hardware (aned) and the crash loops; base, extra and signin run since 2026-11-23
-    for label in ["com.apple.watchdogd", "com.apple.mobile.softwareupdated", "com.apple.aned", "com.apple.aonsensed", "com.apple.prngseedd", "com.apple.osanalytics.osanalyticshelper"] {
+    for label in [
+        "com.apple.watchdogd",
+        "com.apple.mobile.softwareupdated",
+        "com.apple.aned",
+        "com.apple.aonsensed",
+        "com.apple.prngseedd",
+        "com.apple.osanalytics.osanalyticshelper",
+    ] {
         assert!(chosen.iter().any(|l| l == label), "{label}");
     }
-    for label in ["com.apple.nfcd", "com.apple.seld", "com.apple.momentsd", "com.apple.coreduetd", "com.apple.fairplayd.H2", "com.apple.identityservicesd", "com.apple.weatherd", "com.apple.followupd"] {
+    for label in [
+        "com.apple.nfcd",
+        "com.apple.seld",
+        "com.apple.momentsd",
+        "com.apple.coreduetd",
+        "com.apple.fairplayd.H2",
+        "com.apple.identityservicesd",
+        "com.apple.weatherd",
+        "com.apple.followupd",
+    ] {
         assert!(!chosen.iter().any(|l| l == label), "{label}");
     }
     // what costs a feature is off unless asked for
@@ -330,7 +424,8 @@ fn policy_the_policy_does_not_contradict_itself() {
 
 /// A patch of the hosted series, as text.
 fn hosted_patch(name: &str) -> String {
-    std::fs::read_to_string(format!("{}/../../../../kernel/patches/oneios-hosted/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    std::fs::read_to_string(format!("{}/../../../../kernel/patches/oneios-hosted/{name}", env!("CARGO_MANIFEST_DIR")))
+        .unwrap()
 }
 
 /// The labels of a C string list `NAME[] =` ... `;` as a patch adds it ("+" lines).
@@ -352,23 +447,38 @@ fn policy_the_kernels_enable_list_is_what_the_policy_runs_again() {
         .filter_map(|l| l.split('"').nth(1).map(|s| s.trim_end_matches(',').to_string()))
         .collect();
     let mut kernel: Vec<String> =
-        patch_list(&hosted_patch("0092-enable-jobs-policy.patch"), "oneios_jobs_enable_default").into_iter().filter(|l| !removed.contains(l)).collect();
+        patch_list(&hosted_patch("0092-enable-jobs-policy.patch"), "oneios_jobs_enable_default")
+            .into_iter()
+            .filter(|l| !removed.contains(l))
+            .collect();
     kernel.sort();
     let d = config::daemons(None).unwrap();
     let telemetry = d.group("telemetry").unwrap();
     assert!(telemetry.default, "telemetry is on by default");
     let mut gone = removed.clone();
     gone.sort();
-    let mut want_gone: Vec<String> =
-        telemetry.labels.iter().filter(|l| !l.starts_with("com.apple.osanalytics.osanalyticshelper")).cloned().collect();
+    let mut want_gone: Vec<String> = telemetry
+        .labels
+        .iter()
+        .filter(|l| !l.starts_with("com.apple.osanalytics.osanalyticshelper"))
+        .cloned()
+        .collect();
     want_gone.sort();
     assert_eq!(gone, want_gone, "0093 takes out of 0092's list the telemetry jobs it had (osanalyticshelper and its agent job were never in it)");
-    let mut want: Vec<String> = ["base", "extra", "signin"].iter().flat_map(|g| d.group(g).unwrap().labels.clone()).collect();
+    let mut want: Vec<String> =
+        ["base", "extra", "signin"].iter().flat_map(|g| d.group(g).unwrap().labels.clone()).collect();
     for g in ["base", "extra", "signin"] {
         assert!(!d.group(g).unwrap().default, "{g} is off by default");
     }
-    // kept since the seeds that disabled them: analyticsd (0044), navd (0083), duetexpertd (0092); fairplayd.H2 left hardware
-    for label in ["com.apple.analyticsd", "com.apple.navd", "com.apple.duetexpertd", "com.apple.fairplayd.H2"] {
+    // kept since the seeds that disabled them: analyticsd (0044), navd (0083), duetexpertd and email.maild (0092); fairplayd.H2
+    // left hardware
+    for label in [
+        "com.apple.analyticsd",
+        "com.apple.navd",
+        "com.apple.duetexpertd",
+        "com.apple.email.maild",
+        "com.apple.fairplayd.H2",
+    ] {
         want.push(label.to_string());
     }
     want.sort();
@@ -392,7 +502,8 @@ fn policy_the_kernels_disable_list_is_the_loops_and_the_telemetry() {
     assert!(kernel.join(",").len() < 1024, "0093's buffer is 1024 bytes");
     kernel.sort();
     let d = config::daemons(None).unwrap();
-    let mut want: Vec<String> = ["loops", "telemetry"].iter().flat_map(|g| d.group(g).unwrap().labels.clone()).collect();
+    let mut want: Vec<String> =
+        ["loops", "telemetry"].iter().flat_map(|g| d.group(g).unwrap().labels.clone()).collect();
     want.sort();
     assert_eq!(kernel, want);
     let chosen: Vec<String> = d.selected(&[], &[], &[]).unwrap().into_iter().map(|(l, _)| l).collect();
@@ -402,7 +513,8 @@ fn policy_the_kernels_disable_list_is_the_loops_and_the_telemetry() {
 
 #[test]
 fn policy_a_policy_that_disables_what_it_keeps_is_refused() {
-    let raw: toml::Table = "[keep]\nlabels = ['a']\n[replace.labels]\n[group.g]\nlabels = ['a']\nsource = 's'\n".parse().unwrap();
+    let raw: toml::Table =
+        "[keep]\nlabels = ['a']\n[replace.labels]\n[group.g]\nlabels = ['a']\nsource = 's'\n".parse().unwrap();
     assert!(config::Daemons::from_toml(&raw).is_err());
 }
 
@@ -410,13 +522,25 @@ fn policy_a_policy_that_disables_what_it_keeps_is_refused() {
 fn policy_the_device_is_an_iphone_at_3x_in_portrait() {
     let d = config::device(None, None).unwrap();
     let g = |t: &str, k: &str| d.get(t).unwrap().get(k).cloned().unwrap();
-    assert_eq!((str_of(d.get("device").unwrap(), "product"), str_of(d.get("device").unwrap(), "device_class")), ("iPhone18,2".into(), "iPhone".into()));
-    assert_eq!((g("display", "scale"), str_of(d.get("display").unwrap(), "orientation")), (Value::Int(3), "portrait".into()));
+    assert_eq!(
+        (str_of(d.get("device").unwrap(), "product"), str_of(d.get("device").unwrap(), "device_class")),
+        ("iPhone18,2".into(), "iPhone".into())
+    );
+    assert_eq!(
+        (g("display", "scale"), str_of(d.get("display").unwrap(), "orientation")),
+        (Value::Int(3), "portrait".into())
+    );
     let disp = d.get("display").unwrap();
     assert_eq!((int_of(disp, "width"), int_of(disp, "height"), int_of(disp, "refresh_hz")), (1440, 3120, 120));
     assert_eq!(g("display", "points"), Value::List(vec![Value::Int(480), Value::Int(1040)]));
     let adt = d.get("adt").unwrap();
-    assert_eq!((int_of(adt.get("chosen").unwrap(), "display-scale"), int_of(adt.get("product").unwrap(), "artwork-scale-factor")), (3, 3));
+    assert_eq!(
+        (
+            int_of(adt.get("chosen").unwrap(), "display-scale"),
+            int_of(adt.get("product").unwrap(), "artwork-scale-factor")
+        ),
+        (3, 3)
+    );
     assert_eq!(int_of(adt.get("product").unwrap(), "artwork-device-subtype"), 2868);
 }
 
@@ -427,10 +551,29 @@ fn policy_the_ui_scale_is_one_value_everywhere() {
     assert_eq!((int_of(disp, "width"), int_of(disp, "height"), int_of(disp, "scale")), (1440, 3120, 2));
     assert_eq!(disp.get("points").cloned().unwrap(), Value::List(vec![Value::Int(720), Value::Int(1560)]));
     let adt = d.get("adt").unwrap();
-    assert_eq!((int_of(adt.get("chosen").unwrap(), "display-scale"), int_of(adt.get("product").unwrap(), "artwork-scale-factor")), (2, 2));
+    assert_eq!(
+        (
+            int_of(adt.get("chosen").unwrap(), "display-scale"),
+            int_of(adt.get("product").unwrap(), "artwork-scale-factor")
+        ),
+        (2, 2)
+    );
     let expect = d.get("mobilegestalt").unwrap().get("expect").unwrap();
-    assert_eq!((str_of(expect, "main-screen-width"), str_of(expect, "main-screen-height"), str_of(expect, "main-screen-scale")), ("1440".into(), "3120".into(), "2".into()));
-    assert_eq!(str_of(config::device(None, Some(3)).unwrap().get("mobilegestalt").unwrap().get("expect").unwrap(), "main-screen-scale"), "3");
+    assert_eq!(
+        (
+            str_of(expect, "main-screen-width"),
+            str_of(expect, "main-screen-height"),
+            str_of(expect, "main-screen-scale")
+        ),
+        ("1440".into(), "3120".into(), "2".into())
+    );
+    assert_eq!(
+        str_of(
+            config::device(None, Some(3)).unwrap().get("mobilegestalt").unwrap().get("expect").unwrap(),
+            "main-screen-scale"
+        ),
+        "3"
+    );
     assert!(config::device(None, Some(4)).is_err());
     assert_eq!(str_of(adt.get("product").unwrap(), "artwork-device-idiom"), "phone");
     assert!(adt.get("absent").unwrap().get("baseband").is_some());
@@ -442,7 +585,10 @@ fn policy_every_preference_names_its_source() {
     let prefs = config::prefs(None).unwrap();
     assert!(prefs.iter().all(|p| !p.source.is_empty()));
     let groups: std::collections::BTreeSet<&str> = prefs.iter().map(|p| p.group.as_str()).collect();
-    assert_eq!(groups.into_iter().collect::<Vec<_>>(), ["awake", "coreanimation", "dictation", "migration", "setup", "visuals", "watchdogs"]);
+    assert_eq!(
+        groups.into_iter().collect::<Vec<_>>(),
+        ["awake", "coreanimation", "dictation", "migration", "setup", "visuals", "watchdogs"]
+    );
 }
 
 // ---------------------------------------------------------------- Sealed
@@ -478,14 +624,34 @@ fn sealed_disabled_jobs_go_to_the_data_volume_as_roots_file() {
     jobs.sort();
     assert_eq!(jobs, keys(&disabled));
     // iOS 27's DisableAllowed = false: said, since a sealed root cannot change it (the kernel answers it: hosted 0098)
-    assert_eq!(strs(lp.get("force_enabled").unwrap()), ["com.apple.OTATaskingAgent", "com.apple.mobile.softwareupdated"]);
+    assert_eq!(
+        strs(lp.get("force_enabled").unwrap()),
+        ["com.apple.OTATaskingAgent", "com.apple.mobile.softwareupdated"]
+    );
     // labels the fake root does not have are reported, not written
     let r = c.read("report.json");
-    let missing = r.get("results").unwrap().as_list().unwrap().iter().find(|r| str_of(r, "item") == "jobs not in this root").unwrap().clone();
+    let missing = r
+        .get("results")
+        .unwrap()
+        .as_list()
+        .unwrap()
+        .iter()
+        .find(|r| str_of(r, "item") == "jobs not in this root")
+        .unwrap()
+        .clone();
     assert!(strs(missing.get("labels").unwrap()).contains(&"com.apple.aonsensed".to_string()));
     assert!(disabled.get("com.apple.aonsensed").is_none());
     // nothing kept is disabled, and a job the policy does not know stays
-    for label in ["com.apple.SpringBoard", "com.apple.CommCenter", "com.apple.sleepd", "com.apple.example.unknownd", "com.apple.generativeexperiencesd", "com.apple.biometrickitd", "com.apple.nfcd", "com.apple.coreduetd"] {
+    for label in [
+        "com.apple.SpringBoard",
+        "com.apple.CommCenter",
+        "com.apple.sleepd",
+        "com.apple.example.unknownd",
+        "com.apple.generativeexperiencesd",
+        "com.apple.biometrickitd",
+        "com.apple.nfcd",
+        "com.apple.coreduetd",
+    ] {
         assert!(disabled.get(label).is_none(), "{label}");
     }
 }
@@ -493,7 +659,10 @@ fn sealed_disabled_jobs_go_to_the_data_volume_as_roots_file() {
 #[test]
 fn sealed_an_override_already_there_stays() {
     let mut c = Case::new("override-stays");
-    put(&c.data.join("db/com.apple.xpc.launchd/disabled.plist"), &plist::dumps_xml(&d(vec![("com.example.theirs", P::Bool(true)), ("com.example.on", P::Bool(false))])).unwrap());
+    put(
+        &c.data.join("db/com.apple.xpc.launchd/disabled.plist"),
+        &plist::dumps_xml(&d(vec![("com.example.theirs", P::Bool(true)), ("com.example.on", P::Bool(false))])).unwrap(),
+    );
     c.apply(&[]);
     let disabled = read_plist(&c.data, "db/com.apple.xpc.launchd/disabled.plist");
     assert!(matches!(disabled.get("com.example.theirs"), Some(P::Bool(true))));
@@ -504,7 +673,18 @@ fn sealed_an_override_already_there_stays() {
 #[test]
 fn sealed_groups_keep_and_disable_by_hand() {
     let mut c = Case::new("groups");
-    c.apply(&["--group", "extra", "--no-group", "replace", "--keep", "com.apple.momentsd", "--disable", "com.apple.CommCenter", "--disable", "com.apple.example.unknownd"]);
+    c.apply(&[
+        "--group",
+        "extra",
+        "--no-group",
+        "replace",
+        "--keep",
+        "com.apple.momentsd",
+        "--disable",
+        "com.apple.CommCenter",
+        "--disable",
+        "com.apple.example.unknownd",
+    ]);
     let disabled = read_plist(&c.data, "db/com.apple.xpc.launchd/disabled.plist");
     assert!(disabled.get("com.apple.watchdogd").is_none()); // --no-group replace
     assert!(disabled.get("com.apple.nfcd").is_none()); // base is off by default
@@ -522,19 +702,62 @@ fn sealed_preferences_are_seeded_with_owners_and_the_build() {
     c.apply(&[]);
     let prefs = "mobile/Library/Preferences/";
     let pb = read_plist(&c.data, &format!("{prefs}com.apple.purplebuddy.plist"));
-    assert!(plist::py_eq(&pb, &d(vec![("SetupDone", P::Bool(true)), ("SetupFinishedAllSteps", P::Bool(true)), ("SetupVersion", P::Int(11)), ("daemonizeNeedsToRun", P::Bool(false))])));
+    assert!(plist::py_eq(
+        &pb,
+        &d(vec![
+            ("SetupDone", P::Bool(true)),
+            ("SetupFinishedAllSteps", P::Bool(true)),
+            ("SetupVersion", P::Int(11)),
+            ("daemonizeNeedsToRun", P::Bool(false))
+        ])
+    ));
     let migration = read_plist(&c.data, &format!("{prefs}com.apple.migration.plist"));
     assert_eq!(migration.get("LastSystemVersion").and_then(P::as_str), Some(BUILD));
-    assert!(plist::py_eq(migration.get("DMLastMigrationResults").unwrap(), &d(vec![("buildVersion", s(BUILD)), ("success", P::Bool(true))])));
+    assert!(plist::py_eq(
+        migration.get("DMLastMigrationResults").unwrap(),
+        &d(vec![("buildVersion", s(BUILD)), ("success", P::Bool(true))])
+    ));
     let sb = read_plist(&c.data, &format!("{prefs}com.apple.springboard.plist"));
     assert!(matches!(sb.get("FBLaunchWatchdogScale"), Some(P::Real(f)) if *f == 4.0));
     assert!(matches!(sb.get("BKNoWatchdogs"), Some(P::Bool(true))));
     assert!(matches!(sb.get("SBMinimumLockscreenIdleTime"), Some(P::Int(2147483647))));
-    assert!(plist::py_eq(sb.get("FBLaunchWatchdogExceptions").unwrap(), &d(vec![("com.apple.purplebuddy", P::Real(100.0))])));
-    for path in [format!("{prefs}com.apple.backboardd.plist"), format!("{prefs}.GlobalPreferences.plist"), "root/Library/Preferences/com.apple.backboardd.plist".into(), "preferences/.GlobalPreferences.plist".into()] {
+    assert!(plist::py_eq(
+        sb.get("FBLaunchWatchdogExceptions").unwrap(),
+        &d(vec![
+            ("com.apple.MercuryPoster", P::Real(100.0)),
+            ("com.apple.NanoUniverse.AegirProxyApp.AegirPoster", P::Real(100.0)),
+            ("com.apple.Posters.WeatherPosterApp.WeatherPoster", P::Real(100.0)),
+            ("com.apple.WallpaperKit.CollectionsPoster", P::Real(100.0)),
+            ("com.apple.purplebuddy", P::Real(100.0)),
+        ]),
+    ));
+    for domain in ["com.apple.frontboard.plist", "com.apple.PosterBoard.plist"] {
+        let p = read_plist(&c.data, &format!("{prefs}{domain}"));
+        assert!(matches!(p.get("BKNoWatchdogs"), Some(P::Bool(true))), "{domain}");
+        assert!(matches!(p.get("FBLaunchWatchdogScale"), Some(P::Real(f)) if *f == 4.0), "{domain}");
+        for bundle in [
+            "com.apple.WallpaperKit.CollectionsPoster",
+            "com.apple.NanoUniverse.AegirProxyApp.AegirPoster",
+            "com.apple.Posters.WeatherPosterApp.WeatherPoster",
+        ] {
+            assert!(
+                matches!(p.get("FBLaunchWatchdogExceptions").and_then(|e| e.get(bundle)), Some(P::Real(f)) if *f == 100.0),
+                "{domain}: {bundle}"
+            );
+        }
+    }
+    for path in [
+        format!("{prefs}com.apple.backboardd.plist"),
+        format!("{prefs}.GlobalPreferences.plist"),
+        "root/Library/Preferences/com.apple.backboardd.plist".into(),
+        "preferences/.GlobalPreferences.plist".into(),
+    ] {
         assert!(matches!(read_plist(&c.data, &path).get("CAEnableDeepFramebuffer"), Some(P::Bool(false))), "{path}");
     }
-    assert!(matches!(read_plist(&c.data, &format!("{prefs}com.apple.coreanimation.plist")).get("CAEnableMedina"), Some(P::Bool(false))));
+    assert!(matches!(
+        read_plist(&c.data, &format!("{prefs}com.apple.coreanimation.plist")).get("CAEnableMedina"),
+        Some(P::Bool(false))
+    ));
     // the offline dictation status: an empty dictionary, so AssistantServices caches it (hosted 0083 for older stores)
     let assistant = read_plist(&c.data, &format!("{prefs}com.apple.assistant.support.plist"));
     assert!(plist::py_eq(assistant.get("Offline Dictation Status").unwrap(), &d(vec![])), "{assistant:?}");
@@ -548,7 +771,10 @@ fn sealed_preferences_are_seeded_with_owners_and_the_build() {
     // Reduce Motion only when asked
     assert!(!c.data.join(format!("{prefs}com.apple.Accessibility.plist")).exists());
     c.apply(&["--lighter-visuals", "--no-awake"]);
-    assert!(matches!(read_plist(&c.data, &format!("{prefs}com.apple.Accessibility.plist")).get("ReduceMotionEnabled"), Some(P::Bool(true))));
+    assert!(matches!(
+        read_plist(&c.data, &format!("{prefs}com.apple.Accessibility.plist")).get("ReduceMotionEnabled"),
+        Some(P::Bool(true))
+    ));
     assert_eq!(c.states()["preferences: awake"], "off");
 }
 
@@ -556,7 +782,11 @@ fn sealed_preferences_are_seeded_with_owners_and_the_build() {
 fn sealed_keys_of_somebody_else_stay_and_a_broken_file_is_not_written_over() {
     let mut c = Case::new("theirs");
     let path = c.data.join("mobile/Library/Preferences");
-    put(&path.join("com.apple.springboard.plist"), &plist::dumps_xml(&d(vec![("SBIconVisibility", P::Bool(true)), ("FBLaunchWatchdogScale", P::Int(20))])).unwrap());
+    put(
+        &path.join("com.apple.springboard.plist"),
+        &plist::dumps_xml(&d(vec![("SBIconVisibility", P::Bool(true)), ("FBLaunchWatchdogScale", P::Int(20))]))
+            .unwrap(),
+    );
     c.apply(&[]);
     let sb = read_plist(&c.data, "mobile/Library/Preferences/com.apple.springboard.plist");
     assert!(matches!(sb.get("SBIconVisibility"), Some(P::Bool(true))));
@@ -568,18 +798,79 @@ fn sealed_keys_of_somebody_else_stay_and_a_broken_file_is_not_written_over() {
 }
 
 #[test]
+fn sealed_and_rw_jetsam_limits_are_raised() {
+    let mut c = Case::new("jetsam-sealed");
+    c.apply(&[]);
+    assert_eq!(c.states()["jetsam limits"], "applied");
+    let overlay = read_plist(&c.data, launchd::SUPPLEMENTAL_JETSAM);
+    let d_over = overlay.get("Version4").unwrap().get("Daemon").unwrap().get("Override").unwrap();
+    let x_over = overlay.get("Version4").unwrap().get("XPCService").unwrap().get("Override").unwrap();
+    assert!(plist::py_eq(
+        d_over.get("com.apple.iconservices.iconservicesagent").unwrap(),
+        &d(vec![("ActiveSoftMemoryLimit", P::Int(128)), ("InactiveHardMemoryLimit", P::Int(128))]),
+    ));
+    assert!(plist::py_eq(
+        d_over.get("com.apple.MapKit.SnapshotService").unwrap(),
+        &d(vec![("ActiveSoftMemoryLimit", P::Int(128)), ("InactiveHardMemoryLimit", P::Int(128))]),
+    ));
+    assert!(plist::py_eq(
+        x_over.get("com.apple.MapKit.SnapshotService").unwrap(),
+        &d(vec![("ActiveSoftMemoryLimit", P::Int(128)), ("InactiveHardMemoryLimit", P::Int(128))]),
+    ));
+    let e = c.entry("data", launchd::SUPPLEMENTAL_JETSAM);
+    assert_eq!((int_of(&e, "uid"), int_of(&e, "gid"), str_of(&e, "mode")), (0, 0, "0644".into()));
+    let jo = c.contract().get("launch_policy").unwrap().get("jetsam_overrides").cloned().unwrap();
+    assert_eq!(str_of(&jo, "path"), launchd::SUPPLEMENTAL_JETSAM_GUEST);
+    assert!(strs(jo.get("labels").unwrap()).contains(&"com.apple.iconservices.iconservicesagent".to_string()));
+    // Second run is idempotent ("kept").
+    c.apply(&[]);
+    assert_eq!(c.states()["jetsam limits"], "kept");
+
+    // In rw layout, limits are raised in com.apple.jetsamproperties.*.plist without lowering higher stock values.
+    let mut rw = Case::new("jetsam-rw");
+    let v54_path = rw.root.join("System/Library/LaunchDaemons/com.apple.jetsamproperties.V54.plist");
+    let mut v54 = read_plist(&rw.root, "System/Library/LaunchDaemons/com.apple.jetsamproperties.V54.plist");
+    v54.get_mut("Version4").unwrap().get_mut("Daemon").unwrap().get_mut("Override").unwrap().set(
+        "com.apple.iconservices.iconservicesagent",
+        d(vec![("ActiveSoftMemoryLimit", P::Int(15)), ("InactiveHardMemoryLimit", P::Int(256))]),
+    );
+    fs::write(&v54_path, plist::dumps_binary(&v54).unwrap()).unwrap();
+    assert_eq!(rw.apply_in("rw", &[]), 0, "{}", rw.log);
+    let after = read_plist(&rw.root, "System/Library/LaunchDaemons/com.apple.jetsamproperties.V54.plist");
+    let after_over = after.get("Version4").unwrap().get("Daemon").unwrap().get("Override").unwrap();
+    let icon = after_over.get("com.apple.iconservices.iconservicesagent").unwrap();
+    assert!(matches!(icon.get("ActiveSoftMemoryLimit"), Some(P::Int(128))));
+    assert!(matches!(icon.get("InactiveHardMemoryLimit"), Some(P::Int(256)))); // never lowered
+    let mapkit = after_over.get("com.apple.MapKit.SnapshotService").unwrap();
+    assert!(matches!(mapkit.get("ActiveSoftMemoryLimit"), Some(P::Int(128))));
+    assert!(matches!(mapkit.get("InactiveHardMemoryLimit"), Some(P::Int(128))));
+}
+
+#[test]
 fn sealed_a_second_run_changes_nothing() {
     let mut c = Case::new("second-run");
     let (helpers, _) = c.helpers();
     let h = helpers.to_string_lossy().into_owned();
     c.apply(&["--helpers", &h]);
-    let entries = |c: &Case| -> Vec<Value> { c.read("tweaks.manifest.json").get("entries").unwrap().as_list().unwrap().iter().filter(|e| str_of(e, "path") != REPORT).cloned().collect() };
+    let entries = |c: &Case| -> Vec<Value> {
+        c.read("tweaks.manifest.json")
+            .get("entries")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .filter(|e| str_of(e, "path") != REPORT)
+            .cloned()
+            .collect()
+    };
     let (first, manifest) = (digest(&c.data), entries(&c));
     c.apply(&["--helpers", &h]);
     assert_eq!(digest(&c.data), first);
     assert_eq!(entries(&c), manifest);
     let states = c.states();
-    for item in ["disabled.plist", "preferences: setup", "preferences: coreanimation", "data layout", "CoreLocation flags"] {
+    for item in
+        ["disabled.plist", "preferences: setup", "preferences: coreanimation", "data layout", "CoreLocation flags"]
+    {
         assert_eq!(states[item], "kept", "{item}");
     }
 }
@@ -591,7 +882,13 @@ fn sealed_corelocation_cohorts_are_off_on_the_data_volume() {
     put(&c.data.join(flags), &plist::dumps_xml(&d(vec![("Somebody", d(vec![("Enabled", P::Bool(true))]))])).unwrap());
     c.apply(&[]);
     let have = read_plist(&c.data, flags);
-    assert!(plist::py_eq(&have, &d(vec![("Somebody", d(vec![("Enabled", P::Bool(true))])), ("CLAutoCohort", d(vec![("Enabled", P::Bool(false))]))])));
+    assert!(plist::py_eq(
+        &have,
+        &d(vec![
+            ("Somebody", d(vec![("Enabled", P::Bool(true))])),
+            ("CLAutoCohort", d(vec![("Enabled", P::Bool(false))]))
+        ])
+    ));
     assert!(fs::read(c.data.join(flags)).unwrap().starts_with(b"<?xml"), "XML, as the kernel (hosted 0048) reads it");
     assert_eq!(c.states()["CoreLocation flags"], "applied");
     // the sealed root keeps Apple's defaults and gets no ExtensionKit flag
@@ -602,7 +899,10 @@ fn sealed_corelocation_cohorts_are_off_on_the_data_volume() {
 fn sealed_the_data_layout() {
     let mut c = Case::new("layout");
     let cache = "containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches";
-    put(&c.data.join(cache).join("com.apple.MobileGestalt.plist"), &plist::dumps_xml(&d(vec![("CacheExtra", d(vec![("h9jDsbgj7xIVeIQ8S3/X3Q", s("iPad17,3"))]))])).unwrap());
+    put(
+        &c.data.join(cache).join("com.apple.MobileGestalt.plist"),
+        &plist::dumps_xml(&d(vec![("CacheExtra", d(vec![("h9jDsbgj7xIVeIQ8S3/X3Q", s("iPad17,3"))]))])).unwrap(),
+    );
     c.apply(&[]);
     assert!(!c.data.join(cache).join("com.apple.MobileGestalt.plist").exists());
     // the swap files' folder (XNU's /private/var/vm/swapfileN), root 0755 as the kernel (hosted 0057) makes it
@@ -618,7 +918,10 @@ fn sealed_the_data_layout() {
     // no keybag unless asked: UniXNU's key store wants the folder empty
     assert_eq!(fs::read_dir(c.data.join("keybags")).unwrap().count(), 0);
     c.apply(&["--plain-keybag"]);
-    assert!(plist::py_eq(&read_plist(&c.data, "keybags/systembag.kb"), &d(vec![("KeyBagKeys", P::Data(b"SWEET".to_vec()))])));
+    assert!(plist::py_eq(
+        &read_plist(&c.data, "keybags/systembag.kb"),
+        &d(vec![("KeyBagKeys", P::Data(b"SWEET".to_vec()))])
+    ));
     assert_eq!(str_of(&c.entry("data", "keybags/systembag.kb"), "mode"), "0600");
 }
 
@@ -628,7 +931,10 @@ fn sealed_our_services_and_the_trust_list() {
     let (helpers, hashes) = c.helpers();
     c.apply(&["--helpers", &helpers.to_string_lossy()]);
     let base = c.data.join("oneios");
-    let mut enabled: Vec<String> = fs::read_dir(base.join("enabled")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    let mut enabled: Vec<String> = fs::read_dir(base.join("enabled"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
     enabled.sort();
     assert_eq!(enabled, ["bootstat", "dropbear", "identity"]);
     let conf = fs::read_to_string(base.join("services.d/dropbear.conf")).unwrap();
@@ -652,7 +958,10 @@ fn sealed_our_services_and_the_trust_list() {
     assert_eq!(paths, want_paths);
     assert!(files.iter().all(|f| f.get("warnings").unwrap().as_list().unwrap().is_empty()));
     let manager = c.contract().get("launch_policy").unwrap().get("service_manager").cloned().unwrap();
-    assert_eq!((str_of(&manager, "path"), manager.get("present").cloned()), ("/private/var/oneios/bin/oneios-init".into(), Some(Value::Bool(true))));
+    assert_eq!(
+        (str_of(&manager, "path"), manager.get("present").cloned()),
+        ("/private/var/oneios/bin/oneios-init".into(), Some(Value::Bool(true)))
+    );
     assert!(fs::read_to_string(base.join("roottweak-report.txt")).unwrap().contains("layout sealed"));
 }
 
@@ -664,7 +973,10 @@ fn sealed_without_helpers_the_services_are_placed_and_nothing_is_enabled() {
     assert_eq!(fs::read_dir(base.join("enabled")).unwrap().count(), 0);
     assert!(base.join("services.d/bootstat.conf").is_file());
     assert_eq!(c.states()["oneios-init"], "off");
-    assert_eq!(c.contract().get("launch_policy").unwrap().get("service_manager").unwrap().get("present").cloned(), Some(Value::Bool(false)));
+    assert_eq!(
+        c.contract().get("launch_policy").unwrap().get("service_manager").unwrap().get("present").cloned(),
+        Some(Value::Bool(false))
+    );
     assert!(c.read("owner-trust.json").get("cdhashes").unwrap().as_list().unwrap().is_empty());
 }
 
@@ -678,8 +990,12 @@ fn sealed_a_helper_that_is_not_signed_or_not_arm64e() {
     assert!(c.log.contains("not a Mach-O"), "{}", c.log);
     let (helpers, _) = c.helpers_named(&["oneios-init", "oneios-bootstat", "oneios-mg", "dropbear"], false, 14);
     c.apply(&["--helpers", &helpers.to_string_lossy()]);
-    let warnings = strs(c.read("owner-trust.json").get("files").unwrap().as_list().unwrap()[0].get("warnings").unwrap());
-    assert!(warnings.iter().any(|w| w.contains("not arm64e")) && warnings.iter().any(|w| w.contains("16384")), "{warnings:?}");
+    let warnings =
+        strs(c.read("owner-trust.json").get("files").unwrap().as_list().unwrap()[0].get("warnings").unwrap());
+    assert!(
+        warnings.iter().any(|w| w.contains("not arm64e")) && warnings.iter().any(|w| w.contains("16384")),
+        "{warnings:?}"
+    );
 }
 
 fn bundle(top: &Path, info: P) -> (PathBuf, Vec<String>) {
@@ -718,15 +1034,31 @@ fn sealed_the_metal_plugin_goes_to_the_addon_view() {
     fs::write(b.join("oneios-target"), format!("iPhone18,2 {BUILD}\n")).unwrap();
     c.apply(&["--metal-plugin", &bs]);
     let base = c.data.join("oneios/addons/Extensions");
-    let mut names: Vec<String> = fs::read_dir(&base).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    let mut names: Vec<String> =
+        fs::read_dir(&base).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     names.sort();
     assert_eq!(names, ["NativeAdrenoMetal.bundle", "NativeAdrenoMetal.clients", "NativeAdrenoMetal.publish"]);
-    assert_eq!(str_of(&c.entry("data", "oneios/addons/Extensions/NativeAdrenoMetal.bundle/oneios-target"), "mode"), "0644");
-    assert_eq!(fs::read_to_string(base.join("NativeAdrenoMetal.clients")).unwrap(), "WidgetRenderer_Default\n*Poster*\niconservicesagent\nSBRendererService\n");
-    assert_eq!(str_of(&c.entry("data", "oneios/addons/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"), "mode"), "0755");
-    assert_eq!(str_of(&c.entry("data", "oneios/addons/Extensions/NativeAdrenoMetal.bundle/Info.plist"), "mode"), "0644");
+    assert_eq!(
+        str_of(&c.entry("data", "oneios/addons/Extensions/NativeAdrenoMetal.bundle/oneios-target"), "mode"),
+        "0644"
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("NativeAdrenoMetal.clients")).unwrap(),
+        "WidgetRenderer_Default\n*Poster*\niconservicesagent\nSBRendererService\n"
+    );
+    assert_eq!(
+        str_of(&c.entry("data", "oneios/addons/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"), "mode"),
+        "0755"
+    );
+    assert_eq!(
+        str_of(&c.entry("data", "oneios/addons/Extensions/NativeAdrenoMetal.bundle/Info.plist"), "mode"),
+        "0644"
+    );
     let contract = c.contract();
-    assert_eq!(str_of(&contract.get("addon_mounts").unwrap().as_list().unwrap()[0], "over"), "/System/Library/Extensions");
+    assert_eq!(
+        str_of(&contract.get("addon_mounts").unwrap().as_list().unwrap()[0], "over"),
+        "/System/Library/Extensions"
+    );
     assert_eq!(str_of(contract.get("metal").unwrap(), "principal_class"), "NativeAdrenoMetalDevice");
     hashes.sort();
     assert_eq!(strs(c.read("owner-trust.json").get("cdhashes").unwrap()), hashes);
@@ -751,10 +1083,61 @@ fn sealed_the_camera_plugin_goes_to_the_mediacapture_view() {
     assert_eq!(c.states()["camera plugin"], "applied");
     assert_eq!(str_of(&c.entry("data", "oneios/addons/MediaCapture/H9ISP.mediacapture"), "mode"), "0755");
     let contract = c.contract();
-    let mount = contract.get("addon_mounts").unwrap().as_list().unwrap().iter().find(|m| str_of(m, "over") == "/System/Library/MediaCapture").cloned().unwrap();
+    let mount = contract
+        .get("addon_mounts")
+        .unwrap()
+        .as_list()
+        .unwrap()
+        .iter()
+        .find(|m| str_of(m, "over") == "/System/Library/MediaCapture")
+        .cloned()
+        .unwrap();
     assert_eq!(str_of(&mount, "source"), "/private/var/oneios/addons/MediaCapture");
     assert_eq!(str_of(contract.get("camera").unwrap(), "symbol"), "H9ISPCaptureDeviceCreate");
     assert!(strs(c.read("owner-trust.json").get("cdhashes").unwrap()).contains(&cdhash));
+}
+
+#[test]
+fn sealed_camera_compatible_format_seeds_only_a_missing_choice() {
+    const PATH: &str = "mobile/Library/Preferences/com.apple.camera.plist";
+    const FORMAT: &str = "CAMUserPreferenceCaptureEncodingBehavior";
+    const MIGRATION: &str = "CAMUserPreferenceDidPerformSpatialOverCaptureHighEfficiencyUpgrade";
+    let mut c = Case::new("camera-format");
+    let file = c.data.join(PATH);
+    let folder = c.top.join("camera");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("H9ISP.mediacapture"), signed("com.oneios.H9ISP").0).unwrap();
+    let f = folder.to_str().unwrap();
+    c.apply_fails(&["--camera-plugin", f, "--camera-most-compatible"]); // fixture's unsupported 24A999 build
+    put(&c.root.join("System/Library/CoreServices/SystemVersion.plist"), &version_plist("24A446", "27.0.1"));
+    c.apply_fails(&["--camera-most-compatible"]);
+    c.apply_fails(&["--camera-plugin", f, "--camera-most-compatible", "--only", "version"]);
+    assert_eq!(fs::read_dir(&c.data).unwrap().count(), 0, "invalid flags must fail before modifying the Data tree");
+    assert!(!c.out.exists(), "invalid flags must not create output");
+    c.apply(&["--camera-plugin", f]);
+    assert!(!file.exists(), "normal image builds leave Camera formats alone");
+
+    let args = ["--camera-plugin", f, "--camera-most-compatible"];
+    c.apply(&args);
+    let fresh = read_plist(&c.data, PATH);
+    assert!(matches!(fresh.get(FORMAT), Some(P::Int(1))));
+
+    let mut prefs = P::dict();
+    prefs.set("UnrelatedCameraSetting", P::Bool(true));
+    fs::write(&file, plist::dumps_binary(&prefs).unwrap()).unwrap();
+    c.apply(&args);
+    let seeded = read_plist(&c.data, PATH);
+    assert!(matches!(seeded.get(FORMAT), Some(P::Int(1))));
+    assert!(matches!(seeded.get(MIGRATION), Some(P::Bool(true))));
+    assert!(matches!(seeded.get("UnrelatedCameraSetting"), Some(P::Bool(true))));
+    assert_eq!(str_of(&c.entry("data", PATH), "mode"), "0600");
+    let mut explicit = seeded;
+    explicit.set(FORMAT, P::Int(0));
+    explicit.set(MIGRATION, P::Bool(false));
+    let saved = plist::dumps_binary(&explicit).unwrap();
+    fs::write(&file, &saved).unwrap();
+    c.apply(&args);
+    assert_eq!(fs::read(&file).unwrap(), saved, "never rewrite an existing choice or migration marker");
 }
 
 #[test]
@@ -773,8 +1156,12 @@ fn sealed_the_app_cryptex_is_carried_on_the_data_volume() {
     assert!(!base.join("App/.fseventsd").exists());
     assert!(base.join("OS/System").is_dir() && base.join("OS/usr").is_dir());
     assert_eq!(str_of(&c.entry("data", "oneios/preboot/Cryptexes/App/usr/libexec/exampled"), "mode"), "0755");
-    let mounts: Vec<String> = c.contract().get("addon_mounts").unwrap().as_list().unwrap().iter().map(|m| str_of(m, "over")).collect();
-    assert_eq!(mounts, ["/private/preboot", "/private/preboot/Cryptexes/OS/System", "/private/preboot/Cryptexes/OS/usr"]);
+    let mounts: Vec<String> =
+        c.contract().get("addon_mounts").unwrap().as_list().unwrap().iter().map(|m| str_of(m, "over")).collect();
+    assert_eq!(
+        mounts,
+        ["/private/preboot", "/private/preboot/Cryptexes/OS/System", "/private/preboot/Cryptexes/OS/usr"]
+    );
 }
 
 #[test]
@@ -783,7 +1170,10 @@ fn sealed_the_contract_names_the_iphone() {
     c.apply(&[]);
     let k = c.contract();
     let root = k.get("adt").unwrap().get("root").unwrap();
-    assert_eq!((str_of(root, "model"), str_of(root, "target-type"), strs(root.get("compatible").unwrap())), ("iPhone18,2".into(), "V54".into(), vec!["V54AP".to_string(), "iPhone18,2".into(), "AppleARM".into()]));
+    assert_eq!(
+        (str_of(root, "model"), str_of(root, "target-type"), strs(root.get("compatible").unwrap())),
+        ("iPhone18,2".into(), "V54".into(), vec!["V54AP".to_string(), "iPhone18,2".into(), "AppleARM".into()])
+    );
     assert_eq!(str_of(k.get("app_cryptex").unwrap(), "image"), "app.img");
     assert_eq!(int_of(k.get("adt").unwrap().get("chosen").unwrap(), "display-scale"), 3);
     assert_eq!(str_of(k.get("adt").unwrap().get("product").unwrap(), "artwork-device-idiom"), "phone");
@@ -802,22 +1192,32 @@ fn sealed_scale_2_reaches_the_contract_the_seed_and_xnuhost() {
     assert_eq!((int_of(disp, "width"), int_of(disp, "height"), int_of(disp, "scale")), (1440, 3120, 2));
     assert_eq!(disp.get("points").cloned().unwrap(), Value::List(vec![Value::Int(720), Value::Int(1560)]));
     let adt = k.get("adt").unwrap();
-    assert_eq!((int_of(adt.get("chosen").unwrap(), "display-scale"), int_of(adt.get("product").unwrap(), "artwork-scale-factor")), (2, 2));
+    assert_eq!(
+        (
+            int_of(adt.get("chosen").unwrap(), "display-scale"),
+            int_of(adt.get("product").unwrap(), "artwork-scale-factor")
+        ),
+        (2, 2)
+    );
     let expect = fs::read_to_string(c.data.join("oneios/identity.expect")).unwrap();
     for line in ["main-screen-scale=2\n", "main-screen-width=1440\n", "main-screen-height=3120\n"] {
         assert!(expect.contains(line), "{line}");
     }
     let conf = fs::read_to_string(c.out.join("xnuhost.conf")).unwrap();
-    assert_eq!(conf.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), ["scale=2"]);
+    assert_eq!(conf.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), ["scale=2", "pen=auto"]);
     assert!(disp.get("scale_note").is_some());
     assert!(adt.get("required").unwrap().get("chosen/unique-chip-id").is_some());
     // the two nodes of Apple's tree that must stay out: the modem, and the fstab that names volumes this layout has not
-    let mut absent: Vec<String> = adt.get("absent").unwrap().as_dict().unwrap().iter().map(|(k, _)| k.clone()).collect();
+    let mut absent: Vec<String> =
+        adt.get("absent").unwrap().as_dict().unwrap().iter().map(|(k, _)| k.clone()).collect();
     absent.sort();
     assert_eq!(absent, ["baseband", "filesystems/fstab"]);
     assert!(str_of(adt.get("absent").unwrap(), "filesystems/fstab").contains("exits 66"));
     let o = k.get("launch_policy").unwrap().get("override").unwrap();
-    assert_eq!((str_of(o, "path"), str_of(o, "owner"), str_of(o, "mode")), ("/private/var/db/com.apple.xpc.launchd/disabled.plist".into(), "root:wheel".into(), "0644".into()));
+    assert_eq!(
+        (str_of(o, "path"), str_of(o, "owner"), str_of(o, "mode")),
+        ("/private/var/db/com.apple.xpc.launchd/disabled.plist".into(), "root:wheel".into(), "0644".into())
+    );
     assert_eq!((str_of(&k, "layout"), str_of(&k, "build")), ("sealed".into(), BUILD.into()));
     assert!(k.get("kernel_args").unwrap().as_list().unwrap().is_empty());
     assert!(k.get("kernel_features").unwrap().as_list().unwrap().iter().any(|f| str_of(f, "name") == "key-store"));
@@ -827,18 +1227,67 @@ fn sealed_scale_2_reaches_the_contract_the_seed_and_xnuhost() {
 #[test]
 fn sealed_refusals() {
     let mut c = Case::new("refusals");
-    fs::write(c.root.join("System/Library/CoreServices/SystemVersion.plist"), version_plist("23F84", "26.5.2")).unwrap();
+    fs::write(c.root.join("System/Library/CoreServices/SystemVersion.plist"), version_plist("23F84", "26.5.2"))
+        .unwrap();
     c.apply_fails(&[]);
     assert!(c.log.contains("--any-version"), "{}", c.log);
     assert_eq!(fs::read_dir(&c.data).unwrap().count(), 0);
     c.apply(&["--any-version"]);
-    assert_eq!(read_plist(&c.data, "mobile/Library/Preferences/com.apple.migration.plist").get("LastSystemVersion").and_then(P::as_str), Some("23F84"));
+    assert_eq!(
+        read_plist(&c.data, "mobile/Library/Preferences/com.apple.migration.plist")
+            .get("LastSystemVersion")
+            .and_then(P::as_str),
+        Some("23F84")
+    );
     // not a root at all
     let empty = c.top.join("empty");
     fs::create_dir(&empty).unwrap();
     c.root = empty;
     c.apply_fails(&[]);
     assert!(c.log.contains("not an iOS root"), "{}", c.log);
+}
+
+#[test]
+fn sealed_listed_builds_24b156_and_24c69_apply_without_any_version() {
+    // Issue #442: iOS 27.3 (24C69) and iOS 27.2.1 (24B156) are listed in device-iphone18,2.toml [builds], so
+    // `make-image`'s tweaks step accepts them without `--any-version`.
+    for (build, version, scale_offset) in [("24B156", "27.2.1", "0x3f9d6f4"), ("24C69", "27.3", "0x3fd8e44")] {
+        let mut c = Case::new(&format!("listed-{build}"));
+        fs::write(c.root.join("System/Library/CoreServices/SystemVersion.plist"), version_plist(build, version))
+            .unwrap();
+        c.apply(&[]);
+        let report = fs::read_to_string(c.out.join("report.txt")).unwrap();
+        assert!(
+            report.contains(&format!(
+                "kept      version: iPhone OS {version} ({build}), a build the device profile lists"
+            )),
+            "{report}"
+        );
+        let contract = c.contract();
+        assert_eq!(str_of(&contract, "build"), build);
+        assert!(
+            str_of(contract.get("display").unwrap(), "scale_note").contains(scale_offset),
+            "scale_note should cite {build}'s QuartzCore offset {scale_offset}"
+        );
+    }
+
+    // Mismatched ProductVersion for a listed build is still refused without --any-version.
+    let mut bad = Case::new("listed-24C69-mismatch");
+    fs::write(bad.root.join("System/Library/CoreServices/SystemVersion.plist"), version_plist("24C69", "27.2.1"))
+        .unwrap();
+    bad.apply_fails(&[]);
+    assert!(bad.log.contains("--any-version"), "{}", bad.log);
+
+    // 24C69 also accepts --camera-most-compatible with a signed guest camera plug-in.
+    let mut cam = Case::new("listed-24C69-camera");
+    let folder = cam.top.join("camera");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("H9ISP.mediacapture"), signed("com.oneios.H9ISP").0).unwrap();
+    fs::write(cam.root.join("System/Library/CoreServices/SystemVersion.plist"), version_plist("24C69", "27.3"))
+        .unwrap();
+    cam.apply(&["--camera-plugin", folder.to_str().unwrap(), "--camera-most-compatible"]);
+    let prefs = read_plist(&cam.data, "mobile/Library/Preferences/com.apple.camera.plist");
+    assert!(matches!(prefs.get("CAMUserPreferenceCaptureEncodingBehavior"), Some(P::Int(1))));
 }
 
 #[test]
@@ -866,6 +1315,8 @@ fn sealed_20f66_gets_the_16_userland_boot_args() {
         assert!(conf.contains(part), "{part}");
     }
     assert!(!conf.contains("text-fixup=keybagd"));
+    // The A56's 16.5 image never claimed the pen: no pen=auto there.
+    assert!(!conf.contains("pen=auto"), "{conf}");
 }
 
 // ---------------------------------------------------------------- Hook
@@ -900,17 +1351,33 @@ fn hook_the_image_hook_speaks_api_1() {
     let before = digest(&c.root);
     hook::run_hook(&hook::Hook::from_env(&env_of(&env), None).unwrap()).unwrap();
     assert_eq!(digest(&c.root), before);
-    let mut names: Vec<String> = fs::read_dir(overlay.join("userland")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    let mut names: Vec<String> = fs::read_dir(overlay.join("userland"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
     names.sort();
-    assert_eq!(names, ["boot-contract.json", "owner-trust.json", "report.json", "report.txt", "tweaks.manifest.json", "xnuhost.conf"]);
-    assert!(fs::read_to_string(overlay.join("userland/xnuhost.conf")).unwrap().contains("scale=2\n"));
+    assert_eq!(
+        names,
+        ["boot-contract.json", "owner-trust.json", "report.json", "report.txt", "tweaks.manifest.json", "xnuhost.conf"]
+    );
+    let conf = fs::read_to_string(overlay.join("userland/xnuhost.conf")).unwrap();
+    assert!(conf.contains("scale=2\n"));
+    // The S Pen stays on across a rebuilt image (docs/hardware.md 7f): xnuhost's pen=auto, safe on a phone without one.
+    assert!(conf.contains("pen=auto\n"), "{conf}");
     let summary = json::load(&info).unwrap();
     assert!(summary.get("first_start_unpacker").unwrap().is_null());
-    let rules: HashMap<String, String> = fs::read_to_string(&owners).unwrap().lines().map(|l| l.split_once('\t').map(|(a, b)| (a.to_string(), b.to_string())).unwrap()).collect();
+    let rules: HashMap<String, String> = fs::read_to_string(&owners)
+        .unwrap()
+        .lines()
+        .map(|l| l.split_once('\t').map(|(a, b)| (a.to_string(), b.to_string())).unwrap())
+        .collect();
     assert_eq!(rules["db/com.apple.xpc.launchd/disabled.plist"], "0\t0\t0644");
     assert_eq!(rules["mobile/Library/Preferences/com.apple.springboard.plist"], "501\t501\t0600");
     assert_eq!(rules["tmp"], "0\t0\t1777");
-    assert_eq!((str_of(&summary, "layout"), int_of(&summary, "disabled_jobs"), str_of(&summary, "build")), ("sealed".into(), 3, BUILD.into())); // the replace jobs of the fake root (base and extra run since 2026-11-23)
+    assert_eq!(
+        (str_of(&summary, "layout"), int_of(&summary, "disabled_jobs"), str_of(&summary, "build")),
+        ("sealed".into(), 3, BUILD.into())
+    ); // the replace jobs of the fake root (base and extra run since 2026-11-23)
     assert!(strs(summary.get("off").unwrap()).iter().any(|l| l.starts_with("oneios-init")));
     assert!(read_plist(&c.data, "db/com.apple.xpc.launchd/disabled.plist").get("com.apple.momentsd").is_none());
     // with built helpers: the first-start unpacker goes to the overlay, not into the seed, and is trusted
@@ -968,7 +1435,10 @@ fn hook_the_hook_checks_the_plug_ins_build_record() {
     assert_eq!(strs(json::load(overlay.join("userland/owner-trust.json")).unwrap().get("cdhashes").unwrap()), sorted);
     let metal = json::load(&info_file).unwrap().get("metal_plugin").cloned().unwrap();
     assert_eq!(metal.get("placed").cloned(), Some(Value::Bool(true)));
-    assert_eq!((str_of(&metal, "target"), str_of(&metal, "sdk"), str_of(&metal, "record")), (format!("iPhone18,2 {BUILD}"), "26.5".into(), "NativeAdrenoMetal.build.json".into()));
+    assert_eq!(
+        (str_of(&metal, "target"), str_of(&metal, "sdk"), str_of(&metal, "record")),
+        (format!("iPhone18,2 {BUILD}"), "26.5".into(), "NativeAdrenoMetal.build.json".into())
+    );
     assert_eq!(strs(metal.get("cdhashes").unwrap()), sorted);
     // a bundle that is not the one its record describes stops the build
     let mut other = vec![hashes[0].clone(), "00".repeat(20)];
@@ -985,7 +1455,10 @@ fn cache_of(c: &Case) -> P {
 }
 
 fn job<'a>(cache: &'a P, label: &str) -> Option<(String, &'a P)> {
-    launchd::jobs(cache).into_iter().find(|(l, _, _)| l == label).map(|(_, g, k)| (k.clone(), cache.get(&g).unwrap().get(&k).unwrap()))
+    launchd::jobs(cache)
+        .into_iter()
+        .find(|(l, _, _)| l == label)
+        .map(|(_, g, k)| (k.clone(), cache.get(&g).unwrap().get(&k).unwrap()))
 }
 
 #[test]
@@ -999,17 +1472,33 @@ fn rw_the_launchd_cache_and_the_jetsam_properties_are_edited() {
         assert!(job(&cache, label).is_some(), "{label}"); // base and extra run since 2026-11-23
     }
     assert!(job(&cache, "com.apple.analyticsd").is_some()); // kept: its clients spin without it
-    for label in ["com.apple.SpringBoard", "com.apple.CommCenter", "com.apple.example.unknownd", "com.apple.example.boot"] {
+    for label in
+        ["com.apple.SpringBoard", "com.apple.CommCenter", "com.apple.example.unknownd", "com.apple.example.boot"]
+    {
         assert!(job(&cache, label).is_some(), "{label}");
     }
     // our manager is a launchd job whose program is on the root file system
     let (key, init) = job(&cache, "com.oneios.init").unwrap();
     assert_eq!(key, "/System/Library/LaunchDaemons/com.oneios.init.plist");
-    assert!(plist::py_eq(init.get("ProgramArguments").unwrap(), &P::Array(vec![s("/usr/libexec/oneios-init"), s("/private/var/oneios")])));
-    assert!(init.get("RunAtLoad").unwrap().truthy() && init.get("KeepAlive").unwrap().truthy() && init.get("UserName").and_then(P::as_str) == Some("root"));
+    assert!(plist::py_eq(
+        init.get("ProgramArguments").unwrap(),
+        &P::Array(vec![s("/usr/libexec/oneios-init"), s("/private/var/oneios")])
+    ));
+    assert!(
+        init.get("RunAtLoad").unwrap().truthy()
+            && init.get("KeepAlive").unwrap().truthy()
+            && init.get("UserName").and_then(P::as_str) == Some("root")
+    );
     assert!(plist::py_eq(&read_plist(&c.root, "System/Library/LaunchDaemons/com.oneios.init.plist"), init));
     assert_eq!(str_of(&c.entry("root", "usr/libexec/oneios-init"), "mode"), "0755");
-    assert!(c.read("owner-trust.json").get("files").unwrap().as_list().unwrap().iter().any(|f| str_of(f, "path") == "/usr/libexec/oneios-init"));
+    assert!(c
+        .read("owner-trust.json")
+        .get("files")
+        .unwrap()
+        .as_list()
+        .unwrap()
+        .iter()
+        .any(|f| str_of(f, "path") == "/usr/libexec/oneios-init"));
     // a crash loop does not restart the guest
     let (_, sb) = job(&cache, "com.apple.SpringBoard").unwrap();
     assert!(sb.get("_PanicOnCrash").is_none());
@@ -1022,7 +1511,9 @@ fn rw_the_launchd_cache_and_the_jetsam_properties_are_edited() {
     assert!(plist::py_eq(over.get("com.apple.analyticsd").unwrap(), &d(vec![("ActiveSoftMemoryLimit", P::Int(10))])));
     assert!(launchd::forced(&jetsam).is_empty());
     // the Data tree is the root's /private/var; the edited cache needs the boot argument
-    assert!(read_plist(&c.root, "private/var/db/com.apple.xpc.launchd/disabled.plist").get("com.apple.watchdogd").is_some());
+    assert!(read_plist(&c.root, "private/var/db/com.apple.xpc.launchd/disabled.plist")
+        .get("com.apple.watchdogd")
+        .is_some());
     let ek = read_plist(&c.root, "private/var/preferences/FeatureFlags/Domain/ExtensionKit.plist");
     assert!(matches!(ek.get("enforce_xpc_cache_code_signing").and_then(|f| f.get("Enabled")), Some(P::Bool(false))));
     let k = c.contract();
@@ -1047,17 +1538,36 @@ fn rw_recover_on_crash_can_stay() {
     let mut c = Case::new("rw-recover");
     assert_eq!(c.apply_in("rw", &["--keep-recover-on-crash"]), 0, "{}", c.log);
     let jetsam = read_plist(&c.root, "System/Library/LaunchDaemons/com.apple.jetsamproperties.V54.plist");
-    assert!(matches!(jetsam.get("Version4").unwrap().get("Daemon").unwrap().get("Override").unwrap().get("com.apple.backboardd").unwrap().get("RecoverOnCrash"), Some(P::Bool(true))));
+    assert!(matches!(
+        jetsam
+            .get("Version4")
+            .unwrap()
+            .get("Daemon")
+            .unwrap()
+            .get("Override")
+            .unwrap()
+            .get("com.apple.backboardd")
+            .unwrap()
+            .get("RecoverOnCrash"),
+        Some(P::Bool(true))
+    ));
 }
 
 #[test]
 fn rw_staged_apps_and_the_plugin_go_into_the_root() {
     let mut c = Case::new("rw-staged");
-    put(&c.root.join("private/var/staged_system_apps/Example.app/Info.plist"), &plist::dumps_xml(&d(vec![("CFBundleIdentifier", s("com.example.app"))])).unwrap());
+    put(
+        &c.root.join("private/var/staged_system_apps/Example.app/Info.plist"),
+        &plist::dumps_xml(&d(vec![("CFBundleIdentifier", s("com.example.app"))])).unwrap(),
+    );
     fs::create_dir_all(c.root.join("Applications")).unwrap();
     let b = c.top.join("NativeAdrenoMetal.bundle");
     fs::create_dir_all(&b).unwrap();
-    fs::write(b.join("Info.plist"), plist::dumps_xml(&d(vec![("CFBundleExecutable", s("NativeAdrenoMetal"))])).unwrap()).unwrap();
+    fs::write(
+        b.join("Info.plist"),
+        plist::dumps_xml(&d(vec![("CFBundleExecutable", s("NativeAdrenoMetal"))])).unwrap(),
+    )
+    .unwrap();
     fs::write(b.join("NativeAdrenoMetal"), signed("com.oneios.test").0).unwrap();
     assert_eq!(c.apply_in("rw", &["--metal-plugin", &b.to_string_lossy(), "--metal-plugin-unchecked"]), 0, "{}", c.log);
     assert!(c.root.join("Applications/Example.app/Info.plist").is_file());
@@ -1084,7 +1594,9 @@ fn trees_links_are_followed_inside_the_tree_only() {
     tree.write(&mut m, "escape/b.txt", b"b", (0, 0), 0o644, None).unwrap();
     tree.write(&mut m, "abs/c.txt", b"c", (0, 0), 0o644, None).unwrap();
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
-    for path in [tree.host("escape/b.txt").unwrap(), tree.host("abs/c.txt").unwrap(), tree.host("../../etc/passwd").unwrap()] {
+    for path in
+        [tree.host("escape/b.txt").unwrap(), tree.host("abs/c.txt").unwrap(), tree.host("../../etc/passwd").unwrap()]
+    {
         assert!(path.starts_with(&tree_top) && path != tree_top, "{}", path.display());
     }
     assert!(Tree::new(&tree_top, "root", true).unwrap().write(&mut m, "x", b"x", (0, 0), 0o644, None).is_err());
@@ -1096,7 +1608,8 @@ fn trees_merge_keeps_types_apart() {
     let top = tmpdir("merge");
     let tree = Tree::new(&top, "data", false).unwrap();
     let mut m = Manifest::default();
-    tree.write_plist(&mut m, "p.plist", &d(vec![("a", P::Int(1)), ("b", P::Bool(true))]), (0, 0), 0o644, true, None).unwrap();
+    tree.write_plist(&mut m, "p.plist", &d(vec![("a", P::Int(1)), ("b", P::Bool(true))]), (0, 0), 0o644, true, None)
+        .unwrap();
     let values = vec![("a".to_string(), P::Int(1)), ("b".to_string(), P::Int(1)), ("c".to_string(), P::Int(2))];
     assert_eq!(tree.merge_plist(&mut m, "p.plist", &values, (0, 0), 0o644, true, None).unwrap(), ["b", "c"]);
     assert!(tree.merge_plist(&mut m, "p.plist", &values, (0, 0), 0o644, true, None).unwrap().is_empty());
@@ -1136,7 +1649,10 @@ fn bootcheck_a_disabled_job_that_ran_is_a_problem_unless_launchd_may_not_disable
     booted(&mut c, "2026-11-10 14:12:00.000000 (system/com.apple.watchdogd) <Notice>: service state: spawning\n2026-11-10 14:12:01.000000 (system/com.apple.OTATaskingAgent [70]) <Notice>: service state: spawning\n");
     let (lines, problems) = bootcheck::check(&c.data, Some(&c.root), true);
     assert_eq!(problems, ["1 disabled jobs were started: com.apple.watchdogd"]);
-    assert!(lines.contains(&"run although disabled (DisableAllowed = false): com.apple.OTATaskingAgent".to_string()), "{lines:?}");
+    assert!(
+        lines.contains(&"run although disabled (DisableAllowed = false): com.apple.OTATaskingAgent".to_string()),
+        "{lines:?}"
+    );
     // without the OS volume's files only launchd's own line says a job may not be disabled
     let (_, problems) = bootcheck::check(&c.data, None, true);
     assert_eq!(problems, ["2 disabled jobs were started: com.apple.OTATaskingAgent, com.apple.watchdogd"]);
@@ -1166,11 +1682,41 @@ fn bootcheck_no_log_and_the_command() {
     booted(&mut c, "");
     let (lines, _) = bootcheck::check(&c.data, Some(&c.root), true);
     assert!(lines.iter().any(|l| l.contains("the policy is in force")));
-    let status = oneios_tweaks::run(&["boot-check".into(), "--data".into(), c.data.to_string_lossy().into_owned(), "--root".into(), c.root.to_string_lossy().into_owned(), "--ignore-owner".into()]);
+    let status = oneios_tweaks::run(&[
+        "boot-check".into(),
+        "--data".into(),
+        c.data.to_string_lossy().into_owned(),
+        "--root".into(),
+        c.root.to_string_lossy().into_owned(),
+        "--ignore-owner".into(),
+    ]);
     assert_eq!(status, 0);
 }
 
 // ---------------------------------------------------------------- MachO
+
+#[test]
+fn macho_legacy_ios_version_and_unrelated_data_in_code() {
+    let legacy = [0x25, 16, 0x0009_0301, 0x000a_0000];
+    let modern = [0x32, 24, 7, 0x0011_0200, 0x0012_0000, 0];
+    let version = |commands: &[&[u32]]| {
+        let slice = macho::describe(&signed_with_commands("legacy", true, 12, b"code", commands).0).unwrap().remove(0);
+        (slice.platform, slice.minos)
+    };
+    assert_eq!(version(&[&legacy]), (Some("ios".to_owned()), Some("9.3".to_owned())));
+    assert_eq!(version(&[&[0x29, 16, 0, 0]]), (None, None));
+    let simulator = (Some("iossimulator".to_owned()), Some("17.2".to_owned()));
+    assert_eq!(version(&[&modern, &legacy]), simulator);
+    assert_eq!(version(&[&legacy, &modern]), simulator);
+}
+
+#[test]
+fn macho_rejects_truncated_version_commands() {
+    for command in [&[0x25, 8][..], &[0x25, 64, 0, 0], &[0x32, 16, 2, 0]] {
+        let data = signed_with_commands("legacy", true, 12, b"code", &[command]).0;
+        assert!(macho::describe(&data).is_err());
+    }
+}
 
 #[test]
 fn macho_the_cdhash_is_the_hash_of_the_code_directory() {
@@ -1178,7 +1724,18 @@ fn macho_the_cdhash_is_the_hash_of_the_code_directory() {
     let slices = macho::describe(&data).unwrap();
     assert_eq!(slices.len(), 1);
     let s = &slices[0];
-    assert_eq!((s.cdhash.as_str(), s.identifier.as_str(), s.arch.as_str(), s.page_size, s.adhoc, s.platform.as_deref(), s.minos.as_deref()), (cdhash.as_str(), "com.example.tool", "arm64e", 4096, true, Some("ios"), Some("27.0")));
+    assert_eq!(
+        (
+            s.cdhash.as_str(),
+            s.identifier.as_str(),
+            s.arch.as_str(),
+            s.page_size,
+            s.adhoc,
+            s.platform.as_deref(),
+            s.minos.as_deref()
+        ),
+        (cdhash.as_str(), "com.example.tool", "arm64e", 4096, true, Some("ios"), Some("27.0"))
+    );
     assert_eq!(cdhash.len(), 40);
     let (_, other) = signed_macho("com.example.tool", true, 12, b"other code");
     assert_ne!(cdhash, other);
@@ -1189,7 +1746,9 @@ fn macho_fat_files_and_files_that_are_not_signed() {
     let (a, hash_a) = signed("a");
     let (b, hash_b) = signed_macho("b", false, 12, b"code");
     let mut fat = Vec::new();
-    for v in [0xCAFEBABEu32, 2, 0x0100000C, 2, 48, a.len() as u32, 0, 0x0100000C, 0, 48 + a.len() as u32, b.len() as u32, 0] {
+    for v in
+        [0xCAFEBABEu32, 2, 0x0100000C, 2, 48, a.len() as u32, 0, 0x0100000C, 0, 48 + a.len() as u32, b.len() as u32, 0]
+    {
         fat.extend_from_slice(&v.to_be_bytes());
     }
     fat.extend_from_slice(&a);

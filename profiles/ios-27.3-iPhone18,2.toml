@@ -1,0 +1,170 @@
+# OneiOS firmware fetch profile for iPhone18,2 (V54AP, T8150), iOS 27.3 (24C69).
+# ZIP metadata checked on 2026-12-16 with oneios-tool image check-ipsw.
+# Component digests come from Apple's v54ap BuildManifest. The IPSW URL,
+# size and whole-file SHA-256 come from the index in ipsw.metadata.
+# AEA BuildManifest digests are distinct from archive and plain image hashes.
+# See docs/image-format.md, "Profile".
+
+schema = 1
+
+[os]
+name = "ios-27.3-24C69-iPhone18,2"
+version = "27.3"
+build = "24C69"
+device = "iPhone18,2"
+board = "v54ap"
+platform = "t8150"
+chip_id = 0x8150
+board_id = 0x0E
+arch = "arm64e"
+
+[ipsw]
+url = "https://updates.cdn-apple.com/2026FallFCS/3ec21fa9-1dfa-4f6b-be41-f33b7b00321f/iPhone18,2_27.3_24C69_Restore.ipsw"
+size = 13380082944
+# The fetch checks each selected member individually. This SHA-256 covers the entire IPSW.
+sha256 = "e6c343ab55cfa4b09e4bedead31469382b47296d7d9b589aefd3ccd0c7df1e2b"
+metadata = "https://api.ipsw.me/v4/device/iPhone18,2?type=ipsw"
+variant = "Customer Erase Install (IPSW)"
+# Reserve space for the AEA archives and their decrypted images.
+need_gib = 32
+
+[[member]]
+role = "os"
+component = "OS"
+path = "141-82188-100.dmg.aea"
+size = 9395240960
+crc32 = "0814bff8"
+sha256 = "599ca70520d121eb15b7ec22eecd6cc13c10b3385db7a7a20bf808357184731b"
+aea = true
+buildmanifest_digest = "e9c6ad61e380a924af6713726fb33e87b718736e20ab7ef355626ad575f965f4d02b621d01ab61f839a1e69f132c8972"
+
+[[member]]
+role = "systemos"
+component = "Cryptex1,SystemOS"
+path = "141-81272-109.dmg.aea"
+size = 2483027968
+crc32 = "6c8c8ea6"
+sha256 = "9ed97ae2bff5333328b406272071ed21ba742a03312b401a65e58e692c10a7be"
+aea = true
+buildmanifest_digest = "1f96591c561843435b764ce9ae7fd313e1c1810911d9c964cac18a8f6b876ee9c6d651317e0744af68ca54fc224ec5a5"
+
+[[member]]
+role = "app"
+component = "Cryptex1,AppOS"
+path = "141-82350-110.dmg"
+size = 18874368
+crc32 = "9b6eb7a2"
+sha384 = "7115960030f99f40b9d0b9b0bceb82fd78506ca3a1584f0a899d55c6c190839b2a6c52c6f8ef05f3692141f8e49303cb"
+
+[[member]]
+role = "trust-static"
+component = "StaticTrustCache"
+path = "Firmware/141-82188-100.dmg.aea.trustcache"
+size = 94345
+crc32 = "e1f0f702"
+sha384 = "04d9e1b5ea5941633b4d93eccbffb70a7c5f042e1777cf78641e0613018b060d9eaa9012ccd24fadb0ae583186e3fdf6"
+
+[[member]]
+role = "trust-system"
+component = "Cryptex1,SystemTrustCache"
+path = "Firmware/141-81272-109.dmg.aea.trustcache"
+size = 3287
+crc32 = "3557dfa1"
+sha384 = "8c67a7c1145ad1b4d5d6533e7ad0d0c9d8716011b32340df86b814b14ebf848638f9b2203c0f474b0d14466bad34c5d8"
+
+[[member]]
+role = "trust-app"
+component = "Cryptex1,AppTrustCache"
+path = "Firmware/141-82350-110.dmg.trustcache"
+size = 863
+crc32 = "88297e9c"
+sha384 = "3a6a89e7f85eb0310d721e3817e53a5025b2ac2ff3951d8cd5f248857b789d9dda3954f85777806bc692f1c9b4f26e6c"
+
+[[member]]
+role = "roothash-os"
+component = "SystemVolume"
+path = "Firmware/141-82188-100.dmg.aea.root_hash"
+size = 229
+crc32 = "21217bb7"
+sha384 = "73772adf5776727bc74c58eed48952383f5782c78aedc5bf7d58b6d7fd86118ffa586a0e2ce557e0b6a729b968379086"
+
+[[member]]
+role = "roothash-system"
+component = "Cryptex1,SystemVolume"
+path = "Firmware/141-81272-109.dmg.aea.root_hash"
+size = 229
+crc32 = "fc6717cb"
+sha384 = "bf2cdee3bfa49d697eb92c2d79e8d7c8ac14be2ae78d421ff3d420d654cce35c105fc2c36bd2f3bc6aa8a1f8ed896255"
+
+[[member]]
+role = "roothash-app"
+component = "Cryptex1,AppVolume"
+path = "Firmware/141-82350-110.dmg.root_hash"
+size = 229
+crc32 = "87b74077"
+sha384 = "a9b4c2fd731ae7e225bd023f64d15e7fc9bcbe9f60f7514cf6fe03ef5b69bb93740f3fcd113b902b655006dedd70da37"
+
+[[member]]
+role = "kernelcache"
+component = "KernelCache"
+path = "kernelcache.release.v54"
+size = 23654972
+crc32 = "5a4dccc9"
+sha384 = "1a6807dc1db172d3ebc285d4968e481df9b114f2278aa4e2d2b0ad0a79703fc36d0737356a17fac5f8480dde5c8fa403"
+
+[[member]]
+role = "devicetree"
+component = "DeviceTree"
+path = "Firmware/all_flash/DeviceTree.v54ap.im4p"
+size = 68429
+crc32 = "942b48fb"
+sha256 = "4f64b1ba878e9192bdcbd139d33b1ac18d4b084148ecad0d29a9ccdc44aabdc2"
+sha384 = "e4d3fbc35f29e22f1aaa233979f9372c339fae9af1d24ade61f5f547c5d404fc9a699d7fbc7f6ded19f79e34769b3139"
+
+[[member]]
+role = "buildmanifest"
+path = "BuildManifest.plist"
+size = 816965
+crc32 = "e848e69e"
+sha256 = "1715c76b1a9fd7c263a006291077b178a5628eb80bbd8069d7757092523e47bf"
+
+[[member]]
+role = "restore"
+path = "Restore.plist"
+size = 1090
+crc32 = "4697b6af"
+sha256 = "e28779e3a318f0c7ecc1832f248e28bc3223baf13321408799dd637cd57291b6"
+
+[image]
+format = 1
+id = "ios-27.3-24C69-iPhone18-2"
+# where the OneOS fork unpacks the set on the phone (oneos/interface.md, section 3)
+stage = "/data/local/tmp/oneios/image"
+archive = "OneiOS_iOS27.3_24C69_iPhone18-2.tar.zst"
+# bytes per entry of an image's hash list (NAME.hashes)
+chunk = 1048576
+seed = "data.seed"
+# Reserved image path for a matching hosted kernel collection.
+kernel = "kernel.kc"
+
+[image.files]
+os = "os.img"
+systemos = "systemos.img"
+app = "app.img"
+trust-static = "trust/static.trustcache"
+trust-system = "trust/system.trustcache"
+trust-app = "trust/app.trustcache"
+roothash-os = "trust/os.root_hash"
+roothash-system = "trust/system.root_hash"
+roothash-app = "trust/app.root_hash"
+
+[data]
+# The Data volume the guest makes from the seed on its first start. The kernel mounts Data by this UUID.
+volume_uuid = "FB8BA685-FCF2-4528-8EA2-BDCFD1105A71"
+volume_name = "Data"
+# size of the sparse Data store the runtime creates beside the image, in GiB
+store_gib = 16
+# the folder of the OS volume the seed starts from
+source = "private/var"
+# Reproducible seed file timestamps use the release time (2026-12-14T18:21:01Z).
+epoch = 1797272461

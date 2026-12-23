@@ -32,7 +32,7 @@
  *
  * Log: "ONEIOS HAPTIC: on: ..." or "ONEIOS HAPTIC: off: <why>"; "ONEIOS HAPTIC UI: on|off: <why>"; the
  * Actuator's user clients ("Actuator: user client N opened by audiomxd", formats asked, selectors refused,
- * mappings: the first 24 events); "ONEIOS HAPTIC: counters: ..." every 30 s while a figure moved, one line from the
+ * mappings: the first 24 events); "ONEIOS HAPTIC: counters: ..." every 30 s while a figure moved, two lines from the
  * Actuator's user clients through its samples to the bridge, so a log shows the layer where a tap stops (xnuhost's
  * "haptics: counters:" line is the host's side: what came over the bridge and what the device played).
  * Kill switches: oneios_haptic=0 (all), oneios_haptic_ui=0 (no closed-loop node, no Actuator device);
@@ -207,13 +207,9 @@ oneios_haptic_actuator_play(const int16_t *frames, uint32_t count, uint32_t chan
 {
 	/* any sample at all, and the loudest: "samples reach the ring" even when they stay under OA_SILENT */
 	uint32_t peak = 0;
-	for (uint32_t i = 0; i < count * (channels ? channels : 1u); i++) {
-		uint32_t m = frames[i] < 0 ? (uint32_t)(-(int32_t)frames[i]) : (uint32_t)frames[i];
-		peak = m > peak ? m : peak;
-	}
 	lck_mtx_lock(&oh_alock);
 	oh_act.native_taps = oh_native_impacts;
-	struct oa_request r = oa_period(&oh_act, frames, count, channels);
+	struct oa_request r = oa_period_with_peak(&oh_act, frames, count, channels, &peak);
 	oh_act_periods++;
 	oh_act_frames += count;
 	if (peak != 0) {
@@ -247,10 +243,13 @@ void
 oneios_haptic_actuator_event(uint32_t kind, uint32_t a, uint32_t b)
 {
 	char who[32];
-	proc_selfname(who, sizeof(who));
+	bool have_who = false;
+
 	switch (kind) {
 	case OH_EV_OPEN:
 		oh_act_opens++;
+		proc_selfname(who, sizeof(who));
+		have_who = true;
 		strlcpy(oh_act_opener, who, sizeof(oh_act_opener));
 		break;
 	case OH_EV_CLOSE:
@@ -259,7 +258,7 @@ oneios_haptic_actuator_event(uint32_t kind, uint32_t a, uint32_t b)
 	case OH_EV_SELECTOR:
 		oh_act_selectors++;
 		oh_act_last_selector = a;
-		break;
+		return;                 /* a selector shows in the counter line; StartIO and StopIO have their own lines */
 	case OH_EV_REFUSED:
 		oh_act_refused++;
 		break;
@@ -272,8 +271,11 @@ oneios_haptic_actuator_event(uint32_t kind, uint32_t a, uint32_t b)
 	default:
 		return;
 	}
-	if (kind == OH_EV_SELECTOR || oh_act_event_said >= OH_LOG) {
-		return;                 /* a selector shows in the counter line; StartIO and StopIO have their own lines */
+	if (oh_act_event_said >= OH_LOG) {
+		return;
+	}
+	if (!have_who) {
+		proc_selfname(who, sizeof(who));
 	}
 	oh_act_event_said++;
 	if (kind == OH_EV_OPEN) {
@@ -307,14 +309,19 @@ oh_report_thread(__unused void *arg, __unused wait_result_t wr)
 			continue;
 		}
 		last = now;
+		/*
+		 * Two lines: as one it was 330 bytes and more, and XNU's console cuts a line at 255, losing the
+		 * bridge's part and the trailing newline so the next console line began in this one.
+		 */
 		printf("ONEIOS HAPTIC: counters: Actuator %u opens (%u closed, last by %s), %llu selectors (%u StartIO, %u StopIO, "
-		    "%u refused, %u formats asked, last %d), %u maps; %llu periods (%llu ms), %llu with samples, %llu loud, peak %u of 32768; "
-		    "%llu requests to the motor | vibrator service %u requests | /dev/oneios-haptic %llu frames | bridge %llu vib + %llu stop + %llu impacts sent, "
-		    "%llu failed, %llu with no host actuator\n",
+		    "%u refused, %u formats asked, last %d), %u maps; %llu periods (%llu ms), %llu with samples, %llu loud, peak %u of 32768\n",
 		    oh_act_opens, oh_act_closes, oh_act_opener[0] ? oh_act_opener : "-", oh_act_selectors, oh_act_starts, oh_act_stops,
 		    oh_act_refused, oh_act_formats, (int)oh_act_last_selector, oh_act_maps, oh_act_periods, oh_act_frames / 48u,
-		    oh_act_sounding, oh_act_loud, oh_act_peak, oh_act_requests, oneios_vibrator_requests, oh_frames, oh_sent_vib,
-		    oh_sent_stop, oh_sent_impact, oh_send_failed, oh_send_no_host);
+		    oh_act_sounding, oh_act_loud, oh_act_peak);
+		printf("ONEIOS HAPTIC: counters: %llu requests to the motor | vibrator service %u requests | /dev/oneios-haptic %llu frames | "
+		    "bridge %llu vib + %llu stop + %llu impacts sent, %llu failed, %llu with no host actuator\n",
+		    oh_act_requests, oneios_vibrator_requests, oh_frames, oh_sent_vib, oh_sent_stop, oh_sent_impact, oh_send_failed,
+		    oh_send_no_host);
 	}
 }
 

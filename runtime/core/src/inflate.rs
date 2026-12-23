@@ -273,7 +273,7 @@ pub fn zlib(data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
         [c, f, ..] => (*c, *f),
         _ => return Err(Error::Truncated),
     };
-    if cmf & 0x0f != 8 || cmf >> 4 > 7 || ((cmf as u16) << 8 | flg as u16) % 31 != 0 || flg & 0x20 != 0 {
+    if cmf & 0x0f != 8 || cmf >> 4 > 7 || !((cmf as u16) << 8 | flg as u16).is_multiple_of(31) || flg & 0x20 != 0 {
         return Err(Error::Header);
     }
     let (out, used) = deflate(&data[2..], max)?;

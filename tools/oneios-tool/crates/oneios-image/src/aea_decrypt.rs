@@ -229,7 +229,11 @@ struct Keys {
 
 impl Keys {
     fn from(okm: &[u8; 80]) -> Keys {
-        Keys { mac: okm[..32].try_into().unwrap(), key: okm[32..64].try_into().unwrap(), iv: okm[64..].try_into().unwrap() }
+        Keys {
+            mac: okm[..32].try_into().unwrap(),
+            key: okm[32..64].try_into().unwrap(),
+            iv: okm[64..].try_into().unwrap(),
+        }
     }
 
     fn crypt(&self, data: &mut [u8]) {
@@ -332,22 +336,40 @@ fn open_root(a: &Archive, p: &Prologue) -> Option<Root> {
     mac_of(&keys.mac, &[&p.first_mac, &p.auth], &[&p.root_enc]).verify_slice(&p.root_mac).ok()?;
     let mut r = p.root_enc;
     keys.crypt(&mut r);
-    Some(Root { plain: le64(&r), encrypted: le64(&r[8..]), segment: le32(&r[16..]), per_cluster: le32(&r[20..]), compression: r[24], checksum: r[25] })
+    Some(Root {
+        plain: le64(&r),
+        encrypted: le64(&r[8..]),
+        segment: le32(&r[16..]),
+        per_cluster: le32(&r[20..]),
+        compression: r[24],
+        checksum: r[25],
+    })
 }
 
 fn check_root(r: &Root, size: u64, path: &str) -> Result<(), Fail> {
     if r.encrypted != size {
         return Err(err!("{path}: the archive has {size} bytes, its root header says {}", r.encrypted));
     }
-    if r.segment == 0 || r.segment > SEGMENT_MAX || r.per_cluster == 0 || r.per_cluster > SEGMENTS_PER_CLUSTER_MAX || r.plain > i64::MAX as u64 {
-        return Err(err!("{path}: the root header's sizes are out of range (segment {}, {} per cluster)", r.segment, r.per_cluster));
+    if r.segment == 0
+        || r.segment > SEGMENT_MAX
+        || r.per_cluster == 0
+        || r.per_cluster > SEGMENTS_PER_CLUSTER_MAX
+        || r.plain > i64::MAX as u64
+    {
+        return Err(err!(
+            "{path}: the root header's sizes are out of range (segment {}, {} per cluster)",
+            r.segment,
+            r.per_cluster
+        ));
     }
     if (r.plain.max(1) - 1) / (r.segment as u64 * r.per_cluster as u64) >= 1 << 32 {
         return Err(err!("{path}: too many clusters"));
     }
     match compression_name(r.compression) {
         None => return Err(err!("{path}: compression {:#04x} is not known", r.compression)),
-        Some(name @ ("lz4" | "lzma")) => return Err(err!("{path}: {name} segments are not read by this tool (the IPSW's images are LZFSE)")),
+        Some(name @ ("lz4" | "lzma")) => {
+            return Err(err!("{path}: {name} segments are not read by this tool (the IPSW's images are LZFSE)"))
+        }
         Some(_) => {}
     }
     if checksum_size(r.checksum).is_none() {
@@ -365,7 +387,8 @@ fn ok_url(url: &str) -> bool {
 /// The cache file of a key URL: the URL's last path part (the key's id), with only safe characters.
 fn cache_name(url: &str) -> String {
     let last = url.trim_end_matches('/').rsplit('/').next().unwrap_or("key");
-    let name: String = last.chars().map(|c| if c.is_ascii_alphanumeric() || "-_=.".contains(c) { c } else { '_' }).collect();
+    let name: String =
+        last.chars().map(|c| if c.is_ascii_alphanumeric() || "-_=.".contains(c) { c } else { '_' }).collect();
     format!("{}.pem", name.trim_start_matches('.'))
 }
 
@@ -374,19 +397,35 @@ pub fn unwrap_key(pem: &str, fcs_response: &[u8]) -> Result<[u8; 32], String> {
     use base64::Engine;
     use hpke::{aead::AesGcm256, kdf::HkdfSha256, kem::DhP256HkdfSha256, Deserializable, Kem, OpModeR};
     use p256::pkcs8::DecodePrivateKey;
-    let answer: serde_json::Value = serde_json::from_slice(fcs_response).map_err(|e| format!("the fcs-response field is not JSON: {e}"))?;
+    let answer: serde_json::Value =
+        serde_json::from_slice(fcs_response).map_err(|e| format!("the fcs-response field is not JSON: {e}"))?;
     let field = |name: &str| -> Result<Vec<u8>, String> {
-        let text = answer.get(name).and_then(|v| v.as_str()).ok_or_else(|| format!("the fcs-response field has no {name}"))?;
-        base64::engine::general_purpose::STANDARD.decode(text.trim()).map_err(|e| format!("the fcs-response's {name} is not base64: {e}"))
+        let text =
+            answer.get(name).and_then(|v| v.as_str()).ok_or_else(|| format!("the fcs-response field has no {name}"))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(text.trim())
+            .map_err(|e| format!("the fcs-response's {name} is not base64: {e}"))
     };
     let (enc, wrapped) = (field("enc-request")?, field("wrapped-key")?);
     let secret = p256::SecretKey::from_pkcs8_pem(pem.trim())
         .or_else(|_| p256::SecretKey::from_sec1_pem(pem.trim()))
         .map_err(|e| format!("the key service's answer is not a P-256 private key in PEM: {e}"))?;
-    let sk = <DhP256HkdfSha256 as Kem>::PrivateKey::from_bytes(&secret.to_bytes()).map_err(|e| format!("the P-256 key: {e:?}"))?;
-    let encapped = <DhP256HkdfSha256 as Kem>::EncappedKey::from_bytes(&enc).map_err(|e| format!("the enc-request is not a P-256 point: {e:?}"))?;
-    let key = hpke::single_shot_open::<AesGcm256, HkdfSha256, DhP256HkdfSha256>(&OpModeR::Base, &sk, &encapped, b"", &wrapped, b"")
-        .map_err(|_| "the key service's key does not open this archive's wrapped key (HPKE): it is not this archive's key".to_string())?;
+    let sk = <DhP256HkdfSha256 as Kem>::PrivateKey::from_bytes(&secret.to_bytes())
+        .map_err(|e| format!("the P-256 key: {e:?}"))?;
+    let encapped = <DhP256HkdfSha256 as Kem>::EncappedKey::from_bytes(&enc)
+        .map_err(|e| format!("the enc-request is not a P-256 point: {e:?}"))?;
+    let key = hpke::single_shot_open::<AesGcm256, HkdfSha256, DhP256HkdfSha256>(
+        &OpModeR::Base,
+        &sk,
+        &encapped,
+        b"",
+        &wrapped,
+        b"",
+    )
+    .map_err(|_| {
+        "the key service's key does not open this archive's wrapped key (HPKE): it is not this archive's key"
+            .to_string()
+    })?;
     key.as_slice().try_into().map_err(|_| format!("the unwrapped archive key has {} bytes, not 32", key.len()))
 }
 
@@ -400,8 +439,17 @@ fn fetch_small(url: &str) -> Result<Vec<u8>, String> {
 }
 
 /// The archive key, and where it came from.
-fn archive_key(p: &Prologue, how: &AeaKey, path: &str, log: &(dyn Fn(String) + Sync)) -> Result<([u8; 32], &'static str), Fail> {
-    let response = || p.field("com.apple.wkms.fcs-response").ok_or_else(|| err!("{path}: no com.apple.wkms.fcs-response field: the archive's key is not Apple's key service's"));
+fn archive_key(
+    p: &Prologue,
+    how: &AeaKey,
+    path: &str,
+    log: &(dyn Fn(String) + Sync),
+) -> Result<([u8; 32], &'static str), Fail> {
+    let response = || {
+        p.field("com.apple.wkms.fcs-response").ok_or_else(|| {
+            err!("{path}: no com.apple.wkms.fcs-response field: the archive's key is not Apple's key service's")
+        })
+    };
     match how {
         AeaKey::Raw(key) => Ok((*key, "given")),
         AeaKey::Pem(pem_path) => {
@@ -411,11 +459,19 @@ fn archive_key(p: &Prologue, how: &AeaKey, path: &str, log: &(dyn Fn(String) + S
         AeaKey::Service { cache } => {
             if let Some(hex) = p.field("encryption_key") {
                 let text = String::from_utf8_lossy(&hex).trim().to_string();
-                let bytes = (0..text.len()).step_by(2).map(|i| u8::from_str_radix(text.get(i..i + 2).unwrap_or("x"), 16)).collect::<Result<Vec<u8>, _>>();
-                let key: [u8; 32] = bytes.ok().and_then(|b| b.try_into().ok()).ok_or_else(|| err!("{path}: its encryption_key field is not 32 bytes of hex"))?;
+                let bytes = (0..text.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(text.get(i..i + 2).unwrap_or("x"), 16))
+                    .collect::<Result<Vec<u8>, _>>();
+                let key: [u8; 32] = bytes
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| err!("{path}: its encryption_key field is not 32 bytes of hex"))?;
                 return Ok((key, "archive"));
             }
-            let url = p.field("com.apple.wkms.fcs-key-url").ok_or_else(|| err!("{path}: no com.apple.wkms.fcs-key-url field: this archive's key cannot be fetched from Apple"))?;
+            let url = p.field("com.apple.wkms.fcs-key-url").ok_or_else(|| {
+                err!("{path}: no com.apple.wkms.fcs-key-url field: this archive's key cannot be fetched from Apple")
+            })?;
             let url = String::from_utf8(url).map_err(|_| err!("{path}: the key URL is not text"))?;
             if !ok_url(&url) {
                 return Err(err!("{path}: the key URL is not https: {url}"));
@@ -423,12 +479,17 @@ fn archive_key(p: &Prologue, how: &AeaKey, path: &str, log: &(dyn Fn(String) + S
             let response = response()?;
             let cached = cache.as_ref().map(|dir| dir.join(cache_name(&url)));
             if let Some(file) = cached.as_ref().filter(|f| f.is_file()) {
-                match std::fs::read_to_string(file).map_err(|e| e.to_string()).and_then(|pem| unwrap_key(&pem, &response)) {
+                match std::fs::read_to_string(file)
+                    .map_err(|e| e.to_string())
+                    .and_then(|pem| unwrap_key(&pem, &response))
+                {
                     Ok(key) => {
                         log(format!("key: the key service's key from {}", file.display()));
                         return Ok((key, "cache"));
                     }
-                    Err(e) => log(format!("key: {} does not open this archive ({e}): fetching it again", file.display())),
+                    Err(e) => {
+                        log(format!("key: {} does not open this archive ({e}): fetching it again", file.display()))
+                    }
                 }
             }
             log(format!("key: fetching {url}"));
@@ -441,7 +502,13 @@ fn archive_key(p: &Prologue, how: &AeaKey, path: &str, log: &(dyn Fn(String) + S
                     use std::os::unix::fs::OpenOptionsExt;
                     std::fs::create_dir_all(file.parent().unwrap())?;
                     let tmp = file.with_extension("pem.tmp");
-                    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?.write_all(pem.as_bytes())?;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&tmp)?
+                        .write_all(pem.as_bytes())?;
                     std::fs::rename(&tmp, &file)
                 };
                 match keep() {
@@ -510,7 +577,10 @@ fn decode(kind: u8, src: &[u8], want: usize, out: &mut Vec<u8>, scratch: &mut Ve
         }
         b'b' => zbitmap::decompress(src, out, want).map(|_| ()).map_err(|e| format!("LZBITMAP: {e}"))?,
         b'z' => {
-            flate2::read::ZlibDecoder::new(src).take(want as u64 + 1).read_to_end(out).map_err(|e| format!("zlib: {e}"))?;
+            flate2::read::ZlibDecoder::new(src)
+                .take(want as u64 + 1)
+                .read_to_end(out)
+                .map_err(|e| format!("zlib: {e}"))?;
         }
         _ => return Err(format!("compression {kind:#04x} is not read here")),
     }
@@ -522,18 +592,31 @@ fn decode(kind: u8, src: &[u8], want: usize, out: &mut Vec<u8>, scratch: &mut Ve
 
 /// A worker's job: read, authenticate, decrypt, decompress and check one segment. The plain bytes come back in
 /// `seg.buf` (the other buffer is the worker's `spare`).
-fn open_segment(file: &File, path: &str, root: &Root, seg: &mut Seg, spare: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<(), Fail> {
+fn open_segment(
+    file: &File,
+    path: &str,
+    root: &Root,
+    seg: &mut Seg,
+    spare: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+) -> Result<(), Fail> {
     let n = seg.packed as usize;
     seg.buf.resize(n, 0);
     read_at(file, &mut seg.buf[..n], seg.at, path)?;
     let prk = Hkdf::<Sha256>::from_prk(&seg.prk).expect("32 bytes");
     let keys = expand80(&prk, &[b"AEA_SK", &seg.index.to_le_bytes()]);
     if mac_of(&keys.mac, &[], &[&seg.buf]).verify_slice(&seg.mac).is_err() {
-        return Err(err!("{path}: segment {} of cluster {} (at byte {}) does not authenticate: the file was changed", seg.index, seg.cluster, seg.at));
+        return Err(err!(
+            "{path}: segment {} of cluster {} (at byte {}) does not authenticate: the file was changed",
+            seg.index,
+            seg.cluster,
+            seg.at
+        ));
     }
     keys.crypt(&mut seg.buf);
     if seg.packed != seg.plain {
-        decode(root.compression, &seg.buf, seg.plain as usize, spare, scratch).map_err(|e| err!("{path}: segment {} of cluster {}: {e}", seg.index, seg.cluster))?;
+        decode(root.compression, &seg.buf, seg.plain as usize, spare, scratch)
+            .map_err(|e| err!("{path}: segment {} of cluster {}: {e}", seg.index, seg.cluster))?;
         std::mem::swap(&mut seg.buf, spare);
     }
     let good = match root.checksum {
@@ -542,14 +625,27 @@ fn open_segment(file: &File, path: &str, root: &Root, seg: &mut Seg, spare: &mut
         _ => true,
     };
     if !good {
-        return Err(err!("{path}: segment {} of cluster {}: its {} checksum does not match", seg.index, seg.cluster, checksum_name(root.checksum)));
+        return Err(err!(
+            "{path}: segment {} of cluster {}: its {} checksum does not match",
+            seg.index,
+            seg.cluster,
+            checksum_name(root.checksum)
+        ));
     }
     Ok(())
 }
 
 /// Walk the clusters from the first, authenticating each header; `give` gets every segment whose plain bytes
 /// begin at or after `from` (a multiple of the segment size). Then the padding's MAC. Returns the clusters.
-fn walk(file: &File, path: &str, p: &Prologue, a: &Archive, root: &Root, from: u64, mut give: impl FnMut(Seg) -> Result<(), Fail>) -> Result<u64, Fail> {
+fn walk(
+    file: &File,
+    path: &str,
+    p: &Prologue,
+    a: &Archive,
+    root: &Root,
+    from: u64,
+    mut give: impl FnMut(Seg) -> Result<(), Fail>,
+) -> Result<u64, Fail> {
     let spc = root.per_cluster as usize;
     let entry = 8 + checksum_size(root.checksum).unwrap();
     let mut header = vec![0u8; spc * entry + 32 + 32 * spc];
@@ -563,7 +659,9 @@ fn walk(file: &File, path: &str, p: &Prologue, a: &Archive, root: &Root, from: u
         let (heads, macs) = header.split_at_mut(spc * entry);
         let (prk, keys) = a.cluster(cluster);
         if mac_of(&keys.mac, &[macs], &[heads]).verify_slice(&chain).is_err() {
-            return Err(err!("{path}: cluster {cluster}'s header (at byte {at}) does not authenticate: the file was changed"));
+            return Err(err!(
+                "{path}: cluster {cluster}'s header (at byte {at}) does not authenticate: the file was changed"
+            ));
         }
         chain.copy_from_slice(&macs[..32]);
         keys.crypt(heads);
@@ -573,7 +671,9 @@ fn walk(file: &File, path: &str, p: &Prologue, a: &Archive, root: &Root, from: u
             let (size, packed) = (le32(e), le32(&e[4..]));
             let want = (root.segment as u64).min(root.plain - plain);
             if size as u64 != want {
-                return Err(err!("{path}: segment {index} of cluster {cluster} has {size} plain bytes, {want} were expected"));
+                return Err(err!(
+                    "{path}: segment {index} of cluster {cluster} has {size} plain bytes, {want} were expected"
+                ));
             }
             if want == 0 {
                 if packed != 0 {
@@ -585,10 +685,23 @@ fn walk(file: &File, path: &str, p: &Prologue, a: &Archive, root: &Root, from: u
                 return Err(err!("{path}: segment {index} of cluster {cluster} claims {packed} bytes"));
             }
             if packed > size && root.compression == b'-' {
-                return Err(err!("{path}: segment {index} of cluster {cluster} is stored and has {packed} bytes for {size}"));
+                return Err(err!(
+                    "{path}: segment {index} of cluster {cluster} is stored and has {packed} bytes for {size}"
+                ));
             }
             if plain >= from {
-                let mut seg = Seg { seq: plain / root.segment as u64, cluster, index: index as u32, at, packed, plain: size, sum: [0; 32], mac: [0; 32], prk, buf: Vec::new() };
+                let mut seg = Seg {
+                    seq: plain / root.segment as u64,
+                    cluster,
+                    index: index as u32,
+                    at,
+                    packed,
+                    plain: size,
+                    sum: [0; 32],
+                    mac: [0; 32],
+                    prk,
+                    buf: Vec::new(),
+                };
                 seg.sum[..entry - 8].copy_from_slice(&e[8..]);
                 seg.mac.copy_from_slice(&header[spc * entry + 32 + 32 * index..][..32]);
                 give(seg)?;
@@ -613,7 +726,9 @@ fn walk(file: &File, path: &str, p: &Prologue, a: &Archive, root: &Root, from: u
             left -= n as u64;
         }
         if mac.verify_slice(&chain).is_err() {
-            return Err(err!("{path}: the padding after the last cluster ({pad} bytes) does not authenticate: the file was changed"));
+            return Err(err!(
+                "{path}: the padding after the last cluster ({pad} bytes) does not authenticate: the file was changed"
+            ));
         }
     }
     Ok(cluster as u64)
@@ -630,9 +745,12 @@ fn resumable(part: &str, state: &str, p: &Prologue, size: u64, root: &Root) -> O
     let text = std::fs::read_to_string(state).ok()?;
     let v: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
     let done = v.get("done")?.as_u64()?;
-    let same = v.get("aea")?.as_str()? == p.id && v.get("encrypted")?.as_u64()? == size && v.get("plain")?.as_u64()? == root.plain;
+    let same = v.get("aea")?.as_str()? == p.id
+        && v.get("encrypted")?.as_u64()? == size
+        && v.get("plain")?.as_u64()? == root.plain;
     let have = std::fs::metadata(part).ok()?.len();
-    (same && done <= have && done <= root.plain && (done % root.segment as u64 == 0 || done == root.plain)).then_some(done)
+    (same && done <= have && done <= root.plain && (done % root.segment as u64 == 0 || done == root.plain))
+        .then_some(done)
 }
 
 fn save_state(state: &str, line: &str) -> std::io::Result<()> {
@@ -642,7 +760,7 @@ fn save_state(state: &str, line: &str) -> std::io::Result<()> {
 }
 
 /// Free bytes of the volume that holds `path` (its nearest folder that exists).
-fn free_bytes(path: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
     let mut at = path;
     while !at.exists() {
         at = at.parent()?;
@@ -659,7 +777,9 @@ fn space(out: &str, need: u64) -> Result<(), Fail> {
         return check(dir, need);
     }
     match free_bytes(dir) {
-        Some(free) if free < need => Err(err!("not enough free space in {}: {need} bytes are needed, {free} are free", dir.display())),
+        Some(free) if free < need => {
+            Err(err!("not enough free space in {}: {need} bytes are needed, {free} are free", dir.display()))
+        }
         _ => Ok(()),
     }
 }
@@ -673,7 +793,10 @@ pub fn aea_decrypt(input: &str, out: &str, opts: &AeaOptions) -> Result<AeaDone,
     let size = file.metadata().map_err(|e| crash!("{input}: {e}"))?.len();
     let p = read_prologue(&file, size, input)?;
     if p.profile() != PROFILE_SYMMETRIC {
-        return Err(err!("{input}: AEA profile {}: only profile 1 (a symmetric key, no signature: the IPSW's images) is read here", p.profile()));
+        return Err(err!(
+            "{input}: AEA profile {}: only profile 1 (a symmetric key, no signature: the IPSW's images) is read here",
+            p.profile()
+        ));
     }
     let blank = |key_from| AeaDone {
         out: out.to_string(),
@@ -703,7 +826,12 @@ pub fn aea_decrypt(input: &str, out: &str, opts: &AeaOptions) -> Result<AeaDone,
     }
     let (key, key_from) = archive_key(&p, &opts.key, input, opts.log)?;
     let a = Archive::new(&key, &p);
-    let root = open_root(&a, &p).ok_or_else(|| err!("{input}: the root header does not authenticate: a wrong key, or the archive's first {} bytes were changed", p.len()))?;
+    let root = open_root(&a, &p).ok_or_else(|| {
+        err!(
+            "{input}: the root header does not authenticate: a wrong key, or the archive's first {} bytes were changed",
+            p.len()
+        )
+    })?;
     check_root(&root, size, input)?;
     let mut done = AeaDone {
         compression: compression_name(root.compression).unwrap(),
@@ -729,8 +857,20 @@ pub fn aea_decrypt(input: &str, out: &str, opts: &AeaOptions) -> Result<AeaDone,
     if !opts.embedded {
         space(out, root.plain - from)?;
     }
-    let begin = |name: &str, total: u64| if opts.embedded { job::Progress::new("decrypt", "bytes", total) } else { job::begin(name, "bytes", total) };
-    let mut writer = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&part).map_err(|e| crash!("{part}: {e}"))?;
+    let begin = |name: &str, total: u64| {
+        if opts.embedded {
+            job::Progress::new("decrypt", "bytes", total)
+        } else {
+            job::begin(name, "bytes", total)
+        }
+    };
+    let mut writer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&part)
+        .map_err(|e| crash!("{part}: {e}"))?;
     writer.set_len(from).map_err(|e| crash!("{part}: {e}"))?;
     let mut hash = Sha256::new();
     if from > 0 {
@@ -759,7 +899,9 @@ pub fn aea_decrypt(input: &str, out: &str, opts: &AeaOptions) -> Result<AeaDone,
     progress.set(from);
     let seg = root.segment as u64;
     let jobs = if opts.jobs == 0 { job::jobs() } else { opts.jobs }.max(1);
-    let workers = jobs.min((MEMORY / seg / 2).max(1) as usize).min(((root.plain.saturating_sub(from) + seg - 1) / seg).max(1) as usize);
+    let workers = jobs
+        .min((MEMORY / seg / 2).max(1) as usize)
+        .min(((root.plain.saturating_sub(from) + seg - 1) / seg).max(1) as usize);
     let in_flight = (workers * 4).min((MEMORY / seg) as usize).max(2);
     let (pool_tx, pool_rx) = mpsc::sync_channel::<Vec<u8>>(in_flight);
     for _ in 0..in_flight {
@@ -784,7 +926,9 @@ pub fn aea_decrypt(input: &str, out: &str, opts: &AeaOptions) -> Result<AeaDone,
                     loop {
                         let next = jobs_rx.lock().unwrap().recv();
                         let Ok(mut s) = next else { return };
-                        let r = job::check().map_err(|stop| err!("{stop}")).and_then(|_| open_segment(file, input, root, &mut s, &mut spare, &mut scratch));
+                        let r = job::check()
+                            .map_err(|stop| err!("{stop}"))
+                            .and_then(|_| open_segment(file, input, root, &mut s, &mut spare, &mut scratch));
                         let failed = r.is_err();
                         if res_tx.send(r.map(|_| s)).is_err() || failed {
                             return;
@@ -854,7 +998,13 @@ pub fn aea_decrypt(input: &str, out: &str, opts: &AeaOptions) -> Result<AeaDone,
             done.clusters = clusters;
             w
         }
-        (Err(walk_err), Err(write_err)) => return Err(if write_err.to_string().contains("ended before the last segment") { walk_err } else { write_err }),
+        (Err(walk_err), Err(write_err)) => {
+            return Err(if write_err.to_string().contains("ended before the last segment") {
+                walk_err
+            } else {
+                write_err
+            })
+        }
         (Err(e), Ok(_)) | (Ok(_), Err(e)) => return Err(e),
     };
     done.bytes = written;
@@ -881,7 +1031,17 @@ pub fn aea_decrypt(input: &str, out: &str, opts: &AeaOptions) -> Result<AeaDone,
 /// `image aea-decrypt IN OUT [--key-cache DIR] [--key-file PEM] [--key base64:..|hex:..] [--sha256 HEX |
 /// --profile PROFILE] [--resume] [-j N]`: the lines it prints (stderr: the key, a resume; stdout: the result).
 #[allow(clippy::too_many_arguments)]
-pub fn cmd(input: &str, out: &str, key_cache: Option<&str>, key_file: Option<&str>, key: Option<&str>, sha256: Option<&str>, profile: Option<&str>, resume: bool, jobs: Option<usize>) -> Result<String, Fail> {
+pub fn cmd(
+    input: &str,
+    out: &str,
+    key_cache: Option<&str>,
+    key_file: Option<&str>,
+    key: Option<&str>,
+    sha256: Option<&str>,
+    profile: Option<&str>,
+    resume: bool,
+    jobs: Option<usize>,
+) -> Result<String, Fail> {
     let how = match (key, key_file) {
         (Some(_), Some(_)) => return Err(err!("--key and --key-file: one of them")),
         (Some(text), None) => AeaKey::Raw(parse_key(text)?),
@@ -896,7 +1056,14 @@ pub fn cmd(input: &str, out: &str, key_cache: Option<&str>, key_file: Option<&st
         (None, None) => None,
     };
     let log = |line: String| eprintln!("aea-decrypt: {line}");
-    let opts = AeaOptions { key: how, jobs: jobs.unwrap_or(0), resume, plain_sha256: want.clone(), log: &log, embedded: false };
+    let opts = AeaOptions {
+        key: how,
+        jobs: jobs.unwrap_or(0),
+        resume,
+        plain_sha256: want.clone(),
+        log: &log,
+        embedded: false,
+    };
     let started = std::time::Instant::now();
     let d = aea_decrypt(input, out, &opts)?;
     if d.already {
@@ -924,7 +1091,15 @@ fn parse_key(text: &str) -> Result<[u8; 32], Fail> {
         base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()
     } else {
         let hex = text.strip_prefix("hex:").unwrap_or(text).trim();
-        (hex.len() % 2 == 0).then(|| (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16)).collect::<Result<Vec<u8>, _>>().ok()).flatten()
+        (hex.len() % 2 == 0)
+            .then(|| {
+                (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+                    .collect::<Result<Vec<u8>, _>>()
+                    .ok()
+            })
+            .flatten()
     };
     bytes.and_then(|b| b.try_into().ok()).ok_or_else(|| err!("--key: not 32 bytes as base64:... or hex:..."))
 }
@@ -933,10 +1108,16 @@ fn parse_key(text: &str) -> Result<[u8; 32], Fail> {
 pub fn profile_pin(profile: &str, input: &str) -> Result<Option<String>, Fail> {
     let p = crate::profile::load_profile(profile)?;
     let name = crate::py::basename(input);
-    let m = p.members().into_iter().find(|m| m.get("path").and_then(|v| v.as_str()).map(crate::py::basename) == Some(name)).ok_or_else(|| err!("{profile}: no member {name}"))?;
+    let m = p
+        .members()
+        .into_iter()
+        .find(|m| m.get("path").and_then(|v| v.as_str()).map(crate::py::basename) == Some(name))
+        .ok_or_else(|| err!("{profile}: no member {name}"))?;
     let pin = m.get("plain_sha256").and_then(|v| v.as_str()).map(str::to_string);
     if pin.is_none() {
-        eprintln!("aea-decrypt: {profile} pins no plain_sha256 for {name}: the plain file is not checked against a pin");
+        eprintln!(
+            "aea-decrypt: {profile} pins no plain_sha256 for {name}: the plain file is not checked against a pin"
+        );
     }
     Ok(pin)
 }
@@ -993,9 +1174,18 @@ pub mod testkit {
         use hpke::{aead::AesGcm256, kdf::HkdfSha256, kem::DhP256HkdfSha256, Kem, OpModeS, Serializable};
         let (sk, pk) = DhP256HkdfSha256::derive_keypair(&[seed; 32]);
         let secret: [u8; 32] = sk.to_bytes().as_slice().try_into().unwrap();
-        let (enc, wrapped) = hpke::single_shot_seal::<AesGcm256, HkdfSha256, DhP256HkdfSha256, _>(&OpModeS::Base, &pk, b"", key, b"", &mut Rng(seed as u64)).unwrap();
+        let (enc, wrapped) = hpke::single_shot_seal::<AesGcm256, HkdfSha256, DhP256HkdfSha256, _>(
+            &OpModeS::Base,
+            &pk,
+            b"",
+            key,
+            b"",
+            &mut Rng(seed as u64),
+        )
+        .unwrap();
         let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
-        let response = format!("{{\"enc-request\": \"{}\", \"wrapped-key\": \"{}\"}}", b64(&enc.to_bytes()), b64(&wrapped));
+        let response =
+            format!("{{\"enc-request\": \"{}\", \"wrapped-key\": \"{}\"}}", b64(&enc.to_bytes()), b64(&wrapped));
         (pem_of(&secret, &pk.to_bytes()), response.into_bytes())
     }
 
@@ -1012,7 +1202,14 @@ pub mod testkit {
 
     impl Default for Spec {
         fn default() -> Spec {
-            Spec { segment: 4096, per_cluster: 4, compression: b'-', checksum: 2, padding: 700, fields: vec![("test".into(), b"oneios".to_vec())] }
+            Spec {
+                segment: 4096,
+                per_cluster: 4,
+                compression: b'-',
+                checksum: 2,
+                padding: 700,
+                fields: vec![("test".into(), b"oneios".to_vec())],
+            }
         }
     }
 
@@ -1027,7 +1224,15 @@ pub mod testkit {
             auth.extend_from_slice(v);
         }
         let salt = [0x5au8; 32];
-        let p = Prologue { word, auth: auth.clone(), salt, root_mac: [0; 32], root_enc: [0; 48], first_mac: [0; 32], id: String::new() };
+        let p = Prologue {
+            word,
+            auth: auth.clone(),
+            salt,
+            root_mac: [0; 32],
+            root_enc: [0; 48],
+            first_mac: [0; 32],
+            id: String::new(),
+        };
         let a = Archive::new(key, &p);
         let (seg, spc) = (s.segment as usize, s.per_cluster as usize);
         let entry = 8 + checksum_size(s.checksum).unwrap();
@@ -1041,7 +1246,11 @@ pub mod testkit {
                     b'e' => {
                         let mut packed = Vec::new();
                         lzfse_rust::encode_bytes(piece, &mut packed).unwrap();
-                        if packed.len() < piece.len() { packed } else { piece.to_vec() }
+                        if packed.len() < piece.len() {
+                            packed
+                        } else {
+                            piece.to_vec()
+                        }
                     }
                     _ => piece.to_vec(),
                 };
@@ -1063,7 +1272,8 @@ pub mod testkit {
         }
         let padding: Vec<u8> = (0..s.padding).map(|i| (i * 7) as u8).collect();
         let pak = a.keys(b"AEA_PAK");
-        let mut next: [u8; 32] = HmacSha256::new_from_slice(&pak.mac).unwrap().chain_update(&padding).finalize().into_bytes().into();
+        let mut next: [u8; 32] =
+            HmacSha256::new_from_slice(&pak.mac).unwrap().chain_update(&padding).finalize().into_bytes().into();
         let mut regions = Vec::new();
         for (keys, heads, macs, body) in clusters.into_iter().rev() {
             let mut tail = next.to_vec();
@@ -1075,7 +1285,8 @@ pub mod testkit {
             regions.push(region);
         }
         regions.reverse();
-        let size = (HEADER + auth.len() + 32 + ROOT_BLOCK + regions.iter().map(Vec::len).sum::<usize>() + padding.len()) as u64;
+        let size = (HEADER + auth.len() + 32 + ROOT_BLOCK + regions.iter().map(Vec::len).sum::<usize>() + padding.len())
+            as u64;
         let mut root = [0u8; 48];
         root[..8].copy_from_slice(&(plain.len() as u64).to_le_bytes());
         root[8..16].copy_from_slice(&size.to_le_bytes());

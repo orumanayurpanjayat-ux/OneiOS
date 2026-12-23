@@ -1,0 +1,91 @@
+# OneOS Gunyah: keep backboardd's main CoreAnimation compositor framebuffer in portrait
+# (BKForceMirroredOrientation = portrait) so landscape interface rotations render into the
+# 1179x2556 portrait IOSurface instead of requesting a rotated [2556 x 1179] texture view
+# over a portrait-stride (4864 B) buffer (which NativeMetal refuses).
+#
+# Written before launchd into /private/var/Managed Preferences/mobile/com.apple.backboardd.plist
+# so existing Data stores pick it up automatically without disturbing user settings in
+# /private/var/mobile/Library/Preferences/com.apple.backboardd.plist (brightness curve, etc.).
+# Opt-out: boot-arg oneios-backboard-portrait=0.
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9156,6 +9156,71 @@
+ 	kfree_data(text, cap);
+ }
+ static void
++oneios_backboard_rotation_pref(proc_t p, user_addr_t scratch)
++{
++	static const char path[] = "/private/var/Managed Preferences/mobile/com.apple.backboardd.plist";
++	static const char key[] = "BKForceMirroredOrientation";
++	static const char body[] =
++	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++	    "<plist version=\"1.0\">\n"
++	    "<dict>\n"
++	    "\t<key>BKForceMirroredOrientation</key>\n"
++	    "\t<string>portrait</string>\n"
++	    "</dict>\n"
++	    "</plist>\n";
++	int enabled = 1;
++	(void)PE_parse_boot_argn("oneios-backboard-portrait", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("oneios-rotation: off (oneios-backboard-portrait=0)\n");
++		return;
++	}
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t vp = NULLVP;
++	if (vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx) == 0) {
++		off_t size = -1;
++		(void)vnode_size(vp, &size, ctx);
++		bool named = false;
++		if (size > 0 && size < 16384) {
++			char *buf = kalloc_data((size_t)size, Z_WAITOK | Z_ZERO);
++			if (buf != NULL) {
++				int resid = 0;
++				if (vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)size, 0, UIO_SYSSPACE,
++				    IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) == 0 && resid == 0) {
++					for (size_t i = 0; (size_t)size >= sizeof(key) - 1 && i + sizeof(key) - 1 <= (size_t)size; i++) {
++						if (buf[i] == key[0] && !memcmp(buf + i, key, sizeof(key) - 1)) {
++							named = true;
++							break;
++						}
++					}
++				}
++				kfree_data(buf, (size_t)size);
++			}
++		}
++		vnode_close(vp, FREAD, ctx);
++		vp = NULLVP;
++		if (named) {
++			printf("oneios-rotation: BKForceMirroredOrientation=portrait already present (%s)\n", path);
++			return;
++		}
++	}
++	if (native_gpu_addon_parents(p, scratch, path) != 0) {
++		printf("oneios-rotation: mkdir failed for %s\n", path);
++		return;
++	}
++	int error = native_gpu_addon_write(path, (const uint8_t *)body, sizeof(body) - 1, 0644, ctx);
++	if (error <= 0 && vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx) == 0) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_uid, 501);
++		VATTR_SET(&va, va_gid, 501);
++		(void)vnode_setattr(vp, &va, ctx);
++		vnode_close(vp, FREAD, ctx);
++	}
++	printf("oneios-rotation: BKForceMirroredOrientation=portrait: %s (%d, %s)\n",
++	    error > 0 ? "write failed" : "written", error, path);
++}
++static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+ 	/* OneOS Gunyah native EL1 (ported from OneiOS 0031 + 0039): on unless sheng-gpu-addon=0. */
+@@ -9210,6 +9275,7 @@
+ 	native_ls_store_drop(p, scratch);
+ 	oneios_feature_flags_off(p, scratch);
+ 	oneios_jobs_disable();
++	oneios_backboard_rotation_pref(p, scratch);
+ }
+ 
+ /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies

@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 15 Dec 2026 20:44:00 +0530
+Subject: [PATCH] Enable large cold shader admission on Android Turnip
+
+Use the physical driver selected for heap reclaim. A first-use draw can
+compile outside Reims workers, so share one admission point in the runtime.
+
+---
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 3b4d5aacf80d8e5aa96e3198152d5868af731458..35a49cc5dfb529cc8c0aecb00c669400b9cc864a 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -2658,7 +2658,9 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+         let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+         // SAFETY: the chosen device belongs to this live Vulkan 1.3 instance.
+         unsafe { raw.get_physical_device_properties2(physical.raw(), &mut props) };
+-        turnip(driver.driver_id)
++        let selected = turnip(driver.driver_id);
++        options.coordinate_large_render_compiles = selected;
++        selected
+     };
+     let device = rt::Device::new(physical, options)?;
+     #[cfg(target_os = "android")]

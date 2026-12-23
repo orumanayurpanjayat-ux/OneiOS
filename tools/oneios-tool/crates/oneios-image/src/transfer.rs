@@ -28,7 +28,8 @@
 //!   again), so a reused connection that goes silent, which is what a phone's network does, would block its thread
 //!   for good and a cancel would not be seen. A new connection has the agent's read timeout on its socket. The
 //!   pieces are large so that this costs little (`piece_size`: a 32nd of the file per connection of eight, 8 to
-//!   256 MiB): a drop loses nothing, whatever the piece's size, because a piece goes on from its byte;
+//!   256 MiB, or a lower cap set by `ONEIOS_FETCH_RANGE_MIB`): a drop loses nothing, whatever the piece's size,
+//!   because a piece goes on from its byte;
 //! - a read that is blocked cannot be ended from another thread (ureq does not hand out the socket): a pause is
 //!   said at once and the thread ends its read within `STALL`; a cancel waits that long for it.
 //!
@@ -116,7 +117,9 @@ struct Resolver;
 
 impl ureq::Resolver for Resolver {
     fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
-        if let Some((_, addr, _)) = GOOD_ADDRESS.lock().unwrap().as_ref().filter(|(host, _, at)| host == netloc && at.elapsed() < GOOD_FOR) {
+        if let Some((_, addr, _)) =
+            GOOD_ADDRESS.lock().unwrap().as_ref().filter(|(host, _, at)| host == netloc && at.elapsed() < GOOD_FOR)
+        {
             return Ok(vec![*addr]);
         }
         let mut addrs: Vec<SocketAddr> = netloc.to_socket_addrs()?.collect();
@@ -192,9 +195,15 @@ fn transport_trouble(t: &ureq::Transport) -> Trouble {
         text.push_str(&more);
     }
     let io = source.and_then(|s| s.downcast_ref::<std::io::Error>());
-    let timeout = text.contains("timed out") || io.is_some_and(|e| matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock));
+    let timeout = text.contains("timed out")
+        || io.is_some_and(|e| matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock));
     let why = match t.kind() {
-        Kind::InvalidUrl | Kind::UnknownScheme | Kind::InsecureRequestHttpsOnly | Kind::InvalidProxyUrl | Kind::ProxyUnauthorized | Kind::TooManyRedirects => return Trouble::Final(text),
+        Kind::InvalidUrl
+        | Kind::UnknownScheme
+        | Kind::InsecureRequestHttpsOnly
+        | Kind::InvalidProxyUrl
+        | Kind::ProxyUnauthorized
+        | Kind::TooManyRedirects => return Trouble::Final(text),
         Kind::Dns if text.contains(CONNECT_FAILED) => "connect",
         Kind::Dns => "dns",
         Kind::ConnectionFailed => "connect",
@@ -248,7 +257,13 @@ fn announce(fields: &[(&str, Value)], text: &str) {
 
 impl Health {
     fn new() -> Health {
-        Health { last_byte_ms: AtomicU64::new(now_ms()), waiting: AtomicBool::new(false), live: AtomicUsize::new(0), retries: AtomicU64::new(0), said: Mutex::new(Said { epoch: job::resumes(), ..Said::default() }) }
+        Health {
+            last_byte_ms: AtomicU64::new(now_ms()),
+            waiting: AtomicBool::new(false),
+            live: AtomicUsize::new(0),
+            retries: AtomicU64::new(0),
+            said: Mutex::new(Said { epoch: job::resumes(), ..Said::default() }),
+        }
     }
 
     fn live(&self) -> Live<'_> {
@@ -272,8 +287,20 @@ impl Health {
             if self.waiting.swap(false, Ordering::SeqCst) {
                 let (tries, waited) = (said.count, now.saturating_sub(said.since_ms) as f64 / 1000.0);
                 said.count = 0;
-                let text = format!("the network is back after {tries} tr{} and {:.0} s", if tries == 1 { "y" } else { "ies" }, waited);
-                announce(&[("state", json!("resumed")), ("tries", json!(tries)), ("waited", json!((waited * 10.0).round() / 10.0)), ("text", json!(text))], &text);
+                let text = format!(
+                    "the network is back after {tries} tr{} and {:.0} s",
+                    if tries == 1 { "y" } else { "ies" },
+                    waited
+                );
+                announce(
+                    &[
+                        ("state", json!("resumed")),
+                        ("tries", json!(tries)),
+                        ("waited", json!((waited * 10.0).round() / 10.0)),
+                        ("text", json!(text)),
+                    ],
+                    &text,
+                );
             }
         }
     }
@@ -304,8 +331,17 @@ impl Health {
         }
         said.count = tries;
         let next = (wait.as_secs_f64() * 10.0).round() / 10.0;
-        let text = format!("waiting for the network (try {tries}, next in {} s): {error}", if next < 1.0 { format!("{next:.1}") } else { format!("{next:.0}") });
-        let mut fields = vec![("state", json!("waiting")), ("try", json!(tries)), ("next", json!(next)), ("left", json!(left_ms / 1000)), ("why", json!(why))];
+        let text = format!(
+            "waiting for the network (try {tries}, next in {} s): {error}",
+            if next < 1.0 { format!("{next:.1}") } else { format!("{next:.0}") }
+        );
+        let mut fields = vec![
+            ("state", json!("waiting")),
+            ("try", json!(tries)),
+            ("next", json!(next)),
+            ("left", json!(left_ms / 1000)),
+            ("why", json!(why)),
+        ];
         fields.extend(status.map(|status| ("status", json!(status))));
         fields.extend([("error", json!(error)), ("text", json!(text))]);
         announce(&fields, &text);
@@ -366,7 +402,11 @@ impl Ranges {
         let mut ranges = Vec::new();
         for pair in list.as_array()? {
             let (first, end) = (pair.get(0)?.as_u64()?, pair.get(1)?.as_u64()?);
-            if pair.as_array()?.len() != 2 || first >= end || end > length || ranges.last().is_some_and(|last: &(u64, u64)| last.1 >= first) {
+            if pair.as_array()?.len() != 2
+                || first >= end
+                || end > length
+                || ranges.last().is_some_and(|last: &(u64, u64)| last.1 >= first)
+            {
                 return None;
             }
             ranges.push((first, end));
@@ -375,11 +415,22 @@ impl Ranges {
     }
 }
 
-/// The size of a transfer's pieces: a 4th of each connection's share, 8 to 256 MiB in whole MiB. Each piece is one
-/// request on a new connection (the module comment), so the pieces are few; four per connection so that a slow
-/// connection holds up only its own piece.
+/// The size of a transfer's pieces: a 4th of each connection's share, 8 MiB to the cap (`range_cap_mib`, 256 MiB by
+/// default) in whole MiB. Each piece is one request on a new connection (the module comment), so the pieces are few;
+/// four per connection so that a slow connection holds up only its own piece.
 fn piece_size(length: u64, connections: usize) -> u64 {
-    (length / (4 * connections.max(1) as u64)).clamp(8 << 20, 256 << 20).next_multiple_of(1 << 20)
+    piece_size_capped(length, connections, range_cap_mib(std::env::var("ONEIOS_FETCH_RANGE_MIB").ok().as_deref()))
+}
+
+fn piece_size_capped(length: u64, connections: usize, cap_mib: u64) -> u64 {
+    (length / (4 * connections.max(1) as u64)).clamp(8 << 20, cap_mib << 20).next_multiple_of(1 << 20)
+}
+
+/// `ONEIOS_FETCH_RANGE_MIB`: the largest piece (one range request) in MiB, 8 to 256; unset or out of that range, 256.
+/// Some connections deliver short ranges reliably but throttle long responses (Clysmic590/OneIOS-s25plus,
+/// patches/s25-plus-metal-runtime.patch). A transfer that resumes keeps the piece size its state file records.
+fn range_cap_mib(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| (8..=256).contains(n)).unwrap_or(256)
 }
 
 // ---------------------------------------------------------------- the state file
@@ -423,7 +474,11 @@ impl Ident<'_> {
         let text = match std::fs::read_to_string(state_path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return if part_len.is_some_and(|len| len > 0) { Err("its part has no state file".to_string()) } else { Ok(Ranges::default()) };
+                return if part_len.is_some_and(|len| len > 0) {
+                    Err("its part has no state file".to_string())
+                } else {
+                    Ok(Ranges::default())
+                };
             }
             Err(e) => return Err(format!("the state file cannot be read ({e})")),
         };
@@ -432,7 +487,11 @@ impl Ident<'_> {
             return Err("the state file is of another version of this tool".to_string());
         }
         let then = |key: &str| state[key].as_str().map_or("none".to_string(), str::to_string);
-        if state["source"] != self.source || state["what"] != self.what || state["offset"] != self.offset || state["length"] != self.length {
+        if state["source"] != self.source
+            || state["what"] != self.what
+            || state["offset"] != self.offset
+            || state["length"] != self.length
+        {
             return Err(format!("its part is of another download ({} of {})", then("what"), then("source")));
         }
         if state["size"] != self.size {
@@ -440,13 +499,18 @@ impl Ident<'_> {
         }
         for (key, name, now) in [("etag", "ETag", self.etag), ("last_modified", "Last-Modified", self.last_modified)] {
             if state[key].as_str() != now {
-                return Err(format!("the server's file changed ({name} {} then, {} now)", then(key), now.unwrap_or("none")));
+                return Err(format!(
+                    "the server's file changed ({name} {} then, {} now)",
+                    then(key),
+                    now.unwrap_or("none")
+                ));
             }
         }
         if part_len != Some(self.length) {
             return Err(format!("its part has {} bytes, not {}", part_len.unwrap_or(0), self.length));
         }
-        Ranges::of_list(&state["done"], self.length).ok_or_else(|| "the state file's list of ranges is not one".to_string())
+        Ranges::of_list(&state["done"], self.length)
+            .ok_or_else(|| "the state file's list of ranges is not one".to_string())
     }
 
     /// The part's data to the disk, then the state file under another name, synced, and renamed: the state never
@@ -579,6 +643,55 @@ impl Shared {
 impl Source {
     pub fn open(spec: &str) -> Result<Source> {
         let remote = spec.starts_with("http://") || spec.starts_with("https://");
+        let mut source = Source::without_size(spec, remote);
+        if remote {
+            let answer = source.retried(|| source.call("HEAD", None)).map_err(|e| format!("{spec}: {e}"))?;
+            let header = |name: &str| answer.header(name).map(str::to_string);
+            let size = header("Content-Length")
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| format!("{spec}: no Content-Length"))?;
+            (source.size, source.etag, source.last_modified) = (size, header("ETag"), header("Last-Modified"));
+        } else {
+            let meta = std::fs::metadata(spec).map_err(|e| format!("{spec}: {e}"))?;
+            source.size = meta.len();
+            source.last_modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|t| t.as_nanos().to_string());
+        }
+        Ok(source)
+    }
+
+    /// The whole answer to one GET of `spec`, at most `limit` bytes, with the same resolver, stall limits and
+    /// retries as every other request. For a small generated answer (an API's JSON list) that has no size up
+    /// front: its HEAD can come without a Content-Length (a chunked or compressed answer), which [`Source::open`]
+    /// needs and refuses. A local path is read as a file.
+    pub fn get_whole(spec: &str, limit: u64) -> Result<Vec<u8>> {
+        let remote = spec.starts_with("http://") || spec.starts_with("https://");
+        if !remote {
+            let data = std::fs::read(spec).map_err(|e| format!("{spec}: {e}"))?;
+            if data.len() as u64 > limit {
+                return Err(format!("{spec}: more than {limit} bytes"));
+            }
+            return Ok(data);
+        }
+        let source = Source::without_size(spec, remote);
+        source
+            .retried(|| {
+                let answer = source.call("GET", None)?;
+                let mut data = Vec::new();
+                answer.into_reader().take(limit + 1).read_to_end(&mut data).map_err(|e| io_trouble(&e))?;
+                if data.len() as u64 > limit {
+                    return Err(Trouble::Final(format!("more than {limit} bytes")));
+                }
+                Ok(data)
+            })
+            .map_err(|e| format!("{spec}: {e}"))
+    }
+
+    /// A source with its agent and no size yet (`open` asks for the size, `get_whole` needs none).
+    fn without_size(spec: &str, remote: bool) -> Source {
         // ureq's connect timeout starts before the resolver's tries and must not end the request while they run:
         // it is three tries long (an address family that failed is tried last from then on, so the tries before
         // the good address are few). The resolver hands over an address that has just answered, or one that
@@ -588,19 +701,24 @@ impl Source {
         // For a request of `serve` (someone listens) that is 5 s, so that a stop of the request is seen within it.
         // No connection is kept for a second request: the module comment says why.
         let stall = if job::listening() { STALL } else { STALL_ALONE };
-        let agent = ureq::AgentBuilder::new().resolver(Resolver).user_agent(AGENT).timeout_connect(3 * CONNECT_TRY).timeout_read(stall).timeout_write(stall).max_idle_connections(0).build();
-        let mut source = Source { spec: spec.to_string(), size: 0, etag: None, last_modified: None, remote, agent, health: Health::new(), ranges: OnceLock::new() };
-        if remote {
-            let answer = source.retried(|| source.call("HEAD", None)).map_err(|e| format!("{spec}: {e}"))?;
-            let header = |name: &str| answer.header(name).map(str::to_string);
-            let size = header("Content-Length").and_then(|v| v.parse().ok()).ok_or_else(|| format!("{spec}: no Content-Length"))?;
-            (source.size, source.etag, source.last_modified) = (size, header("ETag"), header("Last-Modified"));
-        } else {
-            let meta = std::fs::metadata(spec).map_err(|e| format!("{spec}: {e}"))?;
-            source.size = meta.len();
-            source.last_modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t| t.as_nanos().to_string());
+        let agent = ureq::AgentBuilder::new()
+            .resolver(Resolver)
+            .user_agent(AGENT)
+            .timeout_connect(3 * CONNECT_TRY)
+            .timeout_read(stall)
+            .timeout_write(stall)
+            .max_idle_connections(0)
+            .build();
+        Source {
+            spec: spec.to_string(),
+            size: 0,
+            etag: None,
+            last_modified: None,
+            remote,
+            agent,
+            health: Health::new(),
+            ranges: OnceLock::new(),
         }
-        Ok(source)
     }
 
     /// Tries that failed and were repeated, so far.
@@ -612,7 +730,17 @@ impl Source {
     /// make the state an interrupted run leaves).
     #[cfg(test)]
     pub(crate) fn state_line(&self, what: &str, offset: u64, length: u64, done: &[(u64, u64)]) -> String {
-        Ident { source: &self.spec, what, size: self.size, etag: self.etag.as_deref(), last_modified: self.last_modified.as_deref(), offset, length, ranges: true }.line(&Ranges(done.to_vec()))
+        Ident {
+            source: &self.spec,
+            what,
+            size: self.size,
+            etag: self.etag.as_deref(),
+            last_modified: self.last_modified.as_deref(),
+            offset,
+            length,
+            ranges: true,
+        }
+        .line(&Ranges(done.to_vec()))
     }
 
     /// One request; an answer that is no success is the try's trouble.
@@ -626,9 +754,16 @@ impl Source {
             Ok(answer) => Ok(answer),
             Err(ureq::Error::Status(status @ (408 | 429 | 500..=599), answer)) => {
                 let after = answer.header("Retry-After").and_then(|v| v.trim().parse().ok()).map(Duration::from_secs);
-                Err(Trouble::Again { why: "server", status: Some(status), text: format!("the server answered {status} {}", answer.status_text()), after })
+                Err(Trouble::Again {
+                    why: "server",
+                    status: Some(status),
+                    text: format!("the server answered {status} {}", answer.status_text()),
+                    after,
+                })
             }
-            Err(ureq::Error::Status(status, answer)) => Err(Trouble::Final(format!("status {status} {}", answer.status_text()))),
+            Err(ureq::Error::Status(status, answer)) => {
+                Err(Trouble::Final(format!("status {status} {}", answer.status_text())))
+            }
             Err(ureq::Error::Transport(transport)) => Err(transport_trouble(&transport)),
         }
     }
@@ -668,7 +803,10 @@ impl Source {
         }
         *tries += 1;
         self.health.retries.fetch_add(1, Ordering::Relaxed);
-        let (idle, give_up) = (now_ms().saturating_sub(self.health.last_byte_ms.load(Ordering::Relaxed)), GIVE_UP.load(Ordering::SeqCst) * 1000);
+        let (idle, give_up) = (
+            now_ms().saturating_sub(self.health.last_byte_ms.load(Ordering::Relaxed)),
+            GIVE_UP.load(Ordering::SeqCst) * 1000,
+        );
         // `>`: both times are whole milliseconds rounded down, so `idle` can be up to 1 ms more than the real time
         // (with `>=` the test of a 2 s limit saw it give up after 1.99999 s, 2026-11-25)
         if idle > give_up {
@@ -682,7 +820,9 @@ impl Source {
         // failure waits the row's time.
         let quick = *tries == 1 && brought >= QUICK_BYTES;
         let wait = if quick { Duration::from_secs_f64(WAIT_QUICK * (0.5 + 0.5 * random())) } else { backoff(*tries) };
-        let wait = wait.max(after.unwrap_or_default().min(Duration::from_secs_f64(WAIT_MOST))).min(Duration::from_millis(give_up - idle));
+        let wait = wait
+            .max(after.unwrap_or_default().min(Duration::from_secs_f64(WAIT_MOST)))
+            .min(Duration::from_millis(give_up - idle));
         if !quick {
             self.health.waiting(*tries, wait, give_up - idle, why, status, &text);
         }
@@ -727,7 +867,9 @@ impl Source {
         for (name, then) in [("ETag", &self.etag), ("Last-Modified", &self.last_modified)] {
             if let (Some(then), Some(now)) = (then, answer.header(name)) {
                 if then != now {
-                    return Err(Trouble::Changed(format!("the server's file changed during the download ({name} {then} then, {now} now)")));
+                    return Err(Trouble::Changed(format!(
+                        "the server's file changed during the download ({name} {then} then, {now} now)"
+                    )));
                 }
             }
         }
@@ -736,14 +878,21 @@ impl Source {
 
     /// Bytes `first..end` of the source to `sink`, block by block as they arrive (`whole`: the file from its first
     /// byte without a range request). What arrived before a failure was given to `sink`.
-    fn stream(&self, first: u64, end: u64, whole: bool, sink: &mut dyn FnMut(&[u8]) -> std::result::Result<(), Trouble>) -> std::result::Result<(), Trouble> {
+    fn stream(
+        &self,
+        first: u64,
+        end: u64,
+        whole: bool,
+        sink: &mut dyn FnMut(&[u8]) -> std::result::Result<(), Trouble>,
+    ) -> std::result::Result<(), Trouble> {
         let mut block = vec![0u8; BLOCK.min((end - first) as usize)];
         if !self.remote {
             let file = File::open(&self.spec).map_err(|e| Trouble::Final(format!("{}: {e}", self.spec)))?;
             let mut at = first;
             while at < end {
                 let n = block.len().min((end - at) as usize);
-                file.read_exact_at(&mut block[..n], at).map_err(|_| Trouble::Final(format!("{}: short read at {at}", self.spec)))?;
+                file.read_exact_at(&mut block[..n], at)
+                    .map_err(|_| Trouble::Final(format!("{}: short read at {at}", self.spec)))?;
                 sink(&block[..n])?;
                 at += n as u64;
             }
@@ -754,8 +903,15 @@ impl Source {
             if answer.status() != 200 {
                 return Err(Trouble::Final(format!("status {} to a request of the whole file", answer.status())));
             }
-            if let Some(length) = answer.header("Content-Length").and_then(|v| v.trim().parse::<u64>().ok()).filter(|length| *length != self.size) {
-                return Err(Trouble::Changed(format!("the server's file changed during the download ({} bytes then, {length} now)", self.size)));
+            if let Some(length) = answer
+                .header("Content-Length")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|length| *length != self.size)
+            {
+                return Err(Trouble::Changed(format!(
+                    "the server's file changed during the download ({} bytes then, {length} now)",
+                    self.size
+                )));
             }
         } else if answer.status() != 206 {
             return Err(Trouble::NoRanges(answer.status()));
@@ -763,10 +919,16 @@ impl Source {
             // "bytes FIRST-LAST/TOTAL"
             let (span, total) = range.trim_start_matches("bytes").trim().split_once('/').unwrap_or(("", ""));
             if span.split('-').next().and_then(|v| v.trim().parse::<u64>().ok()) != Some(first) {
-                return Err(Trouble::Final(format!("the server answered another range than {first}-{} ({range})", end - 1)));
+                return Err(Trouble::Final(format!(
+                    "the server answered another range than {first}-{} ({range})",
+                    end - 1
+                )));
             }
             if total.trim().parse::<u64>().is_ok_and(|total| total != self.size) {
-                return Err(Trouble::Changed(format!("the server's file changed during the download ({} bytes then, {total} now)", self.size)));
+                return Err(Trouble::Changed(format!(
+                    "the server's file changed during the download ({} bytes then, {total} now)",
+                    self.size
+                )));
             }
         }
         self.same_file(&answer)?;
@@ -778,7 +940,14 @@ impl Source {
             let (mut got, mut trouble) = (0, None);
             while got < want.min(GATHER) {
                 match reader.read(&mut block[got..want]) {
-                    Ok(0) => trouble = Some(Trouble::Again { why: "dropped", status: None, text: format!("the connection ended {} bytes early", left - got as u64), after: None }),
+                    Ok(0) => {
+                        trouble = Some(Trouble::Again {
+                            why: "dropped",
+                            status: None,
+                            text: format!("the connection ended {} bytes early", left - got as u64),
+                            after: None,
+                        })
+                    }
                     Ok(n) => {
                         got += n;
                         self.health.alive();
@@ -829,14 +998,26 @@ impl Source {
         let state_path = format!("{}.state", p.path);
         // (the list of finished chunks that this tool wrote before it had the state file)
         let _ = std::fs::remove_file(format!("{}.done", p.path));
-        let ident = Ident { source: &self.spec, what: &p.what, size: self.size, etag: self.etag.as_deref(), last_modified: self.last_modified.as_deref(), offset: p.offset, length: p.length, ranges };
+        let ident = Ident {
+            source: &self.spec,
+            what: &p.what,
+            size: self.size,
+            etag: self.etag.as_deref(),
+            last_modified: self.last_modified.as_deref(),
+            offset: p.offset,
+            length: p.length,
+            ranges,
+        };
         let again = |why: &str| log(format!("{}: {why}: starting again from the first byte", p.name));
         let mut done = ident.earlier(&state_path, p.path).unwrap_or_else(|why| {
             again(&why);
             Ranges::default()
         });
         if !ranges {
-            log(format!("{}: the server has no range requests: one stream, which can only begin at the first byte", p.name));
+            log(format!(
+                "{}: the server has no range requests: one stream, which can only begin at the first byte",
+                p.name
+            ));
             if done.bytes() > 0 {
                 again("the server has no range requests");
                 done = Ranges::default();
@@ -849,7 +1030,10 @@ impl Source {
         } else {
             log(format!("{}: going on from {resumed_from} of {} bytes", p.name, p.length));
             if self.remote && self.etag.is_none() && self.last_modified.is_none() {
-                log(format!("{}: the server names no ETag and no Last-Modified: only the size says that the file is the same", p.name));
+                log(format!(
+                    "{}: the server names no ETag and no Last-Modified: only the size says that the file is the same",
+                    p.name
+                ));
             }
         }
         file.set_len(p.length).map_err(io)?;
@@ -862,11 +1046,25 @@ impl Source {
         let piece = if p.piece == CHUNK { piece_size(p.length, connections) } else { p.piece };
         // the missing bytes, cut where a piece ends (the same places in every run), in rising order
         let pieces: Vec<(u64, u64)> = match ranges {
-            true => done.gaps(p.length).into_iter().flat_map(|(first, end)| std::iter::successors(Some((first, ((first / piece + 1) * piece).min(end))), move |&(_, at)| (at < end).then(|| (at, (at + piece).min(end))))).collect(),
+            true => done
+                .gaps(p.length)
+                .into_iter()
+                .flat_map(|(first, end)| {
+                    std::iter::successors(Some((first, ((first / piece + 1) * piece).min(end))), move |&(_, at)| {
+                        (at < end).then(|| (at, (at + piece).min(end)))
+                    })
+                })
+                .collect(),
             false => vec![(0, p.length)],
         };
         let threads = connections.min(pieces.len());
-        let shared = Shared { done: Mutex::new(done), dirty: AtomicBool::new(true), failure: Mutex::new(None), next: AtomicUsize::new(0), active: AtomicUsize::new(threads) };
+        let shared = Shared {
+            done: Mutex::new(done),
+            dirty: AtomicBool::new(true),
+            failure: Mutex::new(None),
+            next: AtomicUsize::new(0),
+            active: AtomicUsize::new(threads),
+        };
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| {
@@ -880,7 +1078,9 @@ impl Source {
             let (mut saved, mut was_paused) = (None::<Instant>, false);
             loop {
                 let (over, paused) = (shared.active.load(Ordering::SeqCst) == 0, job::paused());
-                if shared.dirty.load(Ordering::SeqCst) && (over || (paused && !was_paused) || saved.is_none_or(|at| at.elapsed() >= SAVE_EVERY)) {
+                if shared.dirty.load(Ordering::SeqCst)
+                    && (over || (paused && !was_paused) || saved.is_none_or(|at| at.elapsed() >= SAVE_EVERY))
+                {
                     shared.dirty.store(false, Ordering::SeqCst);
                     // (the list first, then the sync: the file never lists a byte that was written after the sync)
                     let list = shared.done.lock().unwrap().clone();
@@ -893,7 +1093,9 @@ impl Source {
                     break;
                 }
                 was_paused = paused;
-                job::wait_bell(if paused { Duration::from_secs(30) } else { Duration::from_secs(1) }, || shared.active.load(Ordering::SeqCst) == 0 || job::paused() != was_paused);
+                job::wait_bell(if paused { Duration::from_secs(30) } else { Duration::from_secs(1) }, || {
+                    shared.active.load(Ordering::SeqCst) == 0 || job::paused() != was_paused
+                });
             }
         });
         if let Some(text) = shared.failure.into_inner().unwrap() {
@@ -905,7 +1107,15 @@ impl Source {
     }
 
     /// One connection's thread: the next piece, from the byte it reached after each drop, until none is left.
-    fn work(&self, p: &Part, file: &File, pieces: &[(u64, u64)], ranges: bool, shared: &Shared, log: &(dyn Fn(String) + Sync)) {
+    fn work(
+        &self,
+        p: &Part,
+        file: &File,
+        pieces: &[(u64, u64)],
+        ranges: bool,
+        shared: &Shared,
+        log: &(dyn Fn(String) + Sync),
+    ) {
         let mut tries = 0u32;
         while let Some(&(first, end)) = pieces.get(shared.next.fetch_add(1, Ordering::SeqCst)) {
             let (mut at, mut best) = (first, first);
@@ -975,13 +1185,31 @@ impl Source {
 /// lists what is there, so a later call goes on. Returns the size and how it went. The caller checks `OUT.part`
 /// (its SHA-256: `frontier` says how far it can be read while the download runs) and gives it its name (`serve`'s
 /// `download`).
-pub fn download(spec: &str, out: &str, connections: usize, chunk: u64, frontier: Option<&Frontier>, begin: &dyn Fn(u64) -> Result<()>, log: &(dyn Fn(String) + Sync)) -> Result<(u64, Fetched)> {
+pub fn download(
+    spec: &str,
+    out: &str,
+    connections: usize,
+    chunk: u64,
+    frontier: Option<&Frontier>,
+    begin: &dyn Fn(u64) -> Result<()>,
+    log: &(dyn Fn(String) + Sync),
+) -> Result<(u64, Fetched)> {
     let source = Source::open(spec)?;
     // (the caller learns the size before the first byte: the room it needs, its progress)
     begin(source.size)?;
     let part = format!("{out}.part");
     let name = spec.rsplit('/').next().unwrap_or(spec);
-    let part = Part { name, what: "file".to_string(), offset: 0, length: source.size, path: &part, connections, piece: chunk, whole: true, frontier };
+    let part = Part {
+        name,
+        what: "file".to_string(),
+        offset: 0,
+        length: source.size,
+        path: &part,
+        connections,
+        piece: chunk,
+        whole: true,
+        frontier,
+    };
     let fetched = source.fetch(&part, log).map_err(|e| format!("{spec}: download failed ({e})"))?;
     Ok((source.size, fetched))
 }

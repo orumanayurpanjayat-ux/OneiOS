@@ -152,8 +152,10 @@ fn xattrs(path: &str) -> Result<Vec<(String, String)>, Fail> {
                 dict_set(&mut out, name, py::b64(&value));
             }
         } else {
-            let plain = if name.starts_with("user.") && name.contains("com.apple") { &name[5..] } else { name.as_str() };
-            if DROP_XATTRS.contains(&plain) || ["security.", "system.", "trusted."].iter().any(|p| name.starts_with(p)) {
+            let plain =
+                if name.starts_with("user.") && name.contains("com.apple") { &name[5..] } else { name.as_str() };
+            if DROP_XATTRS.contains(&plain) || ["security.", "system.", "trusted."].iter().any(|p| name.starts_with(p))
+            {
                 continue;
             }
             dict_set(&mut out, plain.to_string(), py::b64(&value));
@@ -326,7 +328,13 @@ enum Found {
 
 /// Read the entries of SRC/rel_dir and hand them to the writing side: what Python's loop does for one folder,
 /// the entries in parallel. The outer error is the folder's (it cannot be listed), the inner ones the entries'.
-fn copy_folder(src: &str, dst: &str, rel_dir: &str, writing: &Writing, jobs: &Jobs) -> Result<Vec<Result<Found, Fail>>, Fail> {
+fn copy_folder(
+    src: &str,
+    dst: &str,
+    rel_dir: &str,
+    writing: &Writing,
+    jobs: &Jobs,
+) -> Result<Vec<Result<Found, Fail>>, Fail> {
     let names = sorted_names(&py::join(src, rel_dir))?;
     Ok(names
         .par_iter()
@@ -380,7 +388,8 @@ pub fn tree_copy(
         mtime: py::int_mtime(top.mtime(), top.mtime_nsec()),
         x: Vec::new(),
     };
-    let writers: usize = std::env::var("ONEIOS_IMAGE_WRITERS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(WRITERS);
+    let writers: usize =
+        std::env::var("ONEIOS_IMAGE_WRITERS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(WRITERS);
     let (jobs, taken) = std::sync::mpsc::sync_channel::<Job>(64);
     let taken = std::sync::Mutex::new(taken);
     let writing = Writing {
@@ -445,7 +454,7 @@ pub fn tree_copy(
             level = next;
         }
         drop(jobs); // no more jobs: the writing threads end
-        // Python's order: a stack of folders, so the last folder of a folder comes first; and its first error.
+                    // Python's order: a stack of folders, so the last folder of a folder comes first; and its first error.
         let mut failed = std::mem::take(&mut *writing.failed.lock().unwrap());
         let mut items: Vec<Item> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
@@ -583,7 +592,13 @@ pub fn read_owners(path: Option<&str>) -> Result<Vec<Rule>, Fail> {
                 return None;
             }
             let mode = if parts[3] == "-" { None } else { Some(py::int(parts[3], 8)?) };
-            Some(Rule { rel, uid: py::int(parts[1], 10)?, gid: py::int(parts[2], 10)?, mode, recursive: parts.len() == 5 })
+            Some(Rule {
+                rel,
+                uid: py::int(parts[1], 10)?,
+                gid: py::int(parts[2], 10)?,
+                mode,
+                recursive: parts.len() == 5,
+            })
         })();
         match rule {
             Some(rule) => rules.push(rule),
@@ -718,7 +733,11 @@ impl Packer<'_> {
         match *work {
             Work::Batch(from, to) => {
                 let last = &self.members[to - 1];
-                let end = if last.file.is_some_and(|size| size >= BIG_FILE) { last.at + last.head_len as u64 } else { last.end() };
+                let end = if last.file.is_some_and(|size| size >= BIG_FILE) {
+                    last.at + last.head_len as u64
+                } else {
+                    last.end()
+                };
                 (self.members[from].at, end)
             }
             Work::Big(i) => {
@@ -766,7 +785,11 @@ impl Packer<'_> {
         let (size, at) = (m.file.unwrap_or(0), m.at + m.head_len as u64);
         let f = File::open(&path).map_err(|e| os_fail(e, &path))?;
         advise_sequential(&f);
-        let mut done = if self.sink == Sink::Plain { 0 } else { kernel_copy(&f, self.out, at, size).map_err(|e| os_fail(e, &path))? };
+        let mut done = if self.sink == Sink::Plain {
+            0
+        } else {
+            kernel_copy(&f, self.out, at, size).map_err(|e| os_fail(e, &path))?
+        };
         if done < size {
             // no copy_file_range here (another file system, an old kernel, macOS), or it stopped: read and write
             if buf.len() < BIG_FILE as usize {
@@ -844,7 +867,14 @@ fn kernel_copy(_from: &File, _to: &File, _at: u64, _size: u64) -> std::io::Resul
 
 /// Write the members to `out`: every piece at its own offset, in parallel, then the length (the padding of big
 /// files and the end of the archive are zeros that are never written).
-fn write_members(tree: &str, paths: &[String], members: &[Member], heads: &[u8], out: &str, sink: Sink) -> Result<(), Fail> {
+fn write_members(
+    tree: &str,
+    paths: &[String],
+    members: &[Member],
+    heads: &[u8],
+    out: &str,
+    sink: Sink,
+) -> Result<(), Fail> {
     // the end of the archive: two zero blocks
     let total = members.last().map_or(0, Member::end) + 2 * BLOCK;
     let mut work = Vec::new();
@@ -865,7 +895,13 @@ fn write_members(tree: &str, paths: &[String], members: &[Member], heads: &[u8],
     if from < members.len() {
         work.push(Work::Batch(from, members.len()));
     }
-    let o = fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(out).map_err(|e| os_fail(e, out))?;
+    let o = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(out)
+        .map_err(|e| os_fail(e, out))?;
     o.set_len(total).map_err(|e| os_fail(e, out))?;
     let p = Packer { tree, paths, members, heads, out: &o, out_path: out, sink };
     let done: Vec<Result<(), Fail>> = if sink == Sink::Map {
@@ -918,15 +954,30 @@ fn write_members(tree: &str, paths: &[String], members: &[Member], heads: &[u8],
 /// An entry the copy made and nobody touched keeps the source's owner, mode and time. A new entry takes its
 /// parent's owner, its own mode and the time `epoch`. A rewritten file keeps the source's owner and mode and
 /// takes `epoch`. Owner rules override all of that. Returns (entries, added, changed).
-pub fn seed_pack(tree: &str, meta_path: &str, out: &str, epoch: i128, owners: Option<&str>) -> Result<(usize, u64, u64), Fail> {
+pub fn seed_pack(
+    tree: &str,
+    meta_path: &str,
+    out: &str,
+    epoch: i128,
+    owners: Option<&str>,
+) -> Result<(usize, u64, u64), Fail> {
     seed_pack_into(tree, meta_path, out, epoch, owners, Sink::from_env())
 }
 
-fn seed_pack_into(tree: &str, meta_path: &str, out: &str, epoch: i128, owners: Option<&str>, sink: Sink) -> Result<(usize, u64, u64), Fail> {
+fn seed_pack_into(
+    tree: &str,
+    meta_path: &str,
+    out: &str,
+    epoch: i128,
+    owners: Option<&str>,
+    sink: Sink,
+) -> Result<(usize, u64, u64), Fail> {
     let mut laps = crate::Laps::start();
     // The meta file is read while the tree is listed: neither needs the other.
     let field = |rel: &str, old: &Value, key: &str| -> Result<i128, Fail> {
-        old.get(key).and_then(py::as_int).ok_or_else(|| crash!("{meta_path}: \"{key}\" of {} is not a whole number", py::repr_str(rel)))
+        old.get(key)
+            .and_then(py::as_int)
+            .ok_or_else(|| crash!("{meta_path}: \"{key}\" of {} is not a whole number", py::repr_str(rel)))
     };
     type Stat = Result<(fs::Metadata, Option<String>), Fail>;
     let (meta, listed) = rayon::join(
@@ -942,7 +993,10 @@ fn seed_pack_into(tree: &str, meta_path: &str, out: &str, epoch: i128, owners: O
                     let st = fs::symlink_metadata(&full).map_err(|e| os_fail(e, &full))?;
                     let target = if st.file_type().is_symlink() {
                         let t = fs::read_link(&full).map_err(|e| os_fail(e, &full))?;
-                        Some(String::from_utf8(t.as_os_str().as_bytes().to_vec()).map_err(|e| not_utf8("the link target", e.as_bytes()))?)
+                        Some(
+                            String::from_utf8(t.as_os_str().as_bytes().to_vec())
+                                .map_err(|e| not_utf8("the link target", e.as_bytes()))?,
+                        )
                     } else {
                         None
                     };
@@ -1028,7 +1082,10 @@ fn seed_pack_into(tree: &str, meta_path: &str, out: &str, epoch: i128, owners: O
             added += 1;
         }
         for r in &recursive {
-            if *rel == r.rel || (rel.starts_with(r.rel.as_str()) && rel.as_bytes().get(r.rel.len()) == Some(&b'/')) || r.rel == "." {
+            if *rel == r.rel
+                || (rel.starts_with(r.rel.as_str()) && rel.as_bytes().get(r.rel.len()) == Some(&b'/'))
+                || r.rel == "."
+            {
                 (uid, gid) = (r.uid, r.gid);
                 if let (Some(m), true) = (r.mode, kind != 'l') {
                     mode = m;
@@ -1054,7 +1111,8 @@ fn seed_pack_into(tree: &str, meta_path: &str, out: &str, epoch: i128, owners: O
         h.set_size(file.unwrap_or(0));
         let tar_fail = |e: std::io::Error| crash!("{rel}: {e}");
         if !xattrs.is_empty() {
-            let records: Vec<(String, &str)> = xattrs.iter().map(|(k, v)| (format!("LIBARCHIVE.xattr.{}", py::url_quote(k)), v.as_str())).collect();
+            let records: Vec<(String, &str)> =
+                xattrs.iter().map(|(k, v)| (format!("LIBARCHIVE.xattr.{}", py::url_quote(k)), v.as_str())).collect();
             heads.append_pax_extensions(records.iter().map(|(k, v)| (k.as_str(), v.as_bytes()))).map_err(tar_fail)?;
         }
         match kind {
@@ -1130,7 +1188,8 @@ mod tests {
         let mut out = Vec::new();
         for (k, v) in items {
             if k == "x" {
-                let x: Vec<(String, Value)> = v.as_dict().unwrap().iter().filter(|(name, _)| name != "com.apple.provenance").cloned().collect();
+                let x: Vec<(String, Value)> =
+                    v.as_dict().unwrap().iter().filter(|(name, _)| name != "com.apple.provenance").cloned().collect();
                 if !x.is_empty() {
                     out.push((k.clone(), Value::Dict(x)));
                 }
@@ -1170,7 +1229,11 @@ mod tests {
         let top_gid = fs::metadata(&var).unwrap().gid();
         assert_eq!(
             json::dumps(e.get(".").unwrap(), None, false),
-            format!("{{\"t\":\"d\",\"m\":493,\"u\":{},\"g\":{top_gid},\"s\":{}}}", me.0, fs::metadata(&var).unwrap().mtime())
+            format!(
+                "{{\"t\":\"d\",\"m\":493,\"u\":{},\"g\":{top_gid},\"s\":{}}}",
+                me.0,
+                fs::metadata(&var).unwrap().mtime()
+            )
         );
         let kept = e.get("mobile/Library/Preferences/com.example.kept.plist").unwrap();
         let gid = fs::metadata(format!("{var}/mobile/Library/Preferences/com.example.kept.plist")).unwrap().gid();
@@ -1245,7 +1308,9 @@ mod tests {
         let link_mode = (fs::symlink_metadata(format!("{var}/db/l")).unwrap().mode() & 0o7777) as u16;
         // The records name the xattrs the test's own files have (macOS can tag them, see `plain`), and one that
         // only describes how APFS stores the file.
-        let shown = |rel: &str| -> Vec<String> { xattrs(&format!("{var}/{rel}")).unwrap().into_iter().map(|(k, _)| k).collect() };
+        let shown = |rel: &str| -> Vec<String> {
+            xattrs(&format!("{var}/{rel}")).unwrap().into_iter().map(|(k, _)| k).collect()
+        };
         let (x_mobile, mut x_plist, x_db, x_l) = (shown("mobile"), shown("mobile/a.plist"), shown("db"), shown("db/l"));
         x_plist.push("com.apple.decmpfs".into());
         fn names(x: &[String]) -> Vec<&str> {
@@ -1268,12 +1333,21 @@ mod tests {
             image
         };
         let image = tree(0o600, false);
-        let (count, _) = tree_copy(&var, &tmp.path("data"), &tmp.path("meta.json"), Some(&image), "private/var").unwrap();
+        let (count, _) =
+            tree_copy(&var, &tmp.path("data"), &tmp.path("meta.json"), Some(&image), "private/var").unwrap();
         assert_eq!(count, 4);
         let meta = json::load(tmp.path("meta.json")).unwrap();
         let e = meta.get("entries").unwrap();
-        let owner = |rel: &str| (e.get(rel).unwrap().get("u").unwrap().as_int().unwrap(), e.get(rel).unwrap().get("g").unwrap().as_int().unwrap());
-        assert_eq!((owner("mobile"), owner("mobile/a.plist"), owner("db/l"), owner("db")), ((501, 501), (501, 501), (0, 80), (0, 0)));
+        let owner = |rel: &str| {
+            (
+                e.get(rel).unwrap().get("u").unwrap().as_int().unwrap(),
+                e.get(rel).unwrap().get("g").unwrap().as_int().unwrap(),
+            )
+        };
+        assert_eq!(
+            (owner("mobile"), owner("mobile/a.plist"), owner("db/l"), owner("db")),
+            ((501, 501), (501, 501), (0, 80), (0, 0))
+        );
         assert_eq!(owner("."), (0, 0));
 
         for (image, word, n) in [
@@ -1287,7 +1361,9 @@ mod tests {
         }
         fs::write(format!("{var}/db/new"), "n").unwrap();
         match tree_copy(&var, &tmp.path("data4"), &tmp.path("m.json"), Some(&image), "private/var") {
-            Err(Fail::Error(m)) => assert!(m.ends_with("/private/var/db/new is mounted but not in the volume's records"), "{m}"),
+            Err(Fail::Error(m)) => {
+                assert!(m.ends_with("/private/var/db/new is mounted but not in the volume's records"), "{m}")
+            }
             _ => panic!("an entry without a record passed"),
         }
     }
@@ -1325,14 +1401,17 @@ mod tests {
         fs::set_permissions(tmp.path("data/oneios/tools/probe"), fs::Permissions::from_mode(0o755)).unwrap();
         // a name that is not ASCII and one longer than a ustar header holds
         fs::write(tmp.path(&format!("data/oneios/caf{}.txt", '\u{e9}')), "x").unwrap();
-        fs::set_permissions(tmp.path(&format!("data/oneios/caf{}.txt", '\u{e9}')), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(tmp.path(&format!("data/oneios/caf{}.txt", '\u{e9}')), fs::Permissions::from_mode(0o644))
+            .unwrap();
         let long = format!("data/oneios/{}", "n".repeat(120));
         fs::write(tmp.path(&long), vec![7u8; 1500]).unwrap();
         fs::set_permissions(tmp.path(&long), fs::Permissions::from_mode(0o644)).unwrap();
         fs::remove_file(tmp.path("data/root/.profile")).unwrap();
         fs::write(tmp.path("owners.tsv"), owners).unwrap();
         let out = tmp.path("data.seed");
-        let stats = seed_pack(&tmp.path("data"), &tmp.path("meta.json"), &out, 1700000000, Some(&tmp.path("owners.tsv"))).unwrap();
+        let stats =
+            seed_pack(&tmp.path("data"), &tmp.path("meta.json"), &out, 1700000000, Some(&tmp.path("owners.tsv")))
+                .unwrap();
         (stats, fs::read(out).unwrap())
     }
 
@@ -1358,7 +1437,17 @@ mod tests {
                 name.push('/');
             }
             let link = e.link_name_bytes().map(|l| String::from_utf8(l.into_owned()).unwrap()).unwrap_or_default();
-            out.push((name, h.mode().unwrap(), h.uid().unwrap() as u32, h.gid().unwrap() as u32, h.size().unwrap(), h.mtime().unwrap(), kind, link, pax));
+            out.push((
+                name,
+                h.mode().unwrap(),
+                h.uid().unwrap() as u32,
+                h.gid().unwrap() as u32,
+                h.size().unwrap(),
+                h.mtime().unwrap(),
+                kind,
+                link,
+                pax,
+            ));
         }
         // the end: two zero blocks after the last member
         assert!(tar.len() >= 1024 && tar[tar.len() - 1024..].iter().all(|b| *b == 0));
@@ -1414,13 +1503,21 @@ mod tests {
     #[test]
     fn pack_owner_rules() {
         let tmp = Tmp::new("seed-rules");
-        let (_, tar) = build(&tmp, "oneios\t501\t501\t-\tR\noneios/tools/probe\t0\t0\t4755\n/empty/\t33\t33\t700\n# a comment\n\n");
+        let (_, tar) = build(
+            &tmp,
+            "oneios\t501\t501\t-\tR\noneios/tools/probe\t0\t0\t4755\n/empty/\t33\t33\t700\n# a comment\n\n",
+        );
         let m = members(&tar);
         let by = |name: &str| m.iter().find(|x| x.0 == name).unwrap();
         assert_eq!((by("oneios/").2, by("oneios/tools/").2), (501, 501));
         assert_eq!((by("oneios/tools/probe").2, by("oneios/tools/probe").1), (0, 0o4755));
         assert_eq!((by("empty/").2, by("empty/").3, by("empty/").1), (33, 33, 0o700));
-        for (name, text) in [("bad.tsv", "a b c\n"), ("bad2.tsv", "../x\t0\t0\t-\n"), ("bad3.tsv", "x\t0\t0\t-\tQ\n"), ("bad4.tsv", "x\t0\t0\t9\n")] {
+        for (name, text) in [
+            ("bad.tsv", "a b c\n"),
+            ("bad2.tsv", "../x\t0\t0\t-\n"),
+            ("bad3.tsv", "x\t0\t0\t-\tQ\n"),
+            ("bad4.tsv", "x\t0\t0\t9\n"),
+        ] {
             let path = tmp.write(name, text.as_bytes());
             match read_owners(Some(&path)) {
                 Err(Fail::Error(m)) => assert!(m.ends_with(":1: want PATH<tab>UID<tab>GID<tab>MODE[<tab>R]"), "{m}"),
@@ -1463,7 +1560,10 @@ mod tests {
             let out = tmp.path(name);
             // a file that is there already and longer must not show through
             fs::write(&out, vec![0xaa; 20 << 20]).unwrap();
-            assert_eq!(seed_pack_into(&tmp.path("data"), &tmp.path("meta.json"), &out, 5, None, sink).unwrap(), (46, 46, 0));
+            assert_eq!(
+                seed_pack_into(&tmp.path("data"), &tmp.path("meta.json"), &out, 5, None, sink).unwrap(),
+                (46, 46, 0)
+            );
             packs.push(fs::read(&out).unwrap());
         }
         assert!(packs[0] == packs[1] && packs[0] == packs[2], "the sinks wrote different archives");
@@ -1471,7 +1571,10 @@ mod tests {
         let tar = fs::read(&out).unwrap();
         let m = members(&tar);
         assert_eq!(m.len(), 46);
-        assert_eq!(m.iter().take(6).map(|x| (x.0.as_str(), x.4)).collect::<Vec<_>>(), [("a", 0), ("d/", 0), ("d/big", big.len() as u64), ("d/big2", 2 << 20), ("d/small", 1), ("e/", 0)]);
+        assert_eq!(
+            m.iter().take(6).map(|x| (x.0.as_str(), x.4)).collect::<Vec<_>>(),
+            [("a", 0), ("d/", 0), ("d/big", big.len() as u64), ("d/big2", 2 << 20), ("d/small", 1), ("e/", 0)]
+        );
         let at = 512 * 3;
         assert!(tar[at..at + big.len()] == big[..]);
         assert_eq!(&tar[at + big.len().next_multiple_of(512) + 512 + (2 << 20) + 512..][..1], b"s");

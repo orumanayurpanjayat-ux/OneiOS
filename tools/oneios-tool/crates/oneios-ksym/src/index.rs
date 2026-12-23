@@ -113,15 +113,19 @@ pub struct Input<'a> {
 /// Write the index of `input` into `dir`.
 pub fn build(dir: &Path, input: Input) -> Result<Meta> {
     let image = input.kc_image;
-    let kernel_member = if image.fileset { image.members.iter().position(|m| m.name == fileset::KERNEL_MEMBER) } else { Some(0) };
+    let kernel_member =
+        if image.fileset { image.members.iter().position(|m| m.name == fileset::KERNEL_MEMBER) } else { Some(0) };
     let unprelinked = input.kernel.as_ref().and_then(|(_, k)| k.kernel());
     let moves = match (kernel_member, unprelinked) {
         (Some(k), Some(theirs)) => fileset::moves(&image.members[k], theirs),
         _ => Vec::new(),
     };
     // __LINKEDIT is the prelink's own (it writes the member's symbols and fixups anew): its size says nothing.
-    let resized: Vec<String> =
-        moves.iter().filter(|m| m.name != "__LINKEDIT" && m.kernel_vmsize != image_segment_size(image, kernel_member, &m.name)).map(|m| m.name.clone()).collect();
+    let resized: Vec<String> = moves
+        .iter()
+        .filter(|m| m.name != "__LINKEDIT" && m.kernel_vmsize != image_segment_size(image, kernel_member, &m.name))
+        .map(|m| m.name.clone())
+        .collect();
 
     // The symbols, in the collection's addresses: every member's own, but the kernel's from the unprelinked kernel
     // (each moved with its segment) when there is one.
@@ -137,7 +141,9 @@ pub fn build(dir: &Path, input: Input) -> Result<Meta> {
                 for symbol in &theirs.symbols {
                     // The symbol moves with the segment of its section.
                     let segment = symbol.segment.and_then(|i| theirs.segments.get(i as usize));
-                    let Some(mv) = segment.and_then(|segment| moves.iter().find(|mv| mv.name == segment.name)) else { continue };
+                    let Some(mv) = segment.and_then(|segment| moves.iter().find(|mv| mv.name == segment.name)) else {
+                        continue;
+                    };
                     let addr = mv.to_kc(symbol.addr);
                     moved.insert((symbol.name.as_str(), addr));
                     symbols.push((addr, strings.add(&symbol.name), m as u32, symbol.external));
@@ -169,7 +175,8 @@ pub fn build(dir: &Path, input: Input) -> Result<Meta> {
         put_u32(&mut tables[0], member);
     }
     let lines = input.lines;
-    let frames: Vec<(u32, u32, u32)> = lines.frames.iter().map(|f: &FrameRec| (strings.add(&f.function), strings.add(&f.file), f.line)).collect();
+    let frames: Vec<(u32, u32, u32)> =
+        lines.frames.iter().map(|f: &FrameRec| (strings.add(&f.function), strings.add(&f.file), f.line)).collect();
     let mut chain_at = Vec::with_capacity(lines.chains.len());
     for chain in &lines.chains {
         chain_at.push((tables[2].len() / 4) as u32);
@@ -215,7 +222,12 @@ pub fn build(dir: &Path, input: Input) -> Result<Meta> {
             .members
             .iter()
             .zip(&counts)
-            .map(|(m, &symbols)| MetaMember { name: m.name.clone(), vmaddr: m.vmaddr, segments: m.segments.clone(), symbols })
+            .map(|(m, &symbols)| MetaMember {
+                name: m.name.clone(),
+                vmaddr: m.vmaddr,
+                segments: m.segments.clone(),
+                symbols,
+            })
             .collect(),
         kernel_member,
         moves,
@@ -234,7 +246,10 @@ pub fn build(dir: &Path, input: Input) -> Result<Meta> {
 }
 
 fn image_segment_size(image: &Image, member: Option<usize>, name: &str) -> u64 {
-    member.and_then(|m| image.members[m].segments.iter().find(|s| s.name == name && s.vmsize != 0)).map(|s| s.vmsize).unwrap_or(0)
+    member
+        .and_then(|m| image.members[m].segments.iter().find(|s| s.name == name && s.vmsize != 0))
+        .map(|s| s.vmsize)
+        .unwrap_or(0)
 }
 
 /// One source frame of an answer.
@@ -280,11 +295,15 @@ impl Index {
     pub fn is_current(dir: &Path, kc_sha: &str, kernel_sha: Option<&str>) -> bool {
         let Ok(text) = std::fs::read_to_string(dir.join("meta.json")) else { return false };
         let Ok(meta) = serde_json::from_str::<Meta>(&text) else { return false };
-        meta.version == VERSION && meta.kc.sha256 == kc_sha && meta.kernel.as_ref().map(|k| k.sha256.as_str()) == kernel_sha && dir.join("index.bin").is_file()
+        meta.version == VERSION
+            && meta.kc.sha256 == kc_sha
+            && meta.kernel.as_ref().map(|k| k.sha256.as_str()) == kernel_sha
+            && dir.join("index.bin").is_file()
     }
 
     pub fn open(dir: &Path) -> Result<Index> {
-        let text = std::fs::read_to_string(dir.join("meta.json")).with_context(|| format!("{}", dir.join("meta.json").display()))?;
+        let text = std::fs::read_to_string(dir.join("meta.json"))
+            .with_context(|| format!("{}", dir.join("meta.json").display()))?;
         let meta: Meta = serde_json::from_str(&text).with_context(|| format!("{}", dir.join("meta.json").display()))?;
         if meta.version != VERSION {
             bail!("{}: index version {}, this tool reads {VERSION}", dir.display(), meta.version);
@@ -303,7 +322,9 @@ impl Index {
             }
             *table = (start, len);
         }
-        let locator = Locator::new(&meta.members.iter().map(|m| (m.name.clone(), m.vmaddr, m.segments.clone())).collect::<Vec<_>>());
+        let locator = Locator::new(
+            &meta.members.iter().map(|m| (m.name.clone(), m.vmaddr, m.segments.clone())).collect::<Vec<_>>(),
+        );
         Ok(Index { dir: dir.to_path_buf(), meta, map, tables, locator })
     }
 
@@ -435,7 +456,12 @@ impl Index {
             // Several names of one address: the one the DWARF gives the function, else the last (an external one;
             // the sort put them last).
             let mut best = name;
-            if let Some(wanted) = answer.frames.first().map(|f| f.raw_function.as_deref().unwrap_or(&f.function)).filter(|w| !w.is_empty()) {
+            if let Some(wanted) = answer
+                .frames
+                .first()
+                .map(|f| f.raw_function.as_deref().unwrap_or(&f.function))
+                .filter(|w| !w.is_empty())
+            {
                 let mut k = i + 1;
                 while k > 0 {
                     k -= 1;

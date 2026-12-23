@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Host tests of the thermal bridge (test_thermal.c): the limits parser, the rules and their hysteresis, the step's
-//! CPUs on the S24 Ultra's topology, the sysfs reader on a fake tree, the worker's two listeners, the load line, and
+//! CPUs on the S24 Ultra's topology, the sysfs reader on a fake tree, the worker's listeners, the load line, and
 //! the HAL's temperatures as a reading.
 
 use super::*;
@@ -58,6 +58,32 @@ fn raw_with(skin: i32, soc: i32, battery: i32) -> Raw {
 
 fn ms(n: u64) {
     sleep(Duration::from_millis(n));
+}
+
+#[test]
+fn enclosure_warning_distinguishes_junctions_without_masking_case_or_battery() {
+    let l = Limits::default();
+    let sample = Raw { skin: 387, soc: 1060, battery: 356, ..Raw::default() };
+    let junction = decide(&l, &sample, None);
+    assert_eq!((junction.level, junction.reason, junction.enclosure_level()), (TRAPPING, BY_SOC, HEAVY));
+    let case = decide(&l, &Raw { skin: 460, ..sample.clone() }, Some(&junction));
+    assert_eq!((case.level, case.enclosure_level()), (TRAPPING, TRAPPING));
+    assert_eq!(case.cap, junction.cap);
+    assert!(junction.changed(&case, 0));
+    assert!(case.changed(&junction, 0));
+    let warm = decide(&l, &Raw { skin: 451, ..sample.clone() }, Some(&case));
+    assert_eq!(warm.enclosure_level(), TRAPPING);
+    for raw in [
+        Raw { battery: 500, ..sample.clone() },
+        Raw { battery: UNKNOWN, ..sample.clone() },
+        Raw { skin: UNKNOWN, ..sample.clone() },
+    ] {
+        let fallback = decide(&l, &raw, Some(&junction));
+        assert_eq!(fallback.enclosure_level(), TRAPPING);
+        assert!(junction.changed(&fallback, 0));
+    }
+    let stop = decide(&l, &Raw { skin: 500, ..sample }, None);
+    assert_eq!((stop.enclosure_level(), stop.cap), (SLEEPING, CAP_CRITICAL));
 }
 
 #[test]
@@ -435,6 +461,29 @@ fn s25_sensors() {
 }
 
 #[test]
+fn samples_at_steady_pressure_are_separate_from_guest_reports() {
+    let _hw = crate::hw::settings_lock();
+    let b = Base::new("steady");
+    b.put("/sys/class/power_supply/battery/lrp", "443\n");
+    let o = Options { root: Some(b.0.clone()), poll_ms: 20, ..Options::default() };
+    let t = Thermal::open(&o).unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    let reports = Arc::new(AtomicUsize::new(0));
+    let sent = reports.clone();
+    t.on_report(Some(Arc::new(move |_| {
+        sent.fetch_add(1, Ordering::Relaxed);
+    })));
+    t.on_sample(Some(Arc::new(move |s| {
+        let _ = send.send(s.level);
+    })));
+    assert_eq!(recv.recv_timeout(Duration::from_secs(2)), Ok(HEAVY));
+    assert_eq!(recv.recv_timeout(Duration::from_secs(2)), Ok(HEAVY));
+    t.on_sample(None);
+    t.close();
+    assert_eq!(reports.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn worker() {
     let _hw = crate::hw::settings_lock();
     let b = Base::new("worker");
@@ -517,12 +566,12 @@ fn load() {
     stat_files(1000, 2000, 50000, 100, 500, 400, 700);
     b.put("/sys/class/power_supply/battery/current_now", "1600\n");
     b.put("/sys/class/power_supply/battery/status", "Charging\n");
-    let mut a = HostLoad::read(&b.0);
+    let mut a = HostLoad::read(&b.0, &mut crate::battery::Units::default());
     assert!(a.have_cpu && a.ncpu == 8 && a.user == 1000 && a.system == 2000 && a.idle == 50000 && a.irq == 100);
     assert!(a.have_swap && a.pswpin == 500 && a.pswpout == 400 && a.have_self && a.self_ticks == 700);
     assert!(a.have_current && a.current == 1600 && a.status == "Charging");
     stat_files(1000 + 5010, 2000 + 6780, 50000 + 11850, 100 + 360, 500 + 70350, 400 + 59400, 700 + 4560);
-    let mut later = HostLoad::read(&b.0);
+    let mut later = HostLoad::read(&b.0, &mut crate::battery::Units::default());
     a.ms = 1000;
     later.ms = 31000;
     let raw = Raw { soc_zone: "cpu-1-2-1".into(), ..raw_with(410, 780, 403) };
@@ -551,6 +600,24 @@ fn load() {
     let last = log.lines().into_iter().map(|(_, l)| l).rfind(|l| l.starts_with("thermal: ") && l.contains("host CPU"));
     let last = last.unwrap();
     assert!(last.contains("host CPU ") && last.contains("; case 35.0 C"), "{last}");
+}
+
+#[test]
+fn load_current_reports_ma_with_sticky_units_and_override() {
+    use crate::battery::Units;
+    let b = Base::new("load_current");
+    let mut units = Units::default();
+    let initial = HostLoad::read(&b.0, &mut units);
+    assert!(!initial.have_current);
+    b.put("/sys/class/power_supply/battery/status", "Discharging\n");
+    b.put("/sys/class/power_supply/battery/current_now", "-3410156\n");
+    let under_load = HostLoad::read(&b.0, &mut units);
+    assert!(under_load.have_current);
+    assert!(HostLoad::line(&initial, &under_load, None, 4096).contains("Discharging -3410 mA"));
+    b.put("/sys/class/power_supply/battery/current_now", "-1000\n");
+    assert_eq!(HostLoad::read(&b.0, &mut units).current, -1);
+    assert_eq!(HostLoad::read(&b.0, &mut Units::for_current(Some('m'))).current, -1000);
+    assert_eq!(HostLoad::read(&b.0, &mut Units::for_current(Some('u'))).current, -1);
 }
 
 /// The clocks line from a fake S24 Ultra's cpufreq stats: four policies, two samples 30 s apart.
@@ -658,4 +725,240 @@ fn guest_header() {
         text.contains("int32_t  minutes;                      // to empty, or to full while charging; -1 = unknown")
     );
     assert_eq!(crate::battery::MINUTES_UNKNOWN, -1);
+}
+
+/// Generic Project Treble multi-SoC thermal zone discovery (Google Tensor + MediaTek + kernel trips + skin zone).
+#[test]
+fn treble_multi_soc_zones() {
+    let b = Base::new("treble-soc");
+    b.zone(0, "BIG", 64500);
+    b.zone(1, "MID", 58000);
+    b.zone(2, "G3D", 61200);
+    b.zone(3, "virtual-skin", 41500);
+    b.zone(4, "cpu-hw-trip-0", 105000); // excluded pseudo-zone
+    b.trip(0, 0, 100000, "passive");
+    b.trip(0, 1, 115000, "hot");
+    b.trip(2, 0, 100000, "passive");
+    b.trip(2, 1, 115000, "hot");
+    b.put("/sys/class/power_supply/mtk-gauge/type", "Battery\n");
+    b.put("/sys/class/power_supply/mtk-gauge/capacity", "70\n");
+    b.put("/sys/class/power_supply/mtk-gauge/temp", "325\n");
+
+    // Samsung Sensors::find does not recognize BIG/G3D/virtual-skin or mtk-gauge.
+    assert!(Sensors::find(&b.0).is_none());
+
+    // TrebleZones::find recognizes all of them and extracts kernel trips + skin zone.
+    let tz = TrebleZones::find(&b.0).unwrap();
+    assert_eq!(tz.zones.len(), 4);
+    assert_eq!(tz.trip_first, 1000);
+    assert_eq!(tz.trip_hot, 1150);
+    assert_eq!(tz.trip_zones, 2);
+    let (raw, case_from) = tz.read();
+    assert_eq!(case_from, "skin zone");
+    assert_eq!(raw.cpu, 645);
+    assert_eq!(raw.gpu, 612);
+    assert_eq!(raw.soc, 645);
+    assert_eq!(raw.soc_zone, "BIG");
+    assert_eq!(raw.skin, 415);
+    assert_eq!(raw.battery, 325);
+}
+
+// ---- the cap's dwell (dwell_cap) ---------------------------------------------------------------
+
+#[test]
+fn dwell_cap_zero_is_today() {
+    // dwell 0: every wanted cap applies at once, lower or higher
+    assert_eq!(dwell_cap(0, 2, 0, 0), 0);
+    assert_eq!(dwell_cap(0, 0, 0, 2), 2);
+    assert_eq!(dwell_cap(0, 2, 1000, 0), 0);
+}
+
+#[test]
+fn dwell_cap_holds_a_drop_until_it_has_stood() {
+    // applied 2 at 0 ms, wanted 0 from 10 ms on with a 120 s dwell: the cap stays 2 ...
+    assert_eq!(dwell_cap(120_000, 2, 10_000, 0), 2);
+    // ... until 120 s of standing; from there on 0 applies
+    assert_eq!(dwell_cap(120_000, 2, 119_999, 0), 2);
+    assert_eq!(dwell_cap(120_000, 2, 120_000, 0), 0);
+    // a raise is at whatever moment (here a step from 0 to 2 while the dwell had been holding)
+    assert_eq!(dwell_cap(120_000, 0, 30_000, 2), 2);
+    // equal caps pass through
+    assert_eq!(dwell_cap(120_000, 2, 5_000, 2), 2);
+}
+
+#[test]
+fn clocks_read_with_stat_reuses_discovered_policies() {
+    let b = Base::new("clocks-reuse");
+    b.put("/proc/stat", "cpu  100 0 50 850 0 0 0 0\ncpu0 50 0 25 425 0 0 0 0\ncpu1 50 0 25 425 0 0 0 0\n");
+    b.put("/sys/devices/system/cpu/cpufreq/policy0/stats/time_in_state", "1000000 100\n2000000 200\n");
+    b.put("/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq", "2000000\n");
+    b.put("/sys/devices/system/cpu/cpufreq/policy0/related_cpus", "0 1\n");
+
+    let (load1, stat1) = HostLoad::read_with_stat(&b.0, &mut crate::battery::Units::default());
+    assert!(load1.have_cpu && load1.ncpu == 2);
+    let c1 = Clocks::read_with_stat(&b.0, stat1.as_deref(), None);
+    assert_eq!(c1.policies.len(), 1);
+    assert_eq!(c1.policies[0].cpus, vec![0, 1]);
+    assert_eq!(c1.policies[0].top_khz, 2_000_000);
+
+    // Update only /proc/stat and stats/time_in_state (remove static files to prove cached metadata is reused).
+    fs::remove_file(format!("{}/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq", b.0)).unwrap();
+    fs::remove_file(format!("{}/sys/devices/system/cpu/cpufreq/policy0/related_cpus", b.0)).unwrap();
+    b.put("/proc/stat", "cpu  200 0 100 1700 0 0 0 0\ncpu0 100 0 50 850 0 0 0 0\ncpu1 100 0 50 850 0 0 0 0\n");
+    b.put("/sys/devices/system/cpu/cpufreq/policy0/stats/time_in_state", "1000000 150\n2000000 350\n");
+
+    let (_, stat2) = HostLoad::read_with_stat(&b.0, &mut crate::battery::Units::default());
+    let mut c2 = Clocks::read_with_stat(&b.0, stat2.as_deref(), Some(&c1));
+    c2.ms = c1.ms + 30_000;
+    assert_eq!(c2.policies.len(), 1);
+    assert_eq!(c2.policies[0].cpus, vec![0, 1]);
+    assert_eq!(c2.policies[0].top_khz, 2_000_000);
+    let line = Clocks::line(&c1, &c2).unwrap();
+    assert!(line.contains("policy0 (cpu0-1) busy 15%, mean 1750 of 2000 MHz"), "{line}");
+    assert!(!line.contains("ceiling"), "no scaling_max_freq: none said: {line}");
+    // a ceiling under the top (a thermal cooling device, One UI's limit): said with the later sample's value
+    b.put("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "1200000\n");
+    let mut c3 = Clocks::read_with_stat(&b.0, stat2.as_deref(), Some(&c1));
+    c3.ms = c1.ms + 30_000;
+    assert_eq!(c3.policies[0].max_khz, 1_200_000);
+    let line = Clocks::line(&c1, &c3).unwrap();
+    assert!(line.ends_with(", at the top 75%, under half 25%, ceiling now 1200 MHz"), "{line}");
+    // at the top: not said
+    b.put("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "2000000\n");
+    let c4 = Clocks::read_with_stat(&b.0, stat2.as_deref(), Some(&c1));
+    assert!(!Clocks::line(&c1, &c4).unwrap().contains("ceiling"));
+}
+
+/// The processes line (procs.rs) on a fake /proc: xnuhost, its task factory and two iOS tasks, our camera helper, a
+/// kernel worker, and One UI's camera provider named by its command line; 30 s at 100 ticks a second on 8 CPUs.
+#[test]
+fn processes_line() {
+    let b = Base::new("procs");
+    let stat = |pid: i32, comm: &str, ppid: i32, ticks: u64| {
+        format!(
+            "{pid} ({comm}) S {ppid} {pid} {pid} 0 -1 4194560 100 0 0 0 {} {} 0 0 20 0 3 0 1 2 3\n",
+            ticks / 2,
+            ticks - ticks / 2
+        )
+    };
+    let all = |t: [u64; 7]| {
+        b.put("/proc/self/stat", &stat(4242, "xnuhost", 1, t[0]));
+        b.put("/proc/4242/stat", &stat(4242, "xnuhost", 1, t[0]));
+        b.put("/proc/4300/stat", &stat(4300, procs::TASKS_COMM, 4242, 1));
+        b.put("/proc/4301/stat", &stat(4301, procs::TASKS_COMM, 4300, t[1]));
+        b.put("/proc/4302/stat", &stat(4302, procs::TASKS_COMM, 4300, t[2]));
+        b.put("/proc/4400/stat", &stat(4400, "oneios-camera", 4242, t[3]));
+        // a kworker's name carries the workqueue it ran last: another name, the same kworker
+        let kw = if t[4] == 100 { "kworker/u16:3-events" } else { "kworker/u16:3+kgsl_worker" };
+        b.put("/proc/77/stat", &stat(77, kw, 2, t[4]));
+        // the provider's two threads: one spins, one sleeps
+        b.put("/proc/900/task/900/stat", &stat(900, "provider-servic", 1, t[5] / 10));
+        b.put("/proc/900/task/905/stat", &stat(905, "pal_loop", 1, t[5] - t[5] / 10));
+        b.put(
+            "/proc/900/task/905/status",
+            &format!("Name:\tpal_loop\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t5\n", t[5] * 10),
+        );
+        b.put("/proc/900/task/905/syscall", "running\n");
+        b.put("/proc/900/stat", &stat(900, "provider-servic", 1, t[5]));
+        b.put("/proc/900/cmdline", "/vendor/bin/hw/vendor.samsung.hardware.camera.provider-service_64\0-x\0");
+        b.put("/proc/901/stat", &stat(901, "surface (flinger)", 1, t[6]));
+    };
+    assert_eq!(procs::parse_stat(&stat(901, "a) (b", 1, 10)).unwrap().1.comm, "a) (b");
+    all([100, 100, 100, 100, 100, 100, 100]);
+    let was = Procs::read(&b.0, &[900]);
+    assert_eq!(was.me, 4242);
+    assert_eq!(procs::kind(&was, 4301), Kind::Task);
+    assert_eq!(procs::kind(&was, 4300), Kind::Task);
+    assert_eq!(procs::kind(&was, 4400), Kind::Ours);
+    assert_eq!(procs::kind(&was, 77), Kind::Kernel);
+    assert_eq!(procs::kind(&was, 900), Kind::Host);
+    // 24000 ticks of 8 CPUs in 30 s: 3000 = 100% of one
+    all([100 + 1890, 100 + 2700, 100 + 900, 100 + 450, 100 + 300, 100 + 3600, 100 + 1200]);
+    let now = Procs::read(&b.0, &[900]);
+    assert_eq!(procs::busiest_host(&was, &now, 1), [900]);
+    let name = |pid: i32| procs::read_program(&b.0, pid);
+    let line = procs::line(&was, &now, 24000, 8, 30, &name).unwrap();
+    assert!(
+        line.starts_with(
+            "30 s processes: xnuhost 63%; iOS's task processes 120% in 3 (pid 4301 90%, pid 4302 30%); ours 15% \
+             (oneios-camera 15%); kernel threads 10% (kworker kgsl_worker 10%); the rest of the host 160% \
+             (vendor.samsung.hardware.camera.provider-service_64 120%, surface (flinger) 40%); read in "
+        ),
+        "{line}"
+    );
+    assert_eq!(procs::line(&was, &now, 0, 8, 30, &name), None);
+    assert_eq!(procs::hot(&was, &now, 24000, 8), [900, 901]);
+    let pname = |pid: i32| procs::read_program(&b.0, pid).unwrap_or_default();
+    let doing = |pid: i32, tid: i32| procs::read_doing(&b.0, pid, tid);
+    // 3600 ticks of the provider in 30 s: its pal_loop thread 3240 (108%), 36000 switches in 30 s
+    assert_eq!(
+        procs::threads_line(&was, &now, 24000, 8, 30, &pname, &doing).as_deref(),
+        Some(
+            "30 s busy threads: vendor.samsung.hardware.camera.provider-service_64[900] 120%: thread 'pal_loop' 108% S, \
+             1200 switches/s, in running (user space); 2 threads, by name 'pal_loop' 108% in 1, \
+             'provider-servic' 12% in 1"
+        )
+    );
+    assert_eq!(procs::kernel_group("irq/245-kgsl_3d0"), "irq kgsl_3d0");
+    assert_eq!(procs::kernel_group("kworker/3:1H"), "kworker");
+    assert_eq!(procs::kernel_group("crtc_commit:203"), "crtc_commit:203");
+    assert_eq!(procs::syscall_name("73"), "ppoll");
+    assert_eq!(procs::thread_group("CamX-Thread-12"), "CamX-Thread");
+    assert_eq!(procs::thread_group("HwBinder:1500_2"), "HwBinder");
+    assert_eq!(procs::thread_group("binder:1500_3"), "binder");
+    assert_eq!(procs::thread_group("1234"), "1234");
+    assert_eq!(procs::program(b"app_process\0/system/bin\0OneiOSDisplay\0--lib\0/x.so\0"), "app_process OneiOSDisplay");
+    assert_eq!(procs::program(b"/system/bin/surfaceflinger\0"), "surfaceflinger");
+}
+
+/// Our display helper runs as app_process (the switch starts it, no descendant of xnuhost): the processes line counts
+/// it as ours by the class it runs (zm137's "app_process 24%" in the rest of the host).
+#[test]
+fn processes_line_display_helper_is_ours() {
+    let p = |ppid: i32, comm: &str, ticks: u64| Proc { ppid, comm: comm.into(), state: 'S', ticks, start: 1 };
+    let mut was = Procs { me: 10, ..Procs::default() };
+    was.procs.insert(10, p(1, "xnuhost", 0));
+    was.procs.insert(20, p(1, "app_process", 0));
+    let mut now = was.clone();
+    now.procs.insert(20, p(1, "app_process", 720));
+    let name = |pid: i32| (pid == 20).then(|| "app_process OneiOSDisplay".to_owned());
+    let line = procs::line(&was, &now, 24000, 8, 30, &name).unwrap();
+    assert!(
+        line.contains("; ours 24% (app_process OneiOSDisplay 24%);") && line.contains("the rest of the host 0%"),
+        "{line}"
+    );
+}
+
+#[test]
+fn exynos_sysfs_cluster_and_memory_temperatures() {
+    let b = Base::new("exynos-zones");
+    b.zone(0, "CPUCL0", 42_000);
+    b.zone(1, "CPUCL1", 50_000);
+    b.zone(2, "CPUCL2", 65_000);
+    b.zone(3, "MIF", 70_000);
+    b.zone(4, "CPUCL2-trip", 105_000);
+    b.zone(5, "cpu-hw-trip-0", 105_000);
+
+    let samsung = Sensors::find(&b.0).unwrap();
+    assert_eq!(samsung.zones.len(), 4);
+    let raw = samsung.read();
+    assert_eq!((raw.cpu, raw.ddr, raw.soc, raw.soc_zone.as_str()), (650, 700, 700, "MIF"));
+
+    let treble = TrebleZones::find(&b.0).unwrap();
+    assert_eq!(treble.zones.len(), 4);
+    let (raw, _) = treble.read();
+    assert_eq!((raw.cpu, raw.ddr, raw.soc, raw.soc_zone.as_str()), (650, 700, 700, "MIF"));
+}
+
+#[test]
+fn detailed_load_requires_ultra_identity() {
+    let mut facts = crate::hw::HostFacts { soc_model: "SM8750".into(), ..Default::default() };
+    assert!(!is_s25_ultra(&facts));
+    for model in ["SM-S928B", "SM-S931B", "SM-S938B", "SM-S938U"] {
+        facts.model = model.into();
+        assert_eq!(is_s25_ultra(&facts), model.starts_with("SM-S938"));
+    }
+    facts.model.clear();
+    facts.device = "pa3q".into();
+    assert!(is_s25_ultra(&facts));
 }

@@ -20,6 +20,10 @@ pub(crate) struct Motor {
     pub last_kind: Option<Impact>,
     pub impact_ms: u32,
     pub next_id: i32,
+    pub amplitudes: Vec<u32>,
+    pub primitive_mask: u32,
+    pub composed: Vec<(i32, f32)>,
+    pub compose_fails: bool,
 }
 
 /// A fake motor whose state the test reads.
@@ -65,6 +69,24 @@ impl HapticBackend for FakeMotor {
         m.impacts += 1;
         m.last_kind = Some(kind);
         Ok(if m.impact_ms != 0 { m.impact_ms } else { 400 })
+    }
+    fn primitives(&self) -> u32 {
+        self.0.lock().unwrap().primitive_mask
+    }
+    fn compose(&mut self, primitive: i32, scale: f32) -> Result<u32, Errno> {
+        let mut m = self.0.lock().unwrap();
+        if m.compose_fails {
+            return Err(libc::EIO);
+        }
+        m.composed.push((primitive, scale));
+        Ok(12)
+    }
+    fn has_amplitude(&self) -> bool {
+        true
+    }
+    fn amplitude(&mut self, magnitude: u32) -> Result<(), Errno> {
+        self.0.lock().unwrap().amplitudes.push(magnitude);
+        Ok(())
     }
 }
 
@@ -192,4 +214,86 @@ fn shutdown_once() {
     assert_eq!(h.stats().vib, 2);
     drop(h);
     assert_eq!(motor.lock().unwrap().stops, 1);
+}
+
+/// The haptic router (router.rs) on the worker: sine shapes that follow iOS's sharpness, a continuous event started
+/// once and re-levelled in place, composed primitives where the backend has them, and the sine path after the
+/// composition failed COMPOSE_TRIES times.
+#[test]
+fn router_on_the_worker() {
+    use super::router::{self, PRIM_CLICK, PRIM_LIGHT_TICK};
+    let (backend, motor) = FakeMotor::new(Motor::default());
+    let h = Haptic::open_backend(backend).unwrap();
+    let m = || motor.lock().unwrap();
+    // A crisp tap and a dull one: different lengths and frequencies, the same level.
+    h.transient(0.5, 1.0);
+    h.flush();
+    {
+        let g = m();
+        assert_eq!((g.last_length, g.last_period, g.last_magnitude), (9, 5, router::level(0.5)));
+    }
+    h.transient(0.5, 0.0);
+    h.flush();
+    {
+        let g = m();
+        assert_eq!((g.last_length, g.last_period), (24, 8));
+    }
+    {
+        let g = m();
+        assert_eq!((g.uploads, g.plays), (2, 2));
+    }
+    // A continuous event: uploaded at full scale, its level through amplitude(), then only re-levelled.
+    h.sustain(0.4, 0.5, 3000);
+    h.flush();
+    {
+        let g = m();
+        assert_eq!((g.uploads, g.plays, g.last_length, g.last_magnitude), (3, 3, 3000, super::haptic::LEVEL_MAX));
+    }
+    assert_eq!(m().amplitudes, [router::level(0.4)]);
+    h.level(0.8, 0.5);
+    h.level(0.2, 0.5);
+    h.flush();
+    {
+        let g = m();
+        assert_eq!((g.uploads, g.plays), (3, 3), "a level never restarts the motor");
+    }
+    assert_eq!(m().amplitudes.last(), Some(&router::level(0.2)));
+    h.stop();
+    h.flush();
+    let n = m().amplitudes.len();
+    h.level(0.9, 0.5); // nothing plays: nothing to re-level
+    h.flush();
+    assert_eq!(m().amplitudes.len(), n);
+    // Intensity 0 is a stop, not an effect.
+    h.transient(0.0, 0.5);
+    h.flush();
+    assert_eq!(m().uploads, 3);
+    let st = h.stats();
+    assert!(st.played == 3 && st.levels == 3 && st.failed == 0, "{st:?}");
+    drop(h);
+
+    // A backend that composes: a light sharp tap is LIGHT_TICK, a heavy one CLICK; no sine upload.
+    let mask = 1 << PRIM_CLICK | 1 << PRIM_LIGHT_TICK;
+    let (backend, motor) = FakeMotor::new(Motor { primitive_mask: mask, ..Motor::default() });
+    let h = Haptic::open_backend(backend).unwrap();
+    let m = || motor.lock().unwrap();
+    h.transient(0.3, 0.9);
+    h.flush();
+    h.transient(1.0, 0.9);
+    h.flush();
+    assert_eq!(m().composed.iter().map(|c| c.0).collect::<Vec<_>>(), [PRIM_LIGHT_TICK, PRIM_CLICK]);
+    {
+        let g = m();
+        assert!((g.composed[1].1 - 1.0).abs() < 1e-6 && g.uploads == 0);
+    }
+    // Composition that fails: three lost taps, then the sine shapes.
+    m().compose_fails = true;
+    for _ in 0..3 {
+        h.transient(0.5, 0.9);
+        h.flush();
+    }
+    assert_eq!((h.stats().failed, m().uploads), (3, 0));
+    h.transient(0.5, 0.9);
+    h.flush();
+    assert_eq!(m().uploads, 1);
 }

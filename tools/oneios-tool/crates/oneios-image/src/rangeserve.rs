@@ -68,7 +68,8 @@ fn http_date(seconds: u64) -> String {
     let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
     let year = yoe + era * 400 + u64::from(month <= 2);
     let weekday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(days % 7) as usize];
-    let name = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(month - 1) as usize];
+    let name =
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(month - 1) as usize];
     format!("{weekday}, {day:02} {name} {year} {:02}:{:02}:{:02} GMT", rest / 3600, rest % 3600 / 60, rest % 60)
 }
 
@@ -76,7 +77,10 @@ fn http_date(seconds: u64) -> String {
 fn unquote(text: &str) -> String {
     let (bytes, mut out, mut at) = (text.as_bytes(), Vec::new(), 0);
     while at < bytes.len() {
-        let hex = bytes.get(at + 1..at + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+        let hex = bytes
+            .get(at + 1..at + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
         match (bytes[at], hex) {
             (b'%', Some(byte)) => {
                 out.push(byte);
@@ -115,7 +119,9 @@ enum Range {
 }
 
 fn range_of(header: Option<&str>, size: u64) -> Range {
-    let Some(spec) = header.and_then(|h| h.strip_prefix("bytes=")).filter(|h| !h.contains(',')) else { return Range::Whole };
+    let Some(spec) = header.and_then(|h| h.strip_prefix("bytes=")).filter(|h| !h.contains(',')) else {
+        return Range::Whole;
+    };
     let (a, b) = spec.trim().split_once('-').unwrap_or((spec.trim(), ""));
     let number = |text: &str| text.trim().parse::<i128>().ok();
     if a.is_empty() {
@@ -126,7 +132,9 @@ fn range_of(header: Option<&str>, size: u64) -> Range {
             _ => Range::Bad,
         };
     }
-    let (Some(start), Some(end)) = (number(a), if b.is_empty() { Some(size as i128 - 1) } else { number(b) }) else { return Range::Bad };
+    let (Some(start), Some(end)) = (number(a), if b.is_empty() { Some(size as i128 - 1) } else { number(b) }) else {
+        return Range::Bad;
+    };
     if start < 0 || start >= size as i128 || end < start {
         return Range::Bad;
     }
@@ -136,16 +144,28 @@ fn range_of(header: Option<&str>, size: u64) -> Range {
 impl Server {
     /// One request's answer: the status line and headers, then the body for a GET. Returns the status, and whether
     /// the connection ends with it.
-    fn answer(&self, method: &str, target: &str, range: Option<&str>, out: &mut TcpStream) -> std::io::Result<(u16, bool)> {
+    fn answer(
+        &self,
+        method: &str,
+        target: &str,
+        range: Option<&str>,
+        out: &mut TcpStream,
+    ) -> std::io::Result<(u16, bool)> {
         let faults = &self.faults;
         let count = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
-        if count <= faults.fail_first || (faults.fail_every > 0 && (count - faults.fail_first).is_multiple_of(faults.fail_every)) {
+        if count <= faults.fail_first
+            || (faults.fail_every > 0 && (count - faults.fail_first).is_multiple_of(faults.fail_every))
+        {
             write!(out, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
             return Ok((503, true));
         }
         let Some(path) = file_of(&self.root, target) else {
             let body = "404 Not Found\n";
-            write!(out, "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
+            write!(
+                out,
+                "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )?;
             if method == "GET" {
                 out.write_all(body.as_bytes())?;
             }
@@ -155,18 +175,27 @@ impl Server {
         let size = meta.len();
         let (status, start, end) = match range_of(range.filter(|_| !faults.no_range), size) {
             Range::Bad => {
-                write!(out, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\n\r\n")?;
+                write!(
+                    out,
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\n\r\n"
+                )?;
                 return Ok((416, false));
             }
             Range::Whole => (200, 0, size),
             Range::Part(start, end) => (206, start, end + 1),
         };
-        write!(out, "HTTP/1.1 {status} {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n", if status == 206 { "Partial Content" } else { "OK" }, end - start)?;
+        write!(
+            out,
+            "HTTP/1.1 {status} {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n",
+            if status == 206 { "Partial Content" } else { "OK" },
+            end - start
+        )?;
         if !faults.no_range {
             out.write_all(b"Accept-Ranges: bytes\r\n")?;
         }
         // which file this is, for a download that is gone on with later
-        let changed = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_secs());
+        let changed =
+            meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_secs());
         match faults.etag.as_deref() {
             Some("none") => {}
             Some(etag) => write!(out, "ETag: \"{etag}\"\r\nLast-Modified: {}\r\n", http_date(changed))?,
@@ -277,7 +306,9 @@ fn faults_of(words: &[String]) -> Option<Faults> {
 
 /// `oneios-tool rangeserve DIR PORT [OPTION...]`; serves until it is ended.
 pub fn main(args: &[String]) -> i32 {
-    let (Some(dir), Some(port), Some(faults)) = (args.first(), args.get(1), faults_of(args.get(2..).unwrap_or_default())) else {
+    let (Some(dir), Some(port), Some(faults)) =
+        (args.first(), args.get(1), faults_of(args.get(2..).unwrap_or_default()))
+    else {
         eprintln!("{USAGE}");
         return 2;
     };

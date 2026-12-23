@@ -1,0 +1,1706 @@
+From 7ea8847d90c051ad9d4b2fd6d4c3205d4fc335a3 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 20 Dec 2026 11:24:31 +0300
+Subject: [PATCH] Add hosted xnuhost virtio-gpu (0x4149 / drm2kgsl) transport
+ to backend-xnu-adreno
+
+---
+ rust/backend-xnu-adreno/src/lib.rs       |    1 +
+ rust/backend-xnu-adreno/src/transport.rs |  181 ++-
+ rust/backend-xnu-adreno/src/virtgpu.rs   | 1422 ++++++++++++++++++++++
+ 3 files changed, 1602 insertions(+), 2 deletions(-)
+ create mode 100644 rust/backend-xnu-adreno/src/virtgpu.rs
+
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 784955e..445071a 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -10,6 +10,7 @@
+ 
+ pub mod abi;
+ pub mod transport;
++pub mod virtgpu;
+ 
+ use core::sync::atomic::{fence, AtomicU32, Ordering};
+ use std::collections::{BTreeMap, VecDeque};
+diff --git a/rust/backend-xnu-adreno/src/transport.rs b/rust/backend-xnu-adreno/src/transport.rs
+index 4bbae3f..8f443ae 100644
+--- a/rust/backend-xnu-adreno/src/transport.rs
++++ b/rust/backend-xnu-adreno/src/transport.rs
+@@ -141,9 +141,110 @@ pub mod iokit {
+         ) -> KernReturn;
+     }
+ 
++    pub struct IoKitVirtGpuOps {
++        connect: IoConnect,
++        selector: u32,
++        shmem_ptr: *mut u8,
++        shmem_len: usize,
++    }
++
++    // SAFETY: Exclusively owned behind `&mut self` (and `Mutex` in `NmV2Device`).
++    unsafe impl Send for IoKitVirtGpuOps {}
++
++    impl IoKitVirtGpuOps {
++        fn new(connect: IoConnect, selector: u32) -> Self {
++            Self { connect, selector, shmem_ptr: core::ptr::null_mut(), shmem_len: 0 }
++        }
++    }
++
++    impl crate::virtgpu::VirtGpuOps for IoKitVirtGpuOps {
++        fn call(
++            &mut self,
++            op: u32,
++            input: &[u8],
++            output: &mut [u8],
++        ) -> Result<usize, XnuAdrenoError> {
++            call_tunnel_raw(
++                self.connect,
++                self.selector,
++                crate::virtgpu::DROIDVM_VIRTGPU_METHOD + op,
++                input,
++                output,
++            )
++        }
++
++        fn shmem_ptr(&self) -> *mut u8 {
++            self.shmem_ptr
++        }
++
++        fn shmem_len(&self) -> usize {
++            self.shmem_len
++        }
++
++        fn set_shmem(&mut self, addr: u64, size: u64) {
++            self.shmem_ptr = addr as *mut u8;
++            self.shmem_len = size as usize;
++        }
++
++        fn uptime_ns(&self) -> u64 {
++            unsafe extern "C" {
++                fn clock_gettime_nsec_np(clock_id: i32) -> u64;
++            }
++            const CLOCK_UPTIME_RAW: i32 = 8;
++            unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
++        }
++
++        fn alloc_anon(&mut self, size: usize) -> Result<*mut u8, XnuAdrenoError> {
++            unsafe extern "C" {
++                fn mmap(
++                    addr: *mut core::ffi::c_void,
++                    len: usize,
++                    prot: i32,
++                    flags: i32,
++                    fd: i32,
++                    offset: i64,
++                ) -> *mut core::ffi::c_void;
++            }
++            const PROT_READ: i32 = 1;
++            const PROT_WRITE: i32 = 2;
++            const MAP_PRIVATE: i32 = 0x0002;
++            const MAP_ANON: i32 = 0x1000;
++            const MAP_FAILED: usize = usize::MAX;
++            let ptr = unsafe {
++                mmap(
++                    core::ptr::null_mut(),
++                    size,
++                    PROT_READ | PROT_WRITE,
++                    MAP_PRIVATE | MAP_ANON,
++                    -1,
++                    0,
++                )
++            };
++            if ptr.is_null() || ptr as usize == MAP_FAILED {
++                return Err(XnuAdrenoError::IoKitError {
++                    method: method::BO_CPU_MAP,
++                    status: -536_870_211, // kIOReturnNoMemory
++                });
++            }
++            Ok(ptr.cast::<u8>())
++        }
++
++        fn free_anon(&mut self, ptr: *mut u8, size: usize) {
++            unsafe extern "C" {
++                fn munmap(addr: *mut core::ffi::c_void, len: usize) -> i32;
++            }
++            if !ptr.is_null() && size != 0 {
++                unsafe {
++                    let _ = munmap(ptr.cast::<core::ffi::c_void>(), size);
++                }
++            }
++        }
++    }
++
+     enum TransportChannel {
+         Tunnel { selector: u32 },
+         Mailbox { base: *mut u32, seq: u32, poisoned: bool },
++        VirtGpu(Box<crate::virtgpu::VirtGpuChannel<IoKitVirtGpuOps>>),
+     }
+ 
+     pub struct IoKitAdrenoTransport {
+@@ -305,13 +406,74 @@ pub mod iokit {
+     }
+ 
+     impl IoKitAdrenoTransport {
++        fn open_virtgpu(accelerator_service: IoService) -> Result<Self, XnuAdrenoError> {
++            let mut connect: IoConnect = 0;
++            let kr = unsafe {
++                IOServiceOpen(
++                    accelerator_service,
++                    mach_task_self(),
++                    crate::virtgpu::DROIDVM_VIRTGPU_OPEN_TYPE,
++                    &mut connect,
++                )
++            };
++            if kr != KERN_SUCCESS || connect == 0 {
++                return Err(XnuAdrenoError::IoKitError { method: 0, status: kr });
++            }
++
++            let mut probe_hdr = [0u8; 8];
++            probe_hdr[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
++            probe_hdr[4..8].copy_from_slice(&NATIVE_ADRENO_PROBE_METHOD.to_le_bytes());
++            let mut last_kr: IoReturn = -1;
++            let Some(selector) = discover_tunnel_selector(|s| {
++                let st = unsafe {
++                    IOConnectCallStructMethod(
++                        connect,
++                        s,
++                        probe_hdr.as_ptr(),
++                        probe_hdr.len(),
++                        core::ptr::null_mut(),
++                        core::ptr::null_mut(),
++                    )
++                };
++                last_kr = st;
++                st
++            }) else {
++                unsafe {
++                    let _ = IOServiceClose(connect);
++                }
++                return Err(XnuAdrenoError::IoKitError {
++                    method: NATIVE_ADRENO_PROBE_METHOD,
++                    status: last_kr,
++                });
++            };
++
++            match crate::virtgpu::VirtGpuChannel::open(IoKitVirtGpuOps::new(connect, selector)) {
++                Ok(channel) => Ok(Self {
++                    connect,
++                    channel: TransportChannel::VirtGpu(Box::new(channel)),
++                }),
++                Err(err) => {
++                    unsafe {
++                        let _ = IOServiceClose(connect);
++                    }
++                    Err(err)
++                }
++            }
++        }
++
+         /// Opens an `AGXAccelerator` user client with open type `0x4147` (`'AG'`),
+         /// probes sandbox-admitted selectors `0..256` with `{0x4e544e4c, 0xffffffff}`,
+-        /// and falls back to the `0xC0DE` shared mailbox page if no selector is admitted (#179.3).
++        /// falls back to the `0xC0DE` shared mailbox page if no selector is admitted (#179.3),
++        /// and falls back to OneiOS's hosted XNU `0x4149` (`DROIDVM_VIRTGPU_OPEN_TYPE`)
++        /// virtio-gpu/drm2kgsl transport when bare-metal `0x4147` is unavailable.
+         pub fn open(accelerator_service: IoService) -> Result<Self, XnuAdrenoError> {
+             if accelerator_service == 0 {
+                 return Err(XnuAdrenoError::InvalidArgument("null accelerator io_service_t"));
+             }
++            let force_virtgpu = std::env::var("ONEIOS_NM_VIRTGPU").ok();
++            if force_virtgpu.as_deref() == Some("1") {
++                return Self::open_virtgpu(accelerator_service);
++            }
+             let mut connect: IoConnect = 0;
+             let kr = unsafe {
+                 IOServiceOpen(
+@@ -322,6 +484,11 @@ pub mod iokit {
+                 )
+             };
+             if kr != KERN_SUCCESS || connect == 0 {
++                if force_virtgpu.as_deref() != Some("0") {
++                    if let Ok(vg) = Self::open_virtgpu(accelerator_service) {
++                        return Ok(vg);
++                    }
++                }
+                 return Err(XnuAdrenoError::IoKitError { method: 0, status: kr });
+             }
+ 
+@@ -405,7 +572,7 @@ pub mod iokit {
+         pub const fn wait_fence_handle(&self) -> Option<(IoConnect, u32)> {
+             match self.channel {
+                 TransportChannel::Tunnel { selector } => Some((self.connect, selector)),
+-                TransportChannel::Mailbox { .. } => None,
++                TransportChannel::Mailbox { .. } | TransportChannel::VirtGpu(_) => None,
+             }
+         }
+ 
+@@ -519,6 +686,7 @@ pub mod iokit {
+             output: &mut [u8],
+         ) -> Result<usize, XnuAdrenoError> {
+             match &mut self.channel {
++                TransportChannel::VirtGpu(vg) => vg.call_tunnel(abi_method, input, output),
+                 TransportChannel::Mailbox { base, seq, poisoned } => {
+                     Self::call_mailbox(*base, seq, poisoned, abi_method, input, output)
+                 }
+@@ -569,6 +737,9 @@ pub mod iokit {
+         }
+ 
+         fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
++            if let TransportChannel::VirtGpu(vg) = &mut self.channel {
++                return vg.map_cpu_view(token);
++            }
+             let mut addr: MachVmAddress = 0;
+             let mut size: MachVmSize = 0;
+             let kr = unsafe {
+@@ -591,6 +762,9 @@ pub mod iokit {
+         }
+ 
+         fn unmap_cpu_view(&mut self, token: u32, addr: *mut u8) -> Result<(), XnuAdrenoError> {
++            if let TransportChannel::VirtGpu(vg) = &mut self.channel {
++                return vg.unmap_cpu_view(token, addr);
++            }
+             let kr = unsafe {
+                 IOConnectUnmapMemory64(self.connect, token, mach_task_self(), addr as MachVmAddress)
+             };
+@@ -604,6 +778,9 @@ pub mod iokit {
+         }
+ 
+         fn map_status_page(&mut self) -> Option<*const NativeAdrenoSharedStatus> {
++            if matches!(self.channel, TransportChannel::VirtGpu(_)) {
++                return None;
++            }
+             let mut addr: MachVmAddress = 0;
+             let mut size: MachVmSize = 0;
+             let kr = unsafe {
+diff --git a/rust/backend-xnu-adreno/src/virtgpu.rs b/rust/backend-xnu-adreno/src/virtgpu.rs
+new file mode 100644
+index 0000000..45880ad
+--- /dev/null
++++ b/rust/backend-xnu-adreno/src/virtgpu.rs
+@@ -0,0 +1,1422 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//! OneiOS hosted XNU (`xnuhost`) virtio-gpu 3D (`DROIDVM_VIRTGPU_*` + `drm/msm` ccmd) transport
++//! implementing `XnuAdrenoTransport` for `backend-xnu-adreno`.
++//!
++//! Hosted XNU (`xnuhost`) exposes `AGXAccelerator` open type `0x4149` (`DROIDVM_VIRTGPU_OPEN_TYPE`)
++//! over `DroidVMVirtioGpu3D` -> `virtio-gpu` -> `xnuhost`'s `drm2kgsl` -> `/dev/kgsl-3d0`, rather
++//! than bare-metal `UniXNU/Adreno740` open type `0x4147`. This module translates `NativeAdrenoABI`
++//! v2 tunnel calls onto that `DROIDVM_VIRTGPU_*` + `MSM_CCMD_*` protocol (matching Turnip's proven
++//! `tu_knl_darwin_virtgpu` contract) so `NativeAdrenoMetalV2` submits Adreno 740/750 PM4 directly
++//! through `xnuhost` without Vulkan or Turnip.
++
++use core::mem::size_of;
++use core::ptr::{read_volatile, write_volatile};
++use std::collections::BTreeMap;
++
++use crate::abi::{
++    as_bytes, device_flags, method, params_flags, NativeAdrenoAbiBoAlloc,
++    NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap, NativeAdrenoAbiBoCpuMapReply,
++    NativeAdrenoAbiBoFree, NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap,
++    NativeAdrenoAbiBoMapReply, NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiMetadata,
++    NativeAdrenoAbiParams, NativeAdrenoAbiQueueReply, NativeAdrenoAbiStatus,
++    NativeAdrenoAbiSubmit, NativeAdrenoAbiSubmitBuffer, NativeAdrenoAbiSubmitReply,
++    NativeAdrenoAbiSubmitScoped, NativeAdrenoAbiTimestamp, NativeAdrenoAbiWaitFence,
++    NATIVE_ADRENO_ABI_MAX_BUFFERS, NATIVE_ADRENO_ABI_METADATA_BYTES, NATIVE_ADRENO_ABI_VERSION,
++};
++use crate::transport::XnuAdrenoTransport;
++use crate::XnuAdrenoError;
++
++pub const DROIDVM_VIRTGPU_OPEN_TYPE: u32 = 0x4149;
++pub const DROIDVM_VIRTGPU_METHOD: u32 = 0x7200;
++
++pub const OP_GETPARAM: u32 = 0;
++pub const OP_GET_CAPS: u32 = 1;
++pub const OP_CONTEXT_INIT: u32 = 2;
++pub const OP_CREATE_BLOB: u32 = 3;
++pub const OP_MAP: u32 = 4;
++pub const OP_EXECBUFFER: u32 = 5;
++pub const OP_WAIT_FENCE: u32 = 6;
++pub const OP_RESOURCE_INFO: u32 = 7;
++pub const OP_GEM_CLOSE: u32 = 8;
++pub const OP_CREATE_BLOB_USER: u32 = 9;
++
++pub const PARAM_DEFAULT_3D: u64 = 0x101;
++
++pub const BLOB_MEM_HOST3D: u32 = 2;
++pub const BLOB_MEM_HOST3D_GUEST: u32 = 3;
++pub const BLOB_FLAG_MAPPABLE: u32 = 1;
++pub const BLOB_FLAG_CREATE_GUEST_HANDLE: u32 = 8;
++pub const EXEC_FENCE: u32 = 1;
++
++pub const CAPSET_DRM: u32 = 6;
++pub const SHMEM_BYTES: u64 = 16384;
++pub const CCMD_IOCTL_SIMPLE: u32 = 2;
++pub const CCMD_GEM_NEW: u32 = 3;
++pub const CCMD_GEM_SUBMIT: u32 = 7;
++pub const MSM_GET_PARAM: u32 = 0xc018_6440;
++pub const MSM_SUBMITQUEUE_NEW: u32 = 0xc00c_644a;
++pub const MSM_PIPE_3D0: u32 = 0x10;
++pub const MSM_PARAM_VA_START: u32 = 0x0e;
++pub const MSM_PARAM_VA_SIZE: u32 = 0x0f;
++pub const MSM_BO_CACHED_COHERENT: u32 = 0x0008_0000;
++pub const MSM_BO_GUEST_ALLOC: u32 = 0x8000_0000;
++pub const MSM_SUBMIT_CMD_BUF: u32 = 1;
++pub const MSM_SUBMIT_BO_READ: u32 = 1;
++pub const MSM_SUBMIT_BO_WRITE: u32 = 2;
++pub const MAX_BO_BYTES: u64 = 256 * 1024 * 1024;
++const MAX_BOS: u32 = 1 << 20;
++
++const K_IORETURN_BAD_ARGUMENT: i32 = -536_870_206; // 0xe00002c2
++const K_IORETURN_NO_RESOURCES: i32 = -536_870_210; // 0xe00002be
++const K_IORETURN_BUSY: i32 = -536_870_187; // 0xe00002d5
++const K_IORETURN_TIMEOUT: i32 = -536_870_186; // 0xe00002d6
++const K_IORETURN_ERROR: i32 = -536_870_212; // 0xe00002bc
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct VirtGpuGetParam {
++    pub param: u64,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct VirtGpuGetParamReply {
++    pub value: u64,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct VirtGpuGetCaps {
++    pub capset_id: u32,
++    pub version: u32,
++}
++
++/// `virgl_renderer_capset_drm` (msm payload, 160 bytes).
++#[repr(C)]
++#[derive(Debug, Clone, Copy)]
++pub struct VirtGpuCapsetDrm {
++    pub wire_format: u32,
++    pub major: u32,
++    pub minor: u32,
++    pub patch: u32,
++    pub context_type: u32,
++    pub pad: u32,
++    pub has_cached_coherent: u32,
++    pub priorities: u32,
++    pub va_start: u64,
++    pub va_size: u64,
++    pub gpu_id: u32,
++    pub gmem_size: u32,
++    pub gmem_base: u64,
++    pub chip_id: u64,
++    pub max_freq: u32,
++    pub highest_bank_bit: u32,
++    pub ubwc_swizzle: u64,
++    pub macrotile_mode: u64,
++    pub has_raytracing: u32,
++    pub has_preemption: u32,
++    pub uche_trap_base: u64,
++    pub reserved: [u8; 48],
++}
++
++impl Default for VirtGpuCapsetDrm {
++    fn default() -> Self {
++        Self {
++            wire_format: 0,
++            major: 0,
++            minor: 0,
++            patch: 0,
++            context_type: 0,
++            pad: 0,
++            has_cached_coherent: 0,
++            priorities: 0,
++            va_start: 0,
++            va_size: 0,
++            gpu_id: 0,
++            gmem_size: 0,
++            gmem_base: 0,
++            chip_id: 0,
++            max_freq: 0,
++            highest_bank_bit: 0,
++            ubwc_swizzle: 0,
++            macrotile_mode: 0,
++            has_raytracing: 0,
++            has_preemption: 0,
++            uche_trap_base: 0,
++            reserved: [0u8; 48],
++        }
++    }
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct VirtGpuContextInit {
++    pub capset_id: u32,
++    pub num_rings: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct VirtGpuContextInitReply {
++    pub context_id: u32,
++    pub pad: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct VirtGpuCreateBlob {
++    pub blob_mem: u32,
++    pub blob_flags: u32,
++    pub size: u64,
++    pub blob_id: u64,
++    pub cmd_size: u32,
++    pub pad: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct VirtGpuCreateBlobUser {
++    pub address: u64,
++    pub size: u64,
++    pub blob_id: u64,
++    pub blob_flags: u32,
++    pub cmd_size: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct VirtGpuCreateBlobReply {
++    pub handle: u32,
++    pub resource_id: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct VirtGpuHandle {
++    pub handle: u32,
++    pub pad: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct VirtGpuMapReply {
++    pub address: u64,
++    pub size: u64,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct VirtGpuExecBuffer {
++    pub flags: u32,
++    pub ring_idx: u32,
++    pub size: u32,
++    pub pad: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct VirtGpuExecBufferReply {
++    pub fence: u64,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct VirtGpuWaitFence {
++    pub ring_idx: u32,
++    pub pad: u32,
++    pub fence: u64,
++    pub timeout_ns: u64,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++struct MsmCcmdGemNew {
++    header: [u32; 4],
++    iova: u64,
++    size: u64,
++    flags: u32,
++    blob_id: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++struct MsmParamPayload {
++    pipe: u32,
++    param: u32,
++    value: u64,
++    len: u32,
++    pad: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++struct MsmSubmitQueueNew {
++    flags: u32,
++    prio: u32,
++    id: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++struct MsmSubmitBo {
++    flags: u32,
++    handle: u32,
++    presumed: u64,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++struct MsmSubmitCmd {
++    cmd_type: u32,
++    submit_idx: u32,
++    submit_offset: u32,
++    size: u32,
++    pad: u32,
++    nr_relocs: u32,
++    relocs: u64,
++}
++
++const _: () = {
++    assert!(size_of::<VirtGpuGetParam>() == 8);
++    assert!(size_of::<VirtGpuGetParamReply>() == 8);
++    assert!(size_of::<VirtGpuGetCaps>() == 8);
++    assert!(size_of::<VirtGpuCapsetDrm>() == 160);
++    assert!(size_of::<VirtGpuContextInit>() == 8);
++    assert!(size_of::<VirtGpuContextInitReply>() == 8);
++    assert!(size_of::<VirtGpuCreateBlob>() == 32);
++    assert!(size_of::<VirtGpuCreateBlobUser>() == 32);
++    assert!(size_of::<VirtGpuCreateBlobReply>() == 8);
++    assert!(size_of::<VirtGpuHandle>() == 8);
++    assert!(size_of::<VirtGpuMapReply>() == 16);
++    assert!(size_of::<VirtGpuExecBuffer>() == 16);
++    assert!(size_of::<VirtGpuExecBufferReply>() == 8);
++    assert!(size_of::<VirtGpuWaitFence>() == 24);
++    assert!(size_of::<MsmCcmdGemNew>() == 40);
++    assert!(size_of::<MsmParamPayload>() == 24);
++    assert!(size_of::<MsmSubmitQueueNew>() == 12);
++    assert!(size_of::<MsmSubmitBo>() == 16);
++    assert!(size_of::<MsmSubmitCmd>() == 32);
++};
++
++#[inline]
++fn pod_as_bytes<T: Copy>(val: &T) -> &[u8] {
++    unsafe { core::slice::from_raw_parts((val as *const T).cast::<u8>(), size_of::<T>()) }
++}
++
++#[inline]
++fn pod_as_bytes_mut<T: Copy>(val: &mut T) -> &mut [u8] {
++    unsafe { core::slice::from_raw_parts_mut((val as *mut T).cast::<u8>(), size_of::<T>()) }
++}
++
++#[inline]
++fn read_pod<T: Copy>(bytes: &[u8]) -> Option<T> {
++    if bytes.len() < size_of::<T>() {
++        return None;
++    }
++    let mut out = core::mem::MaybeUninit::<T>::zeroed();
++    unsafe {
++        core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), size_of::<T>());
++        Some(out.assume_init())
++    }
++}
++
++/// Low-level operations for `DROIDVM_VIRTGPU_*` calls, abstracted so host unit tests can exercise
++/// the full `VirtGpuChannel` + `XnuAdrenoBackend` stack without Darwin IOKit.
++pub trait VirtGpuOps: Send {
++    fn call(&mut self, op: u32, input: &[u8], output: &mut [u8]) -> Result<usize, XnuAdrenoError>;
++    fn shmem_ptr(&self) -> *mut u8;
++    fn shmem_len(&self) -> usize;
++    fn set_shmem(&mut self, addr: u64, size: u64);
++    fn uptime_ns(&self) -> u64;
++    /// Allocates page-aligned zeroed anonymous memory for owned BOs CPU-mapped before `BO_MAP`.
++    fn alloc_anon(&mut self, size: usize) -> Result<*mut u8, XnuAdrenoError>;
++    /// Releases memory returned by `alloc_anon` strictly after `GEM_CLOSE` completes.
++    fn free_anon(&mut self, ptr: *mut u8, size: usize);
++}
++
++#[derive(Debug, Clone)]
++struct VirtGpuBo {
++    size: u64,
++    iova: u64,
++    user_address: u64,
++    owned_anon: bool,
++    kernel_handle: u32,
++    resource_id: u32,
++    cpu_addr: u64,
++    cpu_size: u64,
++    metadata_bytes: u32,
++    metadata: [u8; NATIVE_ADRENO_ABI_METADATA_BYTES],
++}
++
++impl VirtGpuBo {
++    fn new(size: u64, user_address: u64) -> Self {
++        Self {
++            size,
++            iova: 0,
++            user_address,
++            owned_anon: false,
++            kernel_handle: 0,
++            resource_id: 0,
++            cpu_addr: 0,
++            cpu_size: 0,
++            metadata_bytes: 0,
++            metadata: [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES],
++        }
++    }
++}
++
++/// Translates `NativeAdrenoABI` v2 (`XnuAdrenoTransport`) to `DROIDVM_VIRTGPU_*` + `MSM_CCMD_*`.
++pub struct VirtGpuChannel<O: VirtGpuOps> {
++    ops: O,
++    caps: VirtGpuCapsetDrm,
++    va_start: u64,
++    va_size: u64,
++    seqno: u32,
++    queue_id: u32,
++    ring: u32,
++    submit_fence: u32,
++    next_blob_id: u64,
++    next_handle: u32,
++    free_handles: Vec<u32>,
++    bos: BTreeMap<u64, VirtGpuBo>,
++}
++
++impl<O: VirtGpuOps> VirtGpuChannel<O> {
++    pub fn open(mut ops: O) -> Result<Self, XnuAdrenoError> {
++        let mut caps = VirtGpuCapsetDrm::default();
++        let get_caps = VirtGpuGetCaps { capset_id: CAPSET_DRM, version: 0 };
++        ops.call(OP_GET_CAPS, pod_as_bytes(&get_caps), pod_as_bytes_mut(&mut caps))?;
++
++        let init = VirtGpuContextInit { capset_id: CAPSET_DRM, num_rings: 64 };
++        let mut ctx_rep = VirtGpuContextInitReply::default();
++        ops.call(OP_CONTEXT_INIT, pod_as_bytes(&init), pod_as_bytes_mut(&mut ctx_rep))?;
++
++        let shmem_req = VirtGpuCreateBlob {
++            blob_mem: BLOB_MEM_HOST3D,
++            blob_flags: BLOB_FLAG_MAPPABLE,
++            size: SHMEM_BYTES,
++            blob_id: 0,
++            cmd_size: 0,
++            pad: 0,
++        };
++        let mut shmem_blob = VirtGpuCreateBlobReply::default();
++        ops.call(OP_CREATE_BLOB, pod_as_bytes(&shmem_req), pod_as_bytes_mut(&mut shmem_blob))?;
++
++        let map_req = VirtGpuHandle { handle: shmem_blob.handle, pad: 0 };
++        let mut map_rep = VirtGpuMapReply::default();
++        ops.call(OP_MAP, pod_as_bytes(&map_req), pod_as_bytes_mut(&mut map_rep))?;
++        if map_rep.address == 0 || map_rep.size < 64 {
++            return Err(XnuAdrenoError::IoKitError { method: OP_MAP, status: K_IORETURN_ERROR });
++        }
++        ops.set_shmem(map_rep.address, map_rep.size);
++
++        let mut ch = Self {
++            ops,
++            caps,
++            va_start: caps.va_start,
++            va_size: caps.va_size,
++            seqno: 0,
++            queue_id: 0,
++            ring: 1,
++            submit_fence: 0,
++            next_blob_id: 1,
++            next_handle: 1,
++            free_handles: Vec::new(),
++            bos: BTreeMap::new(),
++        };
++
++        if let Ok(va_start) = ch.get_msm_param(MSM_PARAM_VA_START) {
++            if va_start != 0 {
++                ch.va_start = va_start;
++            }
++        }
++        if let Ok(va_size) = ch.get_msm_param(MSM_PARAM_VA_SIZE) {
++            if va_size != 0 {
++                ch.va_size = va_size;
++            }
++        }
++
++        let mut queue = MsmSubmitQueueNew { flags: 0, prio: 0, id: 0 };
++        ch.ioctl_simple(MSM_SUBMITQUEUE_NEW, pod_as_bytes_mut(&mut queue))?;
++        ch.queue_id = queue.id;
++        Ok(ch)
++    }
++
++    pub fn ops(&self) -> &O {
++        &self.ops
++    }
++
++    fn shmem_read_u32(&self, offset: usize) -> Option<u32> {
++        let base = self.ops.shmem_ptr();
++        if base.is_null() || offset.checked_add(4)? > self.ops.shmem_len() {
++            return None;
++        }
++        // SAFETY: Checked bounds against the mapped shmem slice; volatile load reads host updates.
++        Some(unsafe { read_volatile(base.add(offset).cast::<u32>()) })
++    }
++
++    fn shmem_write_u32(&self, offset: usize, value: u32) -> Result<(), XnuAdrenoError> {
++        let base = self.ops.shmem_ptr();
++        if base.is_null() || offset.checked_add(4).is_none_or(|end| end > self.ops.shmem_len()) {
++            return Err(XnuAdrenoError::IoKitError { method: OP_EXECBUFFER, status: K_IORETURN_ERROR });
++        }
++        // SAFETY: Checked bounds against the mapped shmem slice; volatile store publishes rsp length.
++        unsafe { write_volatile(base.add(offset).cast::<u32>(), value) };
++        Ok(())
++    }
++
++    fn shmem_copy_out(&self, offset: usize, dst: &mut [u8]) -> Result<(), XnuAdrenoError> {
++        let base = self.ops.shmem_ptr();
++        if base.is_null() || offset.checked_add(dst.len()).is_none_or(|end| end > self.ops.shmem_len()) {
++            return Err(XnuAdrenoError::IoKitError { method: OP_EXECBUFFER, status: K_IORETURN_ERROR });
++        }
++        for (i, slot) in dst.iter_mut().enumerate() {
++            // SAFETY: Bounds checked above.
++            *slot = unsafe { read_volatile(base.add(offset + i)) };
++        }
++        Ok(())
++    }
++
++    fn send_ccmd(&mut self, request: &mut [u8], response_bytes: u32) -> Result<usize, XnuAdrenoError> {
++        if request.len() < 16 {
++            return Err(XnuAdrenoError::InvalidArgument("ccmd shorter than 16-byte header"));
++        }
++        self.seqno = self.seqno.wrapping_add(1);
++        let seq = self.seqno;
++        let len_u32 = u32::try_from(request.len())
++            .map_err(|_| XnuAdrenoError::InvalidArgument("ccmd exceeds u32 length"))?;
++        request[4..8].copy_from_slice(&len_u32.to_le_bytes());
++        request[8..12].copy_from_slice(&seq.to_le_bytes());
++        request[12..16].copy_from_slice(&0u32.to_le_bytes());
++
++        let rsp_off = self.shmem_read_u32(4).unwrap_or(0) as usize;
++        if response_bytes != 0 {
++            self.shmem_write_u32(rsp_off, response_bytes)?;
++        }
++
++        let hdr = VirtGpuExecBuffer { flags: 0, ring_idx: 0, size: len_u32, pad: 0 };
++        let mut exec = Vec::with_capacity(size_of::<VirtGpuExecBuffer>() + request.len());
++        exec.extend_from_slice(pod_as_bytes(&hdr));
++        exec.extend_from_slice(request);
++
++        let mut reply = VirtGpuExecBufferReply::default();
++        self.ops.call(OP_EXECBUFFER, &exec, pod_as_bytes_mut(&mut reply))?;
++
++        for iter in 0u32..100_000 {
++            if self.shmem_read_u32(0).unwrap_or(0) >= seq {
++                return Ok(rsp_off);
++            }
++            if iter > 100 {
++                std::thread::sleep(std::time::Duration::from_micros(50));
++            } else {
++                core::hint::spin_loop();
++            }
++        }
++        Err(XnuAdrenoError::IoKitError { method: OP_EXECBUFFER, status: K_IORETURN_TIMEOUT })
++    }
++
++    fn ioctl_simple(&mut self, ioctl: u32, payload: &mut [u8]) -> Result<(), XnuAdrenoError> {
++        let mut req = vec![0u8; 20 + payload.len()];
++        req[0..4].copy_from_slice(&CCMD_IOCTL_SIMPLE.to_le_bytes());
++        req[16..20].copy_from_slice(&ioctl.to_le_bytes());
++        req[20..].copy_from_slice(payload);
++
++        let rsp_bytes = (8 + payload.len()) as u32;
++        let rsp_off = self.send_ccmd(&mut req, rsp_bytes)?;
++        let mut ret_bytes = [0u8; 4];
++        self.shmem_copy_out(rsp_off + 4, &mut ret_bytes)?;
++        let ret = i32::from_le_bytes(ret_bytes);
++        self.shmem_copy_out(rsp_off + 8, payload)?;
++        if ret != 0 {
++            return Err(XnuAdrenoError::IoKitError { method: OP_EXECBUFFER, status: K_IORETURN_ERROR });
++        }
++        Ok(())
++    }
++
++    fn get_msm_param(&mut self, param: u32) -> Result<u64, XnuAdrenoError> {
++        let mut p = MsmParamPayload { pipe: MSM_PIPE_3D0, param, value: 0, len: 0, pad: 0 };
++        self.ioctl_simple(MSM_GET_PARAM, pod_as_bytes_mut(&mut p))?;
++        Ok(p.value)
++    }
++
++    fn alloc_handle(&mut self) -> Result<u64, XnuAdrenoError> {
++        if let Some(h) = self.free_handles.pop() {
++            return Ok(u64::from(h));
++        }
++        if self.next_handle >= MAX_BOS {
++            return Err(XnuAdrenoError::IoKitError {
++                method: method::BO_ALLOC,
++                status: K_IORETURN_NO_RESOURCES,
++            });
++        }
++        let h = self.next_handle;
++        self.next_handle += 1;
++        Ok(u64::from(h))
++    }
++
++    fn create_blob_for_bo(&mut self, handle: u64, iova: u64) -> Result<(), XnuAdrenoError> {
++        let (size, user_address) = match self.bos.get(&handle) {
++            Some(bo) if bo.resource_id == 0 => (bo.size, bo.user_address),
++            Some(_) => {
++                return Err(XnuAdrenoError::IoKitError {
++                    method: method::BO_MAP,
++                    status: K_IORETURN_BUSY,
++                });
++            }
++            None => {
++                return Err(XnuAdrenoError::IoKitError {
++                    method: method::BO_MAP,
++                    status: K_IORETURN_BAD_ARGUMENT,
++                });
++            }
++        };
++
++        let blob_id = self.next_blob_id;
++        self.next_blob_id += 1;
++        self.seqno = self.seqno.wrapping_add(1);
++        let flags = BLOB_FLAG_MAPPABLE | BLOB_FLAG_CREATE_GUEST_HANDLE;
++        let ccmd = MsmCcmdGemNew {
++            header: [CCMD_GEM_NEW, size_of::<MsmCcmdGemNew>() as u32, self.seqno, 0],
++            iova,
++            size,
++            flags: MSM_BO_GUEST_ALLOC | MSM_BO_CACHED_COHERENT,
++            blob_id: blob_id as u32,
++        };
++        let mut reply = VirtGpuCreateBlobReply::default();
++        if user_address != 0 {
++            let req = VirtGpuCreateBlobUser {
++                address: user_address,
++                size,
++                blob_id,
++                blob_flags: flags,
++                cmd_size: size_of::<MsmCcmdGemNew>() as u32,
++            };
++            let mut wire = Vec::with_capacity(size_of::<VirtGpuCreateBlobUser>() + size_of::<MsmCcmdGemNew>());
++            wire.extend_from_slice(pod_as_bytes(&req));
++            wire.extend_from_slice(pod_as_bytes(&ccmd));
++            self.ops.call(OP_CREATE_BLOB_USER, &wire, pod_as_bytes_mut(&mut reply))?;
++        } else {
++            let req = VirtGpuCreateBlob {
++                blob_mem: BLOB_MEM_HOST3D_GUEST,
++                blob_flags: flags,
++                size,
++                blob_id,
++                cmd_size: size_of::<MsmCcmdGemNew>() as u32,
++                pad: 0,
++            };
++            let mut wire = Vec::with_capacity(size_of::<VirtGpuCreateBlob>() + size_of::<MsmCcmdGemNew>());
++            wire.extend_from_slice(pod_as_bytes(&req));
++            wire.extend_from_slice(pod_as_bytes(&ccmd));
++            self.ops.call(OP_CREATE_BLOB, &wire, pod_as_bytes_mut(&mut reply))?;
++        }
++
++        if let Some(bo) = self.bos.get_mut(&handle) {
++            bo.kernel_handle = reply.handle;
++            bo.resource_id = reply.resource_id;
++            bo.iova = iova;
++        }
++        Ok(())
++    }
++
++    fn handle_submit(&mut self, input: &[u8]) -> Result<NativeAdrenoAbiSubmitReply, XnuAdrenoError> {
++        let is_plain = input.len() == size_of::<NativeAdrenoAbiSubmit>();
++        let is_scoped = input.len() == size_of::<NativeAdrenoAbiSubmitScoped>();
++        if !is_plain && !is_scoped {
++            return Err(XnuAdrenoError::IoKitError {
++                method: method::SUBMIT,
++                status: K_IORETURN_BAD_ARGUMENT,
++            });
++        }
++        let buffer_count = u32::from_le_bytes(input[0..4].try_into().unwrap()) as usize;
++        if buffer_count == 0 || buffer_count > NATIVE_ADRENO_ABI_MAX_BUFFERS {
++            return Err(XnuAdrenoError::IoKitError {
++                method: method::SUBMIT,
++                status: K_IORETURN_BAD_ARGUMENT,
++            });
++        }
++
++        let mut bos: Vec<MsmSubmitBo> = Vec::with_capacity(buffer_count);
++        let mut cmds: Vec<MsmSubmitCmd> = Vec::with_capacity(buffer_count);
++        let buf_stride = size_of::<NativeAdrenoAbiSubmitBuffer>();
++        for i in 0..buffer_count {
++            let off = 32 + i * buf_stride;
++            let Some(buf) = read_pod::<NativeAdrenoAbiSubmitBuffer>(&input[off..off + buf_stride]) else {
++                return Err(XnuAdrenoError::IoKitError {
++                    method: method::SUBMIT,
++                    status: K_IORETURN_BAD_ARGUMENT,
++                });
++            };
++            let Some(bo) = self.bos.get(&buf.handle) else {
++                return Err(XnuAdrenoError::IoKitError {
++                    method: method::SUBMIT,
++                    status: K_IORETURN_BAD_ARGUMENT,
++                });
++            };
++            let end = buf.iova.checked_add(buf.bytes).ok_or(XnuAdrenoError::IoKitError {
++                method: method::SUBMIT,
++                status: K_IORETURN_BAD_ARGUMENT,
++            })?;
++            let bo_end = bo.iova.checked_add(bo.size).ok_or(XnuAdrenoError::IoKitError {
++                method: method::SUBMIT,
++                status: K_IORETURN_BAD_ARGUMENT,
++            })?;
++            if bo.resource_id == 0 || buf.iova < bo.iova || end > bo_end {
++                return Err(XnuAdrenoError::IoKitError {
++                    method: method::SUBMIT,
++                    status: K_IORETURN_BAD_ARGUMENT,
++                });
++            }
++            let submit_idx = match bos.iter().position(|entry| entry.handle == bo.resource_id) {
++                Some(idx) => idx as u32,
++                None => {
++                    let idx = bos.len() as u32;
++                    bos.push(MsmSubmitBo {
++                        flags: MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE,
++                        handle: bo.resource_id,
++                        presumed: bo.iova,
++                    });
++                    idx
++                }
++            };
++            cmds.push(MsmSubmitCmd {
++                cmd_type: MSM_SUBMIT_CMD_BUF,
++                submit_idx,
++                submit_offset: (buf.iova - bo.iova) as u32,
++                size: buf.bytes as u32,
++                pad: 0,
++                nr_relocs: 0,
++                relocs: 0,
++            });
++        }
++
++        let head_bytes = 36usize;
++        let bos_bytes = bos.len() * size_of::<MsmSubmitBo>();
++        let cmds_bytes = cmds.len() * size_of::<MsmSubmitCmd>();
++        let ccmd_size = (head_bytes + bos_bytes + cmds_bytes) as u32;
++        self.seqno = self.seqno.wrapping_add(1);
++        self.submit_fence = self.submit_fence.wrapping_add(1);
++
++        let exec_hdr = VirtGpuExecBuffer {
++            flags: EXEC_FENCE,
++            ring_idx: self.ring,
++            size: ccmd_size,
++            pad: 0,
++        };
++        let mut wire = Vec::with_capacity(size_of::<VirtGpuExecBuffer>() + ccmd_size as usize);
++        wire.extend_from_slice(pod_as_bytes(&exec_hdr));
++        // vdrm_ccmd_req (16 B) + flags, queue_id, nr_bos, nr_cmds, fence (20 B) = 36 B
++        wire.extend_from_slice(&CCMD_GEM_SUBMIT.to_le_bytes());
++        wire.extend_from_slice(&ccmd_size.to_le_bytes());
++        wire.extend_from_slice(&self.seqno.to_le_bytes());
++        wire.extend_from_slice(&0u32.to_le_bytes()); // rsp_off
++        wire.extend_from_slice(&0u32.to_le_bytes()); // flags
++        wire.extend_from_slice(&self.queue_id.to_le_bytes());
++        wire.extend_from_slice(&(bos.len() as u32).to_le_bytes());
++        wire.extend_from_slice(&(cmds.len() as u32).to_le_bytes());
++        wire.extend_from_slice(&self.submit_fence.to_le_bytes());
++        for bo in &bos {
++            wire.extend_from_slice(pod_as_bytes(bo));
++        }
++        for cmd in &cmds {
++            wire.extend_from_slice(pod_as_bytes(cmd));
++        }
++
++        let mut reply = VirtGpuExecBufferReply::default();
++        self.ops.call(OP_EXECBUFFER, &wire, pod_as_bytes_mut(&mut reply))?;
++        Ok(NativeAdrenoAbiSubmitReply { fence: reply.fence })
++    }
++}
++
++impl<O: VirtGpuOps> Drop for VirtGpuChannel<O> {
++    fn drop(&mut self) {
++        let mut remaining = Vec::new();
++        for bo in self.bos.values() {
++            if bo.owned_anon && bo.user_address != 0 {
++                remaining.push((bo.user_address as *mut u8, bo.size as usize));
++            }
++        }
++        self.bos.clear();
++        for (ptr, size) in remaining {
++            self.ops.free_anon(ptr, size);
++        }
++    }
++}
++
++impl<O: VirtGpuOps> XnuAdrenoTransport for VirtGpuChannel<O> {
++    fn call_tunnel(
++        &mut self,
++        abi_method: u32,
++        input: &[u8],
++        output: &mut [u8],
++    ) -> Result<usize, XnuAdrenoError> {
++        match abi_method {
++            method::QUERY => {
++                if output.len() != size_of::<NativeAdrenoAbiParams>() {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                }
++                let mut flags = params_flags::HOST_IMPORT;
++                if self.caps.has_cached_coherent != 0 {
++                    flags |= params_flags::OWNED_COHERENT;
++                }
++                let params = NativeAdrenoAbiParams {
++                    abi_version: NATIVE_ADRENO_ABI_VERSION,
++                    input_bits: 48,
++                    output_bits: 48,
++                    flags,
++                    max_bo_bytes: MAX_BO_BYTES,
++                };
++                output.copy_from_slice(as_bytes(&params));
++                Ok(output.len())
++            }
++            method::GET_DEVICE_INFO => {
++                if output.len() != size_of::<NativeAdrenoAbiDeviceInfo>() {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                }
++                let info = NativeAdrenoAbiDeviceInfo {
++                    chip_id: self.caps.chip_id as u32,
++                    gmem_bytes: self.caps.gmem_size,
++                    gmem_base: self.caps.gmem_base,
++                    uche_trap_base: self.caps.uche_trap_base,
++                    va_start: self.va_start,
++                    va_size: self.va_size,
++                    highest_bank_bit: self.caps.highest_bank_bit,
++                    ubwc_swizzle: if self.caps.ubwc_swizzle != 0 {
++                        self.caps.ubwc_swizzle as u32
++                    } else {
++                        6
++                    },
++                    macrotile_mode: if self.caps.macrotile_mode != 0 {
++                        self.caps.macrotile_mode as u32
++                    } else {
++                        1
++                    },
++                    ubwc_version: 4,
++                    flags: device_flags::CLIENT_IOVA
++                        | if self.caps.has_cached_coherent != 0 {
++                            device_flags::CACHED_COHERENT
++                        } else {
++                            0
++                        },
++                    reserved: 0,
++                };
++                output.copy_from_slice(as_bytes(&info));
++                Ok(output.len())
++            }
++            method::CREATE_QUEUE => {
++                if output.len() == size_of::<NativeAdrenoAbiQueueReply>() {
++                    let rep = NativeAdrenoAbiQueueReply { queue: 1 };
++                    output.copy_from_slice(as_bytes(&rep));
++                    Ok(output.len())
++                } else {
++                    Ok(0)
++                }
++            }
++            method::CLOSE_QUEUE | method::BO_CPU_UNMAP | method::SET_PRIORITY | method::NOTE => Ok(0),
++            method::GET_TIMESTAMP => {
++                if output.len() != size_of::<NativeAdrenoAbiTimestamp>() {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                }
++                let ticks = (self.ops.uptime_ns() / 1000).saturating_mul(192) / 10;
++                let ts = NativeAdrenoAbiTimestamp { ticks };
++                output.copy_from_slice(as_bytes(&ts));
++                Ok(output.len())
++            }
++            method::GET_STATUS => {
++                if output.len() != size_of::<NativeAdrenoAbiStatus>() {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                }
++                let fields = self.shmem_read_u32(4).unwrap_or(0);
++                let async_err = if fields > 8 { self.shmem_read_u32(8).unwrap_or(0) } else { 0 };
++                let global_faults = if fields > 12 { self.shmem_read_u32(12).unwrap_or(0) } else { 0 };
++                let st = NativeAdrenoAbiStatus {
++                    faults: u64::from(async_err) + u64::from(global_faults),
++                    suspends: 0,
++                };
++                output.copy_from_slice(as_bytes(&st));
++                Ok(output.len())
++            }
++            method::WAIT_FENCE => {
++                let Some(req) = read_pod::<NativeAdrenoAbiWaitFence>(input) else {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                };
++                let wait = VirtGpuWaitFence {
++                    ring_idx: self.ring,
++                    pad: 0,
++                    fence: req.fence,
++                    timeout_ns: req.timeout_ns,
++                };
++                self.ops.call(OP_WAIT_FENCE, pod_as_bytes(&wait), &mut [])?;
++                Ok(0)
++            }
++            method::BO_ALLOC => {
++                let Some(req) = read_pod::<NativeAdrenoAbiBoAlloc>(input) else {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                };
++                if output.len() != size_of::<NativeAdrenoAbiBoAllocReply>()
++                    || req.bytes == 0
++                    || (req.bytes & 4095) != 0
++                    || req.bytes > MAX_BO_BYTES
++                {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                }
++                let handle = self.alloc_handle()?;
++                self.bos.insert(handle, VirtGpuBo::new(req.bytes, 0));
++                let rep = NativeAdrenoAbiBoAllocReply { handle };
++                output.copy_from_slice(as_bytes(&rep));
++                Ok(output.len())
++            }
++            method::BO_IMPORT => {
++                let Some(req) = read_pod::<NativeAdrenoAbiBoImport>(input) else {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                };
++                if output.len() != size_of::<NativeAdrenoAbiBoAllocReply>()
++                    || req.address == 0
++                    || req.bytes == 0
++                    || ((req.address | req.bytes) & 4095) != 0
++                    || req.bytes > MAX_BO_BYTES
++                {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                }
++                let handle = self.alloc_handle()?;
++                self.bos.insert(handle, VirtGpuBo::new(req.bytes, req.address));
++                let rep = NativeAdrenoAbiBoAllocReply { handle };
++                output.copy_from_slice(as_bytes(&rep));
++                Ok(output.len())
++            }
++            method::BO_MAP => {
++                let Some(req) = read_pod::<NativeAdrenoAbiBoMap>(input) else {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                };
++                if output.len() != size_of::<NativeAdrenoAbiBoMapReply>() || (req.iova & 4095) != 0 {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                }
++                let Some(bo_size) = self.bos.get(&req.handle).map(|b| b.size) else {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                };
++                let va_end = self.va_start.saturating_add(self.va_size);
++                let req_end = req.iova.checked_add(bo_size).ok_or(XnuAdrenoError::IoKitError {
++                    method: abi_method,
++                    status: K_IORETURN_BAD_ARGUMENT,
++                })?;
++                if req.iova < self.va_start || req_end > va_end {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                }
++                self.create_blob_for_bo(req.handle, req.iova)?;
++                let rep = NativeAdrenoAbiBoMapReply { iova: req.iova };
++                output.copy_from_slice(as_bytes(&rep));
++                Ok(output.len())
++            }
++            method::BO_CPU_MAP => {
++                let Some(req) = read_pod::<NativeAdrenoAbiBoCpuMap>(input) else {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                };
++                if output.len() != size_of::<NativeAdrenoAbiBoCpuMapReply>() {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                }
++                let Some(bo) = self.bos.get(&req.handle) else {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                };
++                let rep = NativeAdrenoAbiBoCpuMapReply {
++                    token: req.handle as u32,
++                    reserved: 0,
++                    bytes: bo.size,
++                };
++                output.copy_from_slice(as_bytes(&rep));
++                Ok(output.len())
++            }
++            method::BO_FREE => {
++                let Some(req) = read_pod::<NativeAdrenoAbiBoFree>(input) else {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                };
++                let Some(bo) = self.bos.get(&req.handle) else {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                };
++                if bo.kernel_handle != 0 {
++                    let close = VirtGpuHandle { handle: bo.kernel_handle, pad: 0 };
++                    self.ops.call(OP_GEM_CLOSE, pod_as_bytes(&close), &mut [])?;
++                }
++                if let Some(removed) = self.bos.remove(&req.handle) {
++                    if removed.owned_anon && removed.user_address != 0 {
++                        self.ops.free_anon(removed.user_address as *mut u8, removed.size as usize);
++                    }
++                }
++                self.free_handles.push(req.handle as u32);
++                Ok(0)
++            }
++            method::SUBMIT => {
++                if output.len() != size_of::<NativeAdrenoAbiSubmitReply>() {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                }
++                let rep = self.handle_submit(input)?;
++                output.copy_from_slice(as_bytes(&rep));
++                Ok(output.len())
++            }
++            method::SET_METADATA => {
++                let Some(req) = read_pod::<NativeAdrenoAbiMetadata>(input) else {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                };
++                if req.bytes as usize > NATIVE_ADRENO_ABI_METADATA_BYTES {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                }
++                let Some(bo) = self.bos.get_mut(&req.handle) else {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                };
++                bo.metadata_bytes = req.bytes;
++                bo.metadata[..req.bytes as usize].copy_from_slice(&req.text[..req.bytes as usize]);
++                Ok(0)
++            }
++            method::GET_METADATA => {
++                let Some(req) = read_pod::<NativeAdrenoAbiMetadata>(input) else {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                };
++                if output.len() != size_of::<NativeAdrenoAbiMetadata>() {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                }
++                let Some(bo) = self.bos.get(&req.handle) else {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: K_IORETURN_BAD_ARGUMENT,
++                    });
++                };
++                let mut rep = NativeAdrenoAbiMetadata {
++                    handle: req.handle,
++                    bytes: bo.metadata_bytes,
++                    reserved: 0,
++                    text: [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES],
++                };
++                rep.text[..bo.metadata_bytes as usize]
++                    .copy_from_slice(&bo.metadata[..bo.metadata_bytes as usize]);
++                output.copy_from_slice(as_bytes(&rep));
++                Ok(output.len())
++            }
++            _ => Err(XnuAdrenoError::UnsupportedMethod(abi_method)),
++        }
++    }
++
++    fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
++        let handle = u64::from(token);
++        let (user_address, size, kernel_handle, cached_addr, cached_size) = match self.bos.get(&handle) {
++            Some(bo) => (bo.user_address, bo.size, bo.kernel_handle, bo.cpu_addr, bo.cpu_size),
++            None => {
++                return Err(XnuAdrenoError::IoKitError {
++                    method: method::BO_CPU_MAP,
++                    status: K_IORETURN_BAD_ARGUMENT,
++                });
++            }
++        };
++        if user_address != 0 {
++            return Ok((user_address as *mut u8, size as usize));
++        }
++        if cached_addr != 0 && cached_size != 0 {
++            return Ok((cached_addr as *mut u8, cached_size as usize));
++        }
++        if kernel_handle == 0 {
++            // Owned BO CPU-mapped before BO_MAP (XnuAdrenoBackend::allocate_or_import order):
++            // allocate page-aligned anonymous memory now so BO_MAP wires it zero-copy via CREATE_BLOB_USER.
++            let ptr = self.ops.alloc_anon(size as usize)?;
++            if ptr.is_null() {
++                return Err(XnuAdrenoError::IoKitError {
++                    method: method::BO_CPU_MAP,
++                    status: K_IORETURN_NO_RESOURCES,
++                });
++            }
++            if let Some(bo) = self.bos.get_mut(&handle) {
++                bo.user_address = ptr as u64;
++                bo.owned_anon = true;
++                bo.cpu_addr = ptr as u64;
++                bo.cpu_size = size;
++            }
++            return Ok((ptr, size as usize));
++        }
++        let map_req = VirtGpuHandle { handle: kernel_handle, pad: 0 };
++        let mut map_rep = VirtGpuMapReply::default();
++        self.ops.call(OP_MAP, pod_as_bytes(&map_req), pod_as_bytes_mut(&mut map_rep))?;
++        if map_rep.address == 0 || map_rep.size == 0 {
++            return Err(XnuAdrenoError::IoKitError {
++                method: method::BO_CPU_MAP,
++                status: K_IORETURN_ERROR,
++            });
++        }
++        if let Some(bo) = self.bos.get_mut(&handle) {
++            bo.cpu_addr = map_rep.address;
++            bo.cpu_size = map_rep.size;
++        }
++        Ok((map_rep.address as *mut u8, map_rep.size as usize))
++    }
++
++    fn unmap_cpu_view(&mut self, _token: u32, _addr: *mut u8) -> Result<(), XnuAdrenoError> {
++        // DroidVMVirtioGpu3D unmaps the guest blob on GEM_CLOSE (BO_FREE).
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::XnuAdrenoBackend;
++    use metal_plan::{GpuBackendPrimitives, ResourceAllocRequest};
++    use native_metal_schema::{
++        CoherencyMode, ImageLayout, NmVisibilityContract, PixelFormat, ResourceKind,
++        ADRENO750_CHIP_ID,
++    };
++
++    struct MockVirtGpuOps {
++        caps: VirtGpuCapsetDrm,
++        shmem: Box<[u8; SHMEM_BYTES as usize]>,
++        next_kernel_handle: u32,
++        next_res_id: u32,
++        next_fence: u64,
++        backing: BTreeMap<u32, Box<[u8]>>,
++        anon_backing: BTreeMap<usize, Vec<u8>>,
++        created_blobs: Vec<(bool, u64, u64, u64)>, // (is_user, user_addr, iova, size)
++        submitted_cmds: Vec<(u32, u32, u32)>,      // (res_id, offset, size)
++        closed_handles: Vec<u32>,
++        waited_fences: Vec<u64>,
++    }
++
++    impl MockVirtGpuOps {
++        fn new_a750() -> Self {
++            let mut shmem = Box::new([0u8; SHMEM_BYTES as usize]);
++            // rsp_off = 64
++            shmem[4..8].copy_from_slice(&64u32.to_le_bytes());
++            let mut caps = VirtGpuCapsetDrm::default();
++            caps.chip_id = u64::from(ADRENO750_CHIP_ID);
++            caps.gmem_size = 0x0030_0000;
++            caps.gmem_base = 0x0c00_0000;
++            caps.uche_trap_base = 0x0001_ffff_f000_0000;
++            caps.va_start = 0x0000_0001_0000_0000;
++            caps.va_size = 0x0000_0030_0000_0000;
++            caps.highest_bank_bit = 16;
++            caps.has_cached_coherent = 1;
++            // Intentionally leave ubwc_swizzle=0 and macrotile_mode=0 (as drm2kgsl does) to prove defaults 6 and 1.
++            Self {
++                caps,
++                shmem,
++                next_kernel_handle: 10,
++                next_res_id: 100,
++                next_fence: 0,
++                backing: BTreeMap::new(),
++                anon_backing: BTreeMap::new(),
++                created_blobs: Vec::new(),
++                submitted_cmds: Vec::new(),
++                closed_handles: Vec::new(),
++                waited_fences: Vec::new(),
++            }
++        }
++    }
++
++    impl VirtGpuOps for MockVirtGpuOps {
++        fn call(&mut self, op: u32, input: &[u8], output: &mut [u8]) -> Result<usize, XnuAdrenoError> {
++            match op {
++                OP_GET_CAPS => {
++                    output.copy_from_slice(pod_as_bytes(&self.caps));
++                    Ok(output.len())
++                }
++                OP_CONTEXT_INIT => {
++                    let rep = VirtGpuContextInitReply { context_id: 7, pad: 0 };
++                    output.copy_from_slice(pod_as_bytes(&rep));
++                    Ok(output.len())
++                }
++                OP_CREATE_BLOB => {
++                    let req = read_pod::<VirtGpuCreateBlob>(input).unwrap();
++                    let kh = self.next_kernel_handle;
++                    self.next_kernel_handle += 1;
++                    let rid = self.next_res_id;
++                    self.next_res_id += 1;
++                    if req.blob_id != 0 {
++                        let ccmd = read_pod::<MsmCcmdGemNew>(&input[size_of::<VirtGpuCreateBlob>()..]).unwrap();
++                        assert_eq!(ccmd.header[0], CCMD_GEM_NEW);
++                        self.created_blobs.push((false, 0, ccmd.iova, req.size));
++                        self.backing.insert(kh, vec![0u8; req.size as usize].into_boxed_slice());
++                    }
++                    let rep = VirtGpuCreateBlobReply { handle: kh, resource_id: rid };
++                    output.copy_from_slice(pod_as_bytes(&rep));
++                    Ok(output.len())
++                }
++                OP_CREATE_BLOB_USER => {
++                    let req = read_pod::<VirtGpuCreateBlobUser>(input).unwrap();
++                    let ccmd = read_pod::<MsmCcmdGemNew>(&input[size_of::<VirtGpuCreateBlobUser>()..]).unwrap();
++                    assert_eq!(ccmd.header[0], CCMD_GEM_NEW);
++                    let kh = self.next_kernel_handle;
++                    self.next_kernel_handle += 1;
++                    let rid = self.next_res_id;
++                    self.next_res_id += 1;
++                    self.created_blobs.push((true, req.address, ccmd.iova, req.size));
++                    let rep = VirtGpuCreateBlobReply { handle: kh, resource_id: rid };
++                    output.copy_from_slice(pod_as_bytes(&rep));
++                    Ok(output.len())
++                }
++                OP_MAP => {
++                    let req = read_pod::<VirtGpuHandle>(input).unwrap();
++                    let rep = if req.handle == 10 {
++                        VirtGpuMapReply {
++                            address: self.shmem.as_mut_ptr() as u64,
++                            size: SHMEM_BYTES,
++                        }
++                    } else {
++                        let buf = self.backing.get_mut(&req.handle).unwrap();
++                        VirtGpuMapReply { address: buf.as_mut_ptr() as u64, size: buf.len() as u64 }
++                    };
++                    output.copy_from_slice(pod_as_bytes(&rep));
++                    Ok(output.len())
++                }
++                OP_EXECBUFFER => {
++                    let hdr = read_pod::<VirtGpuExecBuffer>(input).unwrap();
++                    let body = &input[size_of::<VirtGpuExecBuffer>()..];
++                    let cmd = u32::from_le_bytes(body[0..4].try_into().unwrap());
++                    let seq = u32::from_le_bytes(body[8..12].try_into().unwrap());
++                    if cmd == CCMD_IOCTL_SIMPLE {
++                        let ioctl = u32::from_le_bytes(body[16..20].try_into().unwrap());
++                        let rsp_off = u32::from_le_bytes(self.shmem[4..8].try_into().unwrap()) as usize;
++                        self.shmem[rsp_off + 4..rsp_off + 8].copy_from_slice(&0i32.to_le_bytes());
++                        if ioctl == MSM_GET_PARAM {
++                            let mut p = read_pod::<MsmParamPayload>(&body[20..]).unwrap();
++                            p.value = match p.param {
++                                MSM_PARAM_VA_START => self.caps.va_start,
++                                MSM_PARAM_VA_SIZE => self.caps.va_size,
++                                _ => 0,
++                            };
++                            self.shmem[rsp_off + 8..rsp_off + 8 + size_of::<MsmParamPayload>()]
++                                .copy_from_slice(pod_as_bytes(&p));
++                        } else if ioctl == MSM_SUBMITQUEUE_NEW {
++                            let q = MsmSubmitQueueNew { flags: 0, prio: 0, id: 42 };
++                            self.shmem[rsp_off + 8..rsp_off + 8 + size_of::<MsmSubmitQueueNew>()]
++                                .copy_from_slice(pod_as_bytes(&q));
++                        }
++                        self.shmem[0..4].copy_from_slice(&seq.to_le_bytes());
++                    } else if cmd == CCMD_GEM_SUBMIT {
++                        assert_eq!(hdr.flags, EXEC_FENCE);
++                        let nr_bos = u32::from_le_bytes(body[24..28].try_into().unwrap()) as usize;
++                        let nr_cmds = u32::from_le_bytes(body[28..32].try_into().unwrap()) as usize;
++                        let bos_start = 36;
++                        let cmds_start = bos_start + nr_bos * size_of::<MsmSubmitBo>();
++                        let mut res_ids = Vec::with_capacity(nr_bos);
++                        for i in 0..nr_bos {
++                            let bo = read_pod::<MsmSubmitBo>(&body[bos_start + i * 16..]).unwrap();
++                            res_ids.push(bo.handle);
++                        }
++                        for i in 0..nr_cmds {
++                            let sc = read_pod::<MsmSubmitCmd>(&body[cmds_start + i * 32..]).unwrap();
++                            assert_eq!(sc.cmd_type, MSM_SUBMIT_CMD_BUF);
++                            self.submitted_cmds.push((res_ids[sc.submit_idx as usize], sc.submit_offset, sc.size));
++                        }
++                        self.next_fence += 1;
++                    }
++                    let rep = VirtGpuExecBufferReply { fence: self.next_fence };
++                    output.copy_from_slice(pod_as_bytes(&rep));
++                    Ok(output.len())
++                }
++                OP_WAIT_FENCE => {
++                    let req = read_pod::<VirtGpuWaitFence>(input).unwrap();
++                    self.waited_fences.push(req.fence);
++                    Ok(0)
++                }
++                OP_GEM_CLOSE => {
++                    let req = read_pod::<VirtGpuHandle>(input).unwrap();
++                    self.closed_handles.push(req.handle);
++                    self.backing.remove(&req.handle);
++                    Ok(0)
++                }
++                _ => Err(XnuAdrenoError::UnsupportedMethod(op)),
++            }
++        }
++
++        fn shmem_ptr(&self) -> *mut u8 {
++            self.shmem.as_ptr() as *mut u8
++        }
++
++        fn shmem_len(&self) -> usize {
++            self.shmem.len()
++        }
++
++        fn set_shmem(&mut self, _addr: u64, _size: u64) {}
++
++        fn uptime_ns(&self) -> u64 {
++            1_000_000_000
++        }
++
++        fn alloc_anon(&mut self, size: usize) -> Result<*mut u8, XnuAdrenoError> {
++            let mut buf = vec![0u8; size + 4096];
++            let aligned = ((buf.as_mut_ptr() as usize) + 4095) & !4095;
++            self.anon_backing.insert(aligned, buf);
++            Ok(aligned as *mut u8)
++        }
++
++        fn free_anon(&mut self, ptr: *mut u8, _size: usize) {
++            self.anon_backing.remove(&(ptr as usize));
++        }
++    }
++
++    #[test]
++    fn virtgpu_channel_drives_xnu_adreno_backend_end_to_end_on_a750() {
++        let ch = VirtGpuChannel::open(MockVirtGpuOps::new_a750()).expect("open virtgpu channel");
++        let mut backend = XnuAdrenoBackend::new(ch, 1).expect("open XnuAdrenoBackend over virtgpu");
++
++        let di = backend.device_info();
++        assert_eq!(di.chip_id, ADRENO750_CHIP_ID);
++        assert_eq!(di.ubwc_swizzle, 6);
++        assert_eq!(di.macrotile_mode, 1);
++        assert_eq!(di.ubwc_version, 4);
++        assert!(backend.owned_is_coherent());
++
++        // Allocate owned BO -> CREATE_BLOB + MAP + CPU write
++        let req = ResourceAllocRequest {
++            kind: ResourceKind::Buffer as u16,
++            size_bytes: 4096,
++            align_bytes: 4096,
++            layout: ImageLayout::Linear as u16,
++            pixel_format: PixelFormat::None as u16,
++            width: 4096,
++            height: 1,
++            stride_bytes: 4096,
++            visibility: NmVisibilityContract {
++                coherency_mode: CoherencyMode::OwnedCoherent as u32,
++                cpu_access_mask: 3,
++                gpu_access_mask: 3,
++                capability_flags: 0,
++            },
++            external_handle: None,
++        };
++        let desc = backend.allocate_or_import(&req).expect("allocate owned BO");
++        assert!(desc.gpu_addr.va >= 0x0000_0001_0000_0000);
++
++        // Submit PM4 NOP IB -> MSM_CCMD_GEM_SUBMIT + WAIT_FENCE
++        let nop_ib = [0x7010_0001u32, 0u32];
++        let fence = backend.submit_ibs(&[&nop_ib], None, 1_000_000).expect("submit PM4 IB");
++        assert_eq!(fence.value, 1);
++        backend.wait(fence, 1_000_000).expect("wait fence");
++        backend.retire(fence).expect("retire fence");
++
++        // Import host-pinned pages (IOSurface) -> CREATE_BLOB_USER
++        let mut host_page = vec![0xA5u8; 8192];
++        let aligned = ((host_page.as_mut_ptr() as usize) + 4095) & !4095;
++        let import_req = ResourceAllocRequest {
++            external_handle: Some(aligned as u64),
++            kind: ResourceKind::ExternalIoSurface as u16,
++            ..req
++        };
++        let imp = backend.allocate_or_import(&import_req).expect("import host BO");
++        assert!(backend.is_imported_id(imp.token.id));
++
++        backend.free_bo(imp.token).expect("free imported BO");
++        backend.free_bo(desc.token).expect("free owned BO");
++
++        let ops = backend.transport().ops();
++        assert!(ops.created_blobs.iter().any(|b| b.0 && b.3 == 4096));
++        assert!(ops.created_blobs.iter().any(|b| b.0 && b.1 == aligned as u64 && b.3 == 4096));
++        assert_eq!(ops.submitted_cmds.len(), 1);
++        assert_eq!(ops.submitted_cmds[0].2, 8);
++        assert_eq!(ops.waited_fences, vec![1]);
++        assert!(ops.closed_handles.len() >= 2);
++        assert!(ops.anon_backing.is_empty(), "owned anon BO memory must be freed after GEM_CLOSE");
++    }
++
++    #[test]
++    fn virtgpu_channel_reports_shmem_faults_and_metadata() {
++        let mut ch = VirtGpuChannel::open(MockVirtGpuOps::new_a750()).expect("open");
++        // Set async_error=1 and global_faults=2 in shmem header
++        let base = ch.ops.shmem_ptr();
++        unsafe {
++            write_volatile(base.add(8).cast::<u32>(), 1);
++            write_volatile(base.add(12).cast::<u32>(), 2);
++        }
++        let mut st = NativeAdrenoAbiStatus::default();
++        ch.call_tunnel(method::GET_STATUS, &[], crate::abi::as_bytes_mut(&mut st)).unwrap();
++        assert_eq!(st.faults, 3);
++        assert_eq!(st.suspends, 0);
++
++        let alloc = NativeAdrenoAbiBoAlloc { bytes: 4096, align_log2: 12, contiguous: 0 };
++        let mut rep = NativeAdrenoAbiBoAllocReply::default();
++        ch.call_tunnel(method::BO_ALLOC, as_bytes(&alloc), crate::abi::as_bytes_mut(&mut rep)).unwrap();
++        let mut meta = NativeAdrenoAbiMetadata {
++            handle: rep.handle,
++            bytes: 4,
++            reserved: 0,
++            text: [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES],
++        };
++        meta.text[..4].copy_from_slice(b"test");
++        ch.call_tunnel(method::SET_METADATA, as_bytes(&meta), &mut []).unwrap();
++
++        let mut got = NativeAdrenoAbiMetadata {
++            handle: rep.handle,
++            bytes: 0,
++            reserved: 0,
++            text: [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES],
++        };
++        ch.call_tunnel(method::GET_METADATA, as_bytes(&meta), crate::abi::as_bytes_mut(&mut got)).unwrap();
++        assert_eq!(got.bytes, 4);
++        assert_eq!(&got.text[..4], b"test");
++    }
++}
+-- 
+2.56.1
+

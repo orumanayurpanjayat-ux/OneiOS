@@ -16,14 +16,15 @@
 #            Headers come from it; the link is against the iOS 27 stubs below.
 #   linker   macOS: Xcode's ld. Linux: Apple's ld64-956.6 (cctools-port at the kernel's pin, kernel/pins.sh) built
 #            with Apple's libtapi, so that it reads .tbd stubs: the kernel's ld64 in out/toolchain is built without it.
-#   clang    macOS: Xcode's. Linux: the host's, 19 or newer (arm64e).
-#   stubs    out/ios27-tbd: what iOS 27.0.1 (24A446) exports, from the guest's own shared cache. Derived from
+#   clang    macOS: Xcode's. Linux: arm64e iOS and -fno-objc-msgsend-selector-stubs support.
+#   stubs    out/ios27-tbd: what iOS 27.2.1 (24B156) exports, from the guest's own shared cache. Derived from
 #            Apple's binaries: never committed.
 #   signing  `oneios-tool ios sign` with the linker's sibling codesign_allocate (Xcode's on macOS, cctools' on
 #            Linux); its output is byte for byte Apple's `codesign --force --sign - --pagesize 4096`.
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 PREFIX=$ROOT/out/ios-toolchain
+export IOS_DIR="$ROOT/scripts/ios"
 # tpoechtrager/apple-libtapi, branch 1600.0.11.8 (the TAPI of Xcode 16; reads the .tbd v4 of the SDK and of `oneios-tool ios tbds`).
 TAPI_URL=https://github.com/tpoechtrager/apple-libtapi.git
 TAPI_COMMIT=2a5705470a92691520fa2ff589482ea6c4039740
@@ -60,6 +61,14 @@ ROWS
   (cd "$src/cctools-port/cctools" &&
     CC=clang CXX=clang++ CPPFLAGS="$cpp" LDFLAGS="$ld" ./configure --prefix="$PREFIX/cctools" --with-libtapi="$PREFIX" >/dev/null &&
     make -j"$jobs" >/dev/null && make install >/dev/null)
+  # The tools find libtapi beside them ($ORIGIN/../../lib), not at this checkout's absolute path: an out/ios-toolchain
+  # built in another worktree failed with "libtapi.so.17: cannot open" once that worktree was removed (2026-12-06).
+  if command -v patchelf >/dev/null; then
+    for f in "$PREFIX"/cctools/bin/*; do
+      patchelf --print-rpath "$f" >/dev/null 2>&1 &&
+        patchelf --set-rpath "\$ORIGIN/../../lib${lib:+:$lib}" "$f"
+    done
+  fi
   "$PREFIX/cctools/bin/ld" -v 2>&1 | grep -q 'TAPI support' || { echo "ios-toolchain: the ld64 built has no TAPI support" >&2; exit 1; }
   echo "ios-toolchain: $("$PREFIX/cctools/bin/ld" -v 2>&1 | head -1), with TAPI, in $PREFIX/cctools/bin"
 }
@@ -70,15 +79,20 @@ check() {
   if [ "$(uname -s)" = Darwin ]; then
     cc=$(xcrun --sdk iphoneos --find clang 2>/dev/null) || missing+=("Xcode with the iOS platform (xcode-select -s /Applications/Xcode.app)")
   else
-    cc=$(command -v clang) || missing+=("clang (19 or newer)")
+    . "$IOS_DIR/clang-linux.sh"
+    cc=${IOS_CLANG:-}
+    if [ -z "$cc" ]; then cc=$(ios_default_linux_clang 2>/dev/null) || cc=; fi
+    if [ -z "$cc" ] || ! ios_clang_supports_guest "$cc"; then
+      missing+=("clang with arm64e iOS and -fno-objc-msgsend-selector-stubs support (set IOS_CLANG)")
+    fi
   fi
   if [ -n "$cc" ] && ! echo 'int x;' | "$cc" -target arm64e-apple-ios27.0 -x c -c - -o /dev/null 2>/dev/null; then
     missing+=("a clang that compiles for arm64e-apple-ios (LLVM 19 or newer; this one is $("$cc" --version | head -1))")
   fi
-  if ! sdk_line=$( (IOS_LD=$(type -P true); . "$ROOT/scripts/ios/env.sh" && echo "$IOS_SDK $IOS_SDK_VERSION") 2>/dev/null); then
+  if ! sdk_line=$( (IOS_LD=$(type -P true) IOS_CLANG="${cc:-clang}"; . "$ROOT/scripts/ios/env.sh" && echo "$IOS_SDK $IOS_SDK_VERSION") 2>/dev/null); then
     missing+=("an iPhoneOS SDK (macOS: Xcode's iOS platform, Linux: xtool sdk install Xcode_27.1.xip, or IOS_SDK=DIR)")
   fi
-  if ! ld_line=$( (. "$ROOT/scripts/ios/env.sh" && echo "$IOS_LD $IOS_LD_VERSION") 2>/dev/null); then
+  if ! ld_line=$( (IOS_CLANG="${cc:-clang}"; . "$ROOT/scripts/ios/env.sh" && echo "$IOS_LD $IOS_LD_VERSION") 2>/dev/null); then
     [ -n "$sdk_line" ] && missing+=("ld64 (scripts/setup/ios-toolchain.sh --ld; or IOS_LD=FILE)")
     [ -n "$sdk_line" ] || missing+=("ld64 (scripts/setup/ios-toolchain.sh --ld)")
   else
@@ -92,7 +106,7 @@ check() {
   if [ -f "$tbd/usr/lib/libSystem.B.tbd" ]; then
     note="iOS 27 stubs $(find "$tbd" -name '*.tbd' | wc -l | tr -d ' ')"
   else
-    missing+=("the iOS 27 stubs in $tbd (scripts/setup/ios-toolchain.sh --tbd, after the image set is built)")
+    missing+=("the iOS 27.2.1 (24B156) stubs in $tbd (scripts/setup/ios-toolchain.sh --tbd, after the image set is built)")
   fi
   if [ ${#missing[@]} -gt 0 ]; then
     local IFS=';'

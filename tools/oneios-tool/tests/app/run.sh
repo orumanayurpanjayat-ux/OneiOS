@@ -77,7 +77,7 @@ oneios "$W/side/OneiOS" && cp -r "$F" "$W/side/OneOS"
 check "beside the OneiOS checkout, from a worktree" 0 "^OneOS checkout: $W/side/OneOS \(beside the OneiOS checkout\)" at "$W/side/OneiOS/.claude/worktrees/agent-x" version --no-phone
 at "$W/side/OneiOS" version --no-phone 2>&1 | grep -q "^note:" && bad "no app/ at all: a note was printed" || ok "no app/ at all (a checkout from before the submodule): nothing is said about it"
 nowhere=$(mktemp -d /tmp/oneios-app-test.XXXXXX)   # outside every git checkout
-check "no checkout anywhere" 1 "no OneOS checkout \(a folder with app-android/app/build.gradle.kts and switcher/assets/oneios_switch.sh\): the current folder is not inside a OneiOS checkout" at "$nowhere" version --no-phone
+check "no checkout anywhere" 1 "no OneOS checkout \(a folder with app-android/app/build.gradle.kts and app-android/app/src/full/assets/root/oneios_root.sh\): the current folder is not inside a OneiOS checkout" at "$nowhere" version --no-phone
 
 # ---- app/ of the OneiOS checkout: the submodule
 O=$W/sub/OneiOS; oneios "$O"
@@ -97,7 +97,7 @@ at "$O" version --no-phone 2>/dev/null | grep -q "submodule" && bad "the note is
 [ "$(at "$O" dir 2>/dev/null)" = "$W/sub/OneOS" ] && ok "app dir: the path alone" || bad "app dir" "$(at "$O" dir 2>&1 | tr '\n' '|')"
 # a folder named app that holds files, but not the fork's: told by what it holds
 mkdir -p "$O/app/app-android/app" && cp "$F/app-android/app/build.gradle.kts" "$O/app/app-android/app/"
-check "app/ without the fork's switch script (not the fork's branch): passed over, said" 0 "^note: $O/app is not the fork's checkout \(no switcher/assets/oneios_switch.sh; in $O: $sub\)$" at "$O" version --no-phone
+check "app/ without the fork's root script (not the fork's branch): passed over, said" 0 "^note: $O/app is not the fork's checkout \(no app-android/app/src/full/assets/root/oneios_root.sh; in $O: $sub\)$" at "$O" version --no-phone
 rm -rf "$O/app/app-android" && echo x > "$O/app/README.md"
 check "app/ with other files: passed over, said" 0 "^note: $O/app is not the fork's checkout \(no app-android/app/build.gradle.kts; " at "$O" version --no-phone
 check "app/ with other files: the clone beside" 0 "^OneOS checkout: $W/sub/OneOS \(beside the OneiOS checkout\)" at "$O" version --no-phone
@@ -238,15 +238,22 @@ rm "$W/gh-bad-sum"
 # ---- stage-scripts
 S=$P/data/local/tmp/oneios
 link=$(readlink "$S/bin/oneios_root.sh"); before=$(sha256sum < "$link")
-out=$(app stage-scripts 2>&1); st=$?
-[ $st = 0 ] && ok "stage-scripts" || bad "stage-scripts" "$(printf '%s' "$out" | tail -n 3 | tr '\n' '|')"
-for f in "switcher/assets/oneios_switch.sh oneios_switch.sh" "switcher/assets/oneios_return.sh oneios_return.sh" "app-android/app/src/full/assets/root/oneios_root.sh bin/oneios_root.sh"; do
-  set -- $f; sum=$(sha256sum < "$F/$1" | cut -d' ' -f1)
-  cmp -s "$F/$1" "$S/$2" && [ ! -L "$S/$2" ] && printf '%s\n' "$out" | grep -Eq "^$2: before [0-9a-f]{64}, after $sum \(replaced\)$" && ok "stage-scripts: $2 is the fork's, sha256 before and after" || bad "stage-scripts: $2" "$(printf '%s' "$out" | tr '\n' '|')"
+mkdir -p "$O/runtime/scripts"
+echo "# switch of the stand-in OneiOS repo" > "$O/runtime/scripts/oneios_switch.sh"
+echo "# return of the stand-in OneiOS repo" > "$O/runtime/scripts/oneios_return.sh"
+out=$(env ONEIOS_ROOT="$O" "$TOOL" app stage-scripts 2>&1); st=$?
+[ $st = 0 ] && ok "stage-scripts (runtime/scripts)" || bad "stage-scripts (runtime/scripts)" "$(printf '%s' "$out" | tail -n 3 | tr '\n' '|')"
+for f in "$O/runtime/scripts/oneios_switch.sh oneios_switch.sh" "$O/runtime/scripts/oneios_return.sh oneios_return.sh" "$F/app-android/app/src/full/assets/root/oneios_root.sh bin/oneios_root.sh"; do
+  set -- $f; sum=$(sha256sum < "$1" | cut -d' ' -f1)
+  cmp -s "$1" "$S/$2" && [ ! -L "$S/$2" ] && printf '%s\n' "$out" | grep -Eq "^$2: before [0-9a-f]{64}, after $sum \(replaced\)$" && ok "stage-scripts: $2 is from $(basename "$(dirname "$1")"), sha256 before and after" || bad "stage-scripts: $2" "$(printf '%s' "$out" | tr '\n' '|')"
 done
 [ "$(sha256sum < "$link")" = "$before" ] && ok "stage-scripts: what was there was replaced, not written through (a link's target is untouched)" || bad "stage-scripts wrote through a link"
 [ "$(stat -c %a "$S/oneios_switch.sh")" = 700 ] && [ ! -e "$P/data/local/tmp/oneios-scripts-tmp" ] && ok "stage-scripts: mode 0700, the pushed copies are gone" || bad "stage-scripts: modes or leftovers"
-check "stage-scripts again: unchanged" 0 "^bin/oneios_root.sh: before ([0-9a-f]{64}), after \1 \(unchanged\)$" app stage-scripts
+check "stage-scripts again: unchanged" 0 "^bin/oneios_root.sh: before ([0-9a-f]{64}), after \1 \(unchanged\)$" env ONEIOS_ROOT="$O" "$TOOL" app stage-scripts
+# Fallback to <fork>/switcher/assets/ when the OneiOS repo has no runtime/scripts/
+out=$(env ONEIOS_ROOT="$W/side/OneiOS" "$TOOL" app stage-scripts 2>&1); st=$?
+[ $st = 0 ] && cmp -s "$F/switcher/assets/oneios_switch.sh" "$S/oneios_switch.sh" && cmp -s "$F/switcher/assets/oneios_return.sh" "$S/oneios_return.sh" \
+  && ok "stage-scripts fallback: uses fork switcher/assets when runtime/scripts is absent" || bad "stage-scripts fallback" "$(printf '%s' "$out" | tr '\n' '|')"
 if grep -Eqi 'find |ls -R|du |/sys/power|reboot|uninstall' "$W/adb.log"; then bad "a tree walk, /sys/power, a restart or an uninstall was sent to the phone"
 else ok "nothing sent to the phone walks a tree, writes /sys/power, restarts or uninstalls ($(wc -l < "$W/adb.log") adb calls)"; fi
 

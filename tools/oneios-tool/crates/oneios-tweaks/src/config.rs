@@ -1,7 +1,7 @@
 //! userland/config: the device, the daemon policy and the preference seeds (roottweak/config.py).
 //!
 //! The three files are built into the tool (the phone has no checkout); `--config DIR` reads another folder, and
-//! the image build on a PC gives the checkout's own (scripts/image/build.sh), so an edit there is used at once.
+//! the image build on a PC gives the checkout's own (oneios-tool build image), so an edit there is used at once.
 
 use crate::plist::P;
 use crate::Refused;
@@ -38,7 +38,9 @@ fn to_value(v: &toml::Value) -> Result<Value> {
         toml::Value::Float(f) => Value::Float(*f),
         toml::Value::Boolean(b) => Value::Bool(*b),
         toml::Value::Array(a) => Value::List(a.iter().map(to_value).collect::<Result<_>>()?),
-        toml::Value::Table(t) => Value::Dict(t.iter().map(|(k, v)| Ok((k.clone(), to_value(v)?))).collect::<Result<_>>()?),
+        toml::Value::Table(t) => {
+            Value::Dict(t.iter().map(|(k, v)| Ok((k.clone(), to_value(v)?))).collect::<Result<_>>()?)
+        }
         toml::Value::Datetime(d) => bail!(Refused(format!("a TOML date ({d}) where the tweaks take none"))),
     })
 }
@@ -51,7 +53,9 @@ pub fn to_plist(v: &toml::Value) -> Result<P> {
         toml::Value::Boolean(b) => P::Bool(*b),
         toml::Value::Array(a) => P::Array(a.iter().map(to_plist).collect::<Result<_>>()?),
         toml::Value::Table(t) => P::Dict(t.iter().map(|(k, v)| Ok((k.clone(), to_plist(v)?))).collect::<Result<_>>()?),
-        toml::Value::Datetime(d) => bail!(Refused(format!("prefs.toml: a date ({d}) in a preference: not written by the tweaks"))),
+        toml::Value::Datetime(d) => {
+            bail!(Refused(format!("prefs.toml: a date ({d}) in a preference: not written by the tweaks")))
+        }
     })
 }
 
@@ -66,7 +70,10 @@ pub fn device(dir: Option<&Path>, scale: Option<i64>) -> Result<Value> {
     }
     let class = d.get("device").and_then(|v| v.get("device_class")).cloned().unwrap_or(Value::Null);
     if class.as_str() != Some("iPhone") {
-        bail!(Refused(format!("{name}: OneiOS targets iOS on an iPhone, not {}", oneios_common::pyrepr::str_value(&class))));
+        bail!(Refused(format!(
+            "{name}: OneiOS targets iOS on an iPhone, not {}",
+            oneios_common::pyrepr::str_value(&class)
+        )));
     }
     if let Some(s) = scale {
         if !SCALES.contains(&s) {
@@ -75,13 +82,20 @@ pub fn device(dir: Option<&Path>, scale: Option<i64>) -> Result<Value> {
         d.get_mut("display").unwrap().set("scale", s);
     }
     let display = d.get("display").unwrap();
-    let int = |k: &str| display.get(k).and_then(Value::as_int).ok_or_else(|| Refused(format!("{name}: [display] {k} is not an integer")));
+    let int = |k: &str| {
+        display
+            .get(k)
+            .and_then(Value::as_int)
+            .ok_or_else(|| Refused(format!("{name}: [display] {k} is not an integer")))
+    };
     let (width, height, scale) = (int("width")?, int("height")?, int("scale")?);
     if scale == 0 {
         bail!(Refused(format!("{name}: [display] scale is 0")));
     }
     // One value everywhere: the points, /chosen display-scale (MobileGestalt's main-screen-scale), the artwork scale.
-    d.get_mut("display").unwrap().set("points", vec![Value::Int(width.div_euclid(scale)), Value::Int(height.div_euclid(scale))]);
+    d.get_mut("display")
+        .unwrap()
+        .set("points", vec![Value::Int(width.div_euclid(scale)), Value::Int(height.div_euclid(scale))]);
     let adt = d.get_mut("adt").unwrap();
     match adt.get_mut("chosen") {
         Some(c @ Value::Dict(_)) => c.set("display-scale", scale),
@@ -108,6 +122,15 @@ pub struct Group {
     pub default: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JetsamFloor {
+    pub label: String,
+    pub kinds: Vec<String>,
+    pub active_soft_mb: i64,
+    pub inactive_hard_mb: i64,
+    pub source: String,
+}
+
 pub struct Daemons {
     pub keep: HashSet<String>,
     pub keep_list: Vec<String>,
@@ -117,15 +140,23 @@ pub struct Daemons {
     pub replace_default: bool,
     /// in the file's order
     pub groups: Vec<(String, Group)>,
+    /// minimum jetsam memory limits (MiB) for Metal-using system daemons and XPC services
+    pub jetsam: Vec<JetsamFloor>,
 }
 
 fn strs(v: Option<&toml::Value>) -> Vec<String> {
-    v.and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+    v.and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
 }
 
 fn pairs(v: Option<&toml::Value>) -> Vec<(String, String)> {
     v.and_then(|v| v.as_table())
-        .map(|t| t.iter().map(|(k, v)| (k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| format!("{v:?}")))).collect())
+        .map(|t| {
+            t.iter()
+                .map(|(k, v)| (k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| format!("{v:?}"))))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -146,6 +177,28 @@ impl Daemons {
                 ));
             }
         }
+        let mut jetsam = Vec::new();
+        if let Some(entries) = raw.get("jetsam").and_then(|j| j.as_array()) {
+            for e in entries {
+                let label = e.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let source = e.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let mut kinds = strs(e.get("kinds"));
+                if kinds.is_empty() {
+                    kinds.push("Daemon".into());
+                }
+                let active_soft_mb = e.get("active_soft_mb").and_then(|v| v.as_integer()).unwrap_or(0);
+                let inactive_hard_mb = e.get("inactive_hard_mb").and_then(|v| v.as_integer()).unwrap_or(0);
+                if label.is_empty() || source.is_empty() || active_soft_mb <= 0 || inactive_hard_mb <= 0 {
+                    bail!(Refused(format!("daemons.toml: [[jetsam]] {label}: needs label, source, and positive active_soft_mb/inactive_hard_mb")));
+                }
+                for kind in &kinds {
+                    if !matches!(kind.as_str(), "Daemon" | "XPCService") {
+                        bail!(Refused(format!("daemons.toml: [[jetsam]] {label}: unknown kind {kind}")));
+                    }
+                }
+                jetsam.push(JetsamFloor { label, kinds, active_soft_mb, inactive_hard_mb, source });
+            }
+        }
         let keep_list = strs(keep.get("labels"));
         let d = Daemons {
             keep: keep_list.iter().cloned().collect(),
@@ -155,6 +208,7 @@ impl Daemons {
             replace: pairs(replace.get("labels")),
             replace_default: replace.get("default").and_then(|d| d.as_bool()).unwrap_or(true),
             groups,
+            jetsam,
         };
         d.check()?;
         Ok(d)
@@ -190,6 +244,12 @@ impl Daemons {
                 problems.push(format!("{label} is idled and in {place}"));
             }
         }
+        let mut jetsam_seen = HashSet::new();
+        for j in &self.jetsam {
+            if !jetsam_seen.insert(&j.label) {
+                problems.push(format!("{} appears twice in [[jetsam]]", j.label));
+            }
+        }
         if !problems.is_empty() {
             bail!(Refused(format!("daemons.toml: {}", problems.join("; "))));
         }
@@ -211,10 +271,11 @@ impl Daemons {
             }
         }
         let mut out: Vec<(String, String)> = Vec::new();
-        let put = |label: &str, why: &str, out: &mut Vec<(String, String)>| match out.iter_mut().find(|(l, _)| l == label) {
-            Some(slot) => slot.1 = why.to_string(),
-            None => out.push((label.to_string(), why.to_string())),
-        };
+        let put =
+            |label: &str, why: &str, out: &mut Vec<(String, String)>| match out.iter_mut().find(|(l, _)| l == label) {
+                Some(slot) => slot.1 = why.to_string(),
+                None => out.push((label.to_string(), why.to_string())),
+            };
         let has = |list: &[String], n: &str| list.iter().any(|x| x == n);
         if (self.replace_default || has(groups, "replace")) && !has(without, "replace") {
             for (label, _) in &self.replace {
@@ -252,7 +313,11 @@ pub fn prefs(dir: Option<&Path>) -> Result<Vec<Pref>> {
     for p in t.get("pref").and_then(|p| p.as_array()).map(|a| a.as_slice()).unwrap_or(&[]) {
         let s = |k: &str| p.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let (user, domain, group, source) = (s("user"), s("domain"), s("group"), s("source"));
-        if !["mobile", "root", "any"].contains(&user.as_str()) || domain.is_empty() || group.is_empty() || source.is_empty() {
+        if !["mobile", "root", "any"].contains(&user.as_str())
+            || domain.is_empty()
+            || group.is_empty()
+            || source.is_empty()
+        {
             bail!(Refused(format!("prefs.toml: {domain}: needs user, domain, group and source")));
         }
         let values = p.get("values").cloned().unwrap_or(toml::Value::Table(toml::Table::new()));

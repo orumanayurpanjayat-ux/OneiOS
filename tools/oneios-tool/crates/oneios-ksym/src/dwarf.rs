@@ -89,7 +89,8 @@ fn dsym_file(path: &Path) -> Option<PathBuf> {
         return Some(path.to_path_buf());
     }
     let dir = path.join("Contents/Resources/DWARF");
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    let mut files: Vec<PathBuf> =
+        std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     files.sort();
     files.into_iter().next()
 }
@@ -130,12 +131,22 @@ fn oso_times(file: &MachOFile64<'_, object::LittleEndian>) -> Vec<u64> {
 
 /// Is the object file (or archive member) there, and is its time the recorded one? `Ok(true)`: usable.
 /// A recorded time of 0 is not checked (a reproducible link).
-fn object_state(path: &[u8], member: Option<&[u8]>, recorded: u64, archives: &mut HashMap<Vec<u8>, Option<HashMap<Vec<u8>, u64>>>) -> std::result::Result<bool, ()> {
+fn object_state(
+    path: &[u8],
+    member: Option<&[u8]>,
+    recorded: u64,
+    archives: &mut HashMap<Vec<u8>, Option<HashMap<Vec<u8>, u64>>>,
+) -> std::result::Result<bool, ()> {
     use std::os::unix::ffi::OsStrExt;
     let file = Path::new(std::ffi::OsStr::from_bytes(path));
     let Some(member) = member else {
         let meta = std::fs::metadata(file).map_err(|_| ())?;
-        let seconds = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+        let seconds = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         return Ok(recorded == 0 || seconds == recorded);
     };
     let members = archives.entry(path.to_vec()).or_insert_with(|| {
@@ -161,14 +172,17 @@ struct Plan {
 }
 
 fn plan(kernel_path: &Path, data: &[u8], dsym: Option<&Path>) -> Result<Plan> {
-    let file = MachOFile64::<object::LittleEndian>::parse(data).map_err(|e| anyhow!("{}: {e}", kernel_path.display()))?;
+    let file =
+        MachOFile64::<object::LittleEndian>::parse(data).map_err(|e| anyhow!("{}: {e}", kernel_path.display()))?;
     let uuid = file.mach_uuid().ok().flatten();
     // The kernel's code: every section whose flags say instructions (`__TEXT_EXEC,__text`, `__KLD,__text`, ...;
     // `object`'s section kind knows `__TEXT,__text` only).
     let instructions = object::macho::S_ATTR_PURE_INSTRUCTIONS | object::macho::S_ATTR_SOME_INSTRUCTIONS;
     let mut code: Vec<(u64, u64)> = file
         .sections()
-        .filter(|s| matches!(s.flags(), object::SectionFlags::MachO { flags } if flags & instructions != 0) && s.size() != 0)
+        .filter(|s| {
+            matches!(s.flags(), object::SectionFlags::MachO { flags } if flags & instructions != 0) && s.size() != 0
+        })
         .map(|s| (s.address(), s.address() + s.size()))
         .collect();
     code.sort();
@@ -243,8 +257,12 @@ fn plan(kernel_path: &Path, data: &[u8], dsym: Option<&Path>) -> Result<Plan> {
         })
         .collect();
     // The functions of the usable object files (a stab pair N_FUN gives each its size).
-    let mut ranges: Vec<(u64, u64)> =
-        map.symbols().iter().filter(|s| s.size() != 0 && usable[s.object_index()]).map(|s| (s.address(), s.address() + s.size())).collect();
+    let mut ranges: Vec<(u64, u64)> = map
+        .symbols()
+        .iter()
+        .filter(|s| s.size() != 0 && usable[s.object_index()])
+        .map(|s| (s.address(), s.address() + s.size()))
+        .collect();
     ranges.sort();
     let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
     for (start, end) in ranges {
@@ -471,7 +489,10 @@ mod tests {
     fn names() {
         assert_eq!(demangle("tcp_input"), "tcp_input");
         assert_eq!(demangle("_ZN9IOService5startEPS_"), "IOService::start(IOService*)");
-        assert_eq!(demangle("___ZN9IOService5startEPS__block_invoke.21"), "invocation function for block in IOService::start(IOService*)");
+        assert_eq!(
+            demangle("___ZN9IOService5startEPS__block_invoke.21"),
+            "invocation function for block in IOService::start(IOService*)"
+        );
         // C names that only look mangled stay.
         assert_eq!(demangle("_ZSTD_compress"), "_ZSTD_compress");
         assert_eq!(demangle("ZSTD_compress"), "ZSTD_compress");

@@ -10,7 +10,7 @@
 //! checks the descriptor (`_NTF`) and logs the version, so a wrong object is refused before any call.
 //!
 //! ```ignore
-//! use onebridges::hal::{self, Hal};
+//! use onehal::{self as hal, Hal};
 //! let hal = Hal::open(None, hal::HEALTH_INSTANCE, hal::HEALTH)?;          // Err(why) for the log line
 //! let info = hal.call(hal::HEALTH_GET_INFO, &hal::parcel(hal::HEALTH), hal::HealthInfo::decode)?;
 //! // a failure is a negative errno: hal::error_text(rc) for the log line
@@ -22,8 +22,9 @@ pub mod binder;
 pub mod binderfs;
 pub mod fake;
 pub mod hidl;
-#[cfg(test)]
-pub(crate) mod test_c;
+pub mod power;
+#[doc(hidden)]
+pub mod test_c;
 
 pub use aidl::{CallError, Parcel, Reader};
 
@@ -59,6 +60,7 @@ pub const VIB_SUPPORTED_PRIMITIVES: u32 = 10; // getSupportedPrimitives(): Compo
 pub const VIB_PRIMITIVE_DURATION: u32 = 11; // getPrimitiveDuration(CompositePrimitive): int (read only)
 pub const VIB_CAP_AMPLITUDE: i32 = 4; // IVibrator.CAP_AMPLITUDE_CONTROL
 pub const VIB_CAP_COMPOSE: i32 = 32; // IVibrator.CAP_COMPOSE_EFFECTS
+pub const VIB_COMPOSE: u32 = 12; // compose(in CompositeEffect[] composite, IVibratorCallback callback): callback null here
 
 /// A call's parcel: the interface token.
 pub fn parcel(descriptor: &str) -> Parcel {
@@ -88,7 +90,17 @@ impl Hal {
     /// Opens the binder device (None: ONEIOS_BINDER, else /dev/binder), asks servicemanager for `instance` (no wait:
     /// a HAL that is not registered is missing), checks that it answers `descriptor`. Err: the reason, for the log.
     pub fn open(device: Option<&str>, instance: &str, descriptor: &str) -> Result<Hal, String> {
-        let conn = aidl::Connection::open(device, None, None).map_err(|e| {
+        Hal::open_with(device, instance, descriptor, None)
+    }
+
+    /// As [`Hal::open`], with what is called when an object watched on this connection dies.
+    fn open_with(
+        device: Option<&str>,
+        instance: &str,
+        descriptor: &str,
+        death: Option<Box<aidl::DeathFn>>,
+    ) -> Result<Hal, String> {
+        let conn = aidl::Connection::open(device, None, death).map_err(|e| {
             let path = device.map_or_else(aidl::default_device, str::to_owned);
             format!("{instance}: no binder device ({path}: {})", binder::strerror(e.errno()))
         })?;

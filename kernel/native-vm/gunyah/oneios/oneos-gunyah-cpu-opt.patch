@@ -1,0 +1,453 @@
+diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -337,6 +337,16 @@
+ platform_cache_idle_enter(
+ 	void)
+ {
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++	/*
++	 * OneOS Gunyah native EL1 (adapted from OneiOS 0040-idle-cache-flush-off.patch):
++	 * A Gunyah vCPU never powers down its physical L1 cache and ARMv8 hardware keeps
++	 * caches coherent across all Oryon cores. Running FlushPoU_Dcache() (`dc cisw` by
++	 * set and way) on every WFI idle entry either traps into EL2 (HCR_EL2.TSW) or
++	 * thrashes the physical core's L1 cache hundreds of times per second.
++	 */
++	return;
++#else
+ 	platform_cache_disable();
+ 
+ 	/*
+@@ -350,6 +360,7 @@
+ 	} else {
+ 		FlushPoU_Dcache();
+ 	}
++#endif
+ }
+ 
+ boolean_t
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8677,6 +8677,396 @@
+ 	printf("oneios-gpu-list: %s \"%s\": %s (%d)\n", path, list,
+ 	    error < 0 ? "unchanged" : error ? "not written" : "written", error);
+ }
++
++/*
++ * OneOS Gunyah native EL1 CPU optimization (ported from OneiOS 0048, 0053, 0093, 0098, 0125):
++ * 1. Rename DisableAllowed -> OneiOSDisAllow in /System/Library/LaunchDaemons/com.apple.jetsamproperties.V54.plist
++ *    via the existing /private/var/ngpu/daemons union mount so launchd honors disabled.plist on the sealed root.
++ * 2. Disable CoreLocation/CLAutoCohort feature flag to prevent locationd PAC crash-loops.
++ * 3. Disable crash-looping hardware/DRM daemons (fairplayd.H2, centaurid, axassetsd, aonsensed, prngseedd),
++ *    telemetry uploaders, and vetted S25/S26 background CPU burners in disabled.plist before launchd starts.
++ */
++static char oneios_disable_allowed_name[96];
++static uint8_t *oneios_disable_allowed_data;
++static uint32_t oneios_disable_allowed_size;
++static int oneios_disable_allowed_marks = -1;
++static int oneios_disable_allowed_written = 0;
++
++static uint8_t *
++oneios_disable_allowed_read(const char *path, uint32_t *size, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx) != 0) {
++		return NULL;
++	}
++	off_t length = -1;
++	(void)vnode_size(vp, &length, ctx);
++	uint8_t *data = NULL;
++	int resid = 0;
++	if (length > 0 && length <= 1024 * 1024) {
++		data = kalloc_data((size_t)length, Z_WAITOK);
++	}
++	if (data != NULL && (vn_rdwr(UIO_READ, vp, (caddr_t)data, (int)length, 0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx),
++	    &resid, vfs_context_proc(ctx)) != 0 || resid != 0)) {
++		kfree_data(data, (size_t)length);
++		data = NULL;
++	}
++	vnode_close(vp, FREAD, ctx);
++	if (data != NULL) {
++		*size = (uint32_t)length;
++	}
++	return data;
++}
++
++static int
++oneios_disable_allowed_marks_in(uint8_t *data, uint32_t size, const char *from, const char *to)
++{
++	int marks = 0;
++	if (size < 8 || memcmp(data, "bplist00", 8) != 0) {
++		return -1;
++	}
++	for (uint32_t i = 8; i + 15 <= size; i++) {
++		if (data[i] == 0x5e && memcmp(data + i + 1, from, 14) == 0) {
++			if (to != NULL) {
++				memcpy(data + i + 1, to, 14);
++			}
++			marks++;
++			i += 14;
++		}
++	}
++	return marks;
++}
++
++static void
++oneios_disable_allowed(proc_t p, user_addr_t scratch)
++{
++	char type[32] = "V54";
++	char value[32] = "";
++	vfs_context_t ctx = vfs_context_current();
++	if (PE_parse_boot_argn("oneios-disable-allowed", value, sizeof(value) - 1) && value[0] != 0) {
++		if (!strcmp(value, "0")) {
++			printf("oneios-disable-allowed: off (oneios-disable-allowed=0)\n");
++			return;
++		}
++		if (strcmp(value, "1") != 0) {
++			bool plain = true;
++			for (const char *c = value; *c; c++) {
++				plain = plain && ((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9'));
++			}
++			if (plain) {
++				strlcpy(type, value, sizeof(type));
++			}
++		}
++	}
++	snprintf(oneios_disable_allowed_name, sizeof(oneios_disable_allowed_name), "com.apple.jetsamproperties.%s.plist", type);
++	char sealed[160], copy[160];
++	snprintf(sealed, sizeof(sealed), "/System/Library/LaunchDaemons/%s", oneios_disable_allowed_name);
++	snprintf(copy, sizeof(copy), "/private/var/ngpu/daemons/%s", oneios_disable_allowed_name);
++	uint32_t size = 0;
++	uint8_t *data = oneios_disable_allowed_read(sealed, &size, ctx);
++	if (data == NULL) {
++		printf("oneios-disable-allowed: %s not read: nothing changed\n", sealed);
++		return;
++	}
++	const int marks = oneios_disable_allowed_marks_in(data, size, "DisableAllowed", "OneiOSDisAllow");
++	if (marks <= 0) {
++		printf("oneios-disable-allowed: %s: %s: nothing written\n", oneios_disable_allowed_name,
++		    marks < 0 ? "not a binary plist" : "no DisableAllowed mark");
++		kfree_data(data, size);
++		return;
++	}
++	int written = native_gpu_addon_parents(p, scratch, copy);
++	if (written == 0) {
++		written = native_gpu_addon_write(copy, data, size, 0644, ctx);
++	}
++	oneios_disable_allowed_data = data;
++	oneios_disable_allowed_size = size;
++	oneios_disable_allowed_marks = marks;
++	oneios_disable_allowed_written = written;
++}
++
++static void
++oneios_disable_allowed_seen(void)
++{
++	if (oneios_disable_allowed_data == NULL) {
++		return;
++	}
++	char sealed[160];
++	snprintf(sealed, sizeof(sealed), "/System/Library/LaunchDaemons/%s", oneios_disable_allowed_name);
++	uint32_t size = 0;
++	int seen = -1;
++	uint8_t *data = oneios_disable_allowed_read(sealed, &size, vfs_context_current());
++	if (data != NULL) {
++		seen = oneios_disable_allowed_marks_in(data, size, "OneiOSDisAllow", NULL);
++		kfree_data(data, size);
++	}
++	printf("oneios-disable-allowed: %s: %d DisableAllowed marks renamed (written %d), launchd sees %d "
++	    "(daemons mount stage %d, status %d)\n", oneios_disable_allowed_name,
++	    oneios_disable_allowed_marks, oneios_disable_allowed_written, seen, native_gpu_addon2_stage, native_gpu_addon2_status);
++	kfree_data(oneios_disable_allowed_data, oneios_disable_allowed_size);
++	oneios_disable_allowed_data = NULL;
++}
++
++static bool
++oneios_feature_name_ok(const char *name, size_t length)
++{
++	if (length == 0 || length > 64) {
++		return false;
++	}
++	for (size_t i = 0; i < length; i++) {
++		char c = name[i];
++		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' ||
++		    (c == '.' && i > 0))) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static const char *
++oneios_feature_off(proc_t p, user_addr_t scratch, const char *domain, const char *flag)
++{
++	static const char head[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++	    "<plist version=\"1.0\">\n<dict>\n";
++	static const char tail[] = "</dict>\n</plist>\n";
++	vfs_context_t ctx = vfs_context_current();
++	char path[160], entry[160];
++	snprintf(path, sizeof(path), "/private/var/preferences/FeatureFlags/Domain/%s.plist", domain);
++	snprintf(entry, sizeof(entry), "\t<key>%s</key>\n\t<dict>\n\t\t<key>Enabled</key>\n\t\t<false/>\n\t</dict>\n", flag);
++	const size_t cap = 64 * 1024;
++	char *text = kalloc_data(cap, Z_WAITOK | Z_ZERO);
++	if (text == NULL) {
++		return "no memory";
++	}
++	const char *said = NULL;
++	size_t length = 0;
++	vnode_t vp = NULLVP;
++	if (vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx) == 0) {
++		off_t size = -1;
++		int resid = 0;
++		(void)vnode_size(vp, &size, ctx);
++		int error = size <= 0 || (size_t)size + strlen(entry) >= cap ? EFBIG : vn_rdwr(UIO_READ, vp, (caddr_t)text, (int)size,
++		    0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		vnode_close(vp, FREAD, ctx);
++		length = (size_t)size;
++		char key[96];
++		snprintf(key, sizeof(key), "<key>%s</key>", flag);
++		char *top = error || resid ? NULL : strnstr(text, "<plist", length);
++		top = top ? strnstr(top, "<dict>", length - (size_t)(top - text)) : NULL;
++		if (error || resid) {
++			said = "unreadable: left alone";
++		} else if (length >= 6 && !strncmp(text, "bplist", 6)) {
++			said = "binary plist: left alone";
++		} else if (strnstr(text, key, length)) {
++			said = "already set";
++		} else if (top == NULL) {
++			said = "no top dict: left alone";
++		} else {
++			char *at = top + strlen("<dict>");
++			size_t add = strlen(entry);
++			memmove(at + 1 + add, at, (size_t)(text + length - at));
++			at[0] = '\n';
++			memcpy(at + 1, entry, add);
++			length += 1 + add;
++		}
++	} else {
++		length = strlcpy(text, head, cap);
++		length = strlcat(text, entry, cap);
++		length = strlcat(text, tail, cap);
++		if (native_gpu_addon_parents(p, scratch, path) != 0) {
++			said = "mkdir failed";
++		}
++	}
++	if (said == NULL) {
++		int error = native_gpu_addon_write(path, (const uint8_t *)text, length, 0644, ctx);
++		said = error > 0 ? "write failed" : "off (written)";
++	}
++	kfree_data(text, cap);
++	return said;
++}
++
++static void
++oneios_feature_flags_off(proc_t p, user_addr_t scratch)
++{
++	char list[256] = "CoreLocation/CLAutoCohort";
++	(void)PE_parse_boot_argn("oneios-feature-off", list, sizeof(list));
++	if (list[0] == 0 || !strcmp(list, "-")) {
++		return;
++	}
++	for (char *item = list; *item;) {
++		char *end = item;
++		while (*end && *end != ',') {
++			end++;
++		}
++		char saved = *end;
++		*end = 0;
++		char *slash = strchr(item, '/');
++		if (slash != NULL && oneios_feature_name_ok(item, (size_t)(slash - item)) &&
++		    oneios_feature_name_ok(slash + 1, strlen(slash + 1))) {
++			*slash = 0;
++			const char *said = oneios_feature_off(p, scratch, item, slash + 1);
++			printf("oneios-features: %s/%s: %s\n", item, slash + 1, said);
++			*slash = '/';
++		}
++		*end = saved;
++		item = saved ? end + 1 : end;
++	}
++}
++
++static const char oneios_jobs_disable_default[] =
++	/* Crash-looping daemons without absent hardware / obfuscated kexts */
++	"com.apple.accessibility.axassetsd,com.apple.aonsensed,com.apple.prngseedd,"
++	"com.apple.fairplayd.H2,com.apple.centaurid,"
++	/* Telemetry & crash uploaders (OneiOS 0093/0094) */
++	"com.apple.osanalytics.osanalyticshelper,com.apple.osanalytics.osanalyticshelper.agent,"
++	"com.apple.analyticsagent,com.apple.audioanalyticsd,com.apple.cloudtelemetryd,"
++	"com.apple.diagnosticextensionsd,com.apple.diagnosticspushd,com.apple.ecosystemanalyticsd,"
++	"com.apple.geoanalyticsd,com.apple.hangtelemetryd,com.apple.inputanalyticsd,"
++	"com.apple.libsqlite3.dbtelemetryd,com.apple.perfpowermetricd,com.apple.rtcreportingd,"
++	"com.apple.symptomsd-diag,com.apple.usbctelemetryd,com.apple.wifianalyticsd,"
++	"com.apple.wirelessinsightsd,"
++	/* Vetted S25/S26 background CPU burners (OneiOS host_device.rs; keeps UI/GPU/duetexpertd/analyticsd intact) */
++	"com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,"
++	"com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.biomed,"
++	"com.apple.modelcatalogd,com.apple.siriinferenced,com.apple.photoanalysisd,"
++	"com.apple.suggestd,com.apple.siriknowledged,com.apple.spotlightknowledged,"
++	"com.apple.spotlightknowledged.updater,com.apple.tipsd,com.apple.triald,"
++	"com.apple.tailspind,com.apple.followupd,com.apple.gamed,com.apple.parsec-fbf";
++
++static unsigned
++oneios_jobs_list_add(char *labels, size_t size, const char *more)
++{
++	unsigned added = 0;
++	if (labels[0] == '-' && labels[1] == '\0') {
++		labels[0] = '\0';
++	}
++	for (const char *s = more; *s != '\0';) {
++		const char *end = s;
++		while (*end != '\0' && *end != ',') {
++			end++;
++		}
++		size_t n = (size_t)(end - s), used = strlen(labels), comma = used ? 1 : 0;
++		if (n > 0) {
++			if (used + comma + n + 1 > size) {
++				break;
++			}
++			if (comma) {
++				labels[used++] = ',';
++			}
++			memcpy(labels + used, s, n);
++			labels[used + n] = '\0';
++			added++;
++		}
++		s = (*end == ',') ? end + 1 : end;
++	}
++	return added;
++}
++
++static void
++oneios_jobs_disable(void)
++{
++	static const char path[] = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
++	static const char empty[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++	    "<plist version=\"1.0\">\n<dict>\n</dict>\n</plist>\n";
++	static char labels[2048];
++	strlcpy(labels, oneios_jobs_disable_default, sizeof(labels));
++	(void)PE_parse_boot_argn("oneios-disable-jobs", labels, sizeof(labels));
++	{
++		static char more[512];
++		more[0] = '\0';
++		if (PE_parse_boot_argn("oneios-disable-jobs-add", more, sizeof(more)) && more[0] != '\0') {
++			unsigned n = oneios_jobs_list_add(labels, sizeof(labels), more);
++			printf("oneios-jobs: oneios-disable-jobs-add: %u labels added (%s)\n", n, more);
++		}
++	}
++	if (labels[0] == 0 || !strcmp(labels, "-")) {
++		return;
++	}
++	vfs_context_t ctx = vfs_context_current();
++	const size_t cap = 256 * 1024;
++	char *text = kalloc_data(cap, Z_WAITOK | Z_ZERO);
++	if (text == NULL) {
++		return;
++	}
++	size_t length = 0;
++	vnode_t vp = NULLVP;
++	if (vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx) == 0) {
++		off_t size = -1;
++		int resid = 0;
++		(void)vnode_size(vp, &size, ctx);
++		int error = size <= 0 || (size_t)size >= cap / 2 ? EFBIG : vn_rdwr(UIO_READ, vp, (caddr_t)text, (int)size, 0,
++		    UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		vnode_close(vp, FREAD, ctx);
++		if (error || resid) {
++			printf("oneios-jobs: %s not read (%d): nothing disabled\n", path, error ? error : EIO);
++			kfree_data(text, cap);
++			return;
++		}
++		length = (size_t)size;
++	} else {
++		length = strlcpy(text, empty, cap);
++	}
++	if (length >= 6 && !strncmp(text, "bplist", 6)) {
++		printf("oneios-jobs: %s is a binary plist: nothing disabled\n", path);
++		kfree_data(text, cap);
++		return;
++	}
++	bool changed = false;
++	unsigned total = 0, added_cnt = 0, already_cnt = 0;
++	for (char *label = labels; *label;) {
++		char *end = label;
++		while (*end && *end != ',') {
++			end++;
++		}
++		char saved = *end;
++		*end = 0;
++		if (*label != '\0') {
++			total++;
++			char key[160];
++			snprintf(key, sizeof(key), "<key>%s</key>", label);
++			size_t add = strlen(key) + 11;          /* "\n\t" key "\n\t<true/>" */
++			char *at = strnstr(text, key, length);
++			char *top = strnstr(text, "<plist", length);
++			top = top ? strnstr(top, "<dict>", length - (size_t)(top - text)) : NULL;
++			if (at != NULL) {
++				char *value = at + strlen(key);
++				while (value < text + length && (*value == ' ' || *value == '\t' || *value == '\n' || *value == '\r')) {
++					value++;
++				}
++				if (value + 8 <= text + length && !strncmp(value, "<false/>", 8)) {
++					memcpy(value, "<true/>", 7);
++					memmove(value + 7, value + 8, (size_t)(text + length - (value + 8)));
++					length--;
++					changed = true;
++					added_cnt++;
++				} else if (value + 7 <= text + length && !strncmp(value, "<true/>", 7)) {
++					already_cnt++;
++				}
++			} else if (top != NULL && length + add < cap) {
++				char *in = top + strlen("<dict>");
++				memmove(in + add, in, (size_t)(text + length - in));
++				char first = in[add];
++				snprintf(in, add + 1, "\n\t%s\n\t<true/>", key);
++				in[add] = first;
++				length += add;
++				changed = true;
++				added_cnt++;
++			}
++		}
++		*end = saved;
++		label = saved ? end + 1 : end;
++	}
++	if (changed) {
++		int error = native_gpu_addon_write(path, (const uint8_t *)text, length, 0644, ctx);
++		printf("oneios-jobs: disabled %u labels (%u newly written, %u already disabled, write=%d)\n",
++		    total, added_cnt, already_cnt, error);
++	} else {
++		printf("oneios-jobs: %u labels already disabled in disabled.plist\n", already_cnt);
++	}
++	kfree_data(text, cap);
++}
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8688,6 +8962,7 @@
+ 		return;
+ 	}
+ 	native_gpu_addon_install(p, scratch);
++	oneios_disable_allowed(p, scratch);
+ 	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";
+ 	static const char daemons_source[] = "/private/var/ngpu/daemons", daemons_point[] = "/System/Library/LaunchDaemons";
+ 	static const char seed_source[] = "/private/var/oneios/addons/Extensions";
+@@ -8705,6 +8980,7 @@
+ 	native_gpu_addon_mount(p, scratch, 0x600, daemons_source, sizeof(daemons_source), daemons_point, sizeof(daemons_point),
+ 	    "/System/Library/LaunchDaemons/com.apple.backboardd.plist",
+ 	    "/System/Library/LaunchDaemons/org.blu-sharky.adrenoprobed.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
++	oneios_disable_allowed_seen();
+ 	/* The default iPadOS 17 wallpaper's layered animation with PNG images in place of its HEIC ones (no hardware HEVC decoder here).
+ 	 * The overlay carries the animation's documents and the PNG images; the sealed assets directory stays visible below it. */
+ 	static const char wallpaper_source[] = "/private/var/ngpu/wallpaper",
+@@ -8728,6 +9004,8 @@
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);
++	oneios_feature_flags_off(p, scratch);
++	oneios_jobs_disable();
+ }
+ 
+ /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies

@@ -354,7 +354,9 @@ mod tests {
         changed[4096 * 3 + 7] ^= 0xff;
         std::fs::write(&image, &changed).unwrap();
         match check_hashes(&image, &hashes) {
-            Err(Fail::Error(m)) => assert!(m.ends_with("a.img: chunk 3 (offset 12288) differs from its hash list"), "{m}"),
+            Err(Fail::Error(m)) => {
+                assert!(m.ends_with("a.img: chunk 3 (offset 12288) differs from its hash list"), "{m}")
+            }
             _ => panic!("a changed chunk passed"),
         }
         let bad = tmp.write("bad.hashes", b"OIHL1\0\0\0\0\0\0\0\0\0\0\0\0\0");
@@ -369,7 +371,9 @@ mod tests {
     fn sizes_around_the_segment() {
         let tmp = Tmp::new("hashes-sizes");
         // empty, one byte, exactly one chunk, several segments with a short tail, a chunk larger than a segment
-        for (len, chunk) in [(0usize, 4096u64), (1, 4096), (4096, 4096), (3 * (8 << 20) + 5, 1 << 20), (100_000, 1 << 24)] {
+        for (len, chunk) in
+            [(0usize, 4096u64), (1, 4096), (4096, 4096), (3 * (8 << 20) + 5, 1 << 20), (100_000, 1 << 24)]
+        {
             let data = noise(len, len as u64 + 1);
             let image = tmp.write("x.img", &data);
             let out = tmp.path("x.hashes");

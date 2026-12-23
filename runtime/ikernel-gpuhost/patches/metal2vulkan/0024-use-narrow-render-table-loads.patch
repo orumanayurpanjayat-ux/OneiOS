@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 15 Dec 2026 21:10:00 +0530
+Subject: [PATCH] Reduce instructions for bounded render table loads
+
+Read aligned byte and halfword entries directly where the device
+supports them. Put one zero vector after each uploaded table so an
+out-of-bounds load up to 16 bytes needs only an address selection.
+Preserve the existing value check for wider reads.
+
+---
+diff --git a/crates/metal2vulkan/src/lower/access/blob.rs b/crates/metal2vulkan/src/lower/access/blob.rs
+--- a/crates/metal2vulkan/src/lower/access/blob.rs
++++ b/crates/metal2vulkan/src/lower/access/blob.rs
+@@ -318,7 +318,11 @@
+
+ pub enum Source {
+     Module(ModuleWords),
+-    Device { base: SValue, bytes: u32 },
++    Device {
++        base: SValue,
++        bytes: u32,
++        units: leaf::Units,
++    },
+ }
+
+ /// Fetch the stage address in a block dominating all arms of a mixed-root load.
+@@ -332,6 +336,7 @@
+         BlobDecl::Device(bytes) => Source::Device {
+             base: cx.push_field(fb, PushField::RenderConstantAddress(bytes))?,
+             bytes,
++            units: cx.plan.families.access.psb_units,
+         },
+     })
+ }
+@@ -348,16 +353,37 @@
+             let size = k32(fb, words.words.saturating_mul(4))?;
+             contained(fb, &mut words, leaf, off, size)
+         }
+-        Source::Device { base, bytes } => {
+-            let size = k32(fb, bytes)?;
+-            let inb = contain::in_bounds(fb, off, size, u64::from(leaf.bytes))?;
+-            let zero = k32(fb, 0)?;
+-            let at = fb.select(inb, off, zero)?;
++        Source::Device { base, bytes, units } => {
++            let Some(last) = bytes.checked_sub(leaf.bytes) else {
++                return leaf::zero(fb, leaf);
++            };
++            let last = k32(fb, last)?;
++            let inb = fb.binary(BinOp::ULessThanEqual, off, last)?;
++            // The runtime clears one full vector beyond the table. A rejected load
++            // of at most that width can read zeros directly, avoiding a second select.
++            let guarded = leaf.bytes <= 16;
++            let outside = k32(
++                fb,
++                if guarded {
++                    bytes.next_multiple_of(16)
++                } else {
++                    0
++                },
++            )?;
++            let at = fb.select(inb, off, outside)?;
++            if leaf.path == leaf::Path::OneWord && units.has(leaf.bytes) {
++                let mut mem = psb::PsbMem::at(base).read_only(true).with_units(units);
++                return leaf::load(fb, &mut mem, leaf, at);
++            }
+             // Whole-word loads expect the address of the word containing the access.
+             // Pass only the remaining low bits to the leaf, including for mixed roots.
+             let access = psb::prepare_at(fb, base, at)?;
+             let v = leaf::load(fb, &mut access.mem.read_only(true), leaf, access.off)?;
+-            leaf::contained(fb, leaf, inb, v)
++            if guarded {
++                Ok(v)
++            } else {
++                leaf::contained(fb, leaf, inb, v)
++            }
+         }
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/ring.rs b/crates/metal2vulkan-runtime/src/ring.rs
+--- a/crates/metal2vulkan-runtime/src/ring.rs
++++ b/crates/metal2vulkan-runtime/src/ring.rs
+@@ -737,7 +737,8 @@
+         bytes: &[u8],
+     ) -> Result<Placed, Error> {
+         let len = bytes.len() as u64;
+-        let tail = len.next_multiple_of(16) - len;
++        // A failed bounds check can read one zero vector immediately after the table.
++        let tail = len.next_multiple_of(16) - len + 16;
+         self.write_at(core, bytes, core.ring.align, (tail, tail))
+     }
+
+
+--
+2.51.0

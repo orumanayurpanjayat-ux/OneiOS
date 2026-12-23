@@ -3,11 +3,13 @@
 # clones unless an owner's own script says so, and the kernel's four sources stay in kernel/pins.sh).
 # Usage: get-references.sh            fetch every missing repo of the main table
 #        get-references.sh -a         the main table and the extra one
-#        get-references.sh NAME...    fetch the named repos (either table)
+#        get-references.sh NAME...    fetch the named repos (XnuPrelink also fetches XnuPrelink-kb-fixtures)
 #        get-references.sh -l         list both tables and the on-disk state
 # A directory that already exists is never changed (-l says "differs" when it is not at the pin).
 # REF_DIR=... puts the clones in another folder. Each fetch is a shallow fetch of the pinned commit; if the
 # server refuses it, a shallow fetch of the branch. Source only: no firmware, no Apple files, no release assets.
+# iDroid is a tracked submodule outside these tables. See docs/references.md for the checkout commands.
+# The gitlink and oneios-tool IDROID_COMMIT select b39c8ec7 for the reference, guest and native GPU lock.
 set -eu
 REPO=$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/../.." && pwd))
 DEST=${REF_DIR:-$REPO/external}
@@ -20,13 +22,19 @@ DEST=${REF_DIR:-$REPO/external}
 #                   kernel base (Droid-VM-UniXNU 62d0b11) has as drivers/Adreno740.
 # AdrenoPM4, ArmSmmu4K  the two kits NativeAdreno's sources include (PM4 encoder, SMMU page-table types), at the kernel
 #                   base's kits/ submodule commits: for the compile check of kernel/patches/oneios-hosted/gpu.
-# NativeMetal       the Metal plug-in (frontend, metal2vulkan bridge, Turnip glue), at the kernel base's drivers/AdrenoMetal.
+# NativeMetal       the legacy/metal2vulkan-rt Metal plug-in (frontend, metal2vulkan bridge, Turnip glue), at the kernel base's drivers/AdrenoMetal.
+# UniXNU-NativeMetal  mainline standalone native Metal -> Adreno 740/750 driver (NativeAdrenoMetalV2: AIR -> NIR -> IR3
+#                   + PM4, zero metal2vulkan/Turnip/libLLVM), default Metal runtime for hosted XNU (xnuhost) with
+#                   userland/metal/nativemetal/patches/ (0x4149 virtgpu/drm2kgsl transport + iOS 27 bundle support).
+# mesa-unixnu       upstream Mesa at the exact commit UniXNU/NativeMetal pins (85fda3b36405) for static NIR + freedreno
+#                   IR3 compiler archives (libnir.a, libfreedreno_ir3.a, etc.); no Turnip/Vulkan driver is built from it.
 # metal2vulkan, mesa-droidvm  the Metal plug-in's translator and Turnip's source, at the pins of the kernel base's
 #                   scripts/data/gpu-metal-vulkan-inputs.json and adreno-compiler-inputs.json. userland/metal/build.sh
 #                   patches copies of them (patches/metal2vulkan, patches/mesa of Droid-VM-UniXNU); these stay as fetched.
+#                   Native iKernel uses Reims e343e4c1 and Metal2Vulkan e57bd01c with iDroid b39c8ec7 manifests.
 #                   metal2vulkan stays at 624bab3 (2026-11-23): upstream development replaced the runtime the bridge and its
 #                   51 patches are written for (5d725aeec); docs/gpu.md section 7, "metal2vulkan's upstream".
-#                   metal2vulkan-rt (userland/metal/rt): its pin, development 6462199fa, is fetched into this same clone by
+#                   metal2vulkan-rt (userland/metal/rt): its pin, development d8735b75, is fetched into this same clone by
 #                   userland/metal/rt/build.sh source (a worktree in out/m2v-rt/src); this table keeps 624bab3.
 # NativeMobileDisplay  the IOMobileFramebuffer backend (GopFramebuffer fork), at the kernel base's drivers/GopFramebuffer.
 # NativeHidInput    UniXNU/ShengHidInput at the commit UniXNU-droidvm's ipados27 build-droidvm-hid-input.py pins (its
@@ -42,12 +50,16 @@ DEST=${REF_DIR:-$REPO/external}
 #                   base's kits/XnuPrelink submodule at b74ed7c). Needed: from 2b7baca it retargets the `<stub>.original`
 #                   branches of the hosted kernel's archives (native_original_branches); b74ed7c leaves all 507 of them
 #                   pointing past the collection and the kernel panics at the GPU's start (phone, 2026-11-12).
+# XnuPrelink-kb-fixtures  reviewed 26C5035r symbols for app kb, pinned independently of the matcher engine.
 # Jesvi-iOS        iOS 16.5 on the Galaxy S20 (HakiOS-based; MIT outside xnu/, APSL in xnu/): Metal over Mesa Gallium without
 #                   Vulkan (tools/mesa/air: the AIR frontend, air_metal.c; userland/src/redwoodmetal.m: the Metal device
 #                   classes). The A56's Metal plug-in is ported from these (docs/a56-gpu.md). Source only: its prebuilt/
 #                   binaries and its Python tools are never taken.
 # OneiOS-A56        Musicalista/OneiOS-A56, the other A56 fork: runtime/xnuhost/amdgpu (e7d56f2, the C virglrenderer amdgpu
 #                   native context the Rust gpu3d_amdgpu is written from), userland/metal/amdgpu (the guest probe).
+# Apkeep            EFF's APK downloader (MIT): fetches Apple Music's APKs from APKPure (no account) for
+#                   oneios-tool image corefp-place --apk on the phone when Apple Music is not installed.
+#                   Built from source for the host and aarch64-linux-android (bin/apkeep in the runtime).
 TABLE='
 virglrenderer        https://github.com/Droid-VM/virglrenderer.git        7e17c8e814e963912fc1e4e737137a31b5efa027 wip/hackintosh
 crosvm               https://github.com/Droid-VM/crosvm.git               f82707d2cbd8d1666cd11428157ddb45c4d61282 wip/hackintosh
@@ -55,6 +67,8 @@ NativeAdreno         https://github.com/Droid-VM/NativeAdreno.git         627836
 AdrenoPM4            https://github.com/UniXNU/AdrenoPM4.git              282606b528b2595bc4274ea7490b62b323f35a5f main
 ArmSmmu4K            https://github.com/UniXNU/ArmSmmu4K.git              83969cd874503e65997ff7639f7dcf3d0a92cd17 main
 NativeMetal          https://github.com/Droid-VM/NativeMetal.git          b0d6a07a3da3e23486593aff235904177e94a3ff wip/hackintosh
+UniXNU-NativeMetal   https://github.com/UniXNU/NativeMetal.git            24d15979cf470f90b312c2c5db42f41a80638e0b main
+mesa-unixnu          https://gitlab.freedesktop.org/mesa/mesa.git         85fda3b36405bcaea8bffc64aa4f2651dc90770d main
 metal2vulkan         https://github.com/steelbrain/metal2vulkan.git       624bab3918de5b978e1101517abca2b4fa426565 development
 mesa-droidvm         https://github.com/Droid-VM/mesa.git                 cecc0e96d7193c72356a31abb0cc589e4fc0415e droidvm
 NativeMobileDisplay  https://github.com/Droid-VM/NativeMobileDisplay.git  ed08bd437b93772d4c41d74633af12446918f18a wip/hackintosh
@@ -66,8 +80,10 @@ droidvm-meta-repo    https://github.com/Droid-VM/droidvm-meta-repo.git    a18ec7
 macOS-DroidVM        https://github.com/Droid-VM/macOS-DroidVM.git        77f761485bfc2c2e379ee49eb5c6a25c19b98739 main
 gunyah_host_mod      https://github.com/Droid-VM/gunyah_host_mod.git      44e8ae5a088a3a35290a5cacb205640cff187b99 droidvm
 XnuPrelink           https://github.com/UniXNU/XnuPrelink.git             9b950f2e104da77f494e8f2735c6f044f0e4db4d main
+XnuPrelink-kb-fixtures https://github.com/UniXNU/XnuPrelink.git             e1b222b7403073fbfd79fedbcbbb2632a313abbd main
 Jesvi-iOS            https://github.com/jesvi-eulah/Jesvi-iOS.git         a13e4060dbc81b9db54f4688efbd51e695998420 main
 OneiOS-A56           https://github.com/Musicalista/OneiOS-A56.git        c83b9cae30207d8256cdbf1ad6bb4d81405df8cd main
+Apkeep               https://github.com/EFForg/apkeep.git                 3356f137e34b50c3ae198d23d09dd2aab8799310 v1.1.0
 '
 # Extra table (-a or by name): read-only references, nothing to build on.
 # UniXNU-shennong   Xiaomi 14 Pro (SM8650): the only public iPhone iOS 27.0.1 (24A446, iPhone17,1) OS profile. No licence.
@@ -118,10 +134,31 @@ list() { # TABLE LABEL
   done
 }
 
+check_kb_fixture() (
+  [ "$1" = XnuPrelink-kb-fixtures ] || exit 0
+  d=$2
+  pin=$3
+  actual=$(git -C "$d" rev-parse HEAD) || exit 1
+  [ "$actual" = "$pin" ] || {
+    echo "$d: fixture reference is not at $pin" >&2
+    exit 1
+  }
+  fixture=fixtures/fileset-26C5035r-symbols.json
+  blob=$(git -C "$d" hash-object "$fixture") || exit 1
+  [ "$blob" = 21551d0e5aadc048aa8547fc0a6bf3d1cb37fccf ] || {
+    echo "$d: unexpected KB fixture blob $blob" >&2
+    exit 1
+  }
+)
+
 fetch() { # NAME URL COMMIT BRANCH
   name=$1 url=$2 commit=$3 branch=${4:-}
   d=$DEST/$name
-  if [ -e "$d" ]; then echo "$name: $d exists, not changed"; return 0; fi
+  if [ -e "$d" ]; then
+    echo "$name: $d exists, not changed"
+    check_kb_fixture "$name" "$d" "$commit"
+    return $?
+  fi
   tmp=$d.partial
   rm -rf "$tmp"
   mkdir -p "$tmp"
@@ -139,6 +176,7 @@ fetch() { # NAME URL COMMIT BRANCH
   if [ "$head" != "$commit" ]; then echo "$name: HEAD $head is not the pin $commit" >&2; rm -rf "$tmp"; return 1; fi
   mv "$tmp" "$d"
   echo "$name: $d at $commit"
+  check_kb_fixture "$name" "$d" "$commit"
 }
 
 fetch_table() { # TABLE
@@ -168,6 +206,11 @@ else
     if [ -z "$row" ]; then echo "$want: not in the tables (see -l)" >&2; fail=1; continue; fi
     # shellcheck disable=SC2086
     fetch $row || fail=1
+    if [ "$want" = XnuPrelink ]; then
+      supplement=$(rows "$TABLE" | awk '$1 == "XnuPrelink-kb-fixtures"')
+      # shellcheck disable=SC2086
+      fetch $supplement || fail=1
+    fi
   done
 fi
 exit $fail

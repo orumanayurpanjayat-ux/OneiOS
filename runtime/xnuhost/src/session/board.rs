@@ -8,7 +8,7 @@ use xnuhost_abi::{XH_FEATURE_PAC, XH_FEATURE_TASKS};
 use xnuloader::machine::{self as xm, ChipId, DeviceKind, Machine};
 use xnuloader::{BootRequest, Kernel, Node};
 
-use super::bridges::Bridges;
+use super::keystore::Keystore;
 use super::memory::MemoryWatch;
 use super::{read_file, BootFailed, Session};
 use crate::blk::Blk;
@@ -34,6 +34,23 @@ const SPU_KEXT: &str = "com.apple.driver.AppleSPU";
 /// only when the collection has no com.apple.driver.AppleSPU member. An MH_EXECUTE kernel has no kexts at all.
 fn motion_allowed(kernel: &Kernel) -> bool {
     !kernel.entries.iter().any(|e| e.name == SPU_KEXT)
+}
+
+/// Trailing Apple Wake Gesture HID application collection `{0xff0c, 3}` that hosted kernels built before commit
+/// `6cc8538f` (2026-12-07) still carry in `DroidVMMotionHid.inc` (4 copies: accel, gyro, compass, orientation). Once
+/// iOS 27 gets the iPhone18,2 `/product product-id` (`product-id=auto`), SpringBoard's `CMWakeGestureManager` matches
+/// `{0xff0c, 3}` on the orientation device and aborts 3x in `+[CMWakeGestureManager toPropertyC:]`, triggering a
+/// launchd recovery reboot (`initproc exited -- exit reason namespace 2 subcode 0xa`; v0.1.58 with kernel `7a5d4b40cdfd`).
+const LEGACY_WAKE_GESTURE_HID: &[u8] = &[0x06, 0x0c, 0xff, 0x09, 0x03, 0xa1, 0x01, 0xc0];
+
+/// Whether `kernel_bytes` still carries the pre-`6cc8538f` `{0xff0c, 3}` Wake Gesture HID collection.
+fn kernel_has_legacy_wake_gesture(kernel_bytes: &[u8]) -> bool {
+    kernel_bytes.windows(LEGACY_WAKE_GESTURE_HID.len()).any(|w| w == LEGACY_WAKE_GESTURE_HID)
+}
+
+/// Whether `boot_args` enables `oneios-motion` with a non-zero mask.
+fn motion_boot_arg_on(boot_args: &str) -> bool {
+    boot_args.split_whitespace().any(|w| w.starts_with("oneios-motion=") && w != "oneios-motion=0")
 }
 
 /// The video encoder's media pool (runtime/bridges/encoder): the V4L2 OUTPUT (NV12) and CAPTURE (bitstream) buffers
@@ -67,6 +84,21 @@ impl Slots {
 }
 
 /// A word added to the boot arguments unless they name it already, within boot-args' room. Err: no room.
+fn add_s24_motion_stability(args: &mut String, s24_ultra_b: bool) -> Result<(), config::NoRoom> {
+    let mut words = args.split_whitespace();
+    let enabled = words.clone().find_map(|word| word.strip_prefix("oneios-motion=")).is_some_and(|mask| {
+        let bits = mask
+            .strip_prefix("0x")
+            .or_else(|| mask.strip_prefix("0X"))
+            .map_or_else(|| mask.parse::<u32>(), |hex| u32::from_str_radix(hex, 16));
+        bits.is_ok_and(|mask| mask & 0x4 != 0)
+    });
+    if s24_ultra_b && enabled && !words.any(|word| word.starts_with("oneios-motion-stable=")) {
+        add_boot_arg(args, "oneios-motion-stable=1")?;
+    }
+    Ok(())
+}
+
 pub fn add_boot_arg(args: &mut String, word: &str) -> Result<(), config::NoRoom> {
     config::add_boot_args(args, config::BOOT_ARGS_SIZE, word)
 }
@@ -145,7 +177,14 @@ impl Session {
     // ---- the image set (imageset.rs): which disk is which volume, and the checks on what the guest reads ----------
 
     fn image_set_open(&mut self, config: &Config) -> Result<(), BootFailed> {
-        match ImageSet::load(&config.image) {
+        let image = ImageSet::load(&config.image);
+        if config.host.is_some_and(|host| host.0.name == "galaxy-a35")
+            && image.as_ref().is_ok_and(|set| set.as_ref().is_none_or(|set| set.build != "20F66"))
+        {
+            loge!("Galaxy A35 requires an iOS 16.5 (20F66) image set");
+            return Err(BootFailed);
+        }
+        match image {
             Err(e) => {
                 loge!("image set {}: {}", config.image, e);
                 Err(BootFailed)
@@ -239,9 +278,46 @@ impl Session {
             kernel.segments.len(),
             kernel.entries.len()
         );
-        if kernel.cpusubtype & 0xff_ffff == 2 && hostcalls::info().features & XH_FEATURE_PAC == 0 {
-            loge!("an arm64e kernel needs pointer authentication with keys shared across fork; this host has none");
-            return Err(BootFailed);
+        let has_hw_pac = hostcalls::info().features & XH_FEATURE_PAC != 0;
+        let is_arm64e = kernel.cpusubtype & 0xff_ffff == 2;
+        let emu_active = crate::arm64_emu::resolve_active(config.non_pac_emu, has_hw_pac);
+        crate::arm64_emu::set_active(emu_active);
+        xh_core::insn::TEXT_FIXUP_NON_PAC.store(emu_active, std::sync::atomic::Ordering::Relaxed);
+        if is_arm64e && !has_hw_pac {
+            if emu_active {
+                logi!("non-pac-emu: allowing arm64e kernel on non-PAC host via software SIGILL emulation + 1:1 ARMv8.0 patching");
+            } else {
+                loge!(
+                    "an arm64e kernel needs pointer authentication with keys shared across fork; this host has none \
+                     (lower the kernel/userland with 'oneios-tool a64 lower' or pass non-pac-emu=1)"
+                );
+                return Err(BootFailed);
+            }
+        }
+        if emu_active {
+            logi!(
+                "non-pac-emu: on ({}; emulating PAC/LSE/RCpc SIGILL traps with 1:1 ARMv8.0 text/kernel patching)",
+                if has_hw_pac { "forced via non-pac-emu=1" } else { "host lacks hardware PAC" }
+            );
+            if let Some((table_path, explicit)) = discover_a64_table(&config.a64_table, &config.image, &config.data) {
+                match crate::arm64_emu::load_patch_table(&table_path) {
+                    Ok(summary) => logi!(
+                        "non-pac-emu: loaded A64T patch table {} ({} hash pages, {} edits, {} zero-slack pages, {} zero words)",
+                        table_path,
+                        summary.hash_pages,
+                        summary.total_edits,
+                        summary.zero_pages,
+                        summary.total_zero_words
+                    ),
+                    Err(e) if explicit => {
+                        loge!("a64-table {}: {}", table_path, e);
+                        return Err(BootFailed);
+                    }
+                    Err(e) => {
+                        loge!("non-pac-emu: ignoring auto-discovered A64T patch table {}: {}", table_path, e);
+                    }
+                }
+            }
         }
 
         // RAM: the kernel's window, then the GPU's pool (the memory of the renderer's that the guest maps: each 3D
@@ -262,9 +338,11 @@ impl Session {
             kgsl,
             !kgsl && config.gpu == Gpu::Auto && gpu3d_amdgpu::node_check(&gpu3d_amdgpu::System, node).is_ok(),
             || {
+                // The image set is opened further down; the runtime's addon is taken only for the set's build.
+                let early_build = ImageSet::load(&config.image).ok().flatten().map(|s| s.build);
                 let addon = sidecar(&config.kernel, "gpuaddon", 64 << 20)
                     .map(|blob| crate::addon::Addon { blob, cdhashes: Vec::new() })
-                    .or_else(|| crate::addon::runtime_addon(&config.runtime));
+                    .or_else(|| crate::addon::runtime_addon(&config.runtime, early_build.as_deref()));
                 let found = gpu3d_amdgpu::plugin_in_addon(addon.as_ref().map(|a| a.blob.as_slice()), None);
                 addon_read = Some(addon);
                 found
@@ -285,6 +363,13 @@ impl Session {
             return Err(BootFailed);
         }
         let m = mem::state();
+        if emu_active {
+            if let Some((lo, hi)) = crate::arm64_emu::init_kernel_stub_pool(m.fd_phys) {
+                logi!("non-pac-emu: kernel LSE stub pool {} MiB at {:#x}..{:#x}", (hi - lo) >> 20, lo, hi);
+            } else {
+                logi!("non-pac-emu: kernel LSE stub pool unavailable (LSE traps will stay emulated)");
+            }
+        }
         if huge.mode == Huge::Shmem && !m.huge {
             huge.why = "no (madvise(MADV_HUGEPAGE) refused)".into(); // the line above it says why (qemu-user refuses)
         }
@@ -303,7 +388,16 @@ impl Session {
                                                         // A direct display helper copies frames from the memfd: it maps the file from offset 0, which is m.head bytes
                                                         // below the window (mem.rs, fix-ram-hugepages), so the address of offset 0 is fd_phys, not phys. With phys,
                                                         // every page of a frame was read 16 KiB too low, from another guest page: the screen showed stripes.
-        display::set_ram(m.fd, m.fd_phys, m.head + m.size);
+        if m.chunks != 0 {
+            // ram-heap: the RAM is several dma-bufs, and the helper takes one file from its offset 0 (the first chunk
+            // only); xnuhost copies the frames itself (the helper never answers on the A55 anyway, docs/a55.md).
+            logi!(
+                "display: direct frames off: the guest's RAM is {} dma-bufs (ram-heap=1); xnuhost copies the frames",
+                m.chunks
+            );
+        } else {
+            display::set_ram(m.fd, m.fd_phys, m.head + m.size);
+        }
         self.boot_fb_pa = phys + window + pool_bytes + media_bytes;
         if mem::kva().is_ok() {
             let m = mem::state();
@@ -363,6 +457,50 @@ impl Session {
         gic::map();
         uart::init(xm::BOARD_UART);
         self.image_set_open(config)?;
+        if config.boot_args.split_ascii_whitespace().any(|word| word.starts_with("oneios-native-cellular=")) {
+            // Only advertise the guest service after the host worker is ready. A direct boot argument
+            // cannot override native-cellular=0 or enable an unqualified session.
+            config.boot_args = config
+                .boot_args
+                .split_ascii_whitespace()
+                .filter(|word| !word.starts_with("oneios-native-cellular="))
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        let native_request = config.native_cellular_request();
+        if native_request != Some(false) {
+            let eligibility = super::bridges::native_cellular_host_status(config).and_then(|()| {
+                let supported_build = self.image_set.as_ref().is_some_and(|s| native_cellular_guest_build(&s.build, config.s26_ultra_cellular_profile()));
+                let marker = b"oneios-baseband-abi-v1";
+                let conflicting_kext =
+                    kernel.entries.iter().any(|entry| entry.name.starts_with("com.apple.driver.AppleBaseband"));
+                if !supported_build || conflicting_kext || !image.windows(marker.len()).any(|w| w == marker) {
+                    return Err(if config.s26_ultra_cellular_profile() {
+                        "the S26 Ultra experiment requires 24B156 and a matching rebuilt baseband kernel without a conflicting kext"
+                    } else {
+                        "requires iOS 24A446 or 24B156 and a matching rebuilt baseband kernel without a conflicting kext"
+                    });
+                }
+                Ok(())
+            });
+            self.bridges.native_cellular_candidate = match native_cellular_choice(native_request, eligibility) {
+                Ok(enabled) => enabled,
+                Err(why) => {
+                    loge!("cellular: {why}");
+                    return Err(BootFailed);
+                }
+            };
+            if !self.bridges.native_cellular_candidate
+                && config
+                    .host
+                    .as_ref()
+                    .is_some_and(|host| matches!(host.0.name, "galaxy-s24-ultra" | "galaxy-s25-ultra" | "galaxy-s26"))
+            {
+                if let Err(why) = eligibility {
+                    logi!("cellular: keeping existing network path ({why})");
+                }
+            }
+        }
         // iOS 16.5 (20F66, the Galaxy A56's userland): the kernel's 16.5 switches the image set's xnuhost.conf may not
         // name yet (kernel 0103-0105, config::IOS16_BOOT_ARGS), so an image made before them needs no remake.
         if self.image_set.as_ref().is_some_and(|s| s.build == "20F66") {
@@ -376,6 +514,17 @@ impl Session {
                     return Err(BootFailed);
                 }
             }
+        }
+        if let Some(alias) = &config.keystore_tee_alias {
+            // An older guest would ignore the boot argument and continue performing software wraps.
+            if xnuloader::macho::symbol(&image, kernel.kernel_header, "_oneios_keystore_tee_wrap").is_none() {
+                loge!("keystore-tee: kernel collection lacks the experimental guest keystore symbol");
+                return Err(BootFailed);
+            }
+            self.bridges.keystore = Some(Keystore::start(&config.runtime, alias).map_err(|e| {
+                loge!("keystore-tee: cannot start the helper ({})", e);
+                BootFailed
+            })?);
         }
         // A writable disk's flush on a thread of its own when the guest's driver takes it (virtio_blk.rs).
         logi!(
@@ -490,6 +639,7 @@ impl Session {
             } else {
                 let o = sensors::Options {
                     hz: config.sensors_hz,
+                    coalesce_motion: config.coalesce_motion(),
                     light_index: config.sensors_light.map(|v| v as usize),
                     ..sensors::Options::default()
                 };
@@ -535,6 +685,10 @@ impl Session {
                                 loge!("sensors: no room in the boot arguments for oneios-motion={mask}");
                                 return Err(BootFailed);
                             }
+                            let use_stability = config.s24_motion_stability();
+                            if add_s24_motion_stability(&mut config.boot_args, use_stability).is_err() {
+                                logi!("sensors: orientation stability skipped: no room in the boot arguments");
+                            }
                             guest.push(format!("motion device /arm-io/input-{input_n} at {} Hz", hub.hz()));
                             motion_dev = Some(dev);
                         }
@@ -550,7 +704,11 @@ impl Session {
                         let args: Vec<&str> = config
                             .boot_args
                             .split_whitespace()
-                            .filter(|w| w.starts_with("oneios-motion=") || w.starts_with("oneios-als-spu="))
+                            .filter(|w| {
+                                w.starts_with("oneios-motion=")
+                                    || w.starts_with("oneios-motion-stable=")
+                                    || w.starts_with("oneios-als-spu=")
+                            })
                             .collect();
                         let s = hub.found().service;
                         logi!(
@@ -583,6 +741,11 @@ impl Session {
         if pool_bytes != 0 {
             // The GPU's level and priorities (gpu3d_kgsl, drm2kgsl patch 0008; docs/gpu.md 2.2b) read these.
             std::env::set_var("ONEIOS_GPU_LEVEL", config.gpu_level.as_str());
+            let ultra = config.host.is_some_and(|h| h.0.name == "galaxy-s26-ultra");
+            // Device defaults and user overrides affect only the S26 Ultra profile.
+            let hz = if ultra && config.s26_gpu_refresh_budget { self.fb.2 } else { 0 };
+            crate::gpu3d_kgsl::set_refresh_budget(hz);
+            std::env::set_var("ONEIOS_GPU_KGSL_UI_RB", if config.gpu_kgsl_ui_rb { "1" } else { "0" });
             if !config.gpu_priority {
                 std::env::set_var("ONEIOS_GPU_PRIORITY", "off");
             }
@@ -600,14 +763,14 @@ impl Session {
                     let addon = addon_read.take().unwrap_or_else(|| {
                         sidecar(&kernel, "gpuaddon", 64 << 20)
                             .map(|blob| crate::addon::Addon { blob, cdhashes: Vec::new() })
-                            .or_else(|| crate::addon::runtime_addon(&config.runtime))
+                            .or_else(|| crate::addon::runtime_addon(&config.runtime, build.as_deref()))
                     });
                     let found =
                         gpu3d_amdgpu::plugin_in_addon(addon.as_ref().map(|a| a.blob.as_slice()), build.as_deref());
                     addon_read = Some(addon);
                     found
                 },
-                || gpu3d_amdgpu::selftest::run(sys.clone(), node, gpu_log),
+                || gpu3d_amdgpu::selftest::run(sys.clone(), node, m.heap, gpu_log),
             );
             let fail = |why: String| {
                 if config.gpu == Gpu::ThreeD {
@@ -635,9 +798,12 @@ impl Session {
                         m.fd,
                         m.fd_phys,
                         m.head + m.size,
+                        &mem::chunk_fds(),
+                        crate::mem::RAM_CHUNK_SHIFT,
                         pool,
                         phys + window,
                         pool_bytes,
+                        m.heap,
                         gpu_log,
                     );
                     match opened {
@@ -692,9 +858,33 @@ impl Session {
             }
         }
         let have_3d = gpu.is_some();
+        if !have_3d {
+            // No renderer: no Metal accelerator either (config::two_d_metal_off), so backboardd composites on the CPU
+            // instead of holding a Metal device that refuses every open.
+            match config::two_d_metal_off(&mut config.boot_args, config::BOOT_ARGS_SIZE) {
+                Ok(Some(word)) => logi!("gpu: 2D: {word}: no Metal accelerator; CoreAnimation composites on the CPU"),
+                Ok(None) => logi!("gpu: 2D: the boot arguments' oneios-gpu-metal= is kept"),
+                Err(_) => logi!("gpu: 2D: no room in the boot arguments for oneios-gpu-metal=0"),
+            }
+        }
+        if !have_3d && (!kgsl || config.hw.all == onebridges::hw::Backend::Treble) {
+            let vintf = onebridges::hw::treble::read_vintf("");
+            let probe = onebridges::hw::treble::probe_gpu("", &vintf);
+            logi!("gpu: treble probe: {}", probe.summary_line());
+        }
         let (base, spi) = slots.next();
         let Some(input_dev) = input_dev else { return Err(BootFailed) };
-        virtio_gpu::create_3d(base, spi, fb_width, fb_height, gpu).ok_or(BootFailed)?;
+        let prepare_blobs = config.s26_gpu_blob_prep && config.host.is_some_and(|h| h.0.name == "galaxy-s26-ultra");
+        let gpu_dev = if config.gpu_frame_offload && have_3d && kgsl {
+            logi!("gpu: S25 Ultra frame transfers run outside the virtio core lock");
+            virtio_gpu::create_3d_offloading_frames(base, spi, fb_width, fb_height, gpu, prepare_blobs)
+        } else if prepare_blobs {
+            virtio_gpu::create_3d_preparing_blobs(base, spi, fb_width, fb_height, gpu)
+        } else {
+            virtio_gpu::create_3d(base, spi, fb_width, fb_height, gpu)
+        }
+        .ok_or(BootFailed)?;
+        self.gpu = Some(gpu_dev);
         slots.add(DeviceKind::Gpu);
         // The hardware backend of each bridge (hw-backend, onebridges::hw): set before any of them opens.
         onebridges::hw::hw_configure(&config.hw);
@@ -724,7 +914,17 @@ impl Session {
             });
             // The bench preview leaves the side keys to the Android that runs under it; every session reads them.
             let read_keys = config.reads_side_keys();
-            if input::start(&input_dev, ipen, fb_width, fb_height, config.touch_exclusive, read_keys).is_err() {
+            if input::start(
+                &input_dev,
+                ipen,
+                fb_width,
+                fb_height,
+                config.touch_exclusive,
+                read_keys,
+                config.wants_native_touch_wake(),
+            )
+            .is_err()
+            {
                 if config.touch_exclusive {
                     loge!(
                         "input: exclusive touchscreen unavailable; refusing to boot guest, Android input stays usable"
@@ -738,21 +938,31 @@ impl Session {
         input_script::start(&input_dev, script_pen_dev).map_err(|_| BootFailed)?;
 
         let mut machine = Machine::default();
+        if config.memory_class != xm::MemoryClass::Off
+            && std::env::var(xm::MEMORY_CLASS_ENV).ok().filter(|v| !v.is_empty()).is_none()
+        {
+            machine.memory_class = config.memory_class;
+        }
         if have_3d {
             machine.gpu_pool_base = phys + window;
             machine.gpu_pool_size = pool_bytes;
         }
-        machine.chip_id = chip_id(&config.data);
+        // identity-ecid= (the device-identity profile) instead of the ID kept with the Data store; the file is left as is.
+        machine.chip_id = match config.identity_ecid {
+            Some(unique) => Some(ChipId { unique, chip: 0x8150 }),
+            None => chip_id(&config.data),
+        };
 
         // The bridges. Each one whose Linux side is missing says so and is left out; nothing else changes.
-        self.bridges = Bridges::start(
+        let has_motion_dev = motion_dev.is_some();
+        self.bridges.start(
             config,
             &mut machine,
             &mut slots,
             super::bridges::MediaPool { pa: media_pool_pa, bytes: media_bytes },
             self.pen_ic,
             self.sensors.clone().map(|hub| (hub, motion_dev)),
-        );
+        )?;
 
         // clusters=EEPPPPPP: the cluster types by hand (a bench run with no host topology to plan from).
         for (i, c) in config.clusters.bytes().take(config.ncpu as usize).enumerate() {
@@ -773,21 +983,56 @@ impl Session {
         self.bridges.describe_cameras(config, &mut machine);
         // iOS 16.5 (20F66) finds its product by /product product-id (the iPhone X's) and shows the root's serial-number:
         // without them bluetoothd had no chip and crashed every 10 s, and About had no model name and no serial
-        // (docs/userland.md, "The iOS 16.5 identity"). iOS 27 reads neither, so its tree is unchanged.
+        // (docs/userland.md, "The iOS 16.5 identity"). iOS 27 compares product-id too (MGIsDeviceOfType: CoreMotion's
+        // platform, the motion sensors): without an identity tree it gets the iPhone18,2's (product-id=auto, 2026-12-06).
         let build = self.image_set.as_ref().map(|s| s.build.as_str());
         if build == Some("20F66") {
             machine.product_id = Some(config::IOS16_PRODUCT_ID);
-            machine.serial_number = Some(config::IOS16_SERIAL.into());
+            machine.serial_number = Some(config.ios16_serial.clone());
             logi!(
                 "ios16: /product product-id {} (the iPhone X's, MobileGestalt's product), serial-number {}",
                 config::IOS16_PRODUCT_ID.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-                config::IOS16_SERIAL
+                config.ios16_serial
+            );
+        } else if config.identity.is_empty() {
+            let motion_on = has_motion_dev || motion_boot_arg_on(&config.boot_args);
+            let legacy_wake_gesture = config.product_id && motion_on && kernel_has_legacy_wake_gesture(&image);
+            let set_product_id = config.product_id && !legacy_wake_gesture;
+            if set_product_id {
+                machine.product_id = Some(config::IOS27_PRODUCT_ID);
+            }
+            // One line that stays on: CoreMotion knows the motion sensors only through this id (docs/hardware.md 7i).
+            logi!(
+                "identity: /product product-id {} (product-id={}; MobileGestalt's MGIsDeviceOfType, CoreMotion's platform)",
+                if set_product_id {
+                    config::IOS27_PRODUCT_ID.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                        + " (the iPhone18,2's)"
+                } else if legacy_wake_gesture {
+                    "skipped: kernel still advertises {0xff0c, 3} Wake Gesture beside oneios-motion (pre-6cc8538f kernel; update the kernel to avoid SpringBoard's CMWakeGestureManager SIGABRT reboot)".to_string()
+                } else {
+                    "none: every MGIsDeviceOfType is NO, CoreMotion has no accelerometer".to_string()
+                },
+                if config.product_id { "auto" } else { "off" }
             );
         }
+        // The device-identity profile (identity-*; docs/userland.md "The device identity"): what the session config gives,
+        // nothing when unset (the tree as before). The serial overrides the iOS 16 one. One line that stays on, the
+        // values masked to their last four characters (an IMEI is the owner's phone's).
+        let identity = config.identity_line(machine.chip_id);
+        if let Some(s) = &config.identity_serial {
+            machine.serial_number = Some(s.clone());
+        }
+        machine.mlb_serial_number = config.identity_mlb.clone();
+        machine.imei = config.identity_imei.clone();
+        machine.model_number = config.identity_model.clone();
+        machine.udid_version = config.identity_udid_version;
+        logi!("{identity}");
         machine.display_width = fb_width;
         machine.display_height = fb_height;
         machine.display_scale = config.scale;
         machine.display_hz = self.fb.2;
+        machine.corner_radius = config.corner_radius;
+        machine.artwork_subtype = config.artwork_subtype;
         // astc= (docs/switches.md): /product graphics-featureset-fallbacks keeps APPLE2 and MTL2,2, so MobileGestalt answers
         // DeviceSupportsASTC and CoreUI and Core Animation hand ASTC images to the GPU.
         machine.astc = config.astc;
@@ -849,69 +1094,57 @@ impl Session {
         }
         let ramdisk = sidecar(&config.kernel, "ramdisk", 1 << 30);
         let mut trust = sidecar(&config.kernel, "trustcache", 16 << 20);
-        // Read once: the GPU's choice may have read it already (an amdgpu host). For the S24's 20F66 guest,
-        // prefer the runtime's exact iPhone X plug-in over a stale add-on beside the selected image kernel.
-        let selected_addon = match addon_read.take() {
+        // read once: the GPU's choice may have read it already (an amdgpu host)
+        let addon = match addon_read.take() {
             Some(addon) => addon,
             None => sidecar(&config.kernel, "gpuaddon", 64 << 20)
-                .map(|blob| crate::addon::Addon { blob, cdhashes: Vec::new() }),
+                .map(|blob| crate::addon::Addon { blob, cdhashes: Vec::new() })
+                .or_else(|| {
+                    crate::addon::runtime_addon(&config.runtime, self.image_set.as_ref().map(|s| s.build.as_str()))
+                }),
         };
-        let ios16_s24 = self.image_set.as_ref().is_some_and(|s| s.build == "20F66")
-            && config.host.is_some_and(|host| host.0.name == "galaxy-s24-ultra");
-        let addon = if ios16_s24 {
-            match crate::addon::runtime_addon(&config.runtime) {
-                Some(runtime_addon) => match crate::addon::native_adreno_metal_20f66(&runtime_addon.blob) {
-                    Ok(()) => {
-                        logi!(
-                            "ios16: S24 Ultra: selected the runtime's iPhone X 20F66 Metal add-on{}",
-                            if selected_addon.is_some() { " over the image-side add-on" } else { "" }
-                        );
-                        Some(runtime_addon)
-                    }
-                    Err(why) => {
-                        logi!("ios16: S24 Ultra: runtime Metal add-on is not the iPhone X 20F66 build: {why}");
-                        selected_addon.or(Some(runtime_addon))
-                    }
+        // iOS 16.5 on the S24 Ultra: the image turns the Adreno accelerator off (it was made for the A56).
+        let build = self.image_set.as_ref().map(|s| s.build.as_str());
+        if build == Some("20F66") && config.host.is_some_and(|host| host.0.name == "galaxy-s24-ultra") {
+            let plugin = gpu3d_amdgpu::adreno_in_addon(addon.as_ref().map(|a| a.blob.as_slice()), build);
+            match plugin {
+                _ if !kgsl || !have_3d => logi!("ios16: no KGSL 3D renderer: Metal stays off"),
+                Err(why) => logi!("ios16: Metal stays off: {}", why),
+                Ok(_) => match config::ios16_adreno_metal_on(
+                    &mut config.boot_args,
+                    &config.boot_args_add,
+                    config::BOOT_ARGS_SIZE,
+                ) {
+                    Ok(true) => logi!("ios16: S24 Ultra: oneios-gpu-metal=1 (Adreno Metal plug-in for 20F66)"),
+                    Ok(false) => logi!("ios16: S24 Ultra: the boot arguments' oneios-gpu-metal= is kept"),
+                    Err(_) => logi!("ios16: no room in the boot arguments for oneios-gpu-metal=1"),
                 },
-                None => selected_addon,
             }
-        } else {
-            selected_addon.or_else(|| crate::addon::runtime_addon(&config.runtime))
-        };
-        // Generic 20F66 images disable NativeAdreno for the A56. On the S24, enable it only with a live KGSL renderer
-        // and the exact iPhone X plug-in. A custom boot-args line is not itself an opt-out; only an explicit
-        // oneios-gpu-metal=0 setting keeps the accelerator disabled.
-        let explicit_metal_off = (config.given("boot-args")
-            && config.boot_args.split_ascii_whitespace().any(|arg| arg == "oneios-gpu-metal=0"))
-            || (config.given("boot-args-add")
-                && config.boot_args_add.split_ascii_whitespace().any(|arg| arg == "oneios-gpu-metal=0"));
-        if ios16_s24 {
-            if explicit_metal_off {
-                logi!("ios16: S24 Ultra: explicit oneios-gpu-metal=0 override kept");
-            } else if !kgsl || !have_3d {
-                logi!(
-                    "ios16: S24 Ultra: Metal stays disabled because KGSL is {} and the 3D renderer is {}",
-                    if kgsl { "present" } else { "absent" },
-                    if have_3d { "ready" } else { "unavailable" }
-                );
-            } else {
-                match addon.as_ref().map(|a| crate::addon::native_adreno_metal_20f66(&a.blob)) {
-                    Some(Ok(())) => {
-                        match config::ios16_enable_adreno_metal(&mut config.boot_args, config::BOOT_ARGS_SIZE) {
-                            Ok(true) => logi!("ios16: S24 Ultra: enabled the iPhone X 20F66 Adreno Metal accelerator"),
-                            Ok(false) => logi!(
-                                "ios16: S24 Ultra: the iPhone X 20F66 Adreno Metal accelerator is already enabled"
-                            ),
-                            Err(_) => {
-                                loge!("ios16: S24 Ultra: no room to enable the Adreno Metal accelerator");
-                                return Err(BootFailed);
-                            }
-                        }
-                    }
-                    Some(Err(why)) => logi!("ios16: S24 Ultra: kept oneios-gpu-metal=0; {why}"),
-                    None => logi!("ios16: S24 Ultra: kept oneios-gpu-metal=0; no GPU addon is loaded"),
-                }
-            }
+        }
+        let addon_has_activation =
+            crate::addon::addon_has_file(addon.as_ref().map(|a| a.blob.as_slice()), crate::addon::ACTIVATION_DYLIB);
+        let kernel_supports_compat = image
+            .windows(crate::addon::APPLEID_COMPAT_BOOT_ARG.len())
+            .any(|w| w == crate::addon::APPLEID_COMPAT_BOOT_ARG);
+        let fuses_decision = config::resolve_production_fuses(
+            config.identity_production_fuses,
+            addon_has_activation,
+            kernel_supports_compat,
+            &config.boot_args,
+        );
+        machine.production_fuses = fuses_decision.enabled;
+        logi!(
+            "identity: production-fuses={} -> {} ({})",
+            config.identity_production_fuses.as_str(),
+            u8::from(fuses_decision.enabled),
+            fuses_decision.reason
+        );
+        if fuses_decision.missing_shim_warning {
+            loge!(
+                "identity: WARNING: identity-production-fuses=1 forced without active liboneios-activation.dylib ({}); \
+                 Setup.app may loop on Unable to Activate",
+                fuses_decision.reason
+            );
         }
         let policies = sidecar(&config.kernel, "vroot", 128 << 20);
         // Apple's trust caches of the set (IM4P) and the owner module, as the sidecar the kernel takes, unless one is
@@ -967,6 +1200,10 @@ impl Session {
                 }
             }
         }
+        if let Some((class, _)) = machine.memory_class_value(machine.identity.as_ref().and_then(|i| i.child("product")))
+        {
+            logi!("memory: /product device-perf-memory-class={}", class);
+        }
         let mut tree = machine.tree().map_err(|e| {
             loge!("device tree: {}", e);
             BootFailed
@@ -1001,6 +1238,41 @@ impl Session {
 
         let m = mem::state();
         let video = [self.boot_fb_pa, 1, fb_width as u64 * 4, fb_width as u64, fb_height as u64, 32];
+        // Kernel patch 0130 (2026-12-08): a 4096-byte command line when the collection exports its length; an older
+        // kernel keeps the 1024-byte boot_args, and the line is made to fit it (config::fit_old_kernel).
+        let long_boot_args = !config.legacy_boot_args
+            && xnuloader::macho::symbol(&image, kernel.kernel_header, xnuloader::boot::BOOT_LINE_LENGTH_SYMBOL)
+                .is_some();
+        if long_boot_args {
+            logi!(
+                "boot-args: {} bytes; the kernel takes {} (hosted 0130)",
+                config.boot_args.len(),
+                xnuloader::boot::BOOT_LINE_LENGTH_HOSTED - 1
+            );
+        } else if !config.legacy_boot_args {
+            match config::fit_old_kernel(&mut config.boot_args, config::BOOT_ARGS_SIZE_OLD_KERNEL) {
+                Ok(dropped) if dropped.is_empty() => {}
+                Ok(dropped) => logi!(
+                    "boot-args: this kernel takes {} bytes (no hosted 0130; Update the kernel for 4095): these jobs \
+                     stay on: {}",
+                    config::BOOT_ARGS_SIZE_OLD_KERNEL - 1,
+                    dropped.join(",")
+                ),
+                Err(_) => {
+                    loge!(
+                        "boot-args: {} bytes, this kernel takes {} (no hosted 0130): Update the kernel, or shorten \
+                         boot-args",
+                        config.boot_args.len(),
+                        config::BOOT_ARGS_SIZE_OLD_KERNEL - 1
+                    );
+                    return Err(BootFailed);
+                }
+            }
+        }
+        let boot_arg_size = if long_boot_args { config::BOOT_ARGS_SIZE } else { config::BOOT_ARGS_SIZE_OLD_KERNEL };
+        if config.apply_s25_plus_gpsd_workaround(build, boot_arg_size) {
+            logi!("location: suppressing gpsd on 24B156 (guest GNSS SPI service unavailable)");
+        }
         let request = BootRequest {
             image: &image,
             kernel: &kernel,
@@ -1011,6 +1283,7 @@ impl Session {
             boot_flags: 0,
             mem_size_actual: view,
             legacy_boot_args: config.legacy_boot_args,
+            long_boot_args,
             ramdisk: ramdisk.as_deref(),
             trustcache: trust.as_deref(),
             gpu_addon: addon.as_ref().map(|a| a.blob.as_slice()),
@@ -1024,6 +1297,48 @@ impl Session {
             BootFailed
         })?;
         clear_cache(m.host, layout.used as usize);
+        if emu_active {
+            // Keep com.apple.kec.corecrypto's executable segments untouched so its FIPS Kernel POST self-HMAC
+            // over its sealed bytes passes (corecrypto_kext.c:362); all other kexts + XNU patch in-place.
+            let mut excludes = Vec::new();
+            if let Some(cc) = kernel.entries.iter().find(|e| e.name == "com.apple.kec.corecrypto") {
+                let off = cc.fileoff as usize;
+                if off + 32 <= image.len() {
+                    let ncmds = u32::from_le_bytes(image[off + 16..off + 20].try_into().unwrap()) as usize;
+                    let mut cur = off + 32;
+                    for _ in 0..ncmds {
+                        if cur + 8 > image.len() {
+                            break;
+                        }
+                        let cmd = u32::from_le_bytes(image[cur..cur + 4].try_into().unwrap());
+                        let cmdsize = u32::from_le_bytes(image[cur + 4..cur + 8].try_into().unwrap()) as usize;
+                        if cmdsize < 8 || cur + cmdsize > image.len() {
+                            break;
+                        }
+                        if cmd == 0x19 && cmdsize >= 72 {
+                            // LC_SEGMENT_64: vmaddr @ +24, vmsize @ +32, initprot @ +60 (bit 2 = VM_PROT_EXECUTE)
+                            let vmaddr = u64::from_le_bytes(image[cur + 24..cur + 32].try_into().unwrap());
+                            let vmsize = u64::from_le_bytes(image[cur + 32..cur + 40].try_into().unwrap());
+                            let initprot = u32::from_le_bytes(image[cur + 60..cur + 64].try_into().unwrap());
+                            if initprot & 4 != 0 && vmsize != 0 && excludes.len() < 4 {
+                                let lo = vmaddr.wrapping_add(layout.slide);
+                                excludes.push((lo, lo.saturating_add(vmsize)));
+                            }
+                        }
+                        cur += cmdsize;
+                    }
+                }
+            }
+            crate::arm64_emu::set_kernel_patch_excludes(&excludes);
+            if !excludes.is_empty() {
+                logi!(
+                    "non-pac-emu: keeping {} com.apple.kec.corecrypto executable segment(s) unpatched for FIPS POST ({:#x}..{:#x})",
+                    excludes.len(),
+                    excludes[0].0,
+                    excludes[0].1
+                );
+            }
+        }
         logi!(
             "placed: entry {:#x}, boot_args {:#x}, device tree {} bytes, {} MiB of the window used; boot-args \"{}\"",
             layout.entry_va,
@@ -1066,6 +1381,31 @@ impl Session {
         }
         Ok(Placed { entry_va: layout.entry_va, args_va: layout.args_va })
     }
+}
+
+/// Resolves the runtime `A64T` patch table path when `non-pac-emu` is active:
+/// 1. Explicit `a64-table=PATH` (`explicit = true`; load failure aborts boot).
+/// 2. `<stage>/config/a64-patch-table.bin` beside `image/` (via `config::separate_config_path`).
+/// 3. `<image>/a64-patch-table.bin`.
+fn discover_a64_table(explicit: &str, image: &str, data: &str) -> Option<(String, bool)> {
+    if !explicit.is_empty() {
+        return Some((explicit.to_owned(), true));
+    }
+    if let Some(conf_path) = config::separate_config_path(image, data) {
+        if let Some(parent) = std::path::Path::new(&conf_path).parent() {
+            let cand = parent.join("a64-patch-table.bin");
+            if std::fs::metadata(&cand).ok().is_some_and(|m| m.is_file()) {
+                return Some((cand.to_string_lossy().into_owned(), false));
+            }
+        }
+    }
+    if !image.is_empty() {
+        let cand = std::path::Path::new(image).join("a64-patch-table.bin");
+        if std::fs::metadata(&cand).ok().is_some_and(|m| m.is_file()) {
+            return Some((cand.to_string_lossy().into_owned(), false));
+        }
+    }
+    None
 }
 
 /// The GPU path's lines into the log (0 error, 1 info, 2 debug).
@@ -1149,6 +1489,34 @@ mod tests {
     }
 
     #[test]
+    fn legacy_wake_gesture_guard_matches_pre_6cc8538f_descriptor() {
+        let mut old_kernel = vec![0x00, 0x75, 0x08, 0x95, 0x08, 0x81, 0x02, 0xc0, 0xc0];
+        assert!(!kernel_has_legacy_wake_gesture(&old_kernel));
+        old_kernel.extend_from_slice(LEGACY_WAKE_GESTURE_HID);
+        assert!(kernel_has_legacy_wake_gesture(&old_kernel));
+        assert!(!kernel_has_legacy_wake_gesture(&LEGACY_WAKE_GESTURE_HID[..7]));
+        assert!(motion_boot_arg_on("debug=0x14e oneios-motion=15 oneios-als-spu=1"));
+        assert!(!motion_boot_arg_on("debug=0x14e oneios-motion=0 oneios-als-spu=1"));
+        assert!(!motion_boot_arg_on("debug=0x14e oneios-als-spu=1"));
+    }
+
+    #[test]
+    fn s24_motion_stability_only_adds_the_candidate_when_orientation_is_present() {
+        for (s24, input, out) in [
+            (true, "oneios-motion=15", "oneios-motion=15 oneios-motion-stable=1"),
+            (true, "oneios-motion=0x7", "oneios-motion=0x7 oneios-motion-stable=1"),
+            (true, "oneios-motion=0", "oneios-motion=0"),
+            (true, "oneios-motion=3", "oneios-motion=3"),
+            (true, "oneios-motion=15 oneios-motion-stable=0", "oneios-motion=15 oneios-motion-stable=0"),
+            (false, "oneios-motion=15", "oneios-motion=15"),
+        ] {
+            let mut args = input.to_string();
+            add_s24_motion_stability(&mut args, s24).unwrap();
+            assert_eq!(args, out);
+        }
+    }
+
+    #[test]
     fn slots_follow_the_board() {
         let mut s = Slots { kinds: Vec::new() };
         assert_eq!(s.next(), (xm::BOARD_VIRTIO, xm::BOARD_VIRTIO_SPI));
@@ -1156,5 +1524,72 @@ mod tests {
         assert_eq!(s.next(), (xm::BOARD_VIRTIO + xm::BOARD_VIRTIO_SIZE, xm::BOARD_VIRTIO_SPI + 1));
         let mut args = "a=1 b".to_owned();
         assert!(add_boot_arg(&mut args, "oneios-pen=1").is_ok() && args == "a=1 b oneios-pen=1");
+    }
+
+    #[test]
+    fn discover_a64_table_precedence() {
+        let base = std::env::temp_dir().join(format!("oneios-board-a64t-{}", std::process::id()));
+        let stage = base.join("stage");
+        let img = stage.join("image");
+        let cfg = stage.join("config");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&img).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+
+        let img_s = img.to_string_lossy();
+        // Nothing present -> None
+        assert_eq!(discover_a64_table("", &img_s, ""), None);
+        // Explicit path always wins with explicit = true (even if non-existent so boot fails fast).
+        assert_eq!(discover_a64_table("/explicit/t.bin", &img_s, ""), Some(("/explicit/t.bin".to_owned(), true)));
+        // Image fallback when only <image>/a64-patch-table.bin exists.
+        let img_tbl = img.join("a64-patch-table.bin");
+        std::fs::write(&img_tbl, b"x").unwrap();
+        assert_eq!(discover_a64_table("", &img_s, ""), Some((img_tbl.to_string_lossy().into_owned(), false)));
+        // Stage config overrides image fallback when <stage>/config/a64-patch-table.bin exists.
+        let cfg_tbl = cfg.join("a64-patch-table.bin");
+        std::fs::write(&cfg_tbl, b"y").unwrap();
+        assert_eq!(discover_a64_table("", &img_s, ""), Some((cfg_tbl.to_string_lossy().into_owned(), false)));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// Auto is enabled on eligible sessions but falls back without failing a boot. Explicit on is strict.
+fn native_cellular_choice(request: Option<bool>, eligible: Result<(), &'static str>) -> Result<bool, &'static str> {
+    match request {
+        Some(false) => Ok(false),
+        Some(true) => eligible.map(|()| true),
+        None => Ok(eligible.is_ok()),
+    }
+}
+
+/// Keep the experimental bridge to the two explicit iPhone18,2 guest profiles.
+/// A new OS build needs its userland-to-baseband ABI checked before widening this.
+fn native_cellular_guest_build(build: &str, s26_ultra: bool) -> bool {
+    build == "24B156" || (!s26_ultra && build == "24A446")
+}
+
+#[cfg(test)]
+mod native_cellular_tests {
+    use super::{native_cellular_choice, native_cellular_guest_build};
+
+    #[test]
+    fn native_cellular_auto_falls_back_and_off_always_wins() {
+        assert_eq!(native_cellular_choice(None, Ok(())), Ok(true));
+        assert_eq!(native_cellular_choice(None, Err("unsupported")), Ok(false));
+        assert_eq!(native_cellular_choice(Some(false), Ok(())), Ok(false));
+        assert_eq!(native_cellular_choice(Some(true), Err("unsupported")), Err("unsupported"));
+    }
+
+    #[test]
+    fn native_cellular_allows_pinned_ios_builds_only() {
+        assert!(native_cellular_guest_build("24A446", false));
+        assert!(native_cellular_guest_build("24B156", false));
+        assert!(native_cellular_guest_build("24B156", true));
+        assert!(!native_cellular_guest_build("24A446", true));
+        for other in ["", "20F66", "24B157", "24A445"] {
+            assert!(!native_cellular_guest_build(other, false));
+            assert!(!native_cellular_guest_build(other, true));
+        }
     }
 }

@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Fri, 18 Dec 2026 22:00:00 +0530
+Subject: [PATCH] Keep Android submission-time presents behind the supervisor's
+ opt-in
+
+iDroid #3422 shows a present once its writers are submitted to the GPU,
+on every device. OneiOS userland patch 0003 did the same on Android only
+where xnuhost sets IKERNEL_QUEUE_DISPLAY=1 (the S24 Ultra with swap
+pacing). Keep that opt-in on top of the upstream change. Elsewhere on
+Android a present waits for its writers to finish, as before. Other
+hosts keep the upstream behavior.
+
+This replaces the earlier OneiOS 0003 (queue Android window reads
+behind accepted GPU writers), which the upstream change supersedes.
+---
+ crates/reims-vgpu/src/graphics.rs | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 51f599db0ee85639a8afd4b1b6b9bed1ee1f6d17..a967a24dc0b4813964a8dbcc9fa7e71a0560ccc1 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -5003,9 +5003,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 decoder.make_at_first_dispatch(prepass.as_ref().map(Prepass::untaken));
+                 // Submitted to the GPU, holding no video op: the window's draws submitted from
+                 // then run after it, so the presents it writes for may be shown ([`present`]'s
+-                // doc). Only where it is committed with no error.
++                // doc). Only where it is committed with no error, and on Android only where the
++                // supervisor opts in ([`submission_presents`]).
+                 if let (Some(queue), Ok(Ok(_))) = (poster.queue_obj_id(), &begun)
+                     && !decoder.walks_video()
++                    && submission_presents()
+                 {
+                     let (presents, seqno) =
+                         (Arc::clone(&control.presents), message_identity(&message).1);
+@@ -8185,3 +8187,17 @@ fn message_identity(message: &[u8]) -> (u32, u64, u64) {
+     };
+     (word(0, 4) as u32, word(8, 8), word(16, 8))
+ }
++
++/// Whether a present may show once its writers are submitted to the GPU ([`present`]'s doc). On
++/// Android only where the supervisor opts in with `IKERNEL_QUEUE_DISPLAY=1`, as OneiOS sets for a
++/// device whose window draws share rt's one queue and whose swap pacing is measured on it.
++/// Elsewhere on Android a present waits for its writers to finish, as before. The OneiOS host
++/// sends no frame signal, so the presents' signal waits stay unused there too.
++fn submission_presents() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        !cfg!(target_os = "android")
++            || std::env::var_os("IKERNEL_QUEUE_DISPLAY").as_deref()
++                == Some(std::ffi::OsStr::new("1"))
++    })
++}

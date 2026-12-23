@@ -528,6 +528,7 @@ pub type DeathFn = dyn Fn(u64) + Send + Sync;
 struct AidlHandler {
     incoming: Option<Box<IncomingFn>>,
     death: Option<Box<DeathFn>>,
+    released: Option<Box<DeathFn>>,
 }
 
 impl Handler for AidlHandler {
@@ -548,6 +549,11 @@ impl Handler for AidlHandler {
             f(cookie)
         }
     }
+    fn released(&self, cookie: u64) {
+        if let Some(f) = &self.released {
+            f(cookie)
+        }
+    }
 }
 
 /// A connection to /dev/binder: our objects' calls on its looper thread, our calls one at a time from any thread.
@@ -565,9 +571,19 @@ impl Connection {
         incoming: Option<Box<IncomingFn>>,
         death: Option<Box<DeathFn>>,
     ) -> Result<Connection, OpenError> {
+        Connection::open_with(device, incoming, death, None)
+    }
+
+    /// As [`Connection::open`], and `released` gets the id of each of our objects that nobody holds any more.
+    pub fn open_with(
+        device: Option<&str>,
+        incoming: Option<Box<IncomingFn>>,
+        death: Option<Box<DeathFn>>,
+        released: Option<Box<DeathFn>>,
+    ) -> Result<Connection, OpenError> {
         let path = device.map_or_else(default_device, str::to_owned);
         let binder = Arc::new(Binder::open(Path::new(&path))?);
-        let handler = Arc::new(AidlHandler { incoming, death });
+        let handler = Arc::new(AidlHandler { incoming, death, released });
         // A looper that did not start: calls still work, our objects are not served (as the C's looping flag).
         let looper = Looper::start(Arc::clone(&binder), handler.clone()).ok();
         Ok(Connection { looper, handler, binder, call_lock: Mutex::new(()) })

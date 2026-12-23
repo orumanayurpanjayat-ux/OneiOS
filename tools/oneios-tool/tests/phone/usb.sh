@@ -10,11 +10,15 @@
 #     gets its UDC back; adb dropped from the gadget and adbd stopped are put back; a cable whose UDC never leaves
 #     "not attached" is re-armed (sys.usb.config none, then One UI's), twice per plug-in at most; it ends on
 #     usb-watch.off and when the session is over; with USB debugging off it does nothing;
+#   - Android takeover replaces accessory,adb with adb using the same re-arm budget and restores One UI's config;
+#   - a failed S24 Ultra composite gets adb alone on the second takeover re-arm, then One UI's config on return;
 #   - the return (oneios_return.sh --usb-restore) puts back only what differs, through init or by the UDC file;
 #   - the session's order: the record in step 1, the watcher after the framework's stop, the watcher ended in the
 #     return's first step and the restore before One UI's zygote starts; no listing of /sys/class/udc or the gadget.
 usb_checks() {
-  local SW="$FORK/switcher/assets/oneios_switch.sh" RT="$FORK/switcher/assets/oneios_return.sh"
+  local SW="$ROOT/runtime/scripts/oneios_switch.sh" RT="$ROOT/runtime/scripts/oneios_return.sh"
+  [ -f "$SW" ] || SW="$FORK/switcher/assets/oneios_switch.sh"
+  [ -f "$RT" ] || RT="$FORK/switcher/assets/oneios_return.sh"
   local U=$W/usbphone C=$W/usbphone/data/local/tmp/oneios/control CTRL=a600000.dwc3
   rm -rf "$U"; mkdir -p "$U/bin" "$U/log" "$U/.fake" "$C/base" "$U/config/usb_gadget/g1" "$U/sys/class/udc/$CTRL" "$U/sys/class/power_supply/usb"
   cat > "$U/bin/getprop" <<'SH'
@@ -29,11 +33,25 @@ set_() { awk -v k="$1" 'index($0, k "=") != 1' "$T/props" > "$T/props.$$"; echo 
 # (logged once init is done with it: a check that sees the line sees its effects)
 L="$1 $2"; trap 'echo "$L" >> "$T/log/setprop"' EXIT
 case "$1" in
-  ctl.start) set_ "init.svc.$2" running ;;
-  ctl.stop) set_ "init.svc.$2" stopped ;;
+  ctl.start)
+    set_ "init.svc.$2" running
+    if [ "$2" = adbd ] && [ ! -e "$T/.fake/delay-ffs-ready" ]; then
+      set_ sys.usb.ffs.ready 1
+    fi ;;
+  ctl.stop)
+    set_ "init.svc.$2" stopped
+    [ "$2" = adbd ] && set_ sys.usb.ffs.ready 0 ;;
   sys.usb.config)
     set_ "$1" "$2"
     [ -e "$T/.fake/no-usb-init" ] && exit 0
+    if [ -e "$T/.fake/blocked-composite" ]; then
+      chmod u+w "$T/config/usb_gadget/g1/UDC"
+      if [ "$2" = sec_charging,adb ]; then
+        set_ init.svc.adbd running; set_ sys.usb.ffs.ready 1; set_ sys.usb.state "$2"
+        chmod a-w "$T/config/usb_gadget/g1/UDC"
+        exit 0
+      fi
+    fi
     if [ "$2" = none ]; then
       : > "$T/config/usb_gadget/g1/UDC"; set_ init.svc.adbd stopped; set_ sys.usb.ffs.ready 0
     else
@@ -45,14 +63,40 @@ case "$1" in
 esac
 SH
   # the scripts' sleep: a short real one, and a count of the watcher's polls
-  printf '#!/bin/sh\necho "$1" >> "$ONEIOS_TEST_ROOT/log/sleep"\nexec %s 0.02\n' "$(command -v sleep)" > "$U/bin/sleep"
+  cat > "$U/bin/sleep" <<SH
+#!/bin/sh
+echo "\$1" >> "\$ONEIOS_TEST_ROOT/log/sleep"
+if [ -e "\$ONEIOS_TEST_ROOT/.fake/bounce-once" ] && [ "\$(cat "\$ONEIOS_TEST_ROOT/sys/class/power_supply/usb/online" 2>/dev/null)" = 1 ]; then
+  rm -f "\$ONEIOS_TEST_ROOT/.fake/bounce-once"
+  echo 0 > "\$ONEIOS_TEST_ROOT/sys/class/power_supply/usb/online"
+fi
+if [ -e "\$ONEIOS_TEST_ROOT/.fake/delay-ffs-ready" ]; then
+  _adbd=\$(awk -v k="init.svc.adbd" 'index(\$0, k "=") == 1 { v = substr(\$0, length(k) + 2) } END { print v }' "\$ONEIOS_TEST_ROOT/props" 2>/dev/null)
+  if [ "\$_adbd" = running ]; then
+    [ ! -s "\$ONEIOS_TEST_ROOT/config/usb_gadget/g1/UDC" ] || touch "\$ONEIOS_TEST_ROOT/.fake/premature-udc-bind"
+    _rem=\$(cat "\$ONEIOS_TEST_ROOT/.fake/delay-ffs-ready" 2>/dev/null)
+    _rem=\$((\${_rem:-1} - 1))
+    if [ "\$_rem" -le 0 ]; then
+      rm -f "\$ONEIOS_TEST_ROOT/.fake/delay-ffs-ready"
+      awk -v k="sys.usb.ffs.ready" 'index(\$0, k "=") != 1' "\$ONEIOS_TEST_ROOT/props" > "\$ONEIOS_TEST_ROOT/props.\$\$"
+      echo "sys.usb.ffs.ready=1" >> "\$ONEIOS_TEST_ROOT/props.\$\$"
+      mv "\$ONEIOS_TEST_ROOT/props.\$\$" "\$ONEIOS_TEST_ROOT/props"
+    else
+      echo "\$_rem" > "\$ONEIOS_TEST_ROOT/.fake/delay-ffs-ready"
+    fi
+  fi
+fi
+exec $(command -v sleep) 0.02
+SH
   chmod +x "$U/bin/"*
   props() { # One UI's USB with USB debugging on
+    mkdir -p "$U/sys/class/power_supply/ac" "$U/config/usb_gadget/g1/configs/b.1/strings/0x409"
     printf '%s\n' "sys.usb.config=mtp,adb" "sys.usb.state=mtp,adb" "persist.sys.usb.config=mtp,adb" "sys.usb.controller=$CTRL" \
       "sys.usb.configfs=1" "sys.usb.ffs.ready=1" "init.svc.adbd=running" > "$U/props"
-    echo "$CTRL" > "$U/config/usb_gadget/g1/UDC"; echo configured > "$U/sys/class/udc/$CTRL/state"; echo 1 > "$U/sys/class/power_supply/usb/online"
-    rm -f "$U/log/setprop" "$U/.fake/no-usb-init"
-    touch "$U/data/local/tmp/oneios/usb-repair"     # the repairs on (off by default: checked below)
+    chmod u+w "$U/config/usb_gadget/g1/UDC" 2>/dev/null || true
+    echo "$CTRL" > "$U/config/usb_gadget/g1/UDC"; echo configured > "$U/sys/class/udc/$CTRL/state"
+    echo 1 > "$U/sys/class/power_supply/usb/online"; rm -f "$U/sys/class/power_supply/ac/online"
+    rm -f "$U/log/setprop" "$U/.fake/no-usb-init" "$U/data/local/tmp/oneios/usb-repair" "$U/data/local/tmp/oneios/usb-repair.off"
   }
   prop() { awk -v k="$1" 'index($0, k "=") == 1 { print substr($0, length(k) + 2) }' "$U/props"; }
   setp() { awk -v k="$1" 'index($0, k "=") != 1' "$U/props" > "$U/props.n"; echo "$1=$2" >> "$U/props.n"; mv "$U/props.n" "$U/props"; }
@@ -62,11 +106,11 @@ SH
   run_sw() { ONEIOS_TEST_ROOT=$U ONEIOS_TEST_SH=/bin/sh sh "$SW" "$@"; }
   props; echo running > "$C/state"
 
-  # ---- the switch's record
+  # ---- the switch's record (repairs on by default)
   check "usb: the switch records One UI's USB" 0 "USB of One UI: state mtp,adb, config mtp,adb, UDC $CTRL configured; bound '$CTRL', adbd running.*USB debugging on" run_sw --usb-save
-  for want in adb=1 config=mtp,adb controller=$CTRL udc=$CTRL adbd=running; do
+  for want in adb=1 config=mtp,adb controller=$CTRL udc=$CTRL adbd=running repair=1; do
     grep -qx "$want" "$C/base/usb" || { bad "usb: control/base/usb has $want" "$(tr '\n' '|' < "$C/base/usb")"; break; }
-  done && ok "usb: control/base/usb: adb, config, controller, the bound UDC, adbd"
+  done && ok "usb: control/base/usb: adb, config, controller, the bound UDC, adbd, repair=1 by default"
   [ ! -e "$U/log/setprop" ] && ok "usb: the record changes nothing" || bad "usb: the record set properties" "$(setprops)"
 
   # ---- the watcher
@@ -84,8 +128,9 @@ SH
   wait_for 10 polls_past $((p0 + 12))
   grep -q "UDC $CTRL not attached;.*cable 0$" "$U/usb.log" && [ ! -e "$U/log/setprop" ] && ok "usb watcher: an unplug is logged and changes nothing" ||
     bad "usb watcher: the unplug" "$(setprops) $(tail -n 2 "$U/usb.log" | tr '\n' '|')"
-  # a replug after something unbound the gadget (no framework to bind it again)
-  : > "$U/config/usb_gadget/g1/UDC"; echo 1 > "$U/sys/class/power_supply/usb/online"
+  # A replug after something unbound the gadget (no framework to bind it again).
+  # Use a value without a final newline to check the watcher's EOF-with-data behavior.
+  : > "$U/config/usb_gadget/g1/UDC"; printf 1 > "$U/sys/class/power_supply/usb/online"
   wait_for 10 grep -qx "$CTRL" "$U/config/usb_gadget/g1/UDC" && grep -q "the gadget was unbound: UDC $CTRL written" "$U/usb.log" &&
     ok "usb watcher: a replug with the gadget unbound gets One UI's UDC back" || bad "usb watcher: the UDC" "$(tail -n 2 "$U/usb.log" | tr '\n' '|')"
   echo configured > "$U/sys/class/udc/$CTRL/state"
@@ -124,6 +169,48 @@ SH
   wait_for 10 sh -c "! kill -0 $wp" && grep -q "the session is over: the watcher ends" "$U/usb2.log" && ok "usb watcher: ends when the return begins" ||
     { bad "usb watcher: did not end with the session"; kill "$wp" 2>/dev/null; }
   wait "$wp" 2>/dev/null; echo running > "$C/state"
+
+  # Keep the debuggable gadget without Android Open Accessory during takeover.
+  props; echo takeover > "$C/base/mode"
+  setp sys.usb.config accessory,adb; setp sys.usb.state accessory,adb; setp persist.sys.usb.config accessory,adb
+  run_sw --usb-save > /dev/null 2>&1
+  rm -f "$C/usb-watch.off" "$U/log/sleep"
+  run_sw --usb-watch > "$U/usb-aoa.log" 2>&1 & wp=$!
+  wait_for 10 grep -qx 'sys.usb.config adb' "$U/log/setprop" &&
+    grep -q "Android Open Accessory in sys.usb.config 'accessory,adb': re-armed" "$U/usb-aoa.log" &&
+    [ "$(setprops)" = 'sys.usb.config none|sys.usb.config adb|' ] &&
+    [ "$(prop sys.usb.state)" = adb ] && [ "$(prop init.svc.adbd)" = running ] &&
+    [ "$(prop persist.sys.usb.config)" = accessory,adb ] && grep -qx 'config=accessory,adb' "$C/base/usb" &&
+    ok "usb watcher: takeover switches accessory,adb to adb and keeps One UI's baseline" ||
+    bad "usb watcher: takeover accessory config" "$(setprops)"
+
+  # Catch an active accessory configuration even when the requested config is already adb.
+  setp sys.usb.state adb,accessory
+  wait_for 10 grep -q "Android Open Accessory in sys.usb.state 'adb,accessory': re-armed.*2 of 2" "$U/usb-aoa.log" &&
+    wait_for 10 grep -qx 'sys.usb.state=adb' "$U/props" &&
+    ok "usb watcher: takeover clears the active accessory state even with adb requested" ||
+    bad "usb watcher: takeover accessory state" "$(setprops)"
+  setp sys.usb.config accessory,adb; setp sys.usb.state accessory,adb
+  p0=$(polls); wait_for 10 polls_past $((p0 + 12))
+  [ "$(setprops)" = 'sys.usb.config none|sys.usb.config adb|sys.usb.config none|sys.usb.config adb|' ] &&
+    ok "usb watcher: takeover accessory retains the two-rearm budget" ||
+    bad "usb watcher: takeover accessory re-arm budget" "$(setprops)"
+  touch "$C/usb-watch.off"; wait_for 10 sh -c "! kill -0 $wp"; wait "$wp" 2>/dev/null
+  setp sys.usb.config adb; setp sys.usb.state adb
+  check "usb return: restores One UI's saved accessory configuration" 0 "usb: sys.usb.config adb -> accessory,adb" \
+    env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
+  [ "$(prop sys.usb.state)" = accessory,adb ] && [ "$(prop init.svc.adbd)" = running ] &&
+    ok "usb return: accessory and adb both restored" || bad "usb return: accessory state" "$(setprops)"
+
+  # Hosted sessions use their ordinary saved USB functions.
+  rm -f "$C/base/mode" "$C/usb-watch.off" "$U/log/sleep" "$U/log/setprop"
+  run_sw --usb-watch > "$U/usb-hosted-aoa.log" 2>&1 & wp=$!
+  wait_for 10 polls_past 10
+  touch "$C/usb-watch.off"; wait_for 10 sh -c "! kill -0 $wp"; wait "$wp" 2>/dev/null
+  [ ! -e "$U/log/setprop" ] && [ "$(prop sys.usb.state)" = accessory,adb ] &&
+    ok "usb watcher: hosted sessions keep One UI's accessory configuration" ||
+    bad "usb watcher: accessory guard escaped takeover mode" "$(setprops)"
+
   # USB debugging off at the switch
   props; printf '%s\n' "sys.usb.config=mtp" "sys.usb.state=mtp" "persist.sys.usb.config=mtp" "sys.usb.controller=$CTRL" "init.svc.adbd=stopped" > "$U/props"
   run_sw --usb-save > /dev/null 2>&1
@@ -131,24 +218,99 @@ SH
   check "usb watcher: with USB debugging off it keeps nothing" 0 "One UI had USB debugging off at the switch.*nothing to keep" timeout 10 env ONEIOS_TEST_ROOT=$U sh "$SW" --usb-watch
   [ ! -e "$U/log/setprop" ] && ok "usb watcher: with USB debugging off nothing is set" || bad "usb watcher: set with USB debugging off" "$(setprops)"
 
-  # ---- the repairs off (the default: no usb-repair in the stage): logged only, nothing written, by either script
-  props; rm -f "$U/data/local/tmp/oneios/usb-repair" "$C/usb-watch.off"; run_sw --usb-save > /dev/null 2>&1
-  grep -qx repair=0 "$C/base/usb" && ok "usb: the repairs are off by default (repair=0)" || bad "usb: repair=0" "$(tr '\n' '|' < "$C/base/usb")"
+  # ---- unplugged switch -> plug into PC during iOS session (BOUND was empty at switch)
+  props
+  printf '%s\n' "sys.usb.config=sec_charging,adb" "sys.usb.state=sec_charging,adb" "persist.sys.usb.config=sec_charging,adb" "sys.usb.controller=$CTRL" \
+    "sys.usb.configfs=1" "sys.usb.ffs.ready=1" "init.svc.adbd=running" > "$U/props"
+  : > "$U/config/usb_gadget/g1/UDC"; echo "not attached" > "$U/sys/class/udc/$CTRL/state"; echo 0 > "$U/sys/class/power_supply/usb/online"
+  run_sw --usb-save > /dev/null 2>&1
+  grep -qx "udc=" "$C/base/usb" && grep -qx "adb=1" "$C/base/usb" && ok "usb: unplugged switch records empty udc with adb=1" || bad "usb: unplugged save" "$(tr '\n' '|' < "$C/base/usb")"
+  rm -f "$C/usb-watch.off" "$U/log/sleep" "$U/log/setprop"
+  run_sw --usb-watch > "$U/usb-unplugged.log" 2>&1 & wp=$!
+  p0=$(polls); wait_for 10 polls_past $((p0 + 4))
+  [ ! -s "$U/config/usb_gadget/g1/UDC" ] && [ ! -e "$U/log/setprop" ] &&
+    ok "usb watcher: stays offline with no writes while still unplugged" || bad "usb watcher: wrote while unplugged" "$(setprops)"
+  # Single-sample VBUS bounce does not bring it online (sleep hook clears usb/online after 1 sample)
+  touch "$U/.fake/bounce-once"
+  echo 1 > "$U/sys/class/power_supply/usb/online"
+  wait_for 10 test ! -e "$U/.fake/bounce-once"
+  p0=$(polls); wait_for 10 polls_past $((p0 + 4))
+  [ ! -s "$U/config/usb_gadget/g1/UDC" ] && [ ! -e "$U/log/setprop" ] &&
+    ok "usb watcher: single-sample VBUS bounce stays offline" || bad "usb watcher: VBUS bounce" "$(setprops)"
+  # Real plug-in during iOS session: wait for the delayed FunctionFS endpoints before binding.
+  setp sys.usb.ffs.ready 0
+  echo 4 > "$U/.fake/delay-ffs-ready"
+  echo 1 > "$U/sys/class/power_supply/usb/online"
+  wait_for 10 grep -qx "$CTRL" "$U/config/usb_gadget/g1/UDC" && grep -q "the gadget was unbound: UDC $CTRL written" "$U/usb-unplugged.log" &&
+    [ ! -e "$U/.fake/premature-udc-bind" ] && [ "$(prop sys.usb.ffs.ready)" = 1 ] &&
+    ok "usb watcher: plug-in after an unplugged switch binds UDC once FunctionFS is ready" ||
+    bad "usb watcher: unplugged->plugged bind" "$(tail -n 4 "$U/usb-unplugged.log" | tr '\n' '|')"
+  echo configured > "$U/sys/class/udc/$CTRL/state"
+  # Unwritable UDC (simulating kernel -ENODEV when ffs.adb is not ready) falls through to none -> CFG re-arm
+  echo 0 > "$U/sys/class/power_supply/usb/online"; p0=$(polls); wait_for 10 polls_past $((p0 + 2))
+  : > "$U/config/usb_gadget/g1/UDC"; chmod a-w "$U/config/usb_gadget/g1/UDC"; rm -f "$U/log/setprop"
+  echo 1 > "$U/sys/class/power_supply/usb/online"
+  wait_for 20 grep -qx 'sys.usb.config sec_charging,adb' "$U/log/setprop" &&
+    grep -q "the gadget was unbound and UDC $CTRL write failed: re-armed" "$U/usb-unplugged.log" &&
+    grep -q "^sys.usb.config none|sys.usb.config sec_charging,adb|" <(grep '^sys.usb.config' "$U/log/setprop" | tr '\n' '|'; echo) &&
+    ok "usb watcher: failed UDC write falls through to none -> CFG re-arm" ||
+    bad "usb watcher: UDC write fail fallback" "$(setprops) $(tail -n 4 "$U/usb-unplugged.log" | tr '\n' '|')"
+  chmod u+w "$U/config/usb_gadget/g1/UDC"
+  echo "$CTRL" > "$U/config/usb_gadget/g1/UDC"; echo configured > "$U/sys/class/udc/$CTRL/state"
+  # USB-C PD host port (usb/online=0, ac/online=1): also detected as cable online
+  echo 0 > "$U/sys/class/power_supply/usb/online"; p0=$(polls); wait_for 10 polls_past $((p0 + 2))
+  : > "$U/config/usb_gadget/g1/UDC"; echo 1 > "$U/sys/class/power_supply/ac/online"
+  wait_for 10 grep -qx "$CTRL" "$U/config/usb_gadget/g1/UDC" &&
+    ok "usb watcher: USB-C PD host port (ac/online=1) binds UDC" ||
+    bad "usb watcher: ac/online bind" "$(tail -n 4 "$U/usb-unplugged.log" | tr '\n' '|')"
+  # sys.usb.state lost adb while sys.usb.config still has adb and UDC is configured: re-arms via none -> CFG
+  echo configured > "$U/sys/class/udc/$CTRL/state"
+  setp sys.usb.state sec_charging; rm -f "$U/log/setprop"
+  wait_for 20 grep -q "^sys.usb.config sec_charging,adb$" "$U/log/setprop" &&
+    grep -q "sys.usb.state is 'sec_charging' (no adb; config 'sec_charging,adb'): re-armed" "$U/usb-unplugged.log" &&
+    [ "$(prop sys.usb.state)" = sec_charging,adb ] &&
+    ok "usb watcher: sys.usb.state missing adb triggers none -> CFG re-arm" ||
+    bad "usb watcher: state missing adb" "$(setprops) $(tail -n 4 "$U/usb-unplugged.log" | tr '\n' '|')"
+  touch "$C/usb-watch.off"; wait_for 10 sh -c "! kill -0 $wp"; wait "$wp" 2>/dev/null
+
+  # ---- the repairs off (opt-out via usb-repair.off or ONEIOS_USB_REPAIR=0): logged only, nothing written
+  props; touch "$U/data/local/tmp/oneios/usb-repair.off"; rm -f "$C/usb-watch.off"; run_sw --usb-save > /dev/null 2>&1
+  grep -qx repair=0 "$C/base/usb" && ok "usb: usb-repair.off opts out of repairs (repair=0)" || bad "usb: repair=0" "$(tr '\n' '|' < "$C/base/usb")"
   run_sw --usb-watch > "$U/usb3.log" 2>&1 & wp=$!
   wait_for 10 grep -q "repairs off" "$U/usb3.log"
   : > "$U/config/usb_gadget/g1/UDC"; setp init.svc.adbd stopped
   wait_for 10 grep -q "repairs are off: logged only" "$U/usb3.log"
   touch "$C/usb-watch.off"; wait_for 10 sh -c "! kill -0 $wp"; wait "$wp" 2>/dev/null
   [ ! -e "$U/log/setprop" ] && [ ! -s "$U/config/usb_gadget/g1/UDC" ] && grep -q "ctl.start adbd (repairs are off" "$U/usb3.log" &&
-    ok "usb watcher: with the repairs off it logs what it would do and writes nothing" || bad "usb watcher: repairs off" "$(setprops) $(tail -n 3 "$U/usb3.log" | tr '\n' '|')"
+    ok "usb watcher: with repairs opted out it logs what it would do and writes nothing" || bad "usb watcher: repairs off" "$(setprops) $(tail -n 3 "$U/usb3.log" | tr '\n' '|')"
   setp sys.usb.config adb
-  check "usb return: with the repairs off nothing is put back" 0 "usb: repairs are off .*nothing put back; One UI's were config 'mtp,adb', adbd 'running', UDC '$CTRL'" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
-  [ ! -e "$U/log/setprop" ] && [ "$(prop sys.usb.config)" = adb ] && ok "usb return: with the repairs off no property is set" || bad "usb return: repairs off set" "$(setprops)"
+  check "usb return: with repairs opted out nothing is put back" 0 "usb: repairs are off .*nothing put back; One UI's were config 'mtp,adb', adbd 'running', UDC '$CTRL'" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
+  [ ! -e "$U/log/setprop" ] && [ "$(prop sys.usb.config)" = adb ] && ok "usb return: with repairs opted out no property is set" || bad "usb return: repairs off set" "$(setprops)"
+  check "usb re-arm: with repairs opted out nothing is re-armed" 0 "usb: re-arm: repairs are off" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-rearm
+  [ ! -e "$U/log/setprop" ] && ok "usb re-arm: with repairs opted out no property is set" || bad "usb re-arm: repairs off set" "$(setprops)"
+  # Env opt-out ONEIOS_USB_REPAIR=0 also records repair=0
+  props; ONEIOS_USB_REPAIR=0 run_sw --usb-save > /dev/null 2>&1
+  grep -qx repair=0 "$C/base/usb" && ok "usb: ONEIOS_USB_REPAIR=0 opts out of repairs (repair=0)" || bad "usb: env repair=0" "$(tr '\n' '|' < "$C/base/usb")"
 
-  # ---- the return
+  # ---- the return (usb_restore)
   props; run_sw --usb-save > /dev/null 2>&1; rm -f "$U/log/setprop"
   check "usb return: nothing differs: nothing is set" 0 "usb: after the restore: state mtp,adb, config mtp,adb, UDC $CTRL configured" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
   [ ! -e "$U/log/setprop" ] && ok "usb return: nothing differs: no property set" || bad "usb return: set with nothing to restore" "$(setprops)"
+  local g=$U/config/usb_gadget/g1
+  mkdir -p "$g/functions/ffs.adb"
+  ln -s "$g/functions/ffs.adb" "$g/configs/b.1/f1"
+  echo 0x04e8 > "$g/idVendor"; echo 0x6860 > "$g/idProduct"
+  touch "$C/../usb-mux.on"
+  run_sw --usb-save >/dev/null
+  mkdir "$g/functions/ffs.oneios"
+  ln -s "$g/functions/ffs.oneios" "$g/configs/b.1/oneios_mux"
+  echo 0x05ac > "$g/idVendor"; echo 0x12a8 > "$g/idProduct"
+  rm -f "$C/../usb-mux.on"
+  check "usb mux: return recovers after SIGKILL" 0 "usb-mux: Android gadget IDs and links restored" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
+  [ ! -L "$g/configs/b.1/oneios_mux" ] && [ ! -d "$g/functions/ffs.oneios" ] &&
+    [ -L "$g/configs/b.1/f1" ] && grep -qx "$CTRL" "$g/UDC" && grep -qx 0x04e8 "$g/idVendor" &&
+    grep -qx 0x6860 "$g/idProduct" && [ ! -e "$U/log/setprop" ] &&
+    ok "usb mux: original IDs, adb and UDC survive" || bad "usb mux: incomplete rollback"
   setp sys.usb.config adb; setp sys.usb.state adb; setp init.svc.adbd stopped; : > "$U/config/usb_gadget/g1/UDC"
   check "usb return: One UI's config, through init" 0 "usb: sys.usb.config adb -> mtp,adb \(One UI's\)" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
   [ "$(prop sys.usb.config)" = mtp,adb ] && [ "$(prop init.svc.adbd)" = running ] && grep -qx "$CTRL" "$U/config/usb_gadget/g1/UDC" &&
@@ -159,6 +321,130 @@ SH
     ok "usb return: sys.usb.config, ctl.start adbd, then the UDC file" || bad "usb return: with a HAL" "$(setprops)"
   rm -f "$C/base/usb"
   check "usb return: no record of the switch: left as it is" 0 "usb: no record of the switch" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
+
+  # ---- the return (usb_rearm: plugged, unplugged, fallback when UsbDeviceManager dropped adb, HAL fallback, adb off)
+  props; setp sys.usb.config sec_charging,adb; setp sys.usb.state sec_charging,adb; setp persist.sys.usb.config sec_charging,adb
+  run_sw --usb-save > /dev/null 2>&1; rm -f "$U/log/setprop"
+  check "usb re-arm (plugged): cycles none -> sec_charging,adb" 0 "usb: re-arm \(cable in,.*sys\.usb\.config none, then sec_charging,adb" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-rearm
+  [ "$(setprops)" = "sys.usb.config none|sys.usb.config sec_charging,adb|" ] && [ "$(prop init.svc.adbd)" = running ] && [ "$(prop sys.usb.ffs.ready)" = 1 ] &&
+    ok "usb re-arm (plugged): init stops old adbd and starts fresh adbd" || bad "usb re-arm (plugged)" "$(setprops)"
+  # Unplugged return: MUST STILL re-arm so stale adbd is replaced before user plugs in later!
+  echo 0 > "$U/sys/class/power_supply/usb/online"; rm -f "$U/log/setprop"
+  check "usb re-arm (unplugged): still cycles none -> sec_charging,adb" 0 "usb: re-arm \(cable out,.*sys\.usb\.config none, then sec_charging,adb" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-rearm
+  [ "$(setprops)" = "sys.usb.config none|sys.usb.config sec_charging,adb|" ] && [ "$(prop init.svc.adbd)" = running ] && [ "$(prop sys.usb.ffs.ready)" = 1 ] &&
+    ok "usb re-arm (unplugged): replaces stale adbd even when unplugged" || bad "usb re-arm (unplugged)" "$(setprops)"
+  # sys.usb.config lost adb during system_server restart (sec_charging) while One UI had adb=1: falls back to saved config
+  cat > "$U/bin/settings" <<'SH'
+#!/bin/sh
+[ "$*" = 'get global adb_enabled' ] || exit 2
+cat "$ONEIOS_TEST_ROOT/.fake/adb-enabled"
+SH
+  chmod +x "$U/bin/settings"
+  echo 1 > "$U/.fake/adb-enabled"
+  setp sys.usb.config sec_charging; setp sys.usb.state sec_charging; rm -f "$U/log/setprop"
+  check "usb re-arm (config lost adb): falls back to One UI's saved config" 0 "falling back to One UI's 'sec_charging,adb'" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-rearm
+  [ "$(setprops)" = "sys.usb.config none|sys.usb.config sec_charging,adb|" ] && [ "$(prop sys.usb.state)" = sec_charging,adb ] &&
+    ok "usb re-arm (config lost adb): restored and re-armed sec_charging,adb" || bad "usb re-arm (fallback)" "$(setprops)"
+  # Gadget HAL phone (.fake/no-usb-init): clears ffs.ready on ctl.stop adbd, delays ffs.ready after ctl.start adbd,
+  # and verifies UDC stays unbound until fresh readiness returns.
+  setp sys.usb.config sec_charging,adb; setp sys.usb.state sec_charging,adb; setp init.svc.adbd running; setp sys.usb.ffs.ready 1
+  : > "$U/config/usb_gadget/g1/UDC"; touch "$U/.fake/no-usb-init"; rm -f "$U/log/setprop" "$U/.fake/premature-udc-bind"
+  echo 2 > "$U/.fake/delay-ffs-ready"
+  check "usb re-arm (HAL): stops and restarts adbd and binds UDC" 0 "usb: re-arm: UDC $CTRL written" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-rearm
+  [ "$(setprops)" = "sys.usb.config none|ctl.stop adbd|sys.usb.config sec_charging,adb|ctl.start adbd|" ] &&
+    [ ! -e "$U/.fake/delay-ffs-ready" ] && [ ! -e "$U/.fake/premature-udc-bind" ] &&
+    [ "$(prop sys.usb.ffs.ready)" = 1 ] && grep -qx "$CTRL" "$U/config/usb_gadget/g1/UDC" &&
+    ok "usb re-arm (HAL): explicit ctl.stop/ctl.start adbd and UDC bind waits for fresh ffs.ready" ||
+    bad "usb re-arm (HAL)" "$(setprops); delay=$(cat "$U/.fake/delay-ffs-ready" 2>/dev/null); prem=$(test -e "$U/.fake/premature-udc-bind" && echo yes || echo no); ffs=$(prop sys.usb.ffs.ready)"
+  # USB debugging OFF: does nothing
+  echo 0 > "$U/.fake/adb-enabled"
+  props; printf '%s\n' "sys.usb.config=sec_charging" "sys.usb.state=sec_charging" "persist.sys.usb.config=sec_charging" "sys.usb.controller=$CTRL" "init.svc.adbd=stopped" > "$U/props"
+  run_sw --usb-save > /dev/null 2>&1; rm -f "$U/log/setprop"
+  check "usb re-arm (adb off): does nothing" 0 "One UI has USB debugging disabled: nothing done" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-rearm
+  [ ! -e "$U/log/setprop" ] && ok "usb re-arm (adb off): no property set" || bad "usb re-arm (adb off)" "$(setprops)"
+  props; : > "$U/config/usb_gadget/g1/UDC"
+  run_sw --usb-save > /dev/null 2>&1
+  grep -qx 'adb=0' "$C/base/usb" &&
+    ok "usb save (adb off with stale gadget config): records USB debugging off" || bad "usb save (stale config)" "$(cat "$C/base/usb")"
+  check "usb restore (adb off with stale gadget config): leaves gadget alone" 0 "USB debugging was not enabled at the switch" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
+  check "usb re-arm (adb off with stale gadget config): does nothing" 0 "One UI has USB debugging disabled: nothing done" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-rearm
+  [ ! -e "$U/log/setprop" ] && [ ! -s "$U/config/usb_gadget/g1/UDC" ] &&
+    ok "usb re-arm (adb off with stale gadget config): no adbd restart or UDC bind" || bad "usb re-arm (stale config)" "$(setprops)"
+  # Model a timed-out SettingsProvider. Neither stale persist state nor partial output from the failed query enables adb.
+  cat > "$U/bin/timeout" <<'SH'
+#!/bin/sh
+[ "$*" = '3 settings get global adb_enabled' ] || exit 2
+touch "$ONEIOS_TEST_ROOT/.fake/settings-timed-out"
+echo 1
+exit 124
+SH
+  chmod +x "$U/bin/timeout"
+  echo 1 > "$U/.fake/adb-enabled"; setp sys.usb.config sec_charging; setp sys.usb.state sec_charging
+  check "usb re-arm (settings timed out): returns without reintroducing adb" 0 "USB debugging is unconfirmed: nothing done" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-rearm
+  [ -e "$U/.fake/settings-timed-out" ] && [ ! -e "$U/log/setprop" ] && [ ! -s "$U/config/usb_gadget/g1/UDC" ] &&
+    ok "usb re-arm (settings timed out): uses bounded read and discards failed output" || bad "usb re-arm (settings timeout)" "$(setprops)"
+  rm -f "$U/bin/timeout"
+
+  # Boot 36: the Samsung composite fails to bind even with ffs.ready=1.
+  # Run 18 deterministic ticks, enough for a third attempt if the budget broke.
+  cat > "$U/bin/sleep" <<'SH'
+#!/bin/sh
+[ "$1" = 3 ] || exit 0
+C=$ONEIOS_TEST_ROOT/data/local/tmp/oneios/control
+read -r ticks < "$C/ticks"
+echo "$((ticks + 1))" > "$C/ticks"
+if [ "$ticks" = 17 ]; then touch "$C/usb-watch.off"; fi
+SH
+  rm -f "$U/bin/settings" "$g/configs/b.1/f1"
+  mkdir -p "$g/functions"/{ffs.mtp,ss_acm.0,ss_mon.mtp}
+  ln -s "$g/functions/ffs.mtp" "$g/configs/b.1/f1"
+  ln -s "$g/functions/ss_acm.0" "$g/configs/b.1/f2"
+  ln -s "$g/functions/ffs.adb" "$g/configs/b.1/f3"
+  ln -s "$g/functions/ss_mon.mtp" "$g/configs/b.1/f4"
+  composite_case() {
+    props; echo "$1" > "$C/base/mode"; echo 0 > "$C/ticks"
+    rm -f "$C/usb-watch.off"
+    setp ro.product.model "${2:-SM-S928B}"; setp init.svc.zygote stopped
+    setp sys.usb.config sec_charging,adb; setp sys.usb.state sec_charging,adb
+    setp persist.sys.usb.config sec_charging,adb
+    run_sw --usb-save > /dev/null
+    : > "$g/UDC"; chmod a-w "$g/UDC"
+    printf 'not attached' > "$U/sys/class/udc/$CTRL/state"
+    touch "$U/.fake/blocked-composite"
+    timeout 10 env ONEIOS_TEST_ROOT="$U" sh "$SW" --usb-watch > "$U/composite.log" 2>&1 &&
+      grep -q 'ended (control/usb-watch.off)' "$U/composite.log" || bad "usb watcher: composite did not end"
+    rm -f "$U/.fake/blocked-composite"; chmod u+w "$g/UDC"
+  }
+  local normal='sys.usb.config none|sys.usb.config sec_charging,adb|'
+  composite_case hosted
+  [ "$(setprops)" = "$normal$normal" ] &&
+    ok "usb watcher: hosted never selects adb alone for failed Samsung composite" ||
+    bad "usb watcher: hosted composite" "$(setprops)"
+  touch "$C/../usb-mux.on"
+  composite_case takeover
+  [ "$(setprops)" = "$normal$normal" ] &&
+    ok "usb watcher: no adb-only fallback with native mux" || bad "usb watcher: mux composite" "$(setprops)"
+  rm -f "$C/../usb-mux.on"
+  composite_case takeover SM-S938B
+  [ "$(setprops)" = "$normal$normal" ] &&
+    ok "usb watcher: other models retain composite policy" || bad "usb watcher: wrong model" "$(setprops)"
+  ln -s "$g/functions/extra" "$g/configs/b.1/f5"
+  composite_case takeover
+  [ "$(setprops)" = "$normal$normal" ] &&
+    ok "usb watcher: additional function prevents adb-only fallback" || bad "usb watcher: extra function" "$(setprops)"
+  rm -f "$g/configs/b.1/f5"
+  composite_case takeover
+  [ "$(setprops)" = "${normal}sys.usb.config none|sys.usb.config adb|" ] &&
+    grep -q 'could not be written after the re-arm (EACCES)' "$U/composite.log" &&
+    ! grep -qF "$U/" "$U/composite.log" &&
+    grep -qx "$CTRL" "$g/UDC" && grep -qx 'config=sec_charging,adb' "$C/base/usb" &&
+    [ "$(prop persist.sys.usb.config)" = sec_charging,adb ] &&
+    ok "usb watcher: rejected Samsung rebind uses second slot for adb alone, preserves baseline" ||
+    bad "usb watcher: Samsung fallback" "$(setprops)"
+  check "usb return: restores Samsung composite after adb-only fallback" 0 "usb: sys.usb.config adb -> sec_charging,adb" \
+    env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
+  [ "$(prop sys.usb.state)" = sec_charging,adb ] && grep -qx "$CTRL" "$g/UDC" &&
+    ok "usb return: Samsung composite bound again" || bad "usb return: Samsung composite" "$(setprops)"
 
   # ---- the session's order, and no listing
   line() { grep -n -m1 -F -- "$2" "$1" | cut -d: -f1; }
@@ -171,6 +457,7 @@ SH
   d=$(line "$RT" 'step "[4/5]'); local e; e=$(line "$RT" 'setprop ctl.start zygote')
   [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ -n "$d" ] && [ -n "$e" ] && [ "$a" -lt "$b" ] && [ "$d" -lt "$c" ] && [ "$c" -lt "$e" ] &&
     ok "usb: the return ends the watcher in its first step and restores USB before One UI's zygote ($a < $b; $d < $c < $e)" || bad "usb: the return's order" "$a $b $c $d $e"
-  if grep -nE '(ls|find|du)[[:space:]][^#]*(udc|usb_gadget|power_supply)|/sys/class/udc/?\*|usb_gadget/g1/?\*|class/udc"?$' "$SW" "$RT"; then bad "usb: a listing of the UDCs or the gadget in the fork's scripts"
+  if grep -nHE '(^|[;|&()[:space:]])(ls|find|du)[[:space:]][^#]*(udc|usb_gadget|power_supply)|/sys/class/udc/?\*|usb_gadget/g1/?\*|class/udc"?$' "$SW" "$RT" |
+      grep -vE '^[^:]*:[0-9]+:[[:space:]]*#'; then bad "usb: a listing of the UDCs or the gadget in the fork's scripts"
   else ok "usb: the fork's scripts read the UDC by name only (no listing of /sys/class/udc or the gadget)"; fi
 }

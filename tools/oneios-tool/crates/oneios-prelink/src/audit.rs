@@ -97,7 +97,6 @@ fn leaf(image: &Image, va: u64) -> Option<Vec<u32>> {
 }
 
 struct Original<'a> {
-    raw: &'a [u8],
     sha256: String,
     top: Image<'a>,
     kernel: Image<'a>,
@@ -131,7 +130,7 @@ impl<'a> Original<'a> {
                 }
             }
         }
-        Ok(Original { raw, sha256: oneios_common::sha256_hex(raw), top, kernel, sites })
+        Ok(Original { sha256: oneios_common::sha256_hex(raw), top, kernel, sites })
     }
     fn is_function(&self, target: u64) -> bool {
         self.kernel.section(target).is_some_and(|s| s.segment == "__TEXT_EXEC")
@@ -167,7 +166,13 @@ impl<'a> Collection<'a> {
                 return hex(value);
             }
             let at = addresses[i - 1];
-            let names = symbols[&at].iter().map(String::as_str).collect::<BTreeSet<&str>>().into_iter().collect::<Vec<_>>().join("|");
+            let names = symbols[&at]
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<&str>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join("|");
             if at == value {
                 names
             } else {
@@ -259,7 +264,8 @@ fn callers(original: &Original, target_sites: &[u64]) -> Result<HashMap<u64, i12
                 for i in (0..code.len().saturating_sub(3)).step_by(4) {
                     let word = u32_at(code, i);
                     if word & 0x7c00_0000 == 0x1400_0000 {
-                        let t = (section.va + i as u64).wrapping_add((signed((word & 0x3ff_ffff) as u64, 26) * 4) as u64);
+                        let t =
+                            (section.va + i as u64).wrapping_add((signed((word & 0x3ff_ffff) as u64, 26) * 4) as u64);
                         if let Some(site) = stubs.get(&t) {
                             *counts.entry(*site).or_default() += 1;
                         }
@@ -327,7 +333,11 @@ pub fn run(args: Args) -> Result<bool> {
             stubbed.insert(unhex(text(entry, "original")?)?);
         }
     }
-    let stub_sites: Vec<u64> = found.values().filter(|e| e.bound.contains("stub") || e.bound.contains("unpaired")).flat_map(|e| e.sites.iter().copied()).collect();
+    let stub_sites: Vec<u64> = found
+        .values()
+        .filter(|e| e.bound.contains("stub") || e.bound.contains("unpaired"))
+        .flat_map(|e| e.sites.iter().copied())
+        .collect();
     let calls = callers(&original, &stub_sites)?;
     let mut counts = Counter::default();
     let (mut functions, mut data) = (Vec::new(), Vec::new());
@@ -339,7 +349,14 @@ pub fn run(args: Args) -> Result<bool> {
         let bound: Vec<&str> = entry.bound.iter().map(String::as_str).collect();
         let kexts: Vec<&str> = entry.kexts.iter().map(String::as_str).collect();
         let mut row = Value::dict();
-        row.set("bound", if bound.len() > 1 { Value::from(bound.iter().map(|b| b.to_string()).collect::<Vec<_>>()) } else { Value::str(bound[0]) });
+        row.set(
+            "bound",
+            if bound.len() > 1 {
+                Value::from(bound.iter().map(|b| b.to_string()).collect::<Vec<_>>())
+            } else {
+                Value::str(bound[0])
+            },
+        );
         row.set("kexts", kexts.iter().map(|k| k.to_string()).collect::<Vec<_>>());
         let place = format!(
             "{target:#x} ({}, {} kexts: {})",
@@ -359,14 +376,19 @@ pub fn run(args: Args) -> Result<bool> {
                 counts.add(bound, 1);
                 if let Some(want) = known.get(&target) {
                     let native = want.get("native").and_then(Value::as_str).unwrap_or("");
-                    if truthy(want.get("absent")) && bound == "stub" && !collection.by_name.contains_key(native.split('+').next().unwrap()) {
+                    if truthy(want.get("absent"))
+                        && bound == "stub"
+                        && !collection.by_name.contains_key(native.split('+').next().unwrap())
+                    {
                         counts.add("absent", 1); // this kernel has no such function (emit, "absent")
                         row.set("absent", want.get("absent").cloned().unwrap());
                         return;
                     }
                 }
                 if stubs.is_some() && !stubbed.contains(&target) {
-                    failures.push(format!("{place}: {bound} without a reason in the stub list; {callers} call sites in the kexts"));
+                    failures.push(format!(
+                        "{place}: {bound} without a reason in the stub list; {callers} call sites in the kexts"
+                    ));
                 }
                 return;
             }
@@ -376,7 +398,9 @@ pub fn run(args: Args) -> Result<bool> {
             }
             counts.add("paired", 1);
             if stubs.is_some() && stubbed.contains(&target) {
-                failures.push(format!("{place}: the stub list has it, but it is bound to {bound}: review it into the pairs"));
+                failures.push(format!(
+                    "{place}: the stub list has it, but it is bound to {bound}: review it into the pairs"
+                ));
                 return;
             }
             if pairs.is_none() {
@@ -415,16 +439,23 @@ pub fn run(args: Args) -> Result<bool> {
         let mut diff: IndexMap<&str, Vec<Value>> = IndexMap::new();
         for (target, entry) in &found {
             let Some(there) = theirs.get(target) else { continue };
-            let (mine, them) = (entry.bound.iter().next().unwrap().as_str(), there.bound.iter().next().unwrap().as_str());
+            let (mine, them) =
+                (entry.bound.iter().next().unwrap().as_str(), there.bound.iter().next().unwrap().as_str());
             let key = if paired(them) && (mine == "stub" || mine == "unpaired") {
                 "a"
             } else if (them == "stub" || them == "unpaired") && paired(mine) {
                 "b"
             } else if paired(them) && paired(mine) {
                 let (a, b) = (other.names(there.first_address()), collection.names(entry.first_address()));
-                let same_body = original.is_function(*target) && leaf(&original.kernel, *target).is_some() && leaf(&other.kernel, there.first_address()) == leaf(&collection.kernel, entry.first_address());
+                let same_body = original.is_function(*target)
+                    && leaf(&original.kernel, *target).is_some()
+                    && leaf(&other.kernel, there.first_address()) == leaf(&collection.kernel, entry.first_address());
                 if a.is_disjoint(&b) && mine != them {
-                    if same_body { "c-leaf" } else { "c" }
+                    if same_body {
+                        "c-leaf"
+                    } else {
+                        "c"
+                    }
                 } else {
                     continue;
                 }

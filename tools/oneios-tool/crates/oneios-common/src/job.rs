@@ -525,7 +525,13 @@ impl Progress {
         let now = now_ms();
         let next = self.inner.next_ms.load(Ordering::Relaxed);
         // one thread wins the slot and says the line
-        if now >= next && self.inner.next_ms.compare_exchange(next, now + PROGRESS_EVERY_MS, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        if now >= next
+            && self
+                .inner
+                .next_ms
+                .compare_exchange(next, now + PROGRESS_EVERY_MS, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
             self.emit();
         }
     }
@@ -709,14 +715,23 @@ pub enum Verdict {
 /// the hysteresis.
 pub fn verdict(limits: &Limits, r: &Reading, paused: Option<&str>) -> Verdict {
     if let Some([case_pause, case_stop, battery_pause, battery_stop]) = limits.thermal {
-        for (why, name, value, pause, stop) in [("case", "The phone's case", r.case, case_pause, case_stop), ("battery", "The battery", r.battery, battery_pause, battery_stop)] {
+        for (why, name, value, pause, stop) in [
+            ("case", "The phone's case", r.case, case_pause, case_stop),
+            ("battery", "The battery", r.battery, battery_pause, battery_stop),
+        ] {
             let Some(value) = value else { continue };
             if value >= stop {
                 return Verdict::Stop(Stop::Heat(format!("{name} is at {value:.1} C (the limit is {stop:.1} C): stopped. Let the phone cool down, then start again")));
             }
             let limit = if paused == Some(why) { pause - HYSTERESIS } else { pause };
             if value >= limit {
-                return Verdict::Pause(why, format!("{name} is at {value:.1} C (the limit is {pause:.1} C): paused until it is below {:.1} C", pause - HYSTERESIS));
+                return Verdict::Pause(
+                    why,
+                    format!(
+                        "{name} is at {value:.1} C (the limit is {pause:.1} C): paused until it is below {:.1} C",
+                        pause - HYSTERESIS
+                    ),
+                );
             }
         }
     }
@@ -767,7 +782,8 @@ pub fn check() -> Result<(), Stop> {
     loop {
         let now = now_ms();
         let next = GATE_NEXT_MS.load(Ordering::Relaxed);
-        let mine = now >= next && GATE_NEXT_MS.compare_exchange(next, now + GATE_EVERY_MS, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+        let mine = now >= next
+            && GATE_NEXT_MS.compare_exchange(next, now + GATE_EVERY_MS, Ordering::SeqCst, Ordering::SeqCst).is_ok();
         let mut said: Option<(&'static str, &'static str, String, Reading)> = None;
         let paused = {
             let mut g = gate().lock().unwrap();
@@ -853,7 +869,10 @@ mod tests {
         put(&root, BATTERY_TEMP_FILE, "331\n");
         put(&root, BATTERY_LEVEL_FILE, "57\n");
         put(&root, BATTERY_STATUS_FILE, "Discharging\n");
-        assert_eq!(read_heat(r), Reading { case: Some(36.2), battery: Some(33.1), level: Some(57), charging: Some(false) });
+        assert_eq!(
+            read_heat(r),
+            Reading { case: Some(36.2), battery: Some(33.1), level: Some(57), charging: Some(false) }
+        );
         // lrp, Samsung's case sensor, comes before the board thermistor
         put(&root, CASE_FILE, "401\n");
         assert_eq!(read_heat(r).case, Some(40.1));
@@ -868,15 +887,26 @@ mod tests {
     #[test]
     fn the_limits_pause_stop_and_hold() {
         let limits = Limits { root: String::new(), thermal: Some(THERMAL_DEFAULT), battery_min: 10 };
-        let at = |case: f64, battery: f64| Reading { case: Some(case), battery: Some(battery), level: Some(80), charging: Some(false) };
+        let at = |case: f64, battery: f64| Reading {
+            case: Some(case),
+            battery: Some(battery),
+            level: Some(80),
+            charging: Some(false),
+        };
         assert_eq!(verdict(&limits, &at(43.9, 30.0), None), Verdict::Go);
-        assert!(matches!(verdict(&limits, &at(44.0, 30.0), None), Verdict::Pause("case", text) if text.contains("44.0 C") && text.contains("below 42.0 C")));
+        assert!(
+            matches!(verdict(&limits, &at(44.0, 30.0), None), Verdict::Pause("case", text) if text.contains("44.0 C") && text.contains("below 42.0 C"))
+        );
         // paused: 43.0 C holds (off below 42), 41.9 C goes on
         assert!(matches!(verdict(&limits, &at(43.0, 30.0), Some("case")), Verdict::Pause("case", _)));
         assert_eq!(verdict(&limits, &at(41.9, 30.0), Some("case")), Verdict::Go);
-        assert!(matches!(verdict(&limits, &at(46.0, 30.0), None), Verdict::Stop(Stop::Heat(text)) if text.contains("46.0 C")));
+        assert!(
+            matches!(verdict(&limits, &at(46.0, 30.0), None), Verdict::Stop(Stop::Heat(text)) if text.contains("46.0 C"))
+        );
         assert!(matches!(verdict(&limits, &at(30.0, 45.2), None), Verdict::Pause("battery", _)));
-        assert!(matches!(verdict(&limits, &at(30.0, 50.0), None), Verdict::Stop(Stop::Heat(text)) if text.starts_with("The battery")));
+        assert!(
+            matches!(verdict(&limits, &at(30.0, 50.0), None), Verdict::Stop(Stop::Heat(text)) if text.starts_with("The battery"))
+        );
         // the battery's level counts only when it is not charging
         let low = Reading { case: Some(30.0), battery: Some(30.0), level: Some(9), charging: Some(false) };
         assert!(matches!(verdict(&limits, &low, None), Verdict::Stop(Stop::Battery(text)) if text.contains("9 %")));
@@ -894,7 +924,11 @@ mod tests {
         put(&root, CASE_FILE, "445\n");
         put(&root, BATTERY_TEMP_FILE, "300\n");
         clear_cancel();
-        set_limits(Some(Limits { root: root.to_str().unwrap().to_string(), thermal: Some(THERMAL_DEFAULT), battery_min: 0 }));
+        set_limits(Some(Limits {
+            root: root.to_str().unwrap().to_string(),
+            thermal: Some(THERMAL_DEFAULT),
+            battery_min: 0,
+        }));
         let cool = root.clone();
         let cooler = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
@@ -923,7 +957,11 @@ mod tests {
         let root = sys("cancel");
         put(&root, CASE_FILE, "450\n");
         clear_cancel();
-        set_limits(Some(Limits { root: root.to_str().unwrap().to_string(), thermal: Some(THERMAL_DEFAULT), battery_min: 0 }));
+        set_limits(Some(Limits {
+            root: root.to_str().unwrap().to_string(),
+            thermal: Some(THERMAL_DEFAULT),
+            battery_min: 0,
+        }));
         let stopper = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(300));
             cancel();
@@ -961,7 +999,10 @@ mod tests {
         assert!(!resume(|_| panic!("it is not paused")));
         let (held, took) = waiter.join().unwrap();
         assert_eq!(held, Ok(true));
-        assert!(took >= Duration::from_millis(100) && took < Duration::from_secs(1), "the resume's bell, not a poll: {took:?}");
+        assert!(
+            took >= Duration::from_millis(100) && took < Duration::from_secs(1),
+            "the resume's bell, not a poll: {took:?}"
+        );
         assert_eq!(resumes(), before + 1);
         assert!(count_live(5, || ()));
         assert_eq!(progress.done(), 15);

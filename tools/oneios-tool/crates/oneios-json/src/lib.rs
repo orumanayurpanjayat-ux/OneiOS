@@ -101,7 +101,9 @@ fn parse_path(path: &str) -> Result<Vec<Seg>> {
             bail!("path {path:?}: an empty segment");
         }
         if let Some(open) = raw.find('[') {
-            let inner = raw[open + 1..].strip_suffix(']').ok_or_else(|| anyhow!("path {path:?}: {raw:?} has no ']' at its end"))?;
+            let inner = raw[open + 1..]
+                .strip_suffix(']')
+                .ok_or_else(|| anyhow!("path {path:?}: {raw:?} has no ']' at its end"))?;
             let (field, text) = inner.split_once('=').ok_or_else(|| anyhow!("path {path:?}: {raw:?}: [FIELD=TEXT]"))?;
             out.push(Seg::Select { key: raw[..open].to_string(), field: field.to_string(), text: text.to_string() });
         } else if let Ok(n) = raw.parse::<usize>() {
@@ -252,7 +254,8 @@ pub fn read(file: &str) -> Result<Value> {
     } else {
         text = std::fs::read_to_string(file).with_context(|| file.to_string())?;
     }
-    serde_json::from_str(&text).with_context(|| format!("{}: not JSON", if file == "-" { "standard input" } else { file }))
+    serde_json::from_str(&text)
+        .with_context(|| format!("{}: not JSON", if file == "-" { "standard input" } else { file }))
 }
 
 fn write(file: &str, v: &Value) -> Result<()> {
@@ -321,7 +324,12 @@ fn run(command: Command) -> Result<i32> {
         }
         Command::Set { string, file, path, value } => {
             let mut doc = read(&file)?;
-            let new = if string { Value::String(value) } else { serde_json::from_str(&value).with_context(|| format!("VALUE {value:?}: not JSON (--string for a string)"))? };
+            let new = if string {
+                Value::String(value)
+            } else {
+                serde_json::from_str(&value)
+                    .with_context(|| format!("VALUE {value:?}: not JSON (--string for a string)"))?
+            };
             if set(&mut doc, &path, &new)? == 0 {
                 eprintln!("oneios-tool json: {file}: nothing at {path:?} to set");
                 return Ok(1);

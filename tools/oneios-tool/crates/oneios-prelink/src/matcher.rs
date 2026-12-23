@@ -93,7 +93,9 @@ pub fn reviewed_records(xnuprelink: &Path, kernelcache_sha256: &str, entry: &str
     for path in fixtures(xnuprelink)? {
         let record = json::load(&path)?;
         let pinned = record.get("inputs").ok_or_else(|| anyhow!("{}: no inputs", path.display()))?;
-        if pinned.get("kernelcache_sha256").and_then(Value::as_str) == Some(kernelcache_sha256) && pinned.get("entry").and_then(Value::as_str) == Some(entry) {
+        if pinned.get("kernelcache_sha256").and_then(Value::as_str) == Some(kernelcache_sha256)
+            && pinned.get("entry").and_then(Value::as_str) == Some(entry)
+        {
             out.push(record);
         }
     }
@@ -152,15 +154,29 @@ fn within(ranges: &[(u64, u64)], address: u64) -> bool {
 
 impl<'a> Side<'a> {
     pub fn new(image: Image<'a>, fixups: Arc<Fixups>, mapped: Vec<(u64, u64)>) -> Result<Side<'a>> {
-        let execs: Vec<_> = image.segments.iter().filter(|s| EXEC_SEGMENTS.contains(&s.name.as_str()) && s.size != 0).collect();
+        let execs: Vec<_> =
+            image.segments.iter().filter(|s| EXEC_SEGMENTS.contains(&s.name.as_str()) && s.size != 0).collect();
         let exec_ranges: Vec<(u64, u64)> = execs.iter().map(|s| (s.va, s.va + s.size)).collect();
-        let backed: Vec<(u64, u64)> = execs.iter().filter(|s| s.filesize != 0).map(|s| (s.va, s.va + s.filesize)).collect();
-        let starts: Vec<u64> = image.function_starts()?.into_iter().filter(|a| within(&exec_ranges, *a)).collect::<BTreeSet<u64>>().into_iter().collect();
+        let backed: Vec<(u64, u64)> =
+            execs.iter().filter(|s| s.filesize != 0).map(|s| (s.va, s.va + s.filesize)).collect();
+        let starts: Vec<u64> = image
+            .function_starts()?
+            .into_iter()
+            .filter(|a| within(&exec_ranges, *a))
+            .collect::<BTreeSet<u64>>()
+            .into_iter()
+            .collect();
         let scanned: Vec<Option<(u64, Func, Body, Vec<u64>)>> = (0..starts.len())
             .into_par_iter()
             .map(|index| -> Result<Option<(u64, Func, Body, Vec<u64>)>> {
                 let start = starts[index];
-                let mut end = exec_ranges.iter().filter(|(b, e)| *b <= start && start < *e).map(|r| r.1).chain(starts.get(index + 1).copied()).min().unwrap();
+                let mut end = exec_ranges
+                    .iter()
+                    .filter(|(b, e)| *b <= start && start < *e)
+                    .map(|r| r.1)
+                    .chain(starts.get(index + 1).copied())
+                    .min()
+                    .unwrap();
                 for (b, e) in &backed {
                     if *b <= start && start < *e {
                         end = end.min(*e);
@@ -200,7 +216,8 @@ impl<'a> Side<'a> {
             })
             .collect::<Result<Vec<_>>>()?;
         let (mut functions, mut checked) = (IndexMap::new(), HashMap::new());
-        let (mut callees, mut callers): (HashMap<u64, BTreeSet<u64>>, HashMap<u64, BTreeSet<u64>>) = (HashMap::new(), HashMap::new());
+        let (mut callees, mut callers): (HashMap<u64, BTreeSet<u64>>, HashMap<u64, BTreeSet<u64>>) =
+            (HashMap::new(), HashMap::new());
         for (start, func, check, targets) in scanned.into_iter().flatten() {
             for target in targets {
                 if within(&exec_ranges, target) {
@@ -225,7 +242,11 @@ impl<'a> Side<'a> {
                 }
             }
         }
-        let named_functions = names.into_iter().filter(|(_, (_, several))| !several).map(|(name, (address, _))| (name.to_string(), address)).collect();
+        let named_functions = names
+            .into_iter()
+            .filter(|(_, (_, several))| !several)
+            .map(|(name, (address, _))| (name.to_string(), address))
+            .collect();
         let mut string_owners: IndexMap<String, BTreeSet<u64>> = IndexMap::new();
         for (start, func) in &functions {
             for text in &func.strings {
@@ -242,7 +263,23 @@ impl<'a> Side<'a> {
                 uses.entry(fix.target).or_default().push(*site);
             }
         }
-        Ok(Side { image, fixups, mapped, exec_ranges, starts, functions, checked, callees, callers, symbol_names, symbol_addrs, named_functions, string_owners, diversity, uses })
+        Ok(Side {
+            image,
+            fixups,
+            mapped,
+            exec_ranges,
+            starts,
+            functions,
+            checked,
+            callees,
+            callers,
+            symbol_names,
+            symbol_addrs,
+            named_functions,
+            string_owners,
+            diversity,
+            uses,
+        })
     }
 
     fn in_exec(&self, address: u64) -> bool {
@@ -252,7 +289,9 @@ impl<'a> Side<'a> {
         within(&self.mapped, address)
     }
     fn of(&self, address: u64) -> Result<&Func> {
-        self.functions.get(&address).ok_or_else(|| anyhow!("{address:#x} is paired but is not a scanned function (Python's KeyError)"))
+        self.functions
+            .get(&address)
+            .ok_or_else(|| anyhow!("{address:#x} is paired but is not a scanned function (Python's KeyError)"))
     }
     fn callees(&self, address: u64) -> &BTreeSet<u64> {
         self.callees.get(&address).unwrap_or(&EMPTY)
@@ -340,7 +379,11 @@ fn pure_leaf(side: &Side, start: u64) -> Result<Option<Vec<u32>>> {
     let Some(func) = side.functions.get(&start) else { return Ok(None) };
     let count = (func.end - start) / 4;
     let raw = side.image.read_of(start, count * 4)?;
-    let words: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).filter(|w| !PURE_LEAF_SKIP.contains(w)).collect();
+    let words: Vec<u32> = raw
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .filter(|w| !PURE_LEAF_SKIP.contains(w))
+        .collect();
     for (index, word) in words.iter().take(8).enumerate() {
         if PURE_LEAF_RET.contains(word) {
             return Ok(Some(words[..=index].to_vec()));
@@ -369,13 +412,16 @@ impl<'s, 'a> Matcher<'s, 'a> {
             return 0;
         }
         if self.native.names(native).iter().any(|name| name.contains(".cold.")) {
-            if let (Some(left), Some(right)) = (self.original.functions.get(&orig), self.native.functions.get(&native)) {
+            if let (Some(left), Some(right)) = (self.original.functions.get(&orig), self.native.functions.get(&native))
+            {
                 if left.body.digest != right.body.digest {
                     return 0;
                 }
             }
         }
-        if self.pairs.contains_key(&orig) || self.reverse.contains_key(&native) && !matches!(how, "vtable" | "reviewed" | "metaclass-getter") {
+        if self.pairs.contains_key(&orig)
+            || self.reverse.contains_key(&native) && !matches!(how, "vtable" | "reviewed" | "metaclass-getter")
+        {
             let mut c = Value::dict();
             c.set("kind", "double-bind");
             c.set("orig", hex(orig));
@@ -455,10 +501,22 @@ impl<'s, 'a> Matcher<'s, 'a> {
                 if pairs[&right] <= pairs[&left] {
                     continue;
                 }
-                let (a, b) = (original.starts.partition_point(|s| *s <= left), original.starts.partition_point(|s| *s < right));
-                let gap: Vec<u64> = original.starts[a..b.max(a)].iter().copied().filter(|o| !pairs.contains_key(o) && original.functions.contains_key(o)).collect();
-                let (a, b) = (reference.starts.partition_point(|s| *s <= pairs[&left]), reference.starts.partition_point(|s| *s < pairs[&right]));
-                let fill: Vec<u64> = reference.starts[a..b.max(a)].iter().copied().filter(|n| !reverse.contains(n) && reference.functions.contains_key(n)).collect();
+                let (a, b) =
+                    (original.starts.partition_point(|s| *s <= left), original.starts.partition_point(|s| *s < right));
+                let gap: Vec<u64> = original.starts[a..b.max(a)]
+                    .iter()
+                    .copied()
+                    .filter(|o| !pairs.contains_key(o) && original.functions.contains_key(o))
+                    .collect();
+                let (a, b) = (
+                    reference.starts.partition_point(|s| *s <= pairs[&left]),
+                    reference.starts.partition_point(|s| *s < pairs[&right]),
+                );
+                let fill: Vec<u64> = reference.starts[a..b.max(a)]
+                    .iter()
+                    .copied()
+                    .filter(|n| !reverse.contains(n) && reference.functions.contains_key(n))
+                    .collect();
                 if gap.is_empty() || fill.is_empty() || gap.len() * fill.len() > 40000 {
                     continue;
                 }
@@ -476,7 +534,8 @@ impl<'s, 'a> Matcher<'s, 'a> {
                 let mut table = vec![vec![0u32; fill.len() + 1]; gap.len() + 1];
                 for i in (0..gap.len()).rev() {
                     for j in (0..fill.len()).rev() {
-                        table[i][j] = if close(i, j) { table[i + 1][j + 1] + 1 } else { table[i + 1][j].max(table[i][j + 1]) };
+                        table[i][j] =
+                            if close(i, j) { table[i + 1][j + 1] + 1 } else { table[i + 1][j].max(table[i][j + 1]) };
                     }
                 }
                 let (mut i, mut j) = (0, 0);
@@ -512,7 +571,10 @@ impl<'s, 'a> Matcher<'s, 'a> {
                 if !t0.is_empty() && !t1.is_empty() && t0 != t1 {
                     continue;
                 }
-                if (agree != 0 && miss * 4 <= agree) || (equal && agree == 0 && miss == 0 && exact) || (!t0.is_empty() && t0 == t1 && miss == 0) {
+                if (agree != 0 && miss * 4 <= agree)
+                    || (equal && agree == 0 && miss == 0 && exact)
+                    || (!t0.is_empty() && t0 == t1 && miss == 0)
+                {
                     checked.insert(orig, r);
                 }
             }
@@ -544,7 +606,13 @@ impl<'s, 'a> Matcher<'s, 'a> {
         Ok(bound)
     }
 
-    fn reference_data(&self, reference: &Side, pairing: &Pairing, targets: &BTreeSet<u64>, known: &mut Known) -> Result<usize> {
+    fn reference_data(
+        &self,
+        reference: &Side,
+        pairing: &Pairing,
+        targets: &BTreeSet<u64>,
+        known: &mut Known,
+    ) -> Result<usize> {
         let pairs: HashMap<u64, u64> = pairing.data.iter().copied().collect();
         let anchors: Vec<u64> = pairing.data.iter().map(|d| d.0).collect();
         let mut natives: HashMap<&str, BTreeSet<u64>> = HashMap::new();
@@ -572,7 +640,10 @@ impl<'s, 'a> Matcher<'s, 'a> {
                         continue;
                     }
                     let r = pairs[&low] + target - low;
-                    if index < anchors.len() && anchors[index] - target < 0x10000 && pairs[&anchors[index]] as i128 - r as i128 != (anchors[index] - target) as i128 {
+                    if index < anchors.len()
+                        && anchors[index] - target < 0x10000
+                        && pairs[&anchors[index]] as i128 - r as i128 != (anchors[index] - target) as i128
+                    {
                         continue;
                     }
                     r
@@ -609,7 +680,11 @@ impl<'s, 'a> Matcher<'s, 'a> {
                 continue;
             }
             let Some(fix) = self.original.fixups.get(&target) else { continue };
-            let native_object = if self.original.in_exec(fix.target) { self.paired(fix.target) } else { objects.get(&fix.target).copied() };
+            let native_object = if self.original.in_exec(fix.target) {
+                self.paired(fix.target)
+            } else {
+                objects.get(&fix.target).copied()
+            };
             if let Some(slots) = native_object.and_then(|n| pointed.get(&n)) {
                 if slots.len() == 1 {
                     known.insert(target, (*slots.iter().next().unwrap(), "slot"));
@@ -679,8 +754,14 @@ impl<'s, 'a> Matcher<'s, 'a> {
         let mut votes: IndexMap<u64, IndexMap<u64, usize>> = IndexMap::new();
         for (&orig, &(native, _)) in known.iter() {
             for offset in (0..0x100).step_by(8) {
-                if let (Some(left), Some(right)) = (self.original.fixups.get(&(orig + offset)), self.native.fixups.get(&(native + offset))) {
-                    if targets.contains(&left.target) && !known.contains_key(&left.target) && !self.original.in_exec(left.target) && !self.native.in_exec(right.target) {
+                if let (Some(left), Some(right)) =
+                    (self.original.fixups.get(&(orig + offset)), self.native.fixups.get(&(native + offset)))
+                {
+                    if targets.contains(&left.target)
+                        && !known.contains_key(&left.target)
+                        && !self.original.in_exec(left.target)
+                        && !self.native.in_exec(right.target)
+                    {
                         *votes.entry(left.target).or_default().entry(right.target).or_default() += 1;
                     }
                 }
@@ -753,11 +834,17 @@ impl<'s, 'a> Matcher<'s, 'a> {
                 }
                 let text = entry.get("original").and_then(Value::as_str).unwrap_or("");
                 let orig = unhex(text)?;
-                let Some(func) = self.original.functions.get(&orig) else { bail!("Reviewed function is absent: {text}") };
-                if Some(sha256_hex(self.original.image.read_of(orig, func.end - orig)?).as_str()) != entry.get("original_sha256").and_then(Value::as_str) {
+                let Some(func) = self.original.functions.get(&orig) else {
+                    bail!("Reviewed function is absent: {text}")
+                };
+                if Some(sha256_hex(self.original.image.read_of(orig, func.end - orig)?).as_str())
+                    != entry.get("original_sha256").and_then(Value::as_str)
+                {
                     bail!("Reviewed function bytes changed: {text}");
                 }
-                if let Some(native) = entry.get("native_symbol").and_then(Value::as_str).and_then(|n| self.native.named_functions.get(n)) {
+                if let Some(native) =
+                    entry.get("native_symbol").and_then(Value::as_str).and_then(|n| self.native.named_functions.get(n))
+                {
                     added += self.bind(orig, *native, "reviewed");
                 }
             }
@@ -778,7 +865,12 @@ impl<'s, 'a> Matcher<'s, 'a> {
                 if !truthy(entry.get("evidence")) {
                     bail!("Reviewed data requires recorded evidence");
                 }
-                if let Some(found) = entry.get("native_symbol").and_then(Value::as_str).and_then(|n| names.get(n)).filter(|f| f.len() == 1) {
+                if let Some(found) = entry
+                    .get("native_symbol")
+                    .and_then(Value::as_str)
+                    .and_then(|n| names.get(n))
+                    .filter(|f| f.len() == 1)
+                {
                     let addend = entry.get("addend").and_then(Value::as_int).unwrap_or(0);
                     let orig = unhex(entry.get("original").and_then(Value::as_str).unwrap_or(""))?;
                     known.insert(orig, ((*found.iter().next().unwrap() as i128 + addend) as u64, "reviewed"));
@@ -862,7 +954,10 @@ impl<'s, 'a> Matcher<'s, 'a> {
     fn comparable(&self, orig: u64, native: u64) -> Result<(&'s Body, &'s Body)> {
         let (left, right) = (&self.original.of(orig)?.body, &self.native.of(native)?.body);
         if left.digest != right.digest {
-            return Ok((self.original.checked.get(&orig).unwrap_or(left), self.native.checked.get(&native).unwrap_or(right)));
+            return Ok((
+                self.original.checked.get(&orig).unwrap_or(left),
+                self.native.checked.get(&native).unwrap_or(right),
+            ));
         }
         Ok((left, right))
     }
@@ -872,8 +967,10 @@ impl<'s, 'a> Matcher<'s, 'a> {
         let mut index: HashMap<(Vec<u64>, Vec<u64>), Vec<u64>> = HashMap::new();
         for native in self.native.functions.keys() {
             if !self.reverse.contains_key(native) {
-                let out: Vec<u64> = self.native.callees(*native).iter().copied().filter(|n| self.reverse.contains_key(n)).collect();
-                let incoming: Vec<u64> = self.native.callers(*native).iter().copied().filter(|n| self.reverse.contains_key(n)).collect();
+                let out: Vec<u64> =
+                    self.native.callees(*native).iter().copied().filter(|n| self.reverse.contains_key(n)).collect();
+                let incoming: Vec<u64> =
+                    self.native.callers(*native).iter().copied().filter(|n| self.reverse.contains_key(n)).collect();
                 index.entry((out, incoming)).or_default().push(*native);
             }
         }
@@ -888,7 +985,11 @@ impl<'s, 'a> Matcher<'s, 'a> {
                 continue;
             }
             let Some(found) = index.get(&(out.into_iter().collect(), incoming.into_iter().collect())) else { continue };
-            let candidates: Vec<u64> = if found.len() > 1 { found.iter().copied().filter(|n| self.native.functions[n].body.digest == func.body.digest).collect() } else { found.clone() };
+            let candidates: Vec<u64> = if found.len() > 1 {
+                found.iter().copied().filter(|n| self.native.functions[n].body.digest == func.body.digest).collect()
+            } else {
+                found.clone()
+            };
             if candidates.len() == 1 {
                 proposals.push((*orig, candidates[0]));
                 *claimed.entry(candidates[0]).or_default() += 1;
@@ -915,7 +1016,11 @@ impl<'s, 'a> Matcher<'s, 'a> {
                 if offset != native_offset {
                     break;
                 }
-                if !self.original.in_exec(address) && !self.native.in_exec(native_address) && self.original.in_mapped(address) && self.native.in_mapped(native_address) {
+                if !self.original.in_exec(address)
+                    && !self.native.in_exec(native_address)
+                    && self.original.in_mapped(address)
+                    && self.native.in_mapped(native_address)
+                {
                     votes.entry(address).or_default().insert(native_address, ());
                 }
             }
@@ -973,7 +1078,8 @@ impl<'s, 'a> Matcher<'s, 'a> {
             if self.pairs.contains_key(orig) {
                 continue;
             }
-            let anchors: BTreeSet<u64> = func.body.refs.iter().filter_map(|(_, address)| known.get(address).map(|k| k.0)).collect();
+            let anchors: BTreeSet<u64> =
+                func.body.refs.iter().filter_map(|(_, address)| known.get(address).map(|k| k.0)).collect();
             if anchors.len() < 2 {
                 continue;
             }
@@ -986,7 +1092,8 @@ impl<'s, 'a> Matcher<'s, 'a> {
                 });
             }
             let mut candidates = candidates.unwrap();
-            let calls: BTreeSet<u64> = self.original.callees(*orig).iter().filter(|t| *t != orig).filter_map(|t| self.paired(*t)).collect();
+            let calls: BTreeSet<u64> =
+                self.original.callees(*orig).iter().filter(|t| *t != orig).filter_map(|t| self.paired(*t)).collect();
             if candidates.len() > 1 && !calls.is_empty() {
                 candidates.retain(|n| calls.is_subset(self.native.callees(*n)));
             }
@@ -1072,7 +1179,9 @@ impl<'s, 'a> Matcher<'s, 'a> {
         let mut votes: IndexMap<u64, BTreeSet<u64>> = IndexMap::new();
         let mut identified = HashSet::new();
         for (&orig, &(native, how)) in known {
-            if !matches!(how, "refs" | "vtable-layout" | "vtable-user" | "metaclass-vtable") || !self.native.names(native).iter().any(|n| n.starts_with("__ZTV")) {
+            if !matches!(how, "refs" | "vtable-layout" | "vtable-user" | "metaclass-vtable")
+                || !self.native.names(native).iter().any(|n| n.starts_with("__ZTV"))
+            {
                 continue;
             }
             let zero = |side: &Side, a: u64| side.zero16(a).ok_or_else(|| anyhow!("Unbacked address {a:#x}"));
@@ -1080,7 +1189,8 @@ impl<'s, 'a> Matcher<'s, 'a> {
                 continue;
             }
             let (left, right) = (vtable_slots(self.original, orig), vtable_slots(self.native, native));
-            if left.len() < 2 || left.len() != right.len() || left.iter().zip(&right).any(|(a, b)| a.meta() != b.meta()) {
+            if left.len() < 2 || left.len() != right.len() || left.iter().zip(&right).any(|(a, b)| a.meta() != b.meta())
+            {
                 continue;
             }
             for (a, b) in left.iter().zip(&right) {
@@ -1143,7 +1253,8 @@ impl<'s, 'a> Matcher<'s, 'a> {
             anchors.sort_by_key(|row| self.original.uses(row.1).len());
             let mut candidates: Option<BTreeSet<u64>> = None;
             for (offset, orig) in &anchors {
-                let locations: BTreeSet<u64> = self.original.uses(*orig).iter().map(|site| site.wrapping_sub(*offset)).collect();
+                let locations: BTreeSet<u64> =
+                    self.original.uses(*orig).iter().map(|site| site.wrapping_sub(*offset)).collect();
                 let next = match candidates {
                     None => locations,
                     Some(c) => c.intersection(&locations).copied().collect(),
@@ -1156,7 +1267,10 @@ impl<'s, 'a> Matcher<'s, 'a> {
             }
             let mut qualified = Vec::new();
             for orig in candidates.unwrap_or_default() {
-                if known.contains_key(&orig) || !self.original.in_mapped(orig) || self.original.zero16(orig) != Some(true) {
+                if known.contains_key(&orig)
+                    || !self.original.in_mapped(orig)
+                    || self.original.zero16(orig) != Some(true)
+                {
                     continue;
                 }
                 let left = vtable_slots(self.original, orig);
@@ -1184,11 +1298,19 @@ impl<'s, 'a> Matcher<'s, 'a> {
             if !matches!(how, "string" | "vtable" | "reviewed" | "reference-shape") {
                 continue;
             }
-            let (Some(left), Some(right)) = (self.original.functions.get(&orig), self.native.functions.get(&native)) else { continue };
+            let (Some(left), Some(right)) = (self.original.functions.get(&orig), self.native.functions.get(&native))
+            else {
+                continue;
+            };
             let mut native_tables: IndexMap<u64, Vec<(bool, u8, u16, bool)>> = IndexMap::new();
             for (_, address) in &right.body.refs {
-                let names: Vec<&String> = self.native.names(*address).iter().filter(|n| n.starts_with("__ZTV")).collect();
-                if names.is_empty() || !names.iter().any(|name| self.native.names(native).iter().any(|method| method.contains(&name[5..]))) {
+                let names: Vec<&String> =
+                    self.native.names(*address).iter().filter(|n| n.starts_with("__ZTV")).collect();
+                if names.is_empty()
+                    || !names
+                        .iter()
+                        .any(|name| self.native.names(native).iter().any(|method| method.contains(&name[5..])))
+                {
                     continue;
                 }
                 let slots = vtable_slots(self.native, *address);
@@ -1207,7 +1329,8 @@ impl<'s, 'a> Matcher<'s, 'a> {
                 }
             }
             for (address, signature) in &native_tables {
-                let candidates: Vec<u64> = original_tables.iter().filter(|(_, s)| *s == signature).map(|(a, _)| *a).collect();
+                let candidates: Vec<u64> =
+                    original_tables.iter().filter(|(_, s)| *s == signature).map(|(a, _)| *a).collect();
                 if candidates.len() == 1 && native_tables.values().filter(|s| *s == signature).count() == 1 {
                     votes.entry(candidates[0]).or_default().insert(*address);
                 }
@@ -1240,7 +1363,12 @@ impl<'s, 'a> Matcher<'s, 'a> {
             let right = vtable_slots(self.native, native);
             for (index, pointer) in right.iter().enumerate() {
                 let method = pointer.target;
-                if !self.native.names(method).iter().any(|name| name.contains("12getMetaClassEv") && table_names.iter().any(|cls| name.contains(cls))) {
+                if !self
+                    .native
+                    .names(method)
+                    .iter()
+                    .any(|name| name.contains("12getMetaClassEv") && table_names.iter().any(|cls| name.contains(cls)))
+                {
                     continue;
                 }
                 for &orig_method in by_native.get(&method).map_or(&[][..], Vec::as_slice) {
@@ -1252,7 +1380,12 @@ impl<'s, 'a> Matcher<'s, 'a> {
                     if known.get(&original_meta).map(|k| k.0) != Some(native_meta) {
                         continue;
                     }
-                    if !self.native.names(native_meta).iter().any(|name| name.contains("10gMetaClassE") && table_names.iter().any(|cls| name.contains(cls))) {
+                    if !self
+                        .native
+                        .names(native_meta)
+                        .iter()
+                        .any(|name| name.contains("10gMetaClassE") && table_names.iter().any(|cls| name.contains(cls)))
+                    {
                         continue;
                     }
                     // Python iterates a set of sites here, and each site that qualifies appends a data pair: the
@@ -1283,7 +1416,9 @@ impl<'s, 'a> Matcher<'s, 'a> {
                 continue;
             }
             let address = body.refs[0].1;
-            if !self.native.names(*n).iter().any(|name| name.ends_with("12getMetaClassEv")) || !self.native.names(address).iter().any(|name| name.ends_with("10gMetaClassE")) {
+            if !self.native.names(*n).iter().any(|name| name.ends_with("12getMetaClassEv"))
+                || !self.native.names(address).iter().any(|name| name.ends_with("10gMetaClassE"))
+            {
                 continue;
             }
             getters.entry((address, body.digest, body.length)).or_default().insert(*n);
@@ -1328,19 +1463,20 @@ fn counter<'x>(items: impl Iterator<Item = &'x str>) -> Value {
 
 /// `{v} {k}` of a dict of counts, sorted by key and joined with ", ".
 fn by_method(value: &Value) -> String {
-    let mut items: Vec<(&str, i128)> = value.as_dict().unwrap().iter().map(|(k, v)| (k.as_str(), v.as_int().unwrap())).collect();
+    let mut items: Vec<(&str, i128)> =
+        value.as_dict().unwrap().iter().map(|(k, v)| (k.as_str(), v.as_int().unwrap())).collect();
     items.sort();
     items.iter().map(|(k, v)| format!("{v} {k}")).collect::<Vec<_>>().join(", ")
 }
 
 /// Python's repr of a dict of counts.
 pub fn repr_counts(value: &Value) -> String {
-    let items: Vec<String> = value.as_dict().unwrap().iter().map(|(k, v)| format!("'{k}': {}", v.as_int().unwrap())).collect();
+    let items: Vec<String> =
+        value.as_dict().unwrap().iter().map(|(k, v)| format!("'{k}': {}", v.as_int().unwrap())).collect();
     format!("{{{}}}", items.join(", "))
 }
 
 pub struct Inputs<'a> {
-    pub raw: &'a [u8],
     pub raw_sha256: &'a str,
     pub entry_name: &'a str,
     pub max_rounds: usize,
@@ -1350,13 +1486,20 @@ pub struct Inputs<'a> {
 
 /// fileset_match.match_images: the map bound to the exact two input images. `original` is the kernelcache's
 /// side (the same for the reference pass and the real one).
-pub fn match_images(inputs: &Inputs, original: &Side, native_data: &[u8], reference_data: Option<&[u8]>, pure_leaves: bool) -> Result<Pairing> {
+pub fn match_images(
+    inputs: &Inputs,
+    original: &Side,
+    native_data: &[u8],
+    reference_data: Option<&[u8]>,
+    pure_leaves: bool,
+) -> Result<Pairing> {
     println!("original: {} functions, {} diversities", original.functions.len(), original.diversity.len());
     let native_image = Image::new(native_data, 0)?;
     let (native_fixups, native_mapped) = (Arc::new(native_image.fixups()?), native_image.mapped());
     let native = Side::new(native_image, native_fixups, native_mapped)?;
     println!("native:   {} functions, {} diversities", native.functions.len(), native.diversity.len());
-    let mut matcher = Matcher { original, native: &native, pairs: IndexMap::new(), reverse: HashMap::new(), conflicts: Vec::new() };
+    let mut matcher =
+        Matcher { original, native: &native, pairs: IndexMap::new(), reverse: HashMap::new(), conflicts: Vec::new() };
     let native_sha256 = sha256_hex(native_data);
     let records = reviewed_records(inputs.xnuprelink, inputs.raw_sha256, inputs.entry_name)?;
     println!("reviewed anchors: {}", matcher.anchor_reviewed(&records)?);
@@ -1376,7 +1519,12 @@ pub fn match_images(inputs: &Inputs, original: &Side, native_data: &[u8], refere
     let mut data: Known = IndexMap::new();
     let mut split = 0;
     let kernel = &original.mapped;
-    let targets: BTreeSet<u64> = original.fixups.iter().filter(|(site, fix)| within(kernel, fix.target) && !within(kernel, **site)).map(|(_, fix)| fix.target).collect();
+    let targets: BTreeSet<u64> = original
+        .fixups
+        .iter()
+        .filter(|(site, fix)| within(kernel, fix.target) && !within(kernel, **site))
+        .map(|(_, fix)| fix.target)
+        .collect();
     println!("reviewed data: {}", matcher.reviewed_data(&records, &mut data)?);
     if let Some((side, pairing)) = &reference {
         println!("reference data names: {}", matcher.reference_data(side, pairing, &targets, &mut data)?);
@@ -1406,7 +1554,8 @@ pub fn match_images(inputs: &Inputs, original: &Side, native_data: &[u8], refere
     println!("data slots: {slots}, data by users: {users}, sysctl: {sysctl}, fields: {fields}");
 
     // report()
-    let mut sorted_pairs: Vec<(u64, u64, &'static str)> = matcher.pairs.iter().map(|(o, (n, h))| (*o, *n, *h)).collect();
+    let mut sorted_pairs: Vec<(u64, u64, &'static str)> =
+        matcher.pairs.iter().map(|(o, (n, h))| (*o, *n, *h)).collect();
     sorted_pairs.sort_unstable();
     let mut functions = Vec::with_capacity(sorted_pairs.len());
     for &(orig, n, how) in &sorted_pairs {
@@ -1429,7 +1578,10 @@ pub fn match_images(inputs: &Inputs, original: &Side, native_data: &[u8], refere
         row.set("sections", vec![original.section_of(orig), native.section_of(n)]);
         data_rows.push((hex(orig), row));
     }
-    let named = targets.iter().filter(|t| matcher.pairs.contains_key(*t) || data.get(*t).is_some_and(|d| native.name_at(d.0).0.is_some())).count();
+    let named = targets
+        .iter()
+        .filter(|t| matcher.pairs.contains_key(*t) || data.get(*t).is_some_and(|d| native.name_at(d.0).0.is_some()))
+        .count();
     let mut stats = Value::dict();
     stats.set("functions_original", Value::Int(original.functions.len() as i128));
     stats.set("functions_native", Value::Int(native.functions.len() as i128));
@@ -1441,12 +1593,20 @@ pub fn match_images(inputs: &Inputs, original: &Side, native_data: &[u8], refere
     stats.set("kext_targets", Value::Int(targets.len() as i128));
     stats.set("kext_targets_named", Value::Int(named as i128));
     stats.set("data_votes_split", Value::Int(split as i128));
-    println!("functions: {}/{} ({})", matcher.pairs.len(), original.functions.len(), by_method(stats.get("functions_by_method").unwrap()));
+    println!(
+        "functions: {}/{} ({})",
+        matcher.pairs.len(),
+        original.functions.len(),
+        by_method(stats.get("functions_by_method").unwrap())
+    );
     let methods = by_method(stats.get("data_by_method").unwrap());
     println!("data: {} ({})", data.len(), if methods.is_empty() { "none" } else { &methods });
     println!("kext-facing targets named: {named}/{}", targets.len());
     let conflicts = stats.get("conflicts").unwrap();
-    println!("conflicts: {}", if conflicts.as_dict().unwrap().is_empty() { "none".to_string() } else { repr_counts(conflicts) });
+    println!(
+        "conflicts: {}",
+        if conflicts.as_dict().unwrap().is_empty() { "none".to_string() } else { repr_counts(conflicts) }
+    );
     let mut payload = Value::dict();
     payload.set("matcher_version", Value::Int(MATCHER_VERSION));
     payload.set("matcher_signature", inputs.signature);
@@ -1476,7 +1636,13 @@ pub fn run(args: Args) -> Result<()> {
     let mapped = entry.mapped();
     let original = Side::new(entry, fixups, mapped)?;
     let (raw_sha256, signature) = (sha256_hex(&raw), matcher_signature(xnuprelink)?);
-    let inputs = Inputs { raw: &raw, raw_sha256: &raw_sha256, entry_name: &args.entry, max_rounds: args.max_rounds, xnuprelink, signature: &signature };
+    let inputs = Inputs {
+        raw_sha256: &raw_sha256,
+        entry_name: &args.entry,
+        max_rounds: args.max_rounds,
+        xnuprelink,
+        signature: &signature,
+    };
     let pairing = match_images(&inputs, &original, &native, reference.as_deref(), true)?;
     if let Some(out) = &args.out {
         std::fs::write(out, json::dumps(&pairing.json, Some(1), false)).with_context(|| out.clone())?;
@@ -1507,7 +1673,10 @@ mod tests {
         // what the signature is: the version line, then each fixture's name and bytes
         use sha2::Digest;
         let mut d = sha2::Sha256::new();
-        d.update(format!("oneios-prelink matcher {MATCHER_VERSION}\0fileset-24A446-symbols.json\0{{\"inputs\": {{}}}}").as_bytes());
+        d.update(
+            format!("oneios-prelink matcher {MATCHER_VERSION}\0fileset-24A446-symbols.json\0{{\"inputs\": {{}}}}")
+                .as_bytes(),
+        );
         assert_eq!(before, oneios_common::hex(&d.finalize()));
         // other files there (XnuPrelink's Python sources, anything not a fixture) do not count
         for f in ["fileset_match.py", "kc_image.py", "fileset_shape.py"] {

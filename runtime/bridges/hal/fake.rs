@@ -12,17 +12,26 @@
 //!   DIR/thermal   android.hardware.thermal.IThermal/default: lines "TYPE NAME CELSIUS" (TYPE: TemperatureType)
 //!   DIR/vibrator  android.hardware.vibrator.IVibrator/default: its capabilities (a number; empty: 4, amplitude);
 //!                 every call appended to DIR/vibrator.log ("on 30", "off", "amplitude 0.50")
+//!   DIR/power     android.hardware.power.IPower/default: key=value lines (version, rate: the preferred one, most: the
+//!                 threads a session takes). What its sessions are asked goes to DIR/power.log, a session by its number:
+//!                 "0 create TGID [TID, ...] NS", "0 threads [TID, ...]", "0 target NS", "0 report [FIELD, ...] ...",
+//!                 "0 close", and "0 released" when nobody holds it any more
 //! C: tests/fake_hal.c.
 
 use super::aidl::{self, Connection, Object, Parcel, Reader};
 use super::*;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 const OBJ_MANAGER: u64 = 0;
 const OBJ_HEALTH: u64 = 1;
 const OBJ_THERMAL: u64 = 2;
 const OBJ_VIBRATOR: u64 = 3;
+const OBJ_POWER: u64 = 4;
+/// The first hint session; the next ones follow.
+const OBJ_SESSIONS: u64 = 100;
 
 /// C's strtol on the start of `s` (leading blanks, a sign, digits): None without a digit.
 fn long_prefix(s: &str) -> Option<i64> {
@@ -45,6 +54,7 @@ fn two_places(a: f32) -> String {
 
 struct Fake {
     dir: PathBuf,
+    sessions: AtomicU64,
 }
 
 impl Fake {
@@ -58,9 +68,84 @@ impl Fake {
     }
 
     fn note(&self, line: &str) {
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(self.dir.join("vibrator.log")) {
+        self.note_in("vibrator.log", line);
+    }
+    fn note_in(&self, file: &str, line: &str) {
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(self.dir.join(file)) {
             let _ = f.write_all(format!("{line}\n").as_bytes());
         }
+    }
+
+    /// A number of DIR/power, or `other`.
+    fn power_value(&self, key: &str, other: i64) -> i64 {
+        let text = self.text("power").unwrap_or_default();
+        let found = text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| *k == key));
+        found.and_then(|(_, v)| long_prefix(v)).unwrap_or(other)
+    }
+
+    fn power(&self, code: u32, r: &mut Reader<'_>) -> Result<Parcel, i32> {
+        let version = self.power_value("version", 5);
+        let mut reply = Parcel::new();
+        match code {
+            power::PREFERRED_RATE if version >= 2 => {
+                reply.put_ok();
+                reply.put_i64(self.power_value("rate", 16_000_000));
+            }
+            power::CREATE_HINT_SESSION if version >= 2 => {
+                let (tgid, _uid) = (r.i32(), r.i32());
+                let tids = r.i32s(1024).ok_or(aidl::BAD_TYPE)?;
+                let target = r.i64();
+                if r.is_bad() || r.position() != r.size() || tids.len() as i64 > self.power_value("most", 32) {
+                    reply.put_service_error(1);
+                    return Ok(reply);
+                }
+                let n = self.sessions.fetch_add(1, Ordering::Relaxed);
+                self.note_in("power.log", &format!("{n} create {tgid} {tids:?} {target}"));
+                reply.put_ok();
+                reply.put_local(OBJ_SESSIONS + n);
+            }
+            _ => return Err(aidl::UNKNOWN_TRANSACTION),
+        }
+        Ok(reply)
+    }
+
+    fn session(&self, n: u64, code: u32, r: &mut Reader<'_>) -> Result<Parcel, i32> {
+        let version = self.power_value("version", 5);
+        let mut reply = Parcel::new();
+        reply.put_ok();
+        let what = match code {
+            power::UPDATE_TARGET => format!("target {}", r.i64()),
+            power::REPORT_ACTUAL => {
+                let (count, want) = (r.i32(), if version >= 5 { 5 } else { 2 });
+                let mut frames = Vec::new();
+                for _ in 0..count.clamp(0, power::MAX_REPORTS as i32) {
+                    let end = r.parcelable().ok_or(aidl::BAD_TYPE)?;
+                    let fields: Vec<i64> = (0..(end - r.position()) / 8).map(|_| r.i64()).collect();
+                    if fields.len() != want || r.position() != end {
+                        r.mark_bad();
+                    }
+                    frames.push(format!("{fields:?}"));
+                }
+                if frames.is_empty() || frames.len() != count as usize {
+                    r.mark_bad();
+                }
+                format!("report {}", frames.join(" "))
+            }
+            power::CLOSE => "close".to_owned(),
+            power::SET_THREADS if version >= 4 => {
+                let tids = r.i32s(1024).ok_or(aidl::BAD_TYPE)?;
+                if tids.len() as i64 > self.power_value("most", 32) {
+                    let mut no = Parcel::new();
+                    no.put_service_error(1);
+                    return Ok(no);
+                }
+                format!("threads {tids:?}")
+            }
+            _ => return Err(aidl::UNKNOWN_TRANSACTION),
+        };
+        let bad = if r.is_bad() || r.position() != r.size() { " (malformed)" } else { "" };
+        self.note_in("power.log", &format!("{n} {what}{bad}"));
+        Ok(reply)
     }
 
     fn health(&self) -> HealthInfo {
@@ -114,6 +199,7 @@ impl Fake {
                 HEALTH_INSTANCE if self.has("health") => reply.put_local(OBJ_HEALTH),
                 THERMAL_INSTANCE if self.has("thermal") => reply.put_local(OBJ_THERMAL),
                 VIBRATOR_INSTANCE if self.has("vibrator") => reply.put_local(OBJ_VIBRATOR),
+                power::POWER_INSTANCE if self.has("power") => reply.put_local(OBJ_POWER),
                 _ => reply.put_null_binder(),
             }
             return Ok(reply);
@@ -121,13 +207,21 @@ impl Fake {
         let descriptor = match object {
             OBJ_HEALTH => HEALTH,
             OBJ_THERMAL => THERMAL,
+            OBJ_POWER => power::POWER,
+            OBJ_SESSIONS.. => power::HINT_SESSION,
             _ => VIBRATOR,
         };
-        if let Some(standard) = aidl::standard(code, descriptor, 2, "fake") {
+        let version = if object >= OBJ_POWER { self.power_value("version", 5) as i32 } else { 2 };
+        if let Some(standard) = aidl::standard(code, descriptor, version, "fake") {
             return Ok(standard);
         }
         if !r.token(descriptor) {
             return Err(aidl::BAD_TYPE);
+        }
+        match object {
+            OBJ_POWER => return self.power(code, r),
+            OBJ_SESSIONS.. => return self.session(object - OBJ_SESSIONS, code, r),
+            _ => {}
         }
         if object == OBJ_HEALTH && code == HEALTH_GET_INFO {
             reply.put_ok();
@@ -205,6 +299,19 @@ impl Fake {
                     );
                 }
             }
+            // The haptic router's composed transient: one CompositeEffect, no callback. Logged like perform().
+            VIB_COMPOSE => {
+                let n = r.i32();
+                let body = r.parcelable();
+                let (delay, primitive, scale) = (r.i32(), r.i32(), r.f32());
+                let callback = matches!(r.binder(), Object::Handle(_));
+                if r.is_bad() || n != 1 || body.is_none() || callback || ![1, 7].contains(&primitive) || delay != 0 {
+                    reply.put_service_error(1);
+                    return Ok(reply);
+                }
+                self.note(&format!("compose {primitive} {}", two_places(scale)));
+                reply.put_ok();
+            }
             VIB_OFF => {
                 self.note("off");
                 reply.put_ok();
@@ -234,9 +341,15 @@ impl Fake {
 /// Serves `dir`'s HALs as the context manager of ONEIOS_BINDER (or /dev/binder) and writes "ready\n" to `ready`;
 /// returns only when that fails: the exit code (91: no binder device, 92: not the context manager).
 pub fn serve(dir: &Path, ready: &mut dyn Write) -> i32 {
-    let fake = Fake { dir: dir.to_owned() };
+    let fake = Arc::new(Fake { dir: dir.to_owned(), sessions: AtomicU64::new(0) });
+    let holders = Arc::clone(&fake);
     let incoming = move |object: u64, code: u32, _one_way: bool, r: &mut Reader<'_>| fake.incoming(object, code, r);
-    let conn = match Connection::open(None, Some(Box::new(incoming)), None) {
+    let released = move |object: u64| {
+        if let Some(n) = object.checked_sub(OBJ_SESSIONS) {
+            holders.note_in("power.log", &format!("{n} released"));
+        }
+    };
+    let conn = match Connection::open_with(None, Some(Box::new(incoming)), None, Some(Box::new(released))) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("fake-hal: no binder device (ONEIOS_BINDER): {}", binder::strerror(e.errno()));
@@ -275,7 +388,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("health"), "level=55\nstatus=2\nusb=1\n").unwrap();
         std::fs::write(dir.join("thermal"), "0 cpu-0-0 41.5\n3 skin 33\n").unwrap();
-        let fake = Fake { dir: dir.clone() };
+        let fake = Fake { dir: dir.clone(), sessions: AtomicU64::new(0) };
         let mut p = parcel(SERVICE_MANAGER);
         p.put_str(HEALTH_INSTANCE);
         let reply = fake.incoming(OBJ_MANAGER, SM_GET_SERVICE, &mut p.reader()).unwrap();

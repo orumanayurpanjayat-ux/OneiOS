@@ -1,0 +1,18 @@
+diff --git a/kernel/device/board.toml b/kernel/device/board.toml
+index 5f61bc1..d50961f 100644
+--- a/kernel/device/board.toml
++++ b/kernel/device/board.toml
+@@ -31,4 +31,13 @@ archives = [
+   # The board's own archives: drivers/ of this repository and Droid-VM's cpufreq. A command, not a script of
+   # scripts/: the kernel scripts put oneios-tool on PATH (kernel/lib/stage.sh, stage_tool).
+   "oneios-tool kernel gen board",
++  "python3 /repo/ios/scripts/build-droidvm-storage-linux.py .",
++  "oneios-tool kernel gen aes",
++  "oneios-tool kernel gen keystore",
++  "oneios-tool kernel gen hid",
++  "oneios-tool kernel gen net",
++  "oneios-tool kernel gen gpu",
++  "oneios-tool kernel gen display",
++  "oneios-tool kernel gen audio",
++  "oneios-tool kernel gen codec",
+ ]

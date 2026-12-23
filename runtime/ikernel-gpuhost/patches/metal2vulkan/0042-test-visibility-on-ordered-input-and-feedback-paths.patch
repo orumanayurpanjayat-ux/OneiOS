@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 21 Dec 2026 16:30:00 +0300
+Subject: [PATCH] Test visibility around ordered input and feedback barriers
+
+Use the pass and actual attachment capabilities to distinguish the two
+paths. With ordered inputs enabled, a feedback-capable device still
+needs just the first barrier here. When feedback is used from the start,
+the first read needs a local barrier instead of the late layout move.
+Count the actual input and feedback reads as well as barriers, splits
+and the final 192 and 64 samples.
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/tests/visibility.rs b/crates/metal2vulkan-runtime/src/tests/visibility.rs
+index 23593fdfafd2134625bf6b73bc31a9c65d02d4ee..7888984fee6c6d00fee74c8ec0aa6ed54da1a190 100644
+--- a/crates/metal2vulkan-runtime/src/tests/visibility.rs
++++ b/crates/metal2vulkan-runtime/src/tests/visibility.rs
+@@ -25,8 +25,8 @@
+ //!   record of the sum kernel (`Metrics::visibility_results_summed`).
+ //! - A draw that reads its pass's attachment through a texture while a mode's query counts, which
+ //!   ends the rendering first (a move to the feedback layout, or a copy into the attachment's
+-//!   shadow), splits the query, and its samples count in the mode's word; a read in place ends
+-//!   nothing and splits none. After a memory barrier, a read at the fragment's own pixel that a
++//!   shadow), splits the query, and its samples count in the mode's word. An in-place read may
++//!   split the query without ending rendering. A read at the fragment's own pixel that a
+ //!   by-region barrier inside the rendering orders (through the loop, or in place) splits the
+ //!   query around that barrier, so no query spans it, and every draw's samples count: a
+ //!   `Counting` mode's, and a `Boolean` mode's whose samples all pass before the barrier.
+@@ -43,7 +43,8 @@
+ mod on_device {
+     use crate::tests::command::on_device::{each_device, within};
+     use crate::tests::draw::on_device::{
+-        descriptor, examples, floats, library, pass, readable, run, state, target, Buffers, BLUE,
++        descriptor, examples, floats, library, pass, readable, run, starts_in_feedback, state,
++        target, Buffers, BLUE,
+     };
+     use crate::tests::labels::Label;
+     use crate::texture::TextureObject;
+@@ -748,15 +749,11 @@ mod on_device {
+     /// draws' samples. A `Boolean` mode after it, after a further memory barrier, counts an
+     /// own-pixel read of the whole target, then, after another, one of a triangle of no area: its
+     /// word is nonzero, as a sample passed before the barrier, and holds 64, the count the runtime
+-    /// writes. The queries split, and the by-region barriers: through the loop, 3 (the first read's
+-    /// move ends the rendering, the `Counting` mode's second read's barrier splits, and the
+-    /// `Boolean` mode's second read's) and 3. In place, 3 and 4: the first read's load-to-read
+-    /// barrier also splits the query. With rasterization order that barrier alone suffices
+-    /// (1 and 1), except on the two-subpass path, which keeps each barrier (3 and 4).
+-    /// The remaining case is a read
+-    /// through a copy, 3 (each read's copy ends the rendering while a query counts, the `Boolean`
+-    /// mode's first read's before its query begins) and 0. Neither mode's first read after a mode
+-    /// set splits a query, as none has begun.
++    /// writes. Ordered input reads require one barrier and one split, including on devices
++    /// supporting feedback. Otherwise four barriers split three active queries, since the
++    /// first Boolean read begins its query after the barrier. A late move to the feedback
++    /// layout replaces the first barrier. Shadow copies split the same three queries outside
++    /// rendering.
+     #[test]
+     fn every_device_splits_a_counting_query_around_a_barrier_inside_the_rendering() {
+         let Some(library) = examples() else {
+@@ -774,7 +771,7 @@ mod on_device {
+             let visibility = buffers.of(&device, &[0xaa; 16]);
+             let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
+             let in_place = device.core().render_pass_inputs && color.takes_input();
+-            let looped = device.core().feedback_loop && !in_place;
++            let looped = device.core().feedback_loop && !in_place && color.looped();
+             let queue = device.new_command_queue(4).expect("a queue");
+             let counters = device.counters();
+             let before = counters.metrics();
+@@ -804,11 +801,22 @@ mod on_device {
+             let after = counters.metrics();
+             let ordered = device.core().raster_order && !device.core().adreno_two_subpasses;
+             let want = match (looped, in_place) {
++                (true, _) if starts_in_feedback(&device, &color) => (3, 4),
+                 (true, _) => (3, 3),
+                 (false, true) if ordered => (1, 1),
+                 (false, true) => (3, 4),
+                 (false, false) => (3, 0),
+             };
++            assert_eq!(
++                after.attachment_in_place_reads - before.attachment_in_place_reads,
++                if in_place { 4 } else { 0 },
++                "{name}: reads through input attachments"
++            );
++            assert_eq!(
++                after.attachment_loop_reads - before.attachment_loop_reads,
++                if !in_place && looped { 4 } else { 0 },
++                "{name}: reads through sampled feedback"
++            );
+             assert_eq!(
+                 (
+                     after.visibility_queries_split - before.visibility_queries_split,

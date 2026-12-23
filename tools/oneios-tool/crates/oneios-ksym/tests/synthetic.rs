@@ -99,7 +99,9 @@ impl Macho {
         if !self.syms.is_empty() {
             let (table, strings) = self.tables();
             let mut body = Vec::new();
-            for v in [symoff, (self.syms.len() + self.stabs.len()) as u32, symoff + table.len() as u32, strings.len() as u32] {
+            for v in
+                [symoff, (self.syms.len() + self.stabs.len()) as u32, symoff + table.len() as u32, strings.len() as u32]
+            {
                 body.extend_from_slice(&v.to_le_bytes());
             }
             put(LC_SYMTAB, &body);
@@ -155,7 +157,12 @@ fn kernel_file() -> Vec<u8> {
 fn kernel_file_with(stabs: Vec<(u8, String, u8, u64)>) -> Vec<u8> {
     let image = Macho {
         filetype: MH_EXECUTE,
-        segs: vec![("__TEXT", K_TEXT, 0x1ac000, false), ("__TEXT_EXEC", K_EXEC, EXEC_SIZE, true), ("__LAST", K_EXEC + EXEC_SIZE, 0, false), ("__DATA", K_DATA, 0x4000, false)],
+        segs: vec![
+            ("__TEXT", K_TEXT, 0x1ac000, false),
+            ("__TEXT_EXEC", K_EXEC, EXEC_SIZE, true),
+            ("__LAST", K_EXEC + EXEC_SIZE, 0, false),
+            ("__DATA", K_DATA, 0x4000, false),
+        ],
         syms: vec![
             ("_version", K_TEXT + 0x100, 1, true),
             ("_tcp_input", K_EXEC + 0x715000, 2, true),
@@ -209,7 +216,11 @@ fn collection_file(keep: bool, kext_symbols: bool) -> Vec<u8> {
     };
     let kext = Macho {
         filetype: 0xb,
-        segs: vec![("__TEXT", KEXT_TEXT, 0x4000, false), ("__TEXT_EXEC", KEXT_EXEC, 0x1000, true), ("__LINKEDIT", LINKEDIT, 0x10000, false)],
+        segs: vec![
+            ("__TEXT", KEXT_TEXT, 0x4000, false),
+            ("__TEXT_EXEC", KEXT_EXEC, 0x1000, true),
+            ("__LINKEDIT", LINKEDIT, 0x10000, false),
+        ],
         syms: if kext_symbols { vec![("__ZN7Example5probeEv", KEXT_EXEC + 0x40, 2, true)] } else { vec![] },
         entries: vec![],
         uuid: *b"kext-uuid-000001",
@@ -263,7 +274,13 @@ impl Files {
     }
 
     fn cli(&self, words: &[&str]) -> Cli {
-        Cli { words: words.iter().map(|w| w.to_string()).collect(), kc: Some(self.kc.clone()), kernel: Some(self.kernel.clone()), format: "text".into(), ..Cli::default() }
+        Cli {
+            words: words.iter().map(|w| w.to_string()).collect(),
+            kc: Some(self.kc.clone()),
+            kernel: Some(self.kernel.clone()),
+            format: "text".into(),
+            ..Cli::default()
+        }
     }
 
     fn run(&self, cli: Cli) -> (String, String) {
@@ -275,7 +292,9 @@ impl Files {
     /// The prelink's record beside the collection, naming a kernel of this hash.
     fn record(&self, kernel_sha: &str) {
         let kc_sha = oneios_common::sha256_hex(&std::fs::read(&self.kc).unwrap());
-        let text = format!(r#"{{"output": "kernel.kc", "sha256": "{kc_sha}", "inputs": {{"kernel": {{"path": "/elsewhere/xnu.macho", "sha256": "{kernel_sha}"}}}}}}"#);
+        let text = format!(
+            r#"{{"output": "kernel.kc", "sha256": "{kc_sha}", "inputs": {{"kernel": {{"path": "/elsewhere/xnu.macho", "sha256": "{kernel_sha}"}}}}}}"#
+        );
         std::fs::write(self.dir.join("kc/kernel.kc.build.json"), text).unwrap();
     }
 }
@@ -295,17 +314,24 @@ fn the_collection_is_read_member_by_member() {
     let image = fileset::parse(&collection_file(true, false), true).unwrap();
     assert!(image.fileset);
     assert_eq!(image.link_base(), 0xfffffff007004000);
-    assert_eq!(image.members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["com.apple.kernel", "com.example.kext"]);
+    assert_eq!(
+        image.members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+        ["com.apple.kernel", "com.example.kext"]
+    );
     let kernel = image.kernel().unwrap();
     assert_eq!(kernel.vmaddr, KC_TEXT);
-    assert_eq!(kernel.segments.iter().map(|s| (s.name.as_str(), s.vmaddr)).collect::<Vec<_>>()[..2], [("__TEXT", KC_TEXT), ("__TEXT_EXEC", KC_EXEC)]);
+    assert_eq!(
+        kernel.segments.iter().map(|s| (s.name.as_str(), s.vmaddr)).collect::<Vec<_>>()[..2],
+        [("__TEXT", KC_TEXT), ("__TEXT_EXEC", KC_EXEC)]
+    );
     assert_eq!(kernel.symbols.len(), 5);
     // A symbol's segment is its section's, not the one its address falls in.
     let marker = kernel.symbols.iter().find(|s| s.name == "_etext_marker").unwrap();
     assert_eq!(marker.segment, Some(1));
     assert_eq!(image.members[1].symbols.len(), 0);
 
-    let locator = Locator::new(&image.members.iter().map(|m| (m.name.clone(), m.vmaddr, m.segments.clone())).collect::<Vec<_>>());
+    let locator =
+        Locator::new(&image.members.iter().map(|m| (m.name.clone(), m.vmaddr, m.segments.clone())).collect::<Vec<_>>());
     assert_eq!(locator.find(KC_EXEC + 0x715388), Some((0, 1)));
     assert_eq!(locator.find(KC_TEXT), Some((0, 0)));
     assert_eq!(locator.find(KEXT_EXEC + 0xfff), Some((1, 1)));
@@ -352,7 +378,10 @@ fn the_physical_aperture_rule() {
     // The first byte of RAM is the link base.
     assert_eq!(fileset::unslide(0x2000004000, SLIDE), 0xfffffff007004000);
     // Another place for the RAM (xnuhost retries 16 GiB higher): another slide, the same answer.
-    assert_eq!(fileset::unslide(0x2400004000 + 0x4548094, fileset::slide_of(0x2400004000, 0xfffffff007004000)), 0xfffffff00b54c094);
+    assert_eq!(
+        fileset::unslide(0x2400004000 + 0x4548094, fileset::slide_of(0x2400004000, 0xfffffff007004000)),
+        0xfffffff00b54c094
+    );
 }
 
 fn frame(function: &str, file: &str, line: u32) -> FrameRec {
@@ -380,14 +409,33 @@ fn the_index_answers_with_lines_and_inlined_frames() {
             frame("_ZN9IOService5startEPS_", "/src/iokit/Kernel/IOService.cpp", 700),
         ],
         chains: vec![vec![0], vec![1], vec![2], vec![3, 4], vec![5]],
-        runs: vec![(K_EXEC + 0x2000, 4), (K_EXEC + 0x2010, NONE), (tcp, 0), (tcp + 0x1538, 1), (tcp + 0x153c, 2), (tcp + 0x1550, NONE), (iaj, 3), (iaj + 0x2b8, NONE)],
+        runs: vec![
+            (K_EXEC + 0x2000, 4),
+            (K_EXEC + 0x2010, NONE),
+            (tcp, 0),
+            (tcp + 0x1538, 1),
+            (tcp + 0x153c, 2),
+            (tcp + 0x1550, NONE),
+            (iaj, 3),
+            (iaj + 0x2b8, NONE),
+        ],
         source: Source { kind: "debug-map".into(), objects: 2, read: 2, ..Source::default() },
     };
     let dir = files.dir.join("index/by-hand");
-    let id = |path: &Path, data: &[u8]| FileId { path: path.display().to_string(), sha256: oneios_common::sha256_hex(data), bytes: data.len() as u64 };
+    let id = |path: &Path, data: &[u8]| FileId {
+        path: path.display().to_string(),
+        sha256: oneios_common::sha256_hex(data),
+        bytes: data.len() as u64,
+    };
     let meta = index::build(
         &dir,
-        index::Input { kc: id(&files.kc, &kc_data), kc_image: &kc_image, kernel: Some((id(&files.kernel, &kernel_data), &kernel_image)), lines, seconds: 0.0 },
+        index::Input {
+            kc: id(&files.kc, &kc_data),
+            kc_image: &kc_image,
+            kernel: Some((id(&files.kernel, &kernel_data), &kernel_image)),
+            lines,
+            seconds: 0.0,
+        },
     )
     .unwrap();
     assert_eq!((meta.own_symbols, meta.own_agree), (5, 5));
@@ -408,7 +456,10 @@ fn the_index_answers_with_lines_and_inlined_frames() {
     // Inlined: the outermost function first, the place itself last.
     let inlined = index.resolve(KC_EXEC + 0x71c000 + 0x60);
     assert_eq!(inlined.symbol, Some(("_compute_iaj".into(), 0x60)));
-    assert_eq!(inlined.frames.iter().map(|f| (f.function.as_str(), f.line)).collect::<Vec<_>>(), [("compute_iaj", 453), ("compute_iaj_meat", 408)]);
+    assert_eq!(
+        inlined.frames.iter().map(|f| (f.function.as_str(), f.line)).collect::<Vec<_>>(),
+        [("compute_iaj", 453), ("compute_iaj_meat", 408)]
+    );
     // After the last run: no lines, the symbol still.
     let after = index.resolve(KC_EXEC + 0x71c000 + 0x2b8);
     assert!(after.frames.is_empty() && after.symbol == Some(("_compute_iaj".into(), 0x2b8)));
@@ -475,25 +526,44 @@ fn a_panic_block_is_named() {
     assert!(out.contains(&format!("sha256 {}", sha(&files.kc))), "{out}");
     assert!(out.contains(&format!("sha256 {}", sha(&files.kernel))), "{out}");
     assert!(out.contains("kernel.kc.build.json names this kernel"), "{out}");
-    assert!(out.contains("5 symbols the collection keeps for the kernel are all where this kernel's symbols land"), "{out}");
+    assert!(
+        out.contains("5 symbols the collection keeps for the kernel are all where this kernel's symbols land"),
+        "{out}"
+    );
     assert!(!out.contains("WARNING"), "{out}");
     assert!(out.contains("dwarf   none"), "{out}");
     assert!(out.contains("(cpu 4): Unexpected fault in kernel physical aperture"), "{out}");
     assert!(out.contains("running address = collection address + slide 0x2ff9000000 (RAM 0x2000004000 - link base 0xfffffff007004000)"), "{out}");
-    let line = |start: &str| out.lines().find(|l| l.trim_start().starts_with(start)).unwrap_or_else(|| panic!("no line {start:?} in\n{out}")).to_string();
+    let line = |start: &str| {
+        out.lines()
+            .find(|l| l.trim_start().starts_with(start))
+            .unwrap_or_else(|| panic!("no line {start:?} in\n{out}"))
+            .to_string()
+    };
     // Two names of the caller's address: the function, not the end label before it.
-    assert_eq!(line("caller"), format!("  caller {:#x}  com.apple.kernel __TEXT_EXEC  start_first+0x8", KC_EXEC + 0x1008));
+    assert_eq!(
+        line("caller"),
+        format!("  caller {:#x}  com.apple.kernel __TEXT_EXEC  start_first+0x8", KC_EXEC + 0x1008)
+    );
     // The running pc is the first frame's address plus the slide: the same function, the same offset.
     let pc = KC_EXEC + 0xa08004;
     assert_eq!(
         line("pc "),
         format!("  pc     {:#x} (running; {pc:#x} in the collection)  com.apple.kernel __TEXT_EXEC  __ubsan_handle_mul_overflow_minimal+0x4", pc.wrapping_add(SLIDE))
     );
-    assert_eq!(line(&format!("frame  {pc:#x}")), format!("  frame  {pc:#x}  com.apple.kernel __TEXT_EXEC  __ubsan_handle_mul_overflow_minimal+0x4"));
+    assert_eq!(
+        line(&format!("frame  {pc:#x}")),
+        format!("  frame  {pc:#x}  com.apple.kernel __TEXT_EXEC  __ubsan_handle_mul_overflow_minimal+0x4")
+    );
     assert!(line("lr ").ends_with("com.apple.kernel __TEXT_EXEC  compute_iaj+0x1ec"), "{out}");
     assert!(line(&format!("frame  {:#x}", KC_EXEC + 0x71653c)).ends_with("tcp_input+0x153c"), "{out}");
     // A kext without symbols: member, segment and the offset in it. An address outside: said, not dropped.
-    assert!(line(&format!("frame  {:#x}", KEXT_EXEC + 0x20)).contains("com.example.kext __TEXT_EXEC  __TEXT_EXEC+0x20  [the collection keeps no symbols of this member"), "{out}");
+    assert!(
+        line(&format!("frame  {:#x}", KEXT_EXEC + 0x20)).contains(
+            "com.example.kext __TEXT_EXEC  __TEXT_EXEC+0x20  [the collection keeps no symbols of this member"
+        ),
+        "{out}"
+    );
     assert!(line("frame  0xdeadbeef").contains("not in the collection (0xfffffff007004000 to 0xfffffff00c618000); as an address of the running kernel (slide 0x2ff9000000) it is"), "{out}");
     assert_eq!(out.lines().filter(|l| l.starts_with("  frame ")).count(), 4);
 
@@ -522,12 +592,24 @@ fn a_panic_block_is_named() {
     // log without a panic; the addresses unnamed when the collection is not there.
     let loc = Locate { kc: Some(files.kc.clone()), kernel: Some(files.kernel.clone()), ..files.locate() };
     let report = oneios_ksym::panics_report(&log_text(), "xnuhost.log", &loc, None, &mut Vec::new()).unwrap();
-    assert!(report.contains("panic at xnuhost.log line 3 (cpu 4)") && report.contains("  lr     ") && !report.contains("\nindex "), "{report}");
-    assert!(report.contains(&format!("  frame  {:#x}  com.apple.kernel __TEXT_EXEC  tcp_input+0x153c", KC_EXEC + 0x71653c)), "{report}");
-    assert!(oneios_ksym::panics_report("[ 1.000] guest     no panic here\n", "x.log", &loc, None, &mut Vec::new()).is_none());
+    assert!(
+        report.contains("panic at xnuhost.log line 3 (cpu 4)")
+            && report.contains("  lr     ")
+            && !report.contains("\nindex "),
+        "{report}"
+    );
+    assert!(
+        report.contains(&format!("  frame  {:#x}  com.apple.kernel __TEXT_EXEC  tcp_input+0x153c", KC_EXEC + 0x71653c)),
+        "{report}"
+    );
+    assert!(oneios_ksym::panics_report("[ 1.000] guest     no panic here\n", "x.log", &loc, None, &mut Vec::new())
+        .is_none());
     let gone = Locate { kc: Some(files.dir.join("gone/kernel.kc")), ..files.locate() };
     let unnamed = oneios_ksym::panics_report(&log_text(), "xnuhost.log", &gone, None, &mut Vec::new()).unwrap();
-    assert!(unnamed.starts_with("kernel addresses are not named: ") && unnamed.contains("\n  frame  0xdeadbeef\n"), "{unnamed}");
+    assert!(
+        unnamed.starts_with("kernel addresses are not named: ") && unnamed.contains("\n  frame  0xdeadbeef\n"),
+        "{unnamed}"
+    );
 
     // A log without the boot's `memory:` line: the collection's addresses are named, the running ones say why not.
     let cut: String = log_text().lines().skip(2).map(|l| format!("{l}\n")).collect();
@@ -548,7 +630,13 @@ fn addresses_by_hand() {
     // No slide: a running address cannot be named, and the line says what is missing.
     let running = format!("{:#x}", (KC_EXEC + 0x715010).wrapping_add(SLIDE));
     let (out, _) = files.run(files.cli(&[&tcp, &running]));
-    assert!(out.contains(&format!("{tcp}  com.apple.kernel __TEXT_EXEC  tcp_input+0x10  [xnu.macho {:#x}]", K_EXEC + 0x715010)), "{out}");
+    assert!(
+        out.contains(&format!(
+            "{tcp}  com.apple.kernel __TEXT_EXEC  tcp_input+0x10  [xnu.macho {:#x}]",
+            K_EXEC + 0x715010
+        )),
+        "{out}"
+    );
     assert!(out.contains(&format!("{running}  not in the collection")) && out.contains("its slide is needed"), "{out}");
     // With --slide it is the same place.
     let (out, _) = files.run(Cli { slide: Some("0x2ff9000000".into()), ..files.cli(&[&running]) });
@@ -556,15 +644,32 @@ fn addresses_by_hand() {
     // --xnu: an address of the unprelinked kernel.
     let xnu = format!("{:#x}", K_EXEC + 0x715010);
     let (out, _) = files.run(Cli { xnu: true, ..files.cli(&[&xnu]) });
-    assert!(out.contains(&format!("{xnu} (xnu.macho; {tcp} in the collection)  com.apple.kernel __TEXT_EXEC  tcp_input+0x10")), "{out}");
+    assert!(
+        out.contains(&format!(
+            "{xnu} (xnu.macho; {tcp} in the collection)  com.apple.kernel __TEXT_EXEC  tcp_input+0x10"
+        )),
+        "{out}"
+    );
     // --symbol: where a function is in the collection; a C++ kext symbol demangled; a name that is not there.
-    let (out, _) = files.run(Cli { symbol: vec!["tcp_input".into(), "_ZN7Example5probeEv".into(), "nothing".into()], ..files.cli(&[]) });
+    let (out, _) = files.run(Cli {
+        symbol: vec!["tcp_input".into(), "_ZN7Example5probeEv".into(), "nothing".into()],
+        ..files.cli(&[])
+    });
     assert!(out.contains(&format!("{:#x}  com.apple.kernel __TEXT_EXEC  tcp_input+0x0", KC_EXEC + 0x715000)), "{out}");
-    assert!(out.contains(&format!("{:#x}  com.example.kext __TEXT_EXEC  Example::probe()+0x0", KEXT_EXEC + 0x40)), "{out}");
+    assert!(
+        out.contains(&format!("{:#x}  com.example.kext __TEXT_EXEC  Example::probe()+0x0", KEXT_EXEC + 0x40)),
+        "{out}"
+    );
     assert!(out.contains("nothing  no symbol of this name in the index"), "{out}");
     // Standard input, and a word that is neither a file nor an address.
     let mut err = Vec::new();
-    let out = oneios_ksym::run_cli(Cli { stdin: true, ..files.cli(&[]) }, files.locate(), &mut format!("{tcp}\n{tcp}\n").as_bytes(), &mut err).unwrap();
+    let out = oneios_ksym::run_cli(
+        Cli { stdin: true, ..files.cli(&[]) },
+        files.locate(),
+        &mut format!("{tcp}\n{tcp}\n").as_bytes(),
+        &mut err,
+    )
+    .unwrap();
     assert_eq!(out.matches("tcp_input+0x10").count(), 2);
     assert!(oneios_ksym::run_cli(files.cli(&["nonsense"]), files.locate(), &mut std::io::empty(), &mut err).is_err());
     assert!(oneios_ksym::run_cli(files.cli(&[]), files.locate(), &mut std::io::empty(), &mut err).is_err());
@@ -592,11 +697,20 @@ fn a_wrong_pair_is_warned_about() {
     std::fs::write(&files.kernel, other).unwrap();
     let (out, _) = files.run(files.cli(&[&format!("{:#x}", KC_EXEC + 0x715010)]));
     assert!(out.contains("no prelink record"), "{out}");
-    assert!(out.contains("WARNING: only 4 of the 5 symbols the collection keeps for the kernel are where this kernel's symbols land"), "{out}");
+    assert!(
+        out.contains(
+            "WARNING: only 4 of the 5 symbols the collection keeps for the kernel are where this kernel's symbols land"
+        ),
+        "{out}"
+    );
 
     // The record is of another collection: it says nothing.
     let files = Files::new("stale", true, false);
-    std::fs::write(files.dir.join("kc/kernel.kc.build.json"), r#"{"sha256": "1111", "inputs": {"kernel": {"path": "x", "sha256": "2222"}}}"#).unwrap();
+    std::fs::write(
+        files.dir.join("kc/kernel.kc.build.json"),
+        r#"{"sha256": "1111", "inputs": {"kernel": {"path": "x", "sha256": "2222"}}}"#,
+    )
+    .unwrap();
     let (out, _) = files.run(files.cli(&[&format!("{:#x}", KC_EXEC + 0x715010)]));
     assert!(out.contains("is the record of another kernel.kc"), "{out}");
     assert!(!out.contains("NOT prelinked"), "{out}");
@@ -605,12 +719,17 @@ fn a_wrong_pair_is_warned_about() {
 #[test]
 fn the_collection_alone() {
     let files = Files::new("alone", true, false);
-    let (out, _) = files.run(Cli { no_kernel: true, kernel: None, ..files.cli(&[&format!("{:#x}", KC_EXEC + 0x715010)]) });
+    let (out, _) =
+        files.run(Cli { no_kernel: true, kernel: None, ..files.cli(&[&format!("{:#x}", KC_EXEC + 0x715010)]) });
     assert!(out.contains("kernel  none"), "{out}");
     // The kernel member's own symbol, at the collection's address; no address in xnu.macho, no lines.
-    assert!(out.contains(&format!("{:#x}  com.apple.kernel __TEXT_EXEC  tcp_input+0x10\n", KC_EXEC + 0x715010)), "{out}");
+    assert!(
+        out.contains(&format!("{:#x}  com.apple.kernel __TEXT_EXEC  tcp_input+0x10\n", KC_EXEC + 0x715010)),
+        "{out}"
+    );
     // A plain kernel in place of a collection (xnuhost loads those too): one member, no move.
-    let (out, _) = files.run(Cli { kc: Some(files.kernel.clone()), ..files.cli(&[&format!("{:#x}", K_EXEC + 0x715010)]) });
+    let (out, _) =
+        files.run(Cli { kc: Some(files.kernel.clone()), ..files.cli(&[&format!("{:#x}", K_EXEC + 0x715010)]) });
     assert!(out.contains("not a collection: a plain Mach-O"), "{out}");
     assert!(out.contains(&format!("{:#x}  kernel __TEXT_EXEC  tcp_input+0x10", K_EXEC + 0x715010)), "{out}");
 }
@@ -642,7 +761,10 @@ fn object_files_that_changed_are_not_read() {
     let addr = format!("{:#x}", KC_EXEC + 0x715010);
     let (out, _) = files.run(files.cli(&[&addr]));
     assert!(out.contains("dwarf   the kernel's debug map: 0 of 2 object files read, 1 rebuilt since the link (no lines for their functions), 1 not there"), "{out}");
-    assert!(out.contains("WARNING: the kernel's object files were not all usable when the index was built (rebuilt: "), "{out}");
+    assert!(
+        out.contains("WARNING: the kernel's object files were not all usable when the index was built (rebuilt: "),
+        "{out}"
+    );
     // The symbol table still names the function.
     assert!(out.contains(&format!("{addr}  com.apple.kernel __TEXT_EXEC  tcp_input+0x10")), "{out}");
 
@@ -652,5 +774,8 @@ fn object_files_that_changed_are_not_read() {
     let (out, err) = files.run(Cli { force: true, ..files.cli(&["index"]) });
     assert!(err.contains("building it"), "{err}");
     assert!(out.contains("dwarf   the kernel's debug map: 1 of 2 object files read, 1 not there"), "{out}");
-    assert!(out.contains("WARNING: the kernel's object files were not all usable when the index was built (not there: "), "{out}");
+    assert!(
+        out.contains("WARNING: the kernel's object files were not all usable when the index was built (not there: "),
+        "{out}"
+    );
 }

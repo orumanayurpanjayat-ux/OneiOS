@@ -40,6 +40,9 @@ const QUEUE_PACKETS: usize = 512;
 const DEATH_COOKIE: u64 = 0x4f6e_6942;
 /// The probe's answer for the AIDL HAL (11 and 10: HIDL 1.1 and 1.0).
 pub const PROBE_AIDL: i32 = 20;
+/// The AIDL HAL's initializationComplete status ALREADY_INITIALIZED (android.hardware.bluetooth.Status: SUCCESS 0,
+/// ALREADY_INITIALIZED 1, UNABLE_TO_OPEN_INTERFACE 2, HARDWARE_INITIALIZATION_ERROR 3, UNKNOWN 4).
+pub const STATUS_ALREADY_INITIALIZED: i32 = 1;
 
 /// The last probe found the AIDL HAL and no HIDL one: [`open_hidl`] speaks AIDL. Otherwise (no probe, as with
 /// bluetooth=hidl, or a HIDL HAL found) the open is the HIDL one.
@@ -58,6 +61,9 @@ struct Shared {
     queue: VecDeque<Work>,
     service: Option<u32>,
     waiting_init: bool, // initialize() returned, initializationComplete not yet
+    /// AIDL: initializations retried after ALREADY_INITIALIZED since the guest's open (one at most; 0 again at the
+    /// next open and after any other answer)
+    init_retries: u32,
 }
 
 /// The client: the hwbinder, the HAL's handle, the work queue. The HAL's calls into us come to it as a Handler.
@@ -84,6 +90,16 @@ fn init_timeout_ms() -> u64 {
 
 fn hwbinder_path() -> String {
     Binder::path_from_env("ONEIOS_HWBINDER", "/dev/hwbinder") // the PC test's binderfs; the phone's /dev/hwbinder
+}
+
+/// The AIDL HAL's initializationComplete(`status`) is answered with one more close and initialize: the status is
+/// ALREADY_INITIALIZED, the client waited for it (`expected`: not a late answer to an initialize given up on), and no
+/// retry was made since the guest's open (`retries`). A second ALREADY_INITIALIZED fails the controller: never a loop
+/// on a real fault. Android's Bluetooth process can be gone (the takeover stops zygote) before the HAL has handled
+/// its binder death; Qualcomm's service closes that old session as it reports status 1 (SuperManzDev/OneiOS
+/// `63272210`, bt/hci_hidl.c).
+fn retry_init(status: i32, expected: bool, retries: u32) -> bool {
+    status == STATUS_ALREADY_INITIALIZED && expected && retries == 0
 }
 
 fn why(rc: i32) -> String {
@@ -411,6 +427,7 @@ impl HidlBt {
     /// The callback object's AIDL transactions: IBluetoothHciCallbacks and IBinder's own.
     fn aidl_transaction(&self, tr: Incoming<'_>) {
         let code = tr.code();
+        let mut retry_init_now = false;
         AIDL_REPLY.with_borrow_mut(|reply| {
             let answer = {
                 let (data, offsets) = tr.parts();
@@ -437,19 +454,39 @@ impl HidlBt {
                     "bluetooth: the AIDL HAL called back with code {code} and a parcel not understood: answered {rc}"
                 ),
                 Ok(Some(status)) => {
-                    let expected = std::mem::replace(&mut self.lock().waiting_init, false);
-                    crate::br_log!(
-                        if status != 0 { crate::log::Level::Error } else { crate::log::Level::Info },
-                        "bluetooth: HAL initialisation {} (status {status}){}",
-                        if status != 0 { "failed" } else { "complete: the controller is on" },
-                        if expected { "" } else { " (not waited for)" }
-                    );
-                    self.set_state(if status == 0 { HciState::On } else { HciState::Failed });
+                    let (expected, retry) = {
+                        let mut s = self.lock();
+                        let expected = std::mem::replace(&mut s.waiting_init, false);
+                        let retry = retry_init(status, expected, s.init_retries);
+                        s.init_retries = if retry { s.init_retries + 1 } else { 0 };
+                        (expected, retry)
+                    };
+                    if retry {
+                        retry_init_now = true;
+                        crate::br_info!(
+                            "bluetooth: HAL still had the previous AIDL client (status {status}, ALREADY_INITIALIZED): \
+                             closing it and initialising once more"
+                        );
+                    } else {
+                        crate::br_log!(
+                            if status != 0 { crate::log::Level::Error } else { crate::log::Level::Info },
+                            "bluetooth: HAL initialisation {} (status {status}){}",
+                            if status != 0 { "failed" } else { "complete: the controller is on" },
+                            if expected { "" } else { " (not waited for)" }
+                        );
+                        self.set_state(if status == 0 { HciState::On } else { HciState::Failed });
+                    }
                 }
                 Ok(None) => {}
             }
             tr.finish(answer.map(|_| &*reply as &dyn binder::Outgoing));
         });
+        // After the HAL's call is answered (it waits for the reply), never inside it: close the old session and open
+        // again, on the caller thread, in order. A full queue (the guest's packets) fails the controller as before.
+        if retry_init_now && (self.enqueue(Work::Close).is_err() || self.enqueue(Work::Open).is_err()) {
+            crate::br_error!("bluetooth: off: the retry of initialize could not be queued");
+            self.set_state(HciState::Failed);
+        }
     }
 
     /// An AIDL call (as hal::aidl::Connection::call, on this client's binder and handler): `on_reply` sees the
@@ -522,18 +559,17 @@ impl HidlBt {
             self.set_state(HciState::Failed);
             return;
         }
-        let service = {
-            let mut s = self.lock();
-            s.waiting_init = true;
-            s.service.unwrap_or(0)
-        };
+        let service = self.lock().service.unwrap_or(0);
+        let mut header = self.take_ownership_aidl(p, service);
+        self.lock().waiting_init = true;
         let ours = self as *const HidlBt as u64; // the callback object: its id is our address, as the HIDL one's
-        let mut header = aidl::HEADER_SYST;
         ap::initialize(p, header, ours);
         let mut rc = self.call_aidl(service, ap::HCI_INITIALIZE, p, |_| Ok(()));
         // A HAL on the vendor copy of libbinder refuses a 'SYST' token: libbinder_ndk with BAD_TYPE (-EPROTO here),
-        // the cpp backend with PERMISSION_DENIED (-EPERM). Not called then: the same call again with 'VNDR'.
-        if let Some(e) = rc.err().filter(|&e| e == -libc::EPROTO || e == -libc::EPERM) {
+        // the cpp backend with PERMISSION_DENIED (-EPERM). Not called then: the same call again with 'VNDR' (when the
+        // close before took 'VNDR', initialize was made with it already).
+        let refused = |e: i32| header == aidl::HEADER_SYST && (e == -libc::EPROTO || e == -libc::EPERM);
+        if let Some(e) = rc.err().filter(|&e| refused(e)) {
             crate::br_info!(
                 "bluetooth: the AIDL HAL refused initialize with the system token header ({}): trying 'VNDR'",
                 binder::strerror(e)
@@ -555,6 +591,32 @@ impl HidlBt {
             self.version.load(Ordering::Relaxed),
             if header == aidl::HEADER_VNDR { "VNDR" } else { "SYST" }
         );
+    }
+
+    /// close() before initialize: the HAL serves one HCI client, and at the takeover Android's Bluetooth process has
+    /// just gone, but the HAL may still hold it until it handles that binder death (and answer our initialize with
+    /// ALREADY_INITIALIZED). close() is idempotent in the stable AIDL HAL (AOSP's answers OK when nothing is open),
+    /// so the bridge takes the HAL over itself instead of depending on that timing. The token header: 'SYST', then
+    /// 'VNDR' when the HAL refuses it as at initialize; the header the HAL took, for initialize ('SYST' when neither
+    /// close was taken: initialize tries both itself). A failed close is logged and the open goes on.
+    /// SuperManzDev/OneiOS `63272210` (bt/hci_hidl.c).
+    fn take_ownership_aidl(&self, p: &mut aidl::Parcel, service: u32) -> u32 {
+        let (header, err, closed) = negotiate_aidl_ownership(|header| {
+            ap::close(p, header);
+            self.call_aidl(service, ap::HCI_CLOSE, p, |_| Ok(()))
+        });
+        if closed {
+            crate::br_info!(
+                "bluetooth: AIDL ownership: any previous client's session closed (token header {})",
+                if header == aidl::HEADER_VNDR { "VNDR" } else { "SYST" }
+            );
+        } else if let Some(e) = err {
+            crate::br_error!(
+                "bluetooth: AIDL ownership: close before initialize failed: {} (initialising anyway)",
+                crate::hal::error_text(e)
+            );
+        }
+        header
     }
 
     fn disconnect_hal_aidl(&self, p: &mut aidl::Parcel) {
@@ -614,6 +676,7 @@ struct HidlBackend {
 
 impl HciBackend for HidlBackend {
     fn open(&self) -> Result<(), i32> {
+        self.bt.lock().init_retries = 0; // the guest's open: one ALREADY_INITIALIZED retry again (AIDL)
         self.bt.enqueue(Work::Open)
     }
     fn send(&self, kind: u8, packet: &[u8]) -> Result<(), i32> {
@@ -655,7 +718,7 @@ pub fn open_hidl(rx: RxFn, state: StateFn) -> Option<Arc<Hci>> {
             let looper = Looper::start(Arc::clone(&bt.binder), bt.clone()).ok();
             let caller = {
                 let bt = Arc::clone(&bt);
-                std::thread::Builder::new().spawn(move || bt.caller()).ok()
+                xh_core::thread::spawn("xh-bt-caller", move || bt.caller()).ok()
             };
             failed = looper.is_none() || caller.is_none();
             HidlBackend { bt, caller, looper }
@@ -697,20 +760,56 @@ fn probe_aidl() -> Result<i32, (i32, String)> {
     rc
 }
 
+/// Outcome of probing HIDL first and falling back to AIDL when no HIDL HAL answers.
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeOutcome {
+    Hidl(i32),
+    Aidl { version: i32, hidl_why: String },
+    None { rc: i32, hidl_why: String, aidl_why: String },
+}
+
+fn select_probe(hidl: Result<i32, (i32, String)>, aidl: impl FnOnce() -> Result<i32, (i32, String)>) -> ProbeOutcome {
+    match hidl {
+        Ok(v) => ProbeOutcome::Hidl(v),
+        Err((hidl_rc, hidl_why)) => match aidl() {
+            Ok(version) => ProbeOutcome::Aidl { version, hidl_why },
+            Err((aidl_rc, aidl_why)) => {
+                ProbeOutcome::None { rc: if hidl_rc == -libc::ENODEV { aidl_rc } else { hidl_rc }, hidl_why, aidl_why }
+            }
+        },
+    }
+}
+
+/// Token-header negotiation for pre-`initialize` AIDL `close()`: tries `SYST` then `VNDR` on token refusal, and
+/// preserves the header whose token the HAL accepted (even if `close()` returned a non-token error).
+fn negotiate_aidl_ownership(mut try_close: impl FnMut(u32) -> Result<(), i32>) -> (u32, Option<i32>, bool) {
+    let mut last_err = None;
+    let mut accepted_header = aidl::HEADER_SYST;
+    for header in [aidl::HEADER_SYST, aidl::HEADER_VNDR] {
+        match try_close(header) {
+            Ok(()) => return (header, None, true),
+            Err(e) if e == -libc::EPROTO || e == -libc::EPERM => last_err = Some(e),
+            Err(e) => {
+                accepted_header = header;
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    (accepted_header, last_err, false)
+}
+
 /// Asks for the HAL once and lets it go: hwservicemanager first (11: HIDL 1.1, 10: 1.0; a phone with it, the S24
 /// Ultra, stops there), then, only when it has none, servicemanager on /dev/binder for the stable AIDL HAL
 /// ([`PROBE_AIDL`]: [`open_hidl`] then speaks AIDL). Else -errno (the HIDL one's, or the AIDL one's when there is no
 /// hwbinder; -ENODEV: no binder device at all) and one line naming both.
 pub fn probe() -> i32 {
-    let (hidl_rc, hidl_why) = match probe_hidl() {
-        Ok(v) => {
+    match select_probe(probe_hidl(), probe_aidl) {
+        ProbeOutcome::Hidl(v) => {
             FOUND_AIDL.store(false, Ordering::Relaxed);
-            return v;
+            v
         }
-        Err(e) => e,
-    };
-    match probe_aidl() {
-        Ok(version) => {
+        ProbeOutcome::Aidl { version, hidl_why } => {
             FOUND_AIDL.store(true, Ordering::Relaxed);
             crate::br_info!(
                 "bluetooth: the AIDL HAL {} (version {version}) on servicemanager: no HIDL HAL on hwservicemanager ({hidl_why})",
@@ -718,18 +817,88 @@ pub fn probe() -> i32 {
             );
             PROBE_AIDL
         }
-        Err((aidl_rc, aidl_why)) => {
+        ProbeOutcome::None { rc, hidl_why, aidl_why } => {
             FOUND_AIDL.store(false, Ordering::Relaxed);
             crate::br_error!(
                 "bluetooth: no Bluetooth HAL: no android.hardware.bluetooth@1.x::IBluetoothHci/default from \
                  hwservicemanager ({hidl_why}), no {} from servicemanager ({aidl_why})",
                 ap::HCI_INSTANCE
             );
-            if hidl_rc == -libc::ENODEV {
-                aidl_rc
-            } else {
-                hidl_rc
-            }
+            rc
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // One close-and-initialize for an ALREADY_INITIALIZED the client waited for, none for any other answer, for a
+    // late one, or after the retry (test_hidl_binder's AIDL Stale and Busy scenarios run it against a binder).
+    #[test]
+    fn already_initialized_retried_once() {
+        assert!(retry_init(STATUS_ALREADY_INITIALIZED, true, 0));
+        assert!(!retry_init(STATUS_ALREADY_INITIALIZED, true, 1)); // the second: failed, not a loop
+        assert!(!retry_init(STATUS_ALREADY_INITIALIZED, false, 0)); // not waited for (given up on)
+        for status in [0, 2, 3, 4, -1] {
+            assert!(!retry_init(status, true, 0));
+        }
+    }
+
+    #[test]
+    fn probe_selects_aidl_when_hidl_absent() {
+        // HIDL present (S24 Ultra): stops before consulting /dev/binder.
+        assert_eq!(
+            select_probe(Ok(11), || panic!("probe_aidl must not run when HIDL succeeds")),
+            ProbeOutcome::Hidl(11)
+        );
+        // S25 Ultra layout: /dev/hwbinder exists in binderfs while hwservicemanager is stopped (-EPIPE),
+        // or hwservicemanager lacks HIDL BT (-ENOENT), or /dev/hwbinder is missing (-ENODEV): falls through to AIDL v1.
+        for err in [(-libc::EPIPE, "Broken pipe"), (-libc::ENOENT, "not found"), (-libc::ENODEV, "no hwbinder")] {
+            assert_eq!(
+                select_probe(Err((err.0, err.1.to_owned())), || Ok(1)),
+                ProbeOutcome::Aidl { version: 1, hidl_why: err.1.to_owned() }
+            );
+        }
+        // Neither present preserves -ENODEV fallback to aidl_rc, otherwise reports hidl_rc.
+        assert_eq!(
+            select_probe(Err((-libc::ENODEV, "no dev".into())), || Err((-libc::ENOENT, "missing".into()))),
+            ProbeOutcome::None { rc: -libc::ENOENT, hidl_why: "no dev".into(), aidl_why: "missing".into() }
+        );
+        assert_eq!(
+            select_probe(Err((-libc::EPIPE, "Broken pipe".into())), || Err((-libc::ENOENT, "missing".into()))),
+            ProbeOutcome::None { rc: -libc::EPIPE, hidl_why: "Broken pipe".into(), aidl_why: "missing".into() }
+        );
+    }
+
+    #[test]
+    fn ownership_header_negotiation() {
+        assert_eq!(negotiate_aidl_ownership(|_| Ok(())), (aidl::HEADER_SYST, None, true));
+
+        let mut tried = Vec::new();
+        let res = negotiate_aidl_ownership(|h| {
+            tried.push(h);
+            if h == aidl::HEADER_SYST {
+                Err(-libc::EPROTO)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(tried, [aidl::HEADER_SYST, aidl::HEADER_VNDR]);
+        assert_eq!(res, (aidl::HEADER_VNDR, None, true));
+
+        // If SYST token is refused (-EPERM) and VNDR close fails with a service exception (-EREMOTEIO),
+        // initialize still keeps the accepted VNDR token header instead of reverting to SYST.
+        let res =
+            negotiate_aidl_ownership(
+                |h| {
+                    if h == aidl::HEADER_SYST {
+                        Err(-libc::EPERM)
+                    } else {
+                        Err(-libc::EREMOTEIO)
+                    }
+                },
+            );
+        assert_eq!(res, (aidl::HEADER_VNDR, Some(-libc::EREMOTEIO), false));
     }
 }

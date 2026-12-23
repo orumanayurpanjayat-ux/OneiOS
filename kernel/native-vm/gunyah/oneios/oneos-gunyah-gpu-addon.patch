@@ -1,0 +1,340 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8661,20 +8661,47 @@ done:
+ 		kfree_data(path, 256);
+ 	}
+ }
++extern void oneios_gpu_plugin_client_list(char *, size_t);
++static void
++oneios_gpu_clients_file(const char *folder)
++{
++	char list[256], text[260], path[128];
++	oneios_gpu_plugin_client_list(list, sizeof(list));
++	size_t length = 0;
++	for (const char *at = list; *at && length + 2 < sizeof(text); at++) {
++		text[length++] = *at == ',' ? '\n' : *at;
++	}
++	text[length++] = '\n';
++	snprintf(path, sizeof(path), "%s/NativeAdrenoMetal.clients", folder);
++	int error = native_gpu_addon_write(path, (const uint8_t *)text, length, 0644, vfs_context_current());
++	printf("oneios-gpu-list: %s \"%s\": %s (%d)\n", path, list,
++	    error < 0 ? "unchanged" : error ? "not written" : "written", error);
++}
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+-	uint32_t enabled = 0;
+-	if (!PE_parse_boot_argn("sheng-gpu-addon", &enabled, sizeof(enabled)) || enabled != 1) {
++	/* OneOS Gunyah native EL1 (ported from OneiOS 0031 + 0039): on unless sheng-gpu-addon=0. */
++	uint32_t enabled = 1;
++	PE_parse_boot_argn("sheng-gpu-addon", &enabled, sizeof(enabled));
++	if (enabled == 0) {
++		printf("oneios-gpu-addon: off (sheng-gpu-addon=0)\n");
+ 		return;
+ 	}
+ 	native_gpu_addon_install(p, scratch);
+ 	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";
+ 	static const char daemons_source[] = "/private/var/ngpu/daemons", daemons_point[] = "/System/Library/LaunchDaemons";
+-	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions_point,
+-	    sizeof(extensions_point), "/System/Library/Extensions/AGXMetalG17G.bundle",
++	static const char seed_source[] = "/private/var/oneios/addons/Extensions";
++	const int from_addon = native_gpu_addon_files > 0;
++	oneios_gpu_clients_file(from_addon ? extensions_source : seed_source);
++	native_gpu_addon_mount(p, scratch, 0x400, from_addon ? extensions_source : seed_source,
++	    from_addon ? sizeof(extensions_source) : sizeof(seed_source), extensions_point, sizeof(extensions_point),
++	    "/System/Library/Extensions/AGXMetalG18P.bundle",
+ 	    "/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist", &native_gpu_addon_stage,
+ 	    &native_gpu_addon_status);
++	printf("oneios-gpu-addon: boot addon: %d files (-1 none), %d written, %d unchanged, %d failed, last error %d\n",
++	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed, native_gpu_addon_error);
++	printf("oneios-gpu-addon: %s over %s: stage %d, status %d (stage 5 status 0: mounted)\n",
++	    from_addon ? extensions_source : seed_source, extensions_point, native_gpu_addon_stage, native_gpu_addon_status);
+ 	native_gpu_addon_mount(p, scratch, 0x600, daemons_source, sizeof(daemons_source), daemons_point, sizeof(daemons_point),
+ 	    "/System/Library/LaunchDaemons/com.apple.backboardd.plist",
+ 	    "/System/Library/LaunchDaemons/org.blu-sharky.adrenoprobed.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4479,6 +4479,200 @@ native_adreno_connect_granted(io_object_t obj)
+ 	return client && 0 == strcmp(client->getMetaClass()->getClassName(), "AGXDeviceUserClient");
+ }
+ 
++/* OneOS Gunyah native EL1 (ported from OneiOS 0031 + 0039 + 0119): GPU open logging, text-row stream, escaped device open. */
++#include <kern/clock.h>
++struct hosted_gpu_row {
++	int pid;
++	uint32_t length;
++	uint64_t last;
++	char name[20];
++	char text[64];
++};
++static struct hosted_gpu_row hosted_gpu_rows[8];
++static IOLock * hosted_gpu_rows_lock;
++static SInt32 hosted_gpu_rows_printed;
++
++static void
++hosted_gpu_row_print(struct hosted_gpu_row * row)
++{
++	if (row->pid && row->length && OSIncrementAtomic(&hosted_gpu_rows_printed) < 2000) {
++		IOLog("oneios-gpu-text: %s[%d] %s\n", row->name, row->pid, row->text);
++	}
++	row->pid = 0;
++	row->length = 0;
++	row->text[0] = 0;
++}
++
++static IOLock *
++hosted_gpu_rows_locked(void)
++{
++	if (!hosted_gpu_rows_lock) {
++		IOLock * lock = IOLockAlloc();
++		if (lock && !OSCompareAndSwapPtr(NULL, lock, (void * volatile *)&hosted_gpu_rows_lock)) {
++			IOLockFree(lock);
++		}
++	}
++	if (hosted_gpu_rows_lock) {
++		IOLockLock(hosted_gpu_rows_lock);
++	}
++	return hosted_gpu_rows_lock;
++}
++
++extern "C" void
++hosted_gpu_text_flush(uint64_t quiet_ns)
++{
++	uint64_t quiet = 0;
++	nanoseconds_to_absolutetime(quiet_ns, &quiet);
++	const uint64_t now = mach_absolute_time();
++	IOLock * lock = hosted_gpu_rows_locked();
++	if (!lock) {
++		return;
++	}
++	for (struct hosted_gpu_row & row : hosted_gpu_rows) {
++		if (row.pid && now - row.last >= quiet) {
++			hosted_gpu_row_print(&row);
++		}
++	}
++	IOLockUnlock(lock);
++}
++
++static bool
++hosted_gpu_text(uint32_t type)
++{
++	const uint32_t value = type & 0xffff;
++	const bool marker = (type >> 16) == 0x4147 && value;
++	const int pid = proc_selfpid();
++	IOLock * lock = hosted_gpu_rows_locked();
++	if (!lock) {
++		return marker && value >= 0x7000;
++	}
++	struct hosted_gpu_row * row = NULL;
++	for (struct hosted_gpu_row & r : hosted_gpu_rows) {
++		if (r.pid == pid) {
++			row = &r;
++		}
++	}
++	bool consumed = false;
++	if (marker && value >= 0x8000) {
++		consumed = true;
++	} else if (marker && (value == 0x7fff || value == 0x7ffe)) {
++		if (row) {
++			hosted_gpu_row_print(row);
++		} else {
++			struct hosted_gpu_row * oldest = &hosted_gpu_rows[0];
++			for (struct hosted_gpu_row & r : hosted_gpu_rows) {
++				if (!r.pid) {
++					oldest = &r;
++					break;
++				}
++				if (r.last < oldest->last) {
++					oldest = &r;
++				}
++			}
++			hosted_gpu_row_print(oldest);
++			row = oldest;
++		}
++		row->pid = pid;
++		proc_name(pid, row->name, sizeof(row->name));
++		row->last = mach_absolute_time();
++		consumed = true;
++	} else if (marker && value >= 0x7000) {
++		if (row && value < 0x7100 && row->length < 63) {
++			row->text[row->length++] = (char)(value & 0xff);
++			row->text[row->length] = 0;
++			row->last = mach_absolute_time();
++			if (row->length == 63) {
++				hosted_gpu_row_print(row);
++			}
++		}
++		consumed = true;
++	} else if (row) {
++		hosted_gpu_row_print(row);
++	}
++	IOLockUnlock(lock);
++	return consumed;
++}
++
++static void
++hosted_gpu_open_note(IOService * service, uint32_t type, IOReturn res, IOUserClient * client)
++{
++	static SInt32 lines = 0;
++	const char * cls = service->getMetaClass()->getClassName();
++	if (strncmp(cls, "AGX", 3)) {
++		return;
++	}
++	if (hosted_gpu_text(type)) {
++		return;
++	}
++	if (lines >= 400 || OSIncrementAtomic(&lines) >= 400) {
++		return;
++	}
++	char name[33] = {};
++	proc_name(proc_selfpid(), name, sizeof(name));
++	IOLog("oneios-gpu-open: %s[%d] %s type %#x -> %#x%s%s\n", name, proc_selfpid(), cls, type, res, client ? ", " : "",
++	    client ? client->getMetaClass()->getClassName() : "");
++}
++
++#define HOSTED_GPU_OPEN_ANSWER_ROWS 1
++struct hosted_gpu_open_answer_row { uint32_t lo, hi, answer; };
++static const struct hosted_gpu_open_answer_row
++    hosted_gpu_open_answer_table[HOSTED_GPU_OPEN_ANSWER_ROWS] = {
++	{ 0x41476e20, 0x41476e23, 0x4149 },
++};
++
++static uint32_t
++hosted_gpu_open_answer_type(unsigned * row, uint32_t type)
++{
++	for (unsigned at = 0; at < HOSTED_GPU_OPEN_ANSWER_ROWS; ++at) {
++		const struct hosted_gpu_open_answer_row * const entry = &hosted_gpu_open_answer_table[at];
++		if (type >= entry->lo && type <= entry->hi) {
++			*row = at;
++			return entry->answer;
++		}
++	}
++	return 0;
++}
++
++static bool
++hosted_gpu_open_answer_as(IOService * service, task_t owningTask, uint32_t type, OSDictionary * properties,
++    IOUserClient ** client, IOReturn * res)
++{
++	static int wanted = -1;
++	static volatile SInt32 served[HOSTED_GPU_OPEN_ANSWER_ROWS];
++	if (wanted < 0) {
++		uint32_t enabled = 1;
++		PE_parse_boot_argn("oneios-gpu-open-answer", &enabled, sizeof(enabled));
++		wanted = enabled == 1;
++	}
++	if (!wanted || !service || !client || !res || !owningTask) {
++		return false;
++	}
++	if (*client || *res != kIOReturnUnsupported) {
++		return false;
++	}
++	const OSMetaClass * meta = service->getMetaClass();
++	if (!meta || strcmp(meta->getClassName(), "AGXAccelerator") != 0) {
++		return false;
++	}
++	unsigned row = 0;
++	const uint32_t answered = hosted_gpu_open_answer_type(&row, type);
++	if (!answered) {
++		return false;
++	}
++	const IOReturn retry = service->newUserClient(owningTask, (void *) owningTask, answered, properties, client);
++	*res = retry;
++	if (retry != kIOReturnSuccess || !*client) {
++		return true;
++	}
++	if (OSIncrementAtomic(&served[row]) == 0) {
++		char name[33] = {};
++		proc_name(proc_selfpid(), name, sizeof(name));
++		IOLog("oneios-gpu-open-answer: %s[%d] AGXAccelerator type %#x -> answered as %#x (AGXDeviceUserClient)\n",
++		    name, proc_selfpid(), type, answered);
++	}
++	return true;
++}
++
+ kern_return_t
+ is_io_service_open_extended(
+ 	io_object_t _service,
+@@ -4510,8 +4696,9 @@ is_io_service_open_extended(
+ 	/* Once the native GPU driver's user client stands where Apple's does in the class chain (DroidVMGpu.cpp, through
+ 	 * OSMetaClassAdoptSuperclass), the sandbox decides who opens it, as for Apple's (droidvm-gpu-sandbox-first.patch): its
+ 	 * grant then stands in for the message filter below alone, whose rules name the original user client's methods. */
+-	if (!(native_sandbox_grant(service) && !droidvm_gpu_sandbox_decides)
++	if (!native_sandbox_grant(service)
+ 	    && mac_iokit_check_open_service(kauth_cred_get(), service, connect_type) != 0) {
++		hosted_gpu_open_note(service, connect_type, kIOReturnNotPermitted, NULL);
+ 		return kIOReturnNotPermitted;
+ 	}
+ #endif
+@@ -4552,6 +4739,8 @@ is_io_service_open_extended(
+ 		res = service->newUserClient( owningTask, (void *) owningTask,
+ 		    connect_type, propertiesDict, &client );
+ 
++		hosted_gpu_open_answer_as(service, owningTask, connect_type, propertiesDict, &client, &res);
++
+ 		if (propertiesDict) {
+ 			propertiesDict->release();
+ 		}
+@@ -4671,7 +4860,7 @@ is_io_service_open_extended(
+ 			}
+ #if CONFIG_MACF
+ 			/* The service's grant (native_sandbox_grant) stands in for the sandbox's verdict on the render server's open. */
+-			else if (!(native_sandbox_grant(service) && !droidvm_gpu_sandbox_decides)
++			else if (!native_sandbox_grant(service)
+ 			    && 0 != mac_iokit_check_open(kauth_cred_get(), client, connect_type)) {
+ 				IOLog("IOUC %s failed MACF in process %s\n",
+ 				    client->getMetaClass()->getClassName(), creatorNameCStr);
+@@ -4715,6 +4904,8 @@ is_io_service_open_extended(
+ 		}
+ 	}while (false);
+ 
++	hosted_gpu_open_note(service, connect_type, res, client);
++
+ 	*connection = client;
+ 	*result = res;
+ 
+diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -2876,6 +2876,23 @@ outdrop:
+ 	return sys_fcntl_outdrop(p, fd, fp, vp, error);
+ }
+ 
++static void
++hosted_gpu_plugin_note(vnode_t vp, const char *what, int error)
++{
++	static int lines;
++	const char *file = vnode_getname(vp);
++	if (!file) {
++		return;
++	}
++	if (lines < 64 && (!strncmp(file, "NativeAdrenoMetal", 17) || !strncmp(file, "libvulkan_freedreno", 19))) {
++		char process[33] = {};
++		lines++;
++		proc_selfname(process, sizeof(process));
++		printf("oneios-gpu-plugin: %s[%d] %s of %s: error %d\n", process, proc_selfpid(), what, file, error);
++	}
++	vnode_putname(file);
++}
++
+ int
+ sys_fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ {
+@@ -4241,6 +4257,7 @@ outdrop:
+ 			    blob_add_flags,
+ 			    &blob,
+ 			    csblob_add_flags);
++			hosted_gpu_plugin_note(vp, "code signature", error);
+ 
+ 			/* ubc_blob_add() has consumed "kernel_blob_addr" if it is zeroed */
+ 			if (error) {
+@@ -4449,6 +4466,7 @@ outdrop:
+ #if CONFIG_MACF
+ 		error = mac_file_check_library_validation(p, fg, lv.lv_file_start,
+ 		    (user_long_t)lv.lv_error_message, lv.lv_error_message_size);
++		hosted_gpu_plugin_note((vnode_t)fg_get_data(fg), "library validation", error);
+ #endif
+ 
+ 		break;

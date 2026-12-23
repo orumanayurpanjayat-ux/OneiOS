@@ -1,0 +1,80 @@
+From: OneiOS <oneios@localhost>
+Date: Wed, 16 Dec 2026 13:05:00 +0530
+Subject: [PATCH] vulkan: block between wait-any checks on emulated timelines
+
+On Turnip KGSL, a timeline point can block on a timestamp or its
+submission condition, but the emulated timeline type has no wait_many.
+The completion worker waits for progress or a host signal and repeatedly
+entered the condition wait with a deadline of zero. On SM-S928B the
+thread used 68% of a core while waiting for the GPU.
+
+Check all members immediately. For a pending wait, let the first emulated
+timeline block for at most 1 ms of the remaining deadline before checking
+the other members again. A GPU completion can wake that wait directly.
+Keep native multi-waits, the single-wait path and error propagation.
+Do not enter a condition wait to probe an unsubmitted point.
+
+diff --git a/src/vulkan/runtime/vk_sync.c b/src/vulkan/runtime/vk_sync.c
+index e5eb134..3a9ee02 100644
+--- a/src/vulkan/runtime/vk_sync.c
++++ b/src/vulkan/runtime/vk_sync.c
+@@ -410,10 +410,11 @@ __vk_sync_wait_many(struct vk_device *device,
+       return waits[0].sync->type->wait_many(device, wait_count, waits,
+                                             wait_flags, abs_timeout_ns);
+    } else if (wait_flags & VK_SYNC_WAIT_ANY) {
+-      /* If we have multiple syncs and they don't support wait_any or they're
+-       * not all the same type, there's nothing better we can do than spin.
++      /* An emulated timeline has no native wait_many. Probe every member
++       * before blocking, including on the last pass after a timed wait.
+        */
+-      do {
++      const bool timeline = vk_sync_type_is_vk_sync_timeline(waits[0].sync->type);
++      while (true) {
+          for (uint32_t i = 0; i < wait_count; i++) {
+             VkResult result = __vk_sync_wait(device, waits[i].sync,
+                                              waits[i].wait_value,
+@@ -422,9 +423,24 @@ __vk_sync_wait_many(struct vk_device *device,
+             if (result != VK_TIMEOUT)
+                return result;
+          }
+-      } while (os_time_get_nano() < abs_timeout_ns);
+-
+-      return VK_TIMEOUT;
++         const uint64_t now = os_time_get_nano();
++         if (now >= abs_timeout_ns)
++            return VK_TIMEOUT;
++
++         if (timeline) {
++            /* Turnip KGSL can block on the first submitted point or its
++             * submission condition. Bound the slice so a host signal on
++             * another timeline is seen promptly, even for infinite waits.
++             */
++            const uint64_t slice = MIN2(abs_timeout_ns - now, 1000000ull);
++            VkResult result = __vk_sync_wait(device, waits[0].sync,
++                                             waits[0].wait_value,
++                                             wait_flags & ~VK_SYNC_WAIT_ANY,
++                                             now + slice);
++            if (result != VK_TIMEOUT)
++               return result;
++         }
++      }
+    } else {
+       for (uint32_t i = 0; i < wait_count; i++) {
+          VkResult result = __vk_sync_wait(device, waits[i].sync,
+diff --git a/src/vulkan/runtime/vk_sync_timeline.c b/src/vulkan/runtime/vk_sync_timeline.c
+index 4df11d8..7777de6 100644
+--- a/src/vulkan/runtime/vk_sync_timeline.c
++++ b/src/vulkan/runtime/vk_sync_timeline.c
+@@ -514,6 +514,12 @@ vk_sync_timeline_wait_locked(struct vk_device *device,
+     * time point pending that's at least as high as wait_value.
+     */
+    while (state->highest_pending < wait_value) {
++      /* A nonblocking probe of an unsubmitted point must not release
++       * the mutex and enter a timed condition wait with a past deadline.
++       */
++      if (abs_timeout_ns == 0 || abs_timeout_ns <= (uint64_t)os_time_get_nano())
++         return VK_TIMEOUT;
++
+       int ret = u_cnd_monotonic_timedwait(&state->cond, &state->mutex,
+                                           &abs_timeout_ts);
+       if (ret == thrd_timedout)

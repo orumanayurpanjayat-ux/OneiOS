@@ -415,6 +415,25 @@ impl<D> std::ops::Deref for Guard<'_, D> {
     }
 }
 
+impl<D: Device> Guard<'_, D> {
+    /// Returns a batch that completed together, publishing every used entry before one queue interrupt.
+    /// Submitters must not hold back an already completed chain waiting for a future batch.
+    pub fn push_batch(&self, queue: u32, chains: impl IntoIterator<Item = (u16, u32)>) {
+        let qi = queue as usize;
+        if qi >= QUEUES {
+            return;
+        }
+        let mut st = self.virtio.st();
+        let mut signal = false;
+        for (head, written) in chains {
+            signal |= self.virtio.put_ring(&mut st, qi, head, written);
+        }
+        if signal {
+            self.virtio.raise(&mut st, ISR_QUEUE);
+        }
+    }
+}
+
 impl<D> Drop for Guard<'_, D> {
     fn drop(&mut self) {
         self.virtio.holder.release(&self.virtio.label); // before the unlock (`_raw` drops after this)
@@ -511,7 +530,7 @@ fn translate(pa: u64, len: u64) -> Option<NonNull<u8>> {
 /// # Safety
 /// `p` must point at a mapped u16 of guest RAM.
 unsafe fn ring_index(p: *mut u16) -> Option<&'static AtomicU16> {
-    if (p as usize) % 2 != 0 {
+    if !(p as usize).is_multiple_of(2) {
         return None; // a misaligned ring: not usable
     }
     // SAFETY: an aligned, mapped u16 of guest RAM (the caller's contract), shared with the guest as an atomic.
@@ -611,8 +630,12 @@ impl<D: Device> Virtio<D> {
     }
 
     fn raise(&self, st: &mut State, bits: u32) {
+        let was_asserted = st.isr != 0;
         st.isr |= bits;
-        hooks::set_spi(self.spi, true);
+        // This is a level line. The guest's ACK lowers it only after all bits are cleared.
+        if !was_asserted && st.isr != 0 {
+            hooks::set_spi(self.spi, true);
+        }
     }
 
     /// Reads the chain starting at `head` into `iov`. Returns the count of parts, 0 for a bad chain.
@@ -628,7 +651,7 @@ impl<D: Device> Virtio<D> {
             // SAFETY: `table` maps `count` descriptors of 16 bytes (translated with that length) and i < count.
             let e: Desc = unsafe { table.as_ptr().cast::<Desc>().add(usize::from(i)).read_unaligned() };
             if e.flags & DESC_INDIRECT != 0 {
-                if indirect || e.len % 16 != 0 || e.len == 0 {
+                if indirect || !e.len.is_multiple_of(16) || e.len == 0 {
                     return 0; // one level only
                 }
                 indirect = true;
@@ -697,16 +720,16 @@ impl<D: Device> Virtio<D> {
         Some((head, n))
     }
 
-    fn put(&self, st: &mut State, qi: usize, head: u16, written: u32) {
+    fn put_ring(&self, st: &mut State, qi: usize, head: u16, written: u32) -> bool {
         let q = st.q[qi];
         if q.num == 0 {
-            return;
+            return false;
         }
-        let Some(used) = translate(q.used, 4 + 8 * u64::from(q.num)) else { return };
+        let Some(used) = translate(q.used, 4 + 8 * u64::from(q.num)) else { return false };
         let base = used.as_ptr();
         // SAFETY: the used ring's 4 + 8 * num bytes are mapped; the index is the u16 at byte 2 and slot < num.
         unsafe {
-            let Some(idx) = ring_index(base.add(2).cast()) else { return };
+            let Some(idx) = ring_index(base.add(2).cast()) else { return false };
             let at = idx.load(Ordering::Relaxed);
             let slot = usize::from(at) % q.num as usize;
             let elem = base.add(4 + 8 * slot).cast::<u32>();
@@ -715,10 +738,13 @@ impl<D: Device> Virtio<D> {
             idx.store(at.wrapping_add(1), Ordering::Release);
         }
         st.st[qi].returned += 1;
-        if self.device.quiet_queues() & (1 << qi) != 0 && Self::no_interrupt(&q) {
-            return; // the driver asked for none on this queue (VIRTQ_AVAIL_F_NO_INTERRUPT)
+        !(self.device.quiet_queues() & (1 << qi) != 0 && Self::no_interrupt(&q))
+    }
+
+    fn put(&self, st: &mut State, qi: usize, head: u16, written: u32) {
+        if self.put_ring(st, qi, head, written) {
+            self.raise(st, ISR_QUEUE);
         }
-        self.raise(st, ISR_QUEUE);
     }
 
     /// Takes the next available chain of `queue` without the guest's kick (device-initiated data, as input events):
@@ -745,6 +771,37 @@ impl<D: Device> Virtio<D> {
         if (queue as usize) < QUEUES {
             self.put(&mut self.st(), queue as usize, head, written);
         }
+    }
+
+    /// Returns chain `head` to the guest's used ring without raising the interrupt yet. Pair with [`Self::signal_queue`]
+    /// at the end of a multi-descriptor batch (such as an input report through `SYN_REPORT`) so the guest takes one
+    /// interrupt for the whole batch instead of waking mid-report.
+    pub fn push_quiet(&self, queue: u32, head: u16, written: u32) {
+        let _g = self.lock.lock();
+        let qi = queue as usize;
+        if qi < QUEUES {
+            let mut st = self.st();
+            let _ = self.put_ring(&mut st, qi, head, written);
+        }
+    }
+
+    /// Raises the queue interrupt once after one or more [`Self::push_quiet`] calls, honoring `VIRTQ_AVAIL_F_NO_INTERRUPT`
+    /// on quiet queues.
+    pub fn signal_queue(&self, queue: u32) {
+        let _g = self.lock.lock();
+        let qi = queue as usize;
+        if qi >= QUEUES {
+            return;
+        }
+        let mut st = self.st();
+        let q = st.q[qi];
+        if q.num == 0 {
+            return;
+        }
+        if self.device.quiet_queues() & (1 << qi) != 0 && Self::no_interrupt(&q) {
+            return;
+        }
+        self.raise(&mut st, ISR_QUEUE);
     }
 
     /// The features the guest's driver accepted (bits 0-63).

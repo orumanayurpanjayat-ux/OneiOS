@@ -3,6 +3,7 @@
 //! and the "thermal: N s: host CPU ..." line between two samples.
 
 use super::{deci_text, strtoll, Raw};
+use crate::battery::Units;
 use xh_core::time::monotonic_ms;
 
 /// The "thermal: load" line's period.
@@ -33,7 +34,7 @@ pub struct HostLoad {
     pub pswpout: u64,
     /// utime + stime of root/proc/self/stat
     pub self_ticks: u64,
-    /// current_now as the phone gives it (Samsung: mA; + charging, - discharging)
+    /// current_now normalized to mA, with the sysfs sign preserved
     pub current: i64,
     /// "Charging", "Discharging", "Full", "Not charging", or "" (at most 15 bytes)
     pub status: String,
@@ -59,10 +60,17 @@ pub fn stat_ticks(text: &str) -> Option<u64> {
 }
 
 impl HostLoad {
-    pub fn read(root: &str) -> HostLoad {
+    pub fn read(root: &str, units: &mut Units) -> HostLoad {
+        Self::read_with_stat(root, units).0
+    }
+
+    /// Reads [`HostLoad`] and also returns the raw `/proc/stat` text (when read) so [`super::Clocks`] can parse
+    /// per-CPU ticks without opening `/proc/stat` a second time.
+    pub(crate) fn read_with_stat(root: &str, units: &mut Units) -> (HostLoad, Option<String>) {
         let mut out = HostLoad { ms: monotonic_ms(), ..HostLoad::default() };
         const MAX: usize = 16383;
-        if let Some(text) = read_text(root, "/proc/stat", MAX) {
+        let stat_text = read_text(root, "/proc/stat", MAX);
+        if let Some(text) = stat_text.as_deref() {
             if let Some(rest) = text.strip_prefix("cpu") {
                 let v: Vec<u64> = rest.split_whitespace().take(8).map_while(|t| t.parse().ok()).collect();
                 if v.len() >= 4 {
@@ -97,16 +105,16 @@ impl HostLoad {
         }
         if let Some(v) = read_text(root, "/sys/class/power_supply/battery/current_now", 63).as_deref().and_then(strtoll)
         {
-            out.current = v;
+            out.current = units.current_ma(v);
             out.have_current = true;
         }
         if let Some(text) = read_text(root, "/sys/class/power_supply/battery/status", 63) {
             out.status = crate::log::truncate(text.split('\n').next().unwrap_or(""), 15).to_owned();
         }
-        out
+        (out, stat_text)
     }
 
-    fn total(&self) -> u64 {
+    pub(crate) fn total(&self) -> u64 {
         self.user + self.nice + self.system + self.idle + self.iowait + self.irq + self.softirq + self.steal
     }
 

@@ -1,0 +1,244 @@
+diff --git a/package/DroidVMVirtioSnd.c b/package/DroidVMVirtioSnd.c
+index ec9d9b8..523e6eb 100644
+--- a/package/DroidVMVirtioSnd.c
++++ b/package/DroidVMVirtioSnd.c
+@@ -19,6 +19,7 @@
+ #include <stdbool.h>
+ #include <string.h>
+ #include <kern/misc_protos.h>
++#include <kern/locks.h>
+ #include <kern/thread.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+@@ -32,7 +33,7 @@ extern void delay(int usec);
+ extern int droidvm_audio_attach(void);
+ 
+ enum {
+-    SND_SLOTS = 16,                  // periods in flight per direction (80 ms)
++    SND_SLOTS = 20,                  // periods in flight per direction (20*3 = 60 <= SND_QUEUE 64)
+     SND_QUEUE = 64,                  // descriptors per queue: three per slot (header, data, status)
+     SND_PERIOD_FRAMES = 240,
+     SND_OUT_CHANNELS = 2, SND_IN_CHANNELS = 1,
+@@ -81,14 +82,18 @@ static bool snd_buffers(void) { return true; }
+ 
+ static struct {
+     uintptr_t registers;
+-    int32_t out_stream, in_stream;    // -1: none
++    int32_t out_stream, hap_stream, in_stream; // -1: none
+     uint8_t in_channels;              // what the input stream takes (its minimum when that is above one)
+     uint16_t avail[4], used[4];       // our indices into each queue's available and used rings
+-    uint16_t tx_free;                 // transmit slots not with the device
+-    uint8_t tx_next;                  // the next transmit slot to fill (they return in order)
+-    bool up, out_running, in_running;
++    uint32_t tx_in_use;               // bitmask of in-flight transmit slots
++    uint32_t tx_stream[SND_SLOTS];    // stream_id occupying each in-flight transmit slot
++    bool up, out_running, hap_running, in_running;
+ } snd;
+ 
++static LCK_GRP_DECLARE(snd_lck_grp, "droidvm_snd");
++static LCK_MTX_DECLARE(snd_ctrl_mtx, &snd_lck_grp);
++static LCK_MTX_DECLARE(snd_tx_mtx, &snd_lck_grp);
++
+ // For the host rig (peek.py).
+ volatile uint32_t droidvm_snd_found, droidvm_snd_stage, droidvm_snd_streams;
+ volatile uint64_t droidvm_snd_tx_periods, droidvm_snd_tx_drops, droidvm_snd_rx_periods, droidvm_snd_rx_empty, droidvm_snd_errors;
+@@ -175,28 +180,43 @@ static void rx_post_all(void) {
+     }
+ }
+ 
+-// Takes the transmit chains the device has played back off the used ring.
+-static void tx_reap(void) {
++// Takes the transmit chains the device has played back off the used ring (caller holds snd_tx_mtx).
++static void tx_reap_locked(void) {
+     while (used(SND_TX)[1] != snd.used[SND_TX]) {
+         snd_barrier();
+         const uint32_t *ring = (const uint32_t *)(used(SND_TX) + 2);
+         const uint32_t id = ring[(snd.used[SND_TX] % SND_QUEUE) * 2];
+-        if (snd_tx[id / 3 % SND_SLOTS].status[0] != SND_S_OK) droidvm_snd_errors++;
++        const uint32_t slot = id / 3 % SND_SLOTS;
++        if (snd_tx[slot].status[0] != SND_S_OK) droidvm_snd_errors++;
+         ++snd.used[SND_TX];
+-        ++snd.tx_free;
++        snd.tx_in_use &= ~(1u << slot);
+     }
+ }
+ 
+-uint32_t droidvm_snd_play(const int16_t *frames, uint32_t count) {
+-    if (!snd.out_running || count != SND_PERIOD_FRAMES) return count;
+-    tx_reap();
+-    if (!snd.tx_free) { droidvm_snd_tx_drops++; return 0; }   // the host is behind: this period is dropped
+-    const uint8_t s = snd.tx_next;
+-    snd.tx_next = (uint8_t)((s + 1) % SND_SLOTS);
+-    --snd.tx_free;
+-    const uint32_t bytes = count * 2 * SND_OUT_CHANNELS;
+-    memcpy(snd_tx[s].data, frames, bytes);
+-    snd_tx[s].stream_id = (uint32_t)snd.out_stream;
++static bool tx_stream_busy_locked(uint32_t stream_id) {
++    for (uint8_t s = 0; s < SND_SLOTS; ++s) {
++        if ((snd.tx_in_use & (1u << s)) && snd.tx_stream[s] == stream_id) return true;
++    }
++    return false;
++}
++
++static uint32_t tx_submit(int32_t stream_id, const void *data, uint32_t bytes, uint32_t count) {
++    lck_mtx_lock(&snd_tx_mtx);
++    tx_reap_locked();
++    int free_slot = -1;
++    for (uint8_t s = 0; s < SND_SLOTS; ++s) {
++        if (!(snd.tx_in_use & (1u << s))) { free_slot = s; break; }
++    }
++    if (free_slot < 0) {
++        lck_mtx_unlock(&snd_tx_mtx);
++        droidvm_snd_tx_drops++;
++        return 0;
++    }
++    const uint8_t s = (uint8_t)free_slot;
++    snd.tx_in_use |= (1u << s);
++    snd.tx_stream[s] = (uint32_t)stream_id;
++    memcpy(snd_tx[s].data, data, bytes);
++    snd_tx[s].stream_id = (uint32_t)stream_id;
+     snd_tx[s].status[0] = 0;
+     struct snd_desc *d = descriptors(SND_TX);
+     d[3 * s] = (struct snd_desc){pa(&snd_tx[s].stream_id), 4, VIRTQ_DESC_F_NEXT, (uint16_t)(3 * s + 1)};
+@@ -204,9 +224,33 @@ uint32_t droidvm_snd_play(const int16_t *frames, uint32_t count) {
+     d[3 * s + 2] = (struct snd_desc){pa(snd_tx[s].status), 8, VIRTQ_DESC_F_WRITE, 0};
+     post(SND_TX, (uint16_t)(3 * s));
+     droidvm_snd_tx_periods++;
++    lck_mtx_unlock(&snd_tx_mtx);
+     return count;
+ }
+ 
++uint32_t droidvm_snd_play(const int16_t *frames, uint32_t count) {
++    if (!snd.out_running || count != SND_PERIOD_FRAMES) return count;
++    return tx_submit(snd.out_stream, frames, count * 2 * SND_OUT_CHANNELS, count);
++}
++
++bool droidvm_snd_haptic_ready(void) {
++    return snd.up && snd.hap_stream >= 0;
++}
++
++uint32_t droidvm_snd_haptic_play(const int16_t *frames, uint32_t count, uint32_t channels) {
++    if (!snd.hap_running || count != SND_PERIOD_FRAMES) return count;
++    if (channels == SND_OUT_CHANNELS) {
++        return tx_submit(snd.hap_stream, frames, count * 2 * SND_OUT_CHANNELS, count);
++    }
++    int16_t stereo[SND_PERIOD_FRAMES * SND_OUT_CHANNELS];
++    for (uint32_t i = 0; i < count; ++i) {
++        const int16_t v = frames[i * channels];
++        stereo[2 * i] = v;
++        stereo[2 * i + 1] = v;
++    }
++    return tx_submit(snd.hap_stream, stereo, count * 2 * SND_OUT_CHANNELS, count);
++}
++
+ uint32_t droidvm_snd_capture(int16_t *frames, uint32_t count) {
+     if (!snd.in_running || count != SND_PERIOD_FRAMES) return 0;
+     if (used(SND_RX)[1] == snd.used[SND_RX]) { droidvm_snd_rx_empty++; return 0; }
+@@ -228,14 +272,24 @@ uint32_t droidvm_snd_capture(int16_t *frames, uint32_t count) {
+ // the next start.
+ void droidvm_snd_running(bool output, bool input) {
+     if (!snd.up) return;
++    lck_mtx_lock(&snd_ctrl_mtx);
+     if (snd.out_stream >= 0 && output != snd.out_running) {
+         if (output) {
+-            snd.tx_free = SND_SLOTS; snd.tx_next = 0;
++            lck_mtx_lock(&snd_tx_mtx);
++            tx_reap_locked();
++            lck_mtx_unlock(&snd_tx_mtx);
+             snd.out_running = pcm_command(SND_R_PCM_START, snd.out_stream);
+         } else {
+             pcm_command(SND_R_PCM_STOP, snd.out_stream);
+             snd.out_running = false;
+-            for (unsigned waited = 0; waited < 200 && snd.tx_free < SND_SLOTS; ++waited) { tx_reap(); IOSleep(1); }
++            for (unsigned waited = 0; waited < 200; ++waited) {
++                lck_mtx_lock(&snd_tx_mtx);
++                tx_reap_locked();
++                const bool busy = tx_stream_busy_locked((uint32_t)snd.out_stream);
++                lck_mtx_unlock(&snd_tx_mtx);
++                if (!busy) break;
++                IOSleep(1);
++            }
+         }
+     }
+     if (snd.in_stream >= 0 && input != snd.in_running) {
+@@ -250,6 +304,32 @@ void droidvm_snd_running(bool output, bool input) {
+             snd.used[SND_RX] = used(SND_RX)[1];
+         }
+     }
++    lck_mtx_unlock(&snd_ctrl_mtx);
++}
++
++void droidvm_snd_haptic_running(bool on) {
++    if (!snd.up || snd.hap_stream < 0) return;
++    lck_mtx_lock(&snd_ctrl_mtx);
++    if (on != snd.hap_running) {
++        if (on) {
++            lck_mtx_lock(&snd_tx_mtx);
++            tx_reap_locked();
++            lck_mtx_unlock(&snd_tx_mtx);
++            snd.hap_running = pcm_command(SND_R_PCM_START, snd.hap_stream);
++        } else {
++            pcm_command(SND_R_PCM_STOP, snd.hap_stream);
++            snd.hap_running = false;
++            for (unsigned waited = 0; waited < 200; ++waited) {
++                lck_mtx_lock(&snd_tx_mtx);
++                tx_reap_locked();
++                const bool busy = tx_stream_busy_locked((uint32_t)snd.hap_stream);
++                lck_mtx_unlock(&snd_tx_mtx);
++                if (!busy) break;
++                IOSleep(1);
++            }
++        }
++    }
++    lck_mtx_unlock(&snd_ctrl_mtx);
+ }
+ 
+ static const char *snd_bring_up(void) {
+@@ -283,7 +363,7 @@ static const char *snd_bring_up(void) {
+     // The streams: the first output that takes 48 kHz S16 stereo, and the first input that takes 48 kHz S16.
+     const uint32_t streams = snd_read32(0x104);
+     droidvm_snd_streams = streams;
+-    snd.out_stream = snd.in_stream = -1;
++    snd.out_stream = snd.hap_stream = snd.in_stream = -1;
+     for (uint32_t first = 0; first < streams; first += 16) {
+         const uint32_t count = streams - first < 16 ? streams - first : 16;
+         uint32_t query[4] = {SND_R_PCM_INFO, first, count, sizeof(struct snd_pcm_info)};
+@@ -293,9 +373,11 @@ static const char *snd_bring_up(void) {
+             struct snd_pcm_info info;
+             memcpy(&info, snd_control_reply + 4 + i * sizeof(info), sizeof(info));
+             if (!(info.formats & (1ULL << SND_PCM_FMT_S16)) || !(info.rates & (1ULL << SND_PCM_RATE_48000))) continue;
+-            if (info.direction == SND_D_OUTPUT && snd.out_stream < 0 &&
+-                info.channels_min <= SND_OUT_CHANNELS && info.channels_max >= SND_OUT_CHANNELS)
+-                snd.out_stream = (int32_t)(first + i);
++            if (info.direction == SND_D_OUTPUT &&
++                info.channels_min <= SND_OUT_CHANNELS && info.channels_max >= SND_OUT_CHANNELS) {
++                if (snd.out_stream < 0) snd.out_stream = (int32_t)(first + i);
++                else if (snd.hap_stream < 0) snd.hap_stream = (int32_t)(first + i);
++            }
+             if (info.direction == SND_D_INPUT && snd.in_stream < 0 && info.channels_min <= 2) {
+                 snd.in_stream = (int32_t)(first + i);
+                 snd.in_channels = info.channels_min > SND_IN_CHANNELS ? info.channels_min : SND_IN_CHANNELS;
+@@ -303,6 +385,7 @@ static const char *snd_bring_up(void) {
+         }
+     }
+     if (snd.out_stream >= 0 && !set_params(snd.out_stream, SND_OUT_CHANNELS)) return "output stream refused 48 kHz S16 stereo";
++    if (snd.hap_stream >= 0 && !set_params(snd.hap_stream, SND_OUT_CHANNELS)) snd.hap_stream = -1;
+     if (snd.in_stream >= 0 && !set_params(snd.in_stream, snd.in_channels)) snd.in_stream = -1;
+     return NULL;
+ }
+@@ -363,8 +446,13 @@ void droidvm_snd_start(void) {
+                     } else {
+                         snd.up = true;
+                         droidvm_snd_stage = 3;
+-                        snprintf(droidvm_snd_status, sizeof(droidvm_snd_status), "up: output stream %d, input stream %d x%u",
+-                                 snd.out_stream, snd.in_stream, snd.in_channels);
++                        if (snd.hap_stream >= 0) {
++                            snprintf(droidvm_snd_status, sizeof(droidvm_snd_status), "up: output stream %d, haptic stream %d, input stream %d x%u",
++                                     snd.out_stream, snd.hap_stream, snd.in_stream, snd.in_channels);
++                        } else {
++                            snprintf(droidvm_snd_status, sizeof(droidvm_snd_status), "up: output stream %d, input stream %d x%u",
++                                     snd.out_stream, snd.in_stream, snd.in_channels);
++                        }
+                     }
+                 }
+             }

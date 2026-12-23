@@ -1,0 +1,30 @@
+From 3291ca0be752083cf0628221869169b7615bb23a Mon Sep 17 00:00:00 2001
+From: Akshay <akshaynexus@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 12:53:46 +0300
+Subject: [PATCH] Exercise copied host views when external memory imports are
+ refused
+
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index 1c934ab..711c506 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -5580,8 +5580,11 @@ mod tests {
+         let as_dma_buf = delta == [0, 1, 0, 0, 0, 0, 0, 0];
+         let from_files = delta == [1, 0, 0, 0, 1, 0, 1, 0] || delta == [1, 0, 0, 0, 1, 0, 0, 1];
+         let by_pointer = delta == [1, 0, 0, 0, 0, 0, 0, 0];
++        // A host without an eligible external memory type takes the copy path.
++        // Still check both directions of the blit and the deallocator below.
++        let copied = delta == [0, 0, 1, 0, 0, 0, 0, 0] && buffer.copied.is_some();
+         assert!(
+-            as_dma_buf || (through && from_files) || (!through && by_pointer),
++            copied || as_dma_buf || (through && from_files) || (!through && by_pointer),
+             "imports {delta:?}, the view through a dma-buf {through}"
+         );
+         let id = buffer.rt().block();
+-- 
+2.56.1
+

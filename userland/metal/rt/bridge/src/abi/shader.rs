@@ -11,23 +11,31 @@ use super::texture::NmbTexture;
 use super::{boxed, copy_out, e, get, get_mut, guard, raw, release};
 use metal2vulkan::bind::{ArgumentBufferLayout, ArgumentDescriptor, ArgumentType};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues, Library};
-use metal2vulkan::metal::{
-    BindingAccess, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, DataType, PixelFormat, PrimitiveTopologyClass,
-    SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TessellationControlPointIndexType,
-    TessellationFactorFormat, TessellationFactorStepFunction, TessellationPartitionMode, TextureType, VertexFormat, VertexStepFunction,
-    Winding,
-};
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
+use metal2vulkan::metal::{
+    BindingAccess, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, DataType, PixelFormat,
+    PrimitiveTopologyClass, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter,
+    StencilOperation, TessellationControlPointIndexType, TessellationFactorFormat, TessellationFactorStepFunction,
+    TessellationPartitionMode, TextureType, VertexFormat, VertexStepFunction, Winding,
+};
 use metal2vulkan::pipeline::{
-    ColorAttachmentDescriptor, ComputePipelineDescriptor, DynamicLibraries, FunctionDescriptor, LinkedFunction, LinkedFunctions,
-    RenderPipelineDescriptor, StageSource, TessellationDescriptor, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
+    ColorAttachmentDescriptor, ComputePipelineDescriptor, DynamicLibraries, FunctionDescriptor, LinkedFunction,
+    LinkedFunctions, RenderPipelineDescriptor, StageSource, TessellationDescriptor, VertexAttributeDescriptor,
+    VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 use metal2vulkan_runtime as rt;
 use std::ffi::{c_char, c_void, CStr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+// Allow up to 60 s wall-clock per translation (up from `Budget::standard()`'s 20 s) so
+// complex QuartzCore/WebGL uber-shaders are not falsely refused under multi-process CPU
+// contention during boot or Safari launches.
+const COMPILE_DEADLINE: Duration = Duration::from_secs(60);
 
 fn budget() -> metal2vulkan::Budget {
-    metal2vulkan::Budget::standard()
+    metal2vulkan::Budget::with_deadline(Instant::now().checked_add(COMPILE_DEADLINE))
 }
 
 fn name_of<'a>(name: *const c_char) -> Result<&'a str, String> {
@@ -40,13 +48,306 @@ fn name_of<'a>(name: *const c_char) -> Result<&'a str, String> {
 
 // ---- libraries and functions ----
 
-pub struct NmbLibrary(pub(crate) Library, Vec<String>);
+pub struct NmbLibrary(pub(crate) Library);
+
+// ---- lib1: the libraries made in this process, kept by their bytes ----
+//
+// trap2/blob0 (2026-12-13, S25 Ultra): Instagram makes the same libraries (749 to 4935 KiB) several times in each of its
+// processes, six times the 4935 KiB one in pid 467 alone, and each make cost 300-706 ms: the read 5-30 ms, the copy and
+// parse 247-688 ms (thread CPU 130-408 ms, +5000-11000 task faults: the copy's fresh pages and the parse's allocations,
+// at about 30 us a fault). A library parsed once is kept here by its length and `Library::quick_key` (rt 0074: the
+// SHA-256 of the length, the header with every function's own SHA-256, and 32 bytes of every 64 KiB after it), and a
+// make of the same bytes is given the kept one (a `Library` is shared: no copy, no parse). The frontend asks first
+// (`nmb_library_find`, before it reads a file's bytes) and keeps what it made (`nmb_library_keep`). At most
+// `LIBRARY_CACHE_BYTES` of libraries kept; the least recently given goes first. Off with the boot argument
+// `oneios-library-cache=0` (the frontend then calls neither).
+// lib2 (the lead: 64 MiB in every app is RAM): a library made once is kept only while all that is kept stays within
+// `LIBRARY_ONCE_BYTES`; one made again (its key seen before: kept, given, or in `ghosts`, the keys made and let go or
+// not kept) may take the cache to `LIBRARY_CACHE_BYTES`. An app that repeats its makes keeps them; one that makes each
+// library once keeps at most 16 MiB. A library from a file mapping (lib2) keeps the file's pages, not a copy: clean
+// pages the kernel may take back.
+
+const LIBRARY_CACHE_BYTES: usize = 64 << 20;
+const LIBRARY_ONCE_BYTES: usize = 16 << 20;
+const LIBRARY_GHOSTS: usize = 256;
+
+struct KeptLibrary {
+    length: usize,
+    key: [u8; 32],
+    library: Library,
+    used: u64,
+    given: bool,
+}
+
+struct LibraryCache {
+    kept: Vec<KeptLibrary>,
+    ghosts: Vec<(usize, [u8; 32])>,
+    bytes: usize,
+    clock: u64,
+}
+
+static LIBRARY_CACHE: std::sync::Mutex<LibraryCache> =
+    std::sync::Mutex::new(LibraryCache { kept: Vec::new(), ghosts: Vec::new(), bytes: 0, clock: 0 });
+static LIBRARY_HITS: AtomicU64 = AtomicU64::new(0);
+static LIBRARY_MISSES: AtomicU64 = AtomicU64::new(0);
+static LIBRARY_EVICTED: AtomicU64 = AtomicU64::new(0);
+static LIBRARY_FUNCTIONS_MADE: AtomicU64 = AtomicU64::new(0);
+static LIBRARY_FUNCTIONS_ASKED: AtomicU64 = AtomicU64::new(0);
+static LIBRARY_MAPPED: AtomicU64 = AtomicU64::new(0);
+static LIBRARY_COPIED: AtomicU64 = AtomicU64::new(0);
+
+// ---- lib2: a library file's bytes mapped, not read and copied ----
+//
+// The first make of a library in a process (lib1 gives the next ones) still read the file into a buffer (ig6's pread,
+// 1200 fresh pages for 4.9 MB) and the parse copied it again into the library's own bytes (1200 more), at about 30 us a
+// fault on the phone. With rt 0075 the library keeps a read-only private mapping of the file as its bytes: the parse
+// reads the header and function list where they lie, and a function's bitcode is faulted in from the page cache only
+// when a pipeline compiles it (`functions asked A of F` in the frontend's line). The frontend asks this first for a
+// file of 64 KiB or more (`nmb_library_new_file`); null (no file, another size, not a plain metallib) and it reads and
+// copies as before. Off with the boot argument `oneios-library-map=0`.
+
+#[derive(Debug)]
+struct MappedLibraryFile {
+    at: *const u8,
+    length: usize,
+}
+
+// SAFETY: a read-only mapping, never written, unmapped once at the drop.
+unsafe impl Send for MappedLibraryFile {}
+// SAFETY: as above.
+unsafe impl Sync for MappedLibraryFile {}
+
+impl metal2vulkan::library::LibraryStorage for MappedLibraryFile {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the mapping holds `length` bytes for as long as `self` lives.
+        unsafe { std::slice::from_raw_parts(self.at, self.length) }
+    }
+}
+
+impl Drop for MappedLibraryFile {
+    fn drop(&mut self) {
+        // SAFETY: mapped by `map_library_file`, once.
+        unsafe { libc::munmap(self.at as *mut c_void, self.length) };
+    }
+}
+
+/// The file `path` mapped read-only and private, when it holds `length` bytes beginning with `head`.
+fn map_library_file(path: &CStr, length: usize, head: &[u8]) -> Option<MappedLibraryFile> {
+    // SAFETY: a C string; the descriptor is closed below.
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: an all-zero stat is valid; fstat fills it.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is open, `st` is ours.
+    let sized = unsafe { libc::fstat(fd, &mut st) } == 0 && st.st_size as u64 == length as u64;
+    let at = if sized {
+        // SAFETY: a new read-only private mapping of the open file.
+        unsafe { libc::mmap(std::ptr::null_mut(), length, libc::PROT_READ, libc::MAP_PRIVATE, fd, 0) }
+    } else {
+        libc::MAP_FAILED
+    };
+    // SAFETY: `fd` is open.
+    unsafe { libc::close(fd) };
+    if at == libc::MAP_FAILED {
+        return None;
+    }
+    let mapped = MappedLibraryFile { at: at as *const u8, length };
+    use metal2vulkan::library::LibraryStorage;
+    (mapped.bytes().starts_with(head)).then_some(mapped)
+}
+
+/// A library made from the file `path` of `length` bytes kept mapped (lib2, rt 0075), not read and copied; `head` (at
+/// most 64 bytes, the caller's view of the file's start) must match. Null when the file is not that size, cannot be
+/// mapped or is no plain metallib (the caller reads and copies it); a broken metallib is null with its error set.
+/// # Safety
+/// `path` is a C string; `head` holds `head_length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_library_new_file(
+    device: *mut NmbDevice,
+    path: *const c_char,
+    length: usize,
+    head: *const c_void,
+    head_length: usize,
+) -> *mut NmbLibrary {
+    guard(std::ptr::null_mut(), || {
+        get(device)?;
+        if path.is_null() || head.is_null() || length < (64 << 10) {
+            return Ok(std::ptr::null_mut());
+        }
+        // SAFETY: the caller's contract.
+        let (path, head) =
+            unsafe { (CStr::from_ptr(path), std::slice::from_raw_parts(head as *const u8, head_length.min(64))) };
+        let Some(mapped) = map_library_file(path, length, head) else {
+            return Ok(std::ptr::null_mut());
+        };
+        let storage: Arc<dyn metal2vulkan::library::LibraryStorage> = Arc::new(mapped);
+        match Library::parse_trusted_shared(storage) {
+            None => Ok(std::ptr::null_mut()),
+            Some(parsed) => {
+                let library = parsed.map_err(e("metallib"))?;
+                LIBRARY_MAPPED.fetch_add(1, Ordering::Relaxed);
+                LIBRARY_FUNCTIONS_MADE.fetch_add(library.functions().count() as u64, Ordering::Relaxed);
+                Ok(boxed(NmbLibrary(library)))
+            }
+        }
+    })
+}
+
+fn library_key(bytes: &[u8]) -> Option<[u8; 32]> {
+    Library::quick_key(bytes).map(<[u8; 32]>::from)
+}
+
+impl LibraryCache {
+    fn find(&mut self, length: usize, key: &[u8; 32]) -> Option<Library> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.kept.iter_mut().find(|k| k.length == length && &k.key == key).map(|k| {
+            k.used = clock;
+            k.given = true;
+            k.library.clone()
+        })
+    }
+
+    fn ghost(&mut self, length: usize, key: [u8; 32]) {
+        if !self.ghosts.contains(&(length, key)) {
+            if self.ghosts.len() >= LIBRARY_GHOSTS {
+                self.ghosts.remove(0);
+            }
+            self.ghosts.push((length, key));
+        }
+    }
+
+    fn keep(&mut self, length: usize, key: [u8; 32], library: Library) -> bool {
+        if self.kept.iter().any(|k| k.length == length && k.key == key) {
+            return false;
+        }
+        // lib2: a library made again may take the cache to its whole size, one made once to LIBRARY_ONCE_BYTES
+        let again = self.ghosts.contains(&(length, key));
+        let cap = if again { LIBRARY_CACHE_BYTES } else { LIBRARY_ONCE_BYTES };
+        if length > cap / 4 {
+            self.ghost(length, key);
+            return false;
+        }
+        while self.bytes + length > cap && !self.kept.is_empty() {
+            // the least recently given of those made once first, then of all
+            let pick = |given: Option<bool>| {
+                (0..self.kept.len())
+                    .filter(|&i| given.map_or(true, |g| self.kept[i].given == g))
+                    .min_by_key(|&i| self.kept[i].used)
+            };
+            let Some(oldest) = pick(Some(false)).or_else(|| if again { pick(None) } else { None }) else {
+                break;
+            };
+            let gone = self.kept.swap_remove(oldest);
+            self.bytes -= gone.length;
+            self.ghost(gone.length, gone.key);
+            LIBRARY_EVICTED.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.bytes + length > cap {
+            self.ghost(length, key);
+            return false;
+        }
+        self.ghosts.retain(|g| *g != (length, key));
+        self.clock += 1;
+        self.bytes += length;
+        self.kept.push(KeptLibrary { length, key, library, used: self.clock, given: again });
+        true
+    }
+}
+
+/// The library made before in this process from the same `length` bytes (lib1), else null (a miss, counted). Reads the
+/// bytes' header and 32 bytes of every 64 KiB (`Library::quick_key`); below 64 KiB, and for a Core Image kernel library
+/// or a universal file, null without a count (a make costs little there, or the key does not cover it).
+/// # Safety
+/// `bytes` holds `length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_library_find(
+    device: *mut NmbDevice,
+    bytes: *const c_void,
+    length: usize,
+) -> *mut NmbLibrary {
+    guard(std::ptr::null_mut(), || {
+        get(device)?;
+        if bytes.is_null() || length == 0 {
+            return Ok(std::ptr::null_mut());
+        }
+        // SAFETY: the caller's contract.
+        let bytes = unsafe { std::slice::from_raw_parts(bytes as *const u8, length) };
+        let Some(key) = library_key(bytes) else {
+            return Ok(std::ptr::null_mut());
+        };
+        let found = LIBRARY_CACHE.lock().unwrap_or_else(|p| p.into_inner()).find(length, &key);
+        Ok(match found {
+            Some(library) => {
+                LIBRARY_HITS.fetch_add(1, Ordering::Relaxed);
+                boxed(NmbLibrary(library))
+            }
+            None => {
+                LIBRARY_MISSES.fetch_add(1, Ordering::Relaxed);
+                std::ptr::null_mut()
+            }
+        })
+    })
+}
+
+/// Keeps a library just made (lib1) for the next make of the same bytes in this process; false when it is not kept
+/// (below 64 KiB, a kind the key does not cover, already kept, or over a quarter of the cache).
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_library_keep(library: *const NmbLibrary) -> bool {
+    guard(false, || {
+        let l = get(library)?;
+        let bytes = l.0.bytes();
+        let Some(key) = library_key(bytes) else {
+            return Ok(false);
+        };
+        let kept = LIBRARY_CACHE.lock().unwrap_or_else(|p| p.into_inner()).keep(bytes.len(), key, l.0.clone());
+        Ok(kept)
+    })
+}
+
+/// The cache's counts (lib1): OUT[0] makes given a kept library, [1] makes not found, [2] libraries kept now, [3] their
+/// bytes, [4] libraries let go for room; lib2: [5] functions in the libraries made (not given), [6] functions asked of
+/// any library, [7] makes from a file's mapping, [8] makes that copied their bytes. Returns how many it wrote (at most COUNT).
+/// # Safety
+/// `out` holds `count` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_library_cache_counts(out: *mut u64, count: usize) -> usize {
+    if out.is_null() {
+        return 0;
+    }
+    let (kept, bytes) = {
+        let c = LIBRARY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        (c.kept.len() as u64, c.bytes as u64)
+    };
+    let values = [
+        LIBRARY_HITS.load(Ordering::Relaxed),
+        LIBRARY_MISSES.load(Ordering::Relaxed),
+        kept,
+        bytes,
+        LIBRARY_EVICTED.load(Ordering::Relaxed),
+        LIBRARY_FUNCTIONS_MADE.load(Ordering::Relaxed),
+        LIBRARY_FUNCTIONS_ASKED.load(Ordering::Relaxed),
+        LIBRARY_MAPPED.load(Ordering::Relaxed),
+        LIBRARY_COPIED.load(Ordering::Relaxed),
+    ];
+    let n = count.min(values.len());
+    // SAFETY: the caller's contract.
+    unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), out, n) };
+    n
+}
 
 /// The AIR64 slice of a universal metallib (rt's parse takes either; kept for bare-AIR callers).
 /// # Safety
 /// `bytes` holds `length` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_library_new(device: *mut NmbDevice, bytes: *const c_void, length: usize, air: bool) -> *mut NmbLibrary {
+pub unsafe extern "C" fn nmb_library_new(
+    device: *mut NmbDevice,
+    bytes: *const c_void,
+    length: usize,
+    air: bool,
+) -> *mut NmbLibrary {
     guard(std::ptr::null_mut(), || {
         get(device)?;
         if bytes.is_null() || length == 0 {
@@ -54,9 +355,18 @@ pub unsafe extern "C" fn nmb_library_new(device: *mut NmbDevice, bytes: *const c
         }
         // SAFETY: the caller's contract.
         let bytes = unsafe { std::slice::from_raw_parts(bytes as *const u8, length) };
-        let library = if air { Library::from_air(bytes).map_err(e("AIR"))? } else { Library::parse(bytes).map_err(e("metallib"))? };
-        let names = library.functions().map(|f| f.name.to_string()).collect();
-        Ok(boxed(NmbLibrary(library, names)))
+        // rt 0074: a metallib's functions keep their own `HASH` (Metal does not check it either) and no bitcode is hashed
+        // at the make (the bytes are copied once, as before): hang1 (2026-12-13) had Instagram's story camera make 39 libraries in 8.1 s, each hashed twice
+        // (every function's bitcode verified, the whole file's content hash beside it) and copied.
+        let library = if air {
+            Library::from_air(bytes).map_err(e("AIR"))?
+        } else {
+            Library::parse_trusted(bytes).map_err(e("metallib"))?
+        };
+        // lib2: no copy of every function's name (the count and the names read from the library when asked)
+        LIBRARY_COPIED.fetch_add(1, Ordering::Relaxed);
+        LIBRARY_FUNCTIONS_MADE.fetch_add(library.functions().count() as u64, Ordering::Relaxed);
+        Ok(boxed(NmbLibrary(library)))
     })
 }
 
@@ -67,25 +377,48 @@ pub extern "C" fn nmb_library_release(library: *mut NmbLibrary) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_library_function_count(library: *const NmbLibrary) -> u32 {
-    guard(0, || Ok(get(library)?.1.len() as u32))
+    guard(0, || Ok(get(library)?.0.functions().count() as u32))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_library_function_name(library: *const NmbLibrary, index: u32, out: *mut c_char, size: usize) -> usize {
-    guard(0, || Ok(copy_out(get(library)?.1.get(index as usize).ok_or("function index")?, out, size)))
+pub extern "C" fn nmb_library_function_name(
+    library: *const NmbLibrary,
+    index: u32,
+    out: *mut c_char,
+    size: usize,
+) -> usize {
+    guard(0, || {
+        let library = &get(library)?.0;
+        let function = library.functions().nth(index as usize).ok_or("function index")?;
+        Ok(copy_out(&function.name, out, size))
+    })
 }
 
-/// A function, its constants (specialized where `specialized`), and the name it links under.
+/// A function, its constants (specialized where `specialized`), the name it links under, and its
+/// `functionConstantsDictionary` (read once, on the first ask).
 pub struct NmbFunction {
     pub(crate) function: metal2vulkan::library::Function,
     constants: FunctionConstantValues,
     specialized: bool,
     specialized_name: Option<String>,
+    declared: OnceLock<Result<Vec<Declared>, String>>,
+}
+
+/// One entry of a function's `functionConstantsDictionary`: its name, `MTLDataType`, index and `required`.
+struct Declared {
+    name: String,
+    data_type: u64,
+    index: u64,
+    required: bool,
 }
 
 impl NmbFunction {
-    fn new(function: metal2vulkan::library::Function, constants: FunctionConstantValues, specialized: bool) -> NmbFunction {
-        NmbFunction { function, constants, specialized, specialized_name: None }
+    fn new(
+        function: metal2vulkan::library::Function,
+        constants: FunctionConstantValues,
+        specialized: bool,
+    ) -> NmbFunction {
+        NmbFunction { function, constants, specialized, specialized_name: None, declared: OnceLock::new() }
     }
 
     pub(crate) fn descriptor(&self) -> FunctionDescriptor {
@@ -93,6 +426,11 @@ impl NmbFunction {
         d.constants = self.constants.clone();
         d.specialized = self.specialized;
         d
+    }
+
+    /// The Metal name of the function, for errors.
+    pub(crate) fn name(&self) -> Arc<str> {
+        Arc::from(self.function.info().name)
     }
 
     fn linked(&self) -> LinkedFunction {
@@ -111,6 +449,7 @@ impl NmbFunction {
 pub unsafe extern "C" fn nmb_function_new(library: *mut NmbLibrary, name: *const c_char) -> *mut NmbFunction {
     guard(std::ptr::null_mut(), || {
         let function = get(library)?.0.function(name_of(name)?).map_err(e("function"))?;
+        LIBRARY_FUNCTIONS_ASKED.fetch_add(1, Ordering::Relaxed);
         Ok(boxed(NmbFunction::new(function, FunctionConstantValues::defaults(), false)))
     })
 }
@@ -145,7 +484,10 @@ fn constant_bytes(raw: u32) -> usize {
 }
 
 /// Sets every constant `function` declares that `values` leaves out to zero (false for a bool).
-fn zero_rest(function: &metal2vulkan::library::Function, values: &mut FunctionConstantValues) -> Result<(), String> {
+pub(crate) fn zero_rest(
+    function: &metal2vulkan::library::Function,
+    values: &mut FunctionConstantValues,
+) -> Result<(), String> {
     for (key, constant) in function.function_constants_dictionary().map_err(e("function constants"))? {
         if values.by_name.contains_key(&key) || values.by_index.contains_key(&constant.index()) {
             continue;
@@ -160,14 +502,22 @@ fn zero_rest(function: &metal2vulkan::library::Function, values: &mut FunctionCo
     Ok(())
 }
 
-unsafe fn specialized(library: *mut NmbLibrary, name: *const c_char, constants: *const NmbConstant, count: u32, zero: bool) -> *mut NmbFunction {
+unsafe fn specialized(
+    library: *mut NmbLibrary,
+    name: *const c_char,
+    constants: *const NmbConstant,
+    count: u32,
+    zero: bool,
+) -> *mut NmbFunction {
     guard(std::ptr::null_mut(), || {
         if constants.is_null() && count > 0 {
             return Err("null constants".into());
         }
         let function = get(library)?.0.function(name_of(name)?).map_err(e("function"))?;
+        LIBRARY_FUNCTIONS_ASKED.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the caller's contract.
-        let constants = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(constants, count as usize) } };
+        let constants =
+            if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(constants, count as usize) } };
         let mut values = FunctionConstantValues::defaults();
         for c in constants {
             if c.bytes.is_null() {
@@ -192,8 +542,12 @@ unsafe fn specialized(library: *mut NmbLibrary, name: *const c_char, constants: 
 /// # Safety
 /// `name` is a C string; `constants` holds `count` entries.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_function_new_specialized(library: *mut NmbLibrary, name: *const c_char, constants: *const NmbConstant,
-                                                      count: u32) -> *mut NmbFunction {
+pub unsafe extern "C" fn nmb_function_new_specialized(
+    library: *mut NmbLibrary,
+    name: *const c_char,
+    constants: *const NmbConstant,
+    count: u32,
+) -> *mut NmbFunction {
     // SAFETY: the caller's contract.
     unsafe { specialized(library, name, constants, count, false) }
 }
@@ -201,8 +555,12 @@ pub unsafe extern "C" fn nmb_function_new_specialized(library: *mut NmbLibrary, 
 /// # Safety
 /// As for `nmb_function_new_specialized`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_function_new_specialized_zero_rest(library: *mut NmbLibrary, name: *const c_char,
-                                                                constants: *const NmbConstant, count: u32) -> *mut NmbFunction {
+pub unsafe extern "C" fn nmb_function_new_specialized_zero_rest(
+    library: *mut NmbLibrary,
+    name: *const c_char,
+    constants: *const NmbConstant,
+    count: u32,
+) -> *mut NmbFunction {
     // SAFETY: the caller's contract.
     unsafe { specialized(library, name, constants, count, true) }
 }
@@ -211,7 +569,10 @@ pub unsafe extern "C" fn nmb_function_new_specialized_zero_rest(library: *mut Nm
 /// # Safety
 /// `name` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_function_new_zero_constants(library: *mut NmbLibrary, name: *const c_char) -> *mut NmbFunction {
+pub unsafe extern "C" fn nmb_function_new_zero_constants(
+    library: *mut NmbLibrary,
+    name: *const c_char,
+) -> *mut NmbFunction {
     // SAFETY: no constants are read.
     unsafe { specialized(library, name, std::ptr::null(), 0, true) }
 }
@@ -233,14 +594,79 @@ pub unsafe extern "C" fn nmb_function_set_specialized_name(function: *mut NmbFun
     })
 }
 
+impl NmbFunction {
+    /// rt's `functionConstantsDictionary` of the function (in name order), read once and kept: CMCapture's SoftISP reads it
+    /// for every kernel before it gives a value, and a module function's answer decodes its AIR.
+    fn declared(&self) -> Result<&[Declared], String> {
+        let answer = self.declared.get_or_init(|| {
+            let dictionary = self.function.function_constants_dictionary().map_err(e("function constants"))?;
+            Ok(dictionary
+                .into_iter()
+                .map(|(name, c)| Declared {
+                    name,
+                    data_type: c.data_type().as_raw() as u64,
+                    index: c.index() as u64,
+                    required: c.is_required(),
+                })
+                .collect())
+        });
+        answer.as_deref().map_err(Clone::clone)
+    }
+}
+
+/// One `MTLFunctionConstant` of `nmb_function_constant_at`.
+#[repr(C)]
+pub struct NmbFunctionConstantInfo {
+    /// `MTLDataType`.
+    pub data_type: u64,
+    /// `[[function_constant(index)]]`.
+    pub index: u64,
+    /// `required`: 1, or 0 when the function asks `is_function_constant_defined` about it.
+    pub required: u64,
+}
+
+/// `functionConstantsDictionary.count`: the constants the function declares (0 for none), or -1 when the runtime cannot
+/// answer (`nmb_last_error` says why).
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_function_constant_count(function: *const NmbFunction) -> i64 {
+    guard(-1, || Ok(get(function)?.declared()?.len() as i64))
+}
+
+/// The `index`th constant of `functionConstantsDictionary` (name order): its type, index and `required` into `info`, its
+/// name into `out` (`size` bytes, NUL-terminated). The name's length; 0 for an index past the end or a refusal.
+/// # Safety
+/// `info` is writable; `out` holds `size` bytes or is null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_function_constant_at(
+    function: *const NmbFunction,
+    index: u32,
+    info: *mut NmbFunctionConstantInfo,
+    out: *mut c_char,
+    size: usize,
+) -> usize {
+    guard(0, || {
+        let declared = get(function)?.declared()?;
+        let c = declared.get(index as usize).ok_or("function constant index")?;
+        // SAFETY: the caller's contract.
+        let info = unsafe { info.as_mut() }.ok_or("null constant info")?;
+        *info = NmbFunctionConstantInfo { data_type: c.data_type, index: c.index, required: c.required as u64 };
+        Ok(copy_out(&c.name, out, size))
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_function_type(function: *const NmbFunction) -> u64 {
-    guard(0, || Ok(get(function)?.function.properties(&budget()).map_err(e("function type"))?.function_type().as_raw() as u64))
+    guard(0, || {
+        Ok(get(function)?.function.properties(&budget()).map_err(e("function type"))?.function_type().as_raw() as u64)
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_function_patch_type(function: *const NmbFunction) -> u64 {
-    guard(0, || Ok(get(function)?.function.properties(&budget()).map_err(e("patch type"))?.patch_type().as_raw() as u64))
+    guard(
+        0,
+        || Ok(get(function)?.function.properties(&budget()).map_err(e("patch type"))?.patch_type().as_raw() as u64),
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -259,27 +685,40 @@ pub struct NmbDynamicLibrary(metal2vulkan::library::DynamicLibrary);
 /// # Safety
 /// `path` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_dynamic_library_new_with_url(device: *const NmbDevice, path: *const c_char) -> *mut NmbDynamicLibrary {
+pub unsafe extern "C" fn nmb_dynamic_library_new_with_url(
+    device: *const NmbDevice,
+    path: *const c_char,
+) -> *mut NmbDynamicLibrary {
     guard(std::ptr::null_mut(), || {
         get(device)?;
         let bytes = std::fs::read(name_of(path)?).map_err(e("dynamic library"))?;
         let library = Library::parse(&bytes).map_err(e("dynamic library"))?;
-        Ok(boxed(NmbDynamicLibrary(metal2vulkan::library::DynamicLibrary::loaded(library).map_err(e("dynamic library"))?)))
+        Ok(boxed(NmbDynamicLibrary(
+            metal2vulkan::library::DynamicLibrary::loaded(library).map_err(e("dynamic library"))?,
+        )))
     })
 }
 
 /// `newDynamicLibrary:error:`.
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_dynamic_library_new(device: *const NmbDevice, library: *const NmbLibrary) -> *mut NmbDynamicLibrary {
+pub extern "C" fn nmb_dynamic_library_new(
+    device: *const NmbDevice,
+    library: *const NmbLibrary,
+) -> *mut NmbDynamicLibrary {
     guard(std::ptr::null_mut(), || {
         get(device)?;
-        let library = metal2vulkan::library::DynamicLibrary::new(get(library)?.0.clone(), &budget()).map_err(e("dynamic library"))?;
+        let library = metal2vulkan::library::DynamicLibrary::new(get(library)?.0.clone(), &budget())
+            .map_err(e("dynamic library"))?;
         Ok(boxed(NmbDynamicLibrary(library)))
     })
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_dynamic_library_install_name(library: *const NmbDynamicLibrary, out: *mut c_char, size: usize) -> usize {
+pub extern "C" fn nmb_dynamic_library_install_name(
+    library: *const NmbDynamicLibrary,
+    out: *mut c_char,
+    size: usize,
+) -> usize {
     guard(0, || Ok(copy_out(get(library)?.0.install_name(), out, size)))
 }
 
@@ -307,19 +746,33 @@ fn preloaded(p: *const *mut NmbDynamicLibrary, count: u64) -> Result<DynamicLibr
     Ok(out)
 }
 
-fn linked(functions: *const *mut NmbFunction, count: u64, private: *const *mut NmbFunction, private_count: u64)
-          -> Result<LinkedFunctions, String> {
+fn linked(
+    functions: *const *mut NmbFunction,
+    count: u64,
+    private: *const *mut NmbFunction,
+    private_count: u64,
+) -> Result<LinkedFunctions, String> {
     let mut out = LinkedFunctions::new();
-    out.functions = handles(functions, count, "linked functions")?.iter().map(|&f| Ok(get(f)?.linked())).collect::<Result<_, String>>()?;
-    out.private_functions =
-        handles(private, private_count, "private linked functions")?.iter().map(|&f| Ok(get(f)?.linked())).collect::<Result<_, String>>()?;
+    out.functions = handles(functions, count, "linked functions")?
+        .iter()
+        .map(|&f| Ok(get(f)?.linked()))
+        .collect::<Result<_, String>>()?;
+    out.private_functions = handles(private, private_count, "private linked functions")?
+        .iter()
+        .map(|&f| Ok(get(f)?.linked()))
+        .collect::<Result<_, String>>()?;
     Ok(out)
 }
 
 // ---- pipelines ----
 
-pub struct NmbComputePipeline(pub(crate) rt::ComputePipelineState);
-pub struct NmbRenderPipeline(pub(crate) rt::RenderPipelineState);
+/// A compute state and its kernel's Metal name: a dispatch whose pipeline the driver refuses names the kernel in its error
+/// (the frontend's `command buffer refused` line), since the driver's own line cannot (Turnip's ir3 names the SPIR-V's
+/// source file, which the translator does not write).
+pub struct NmbComputePipeline(pub(crate) rt::ComputePipelineState, pub(crate) Arc<str>);
+/// A render state and its fragment function's name (its vertex function's where it has no fragment function), which
+/// the GPU readback tool matches a render pass by (`crate::stat`, `oneios-gpu-stat-kernels=`).
+pub struct NmbRenderPipeline(pub(crate) rt::RenderPipelineState, pub(crate) Arc<str>);
 
 #[repr(C)]
 pub struct NmbComputePipelineDescriptor {
@@ -352,7 +805,8 @@ fn compute_descriptor(descriptor: *const NmbComputePipelineDescriptor) -> Result
         .with_linked(linked(d.linked, d.linked_count, d.private_linked, d.private_linked_count)?)
         .with_libraries(preloaded(d.preloaded, d.preloaded_count)?);
     let mut out = ComputePipelineDescriptor::new(StageSource::Function(kernel));
-    out.max_total_threads_per_threadgroup = if d.max_threads == 0 { None } else { Some(u32::try_from(d.max_threads).map_err(e("max threads"))?) };
+    out.max_total_threads_per_threadgroup =
+        if d.max_threads == 0 { None } else { Some(u32::try_from(d.max_threads).map_err(e("max threads"))?) };
     out.threadgroup_size_is_multiple_of_execution_width = d.multiple_of_execution_width != 0;
     out.support_indirect_command_buffers = d.indirect != 0;
     out.max_call_stack_depth = u32::try_from(d.max_call_stack_depth).map_err(e("stack depth"))?;
@@ -365,18 +819,27 @@ fn compute_descriptor(descriptor: *const NmbComputePipelineDescriptor) -> Result
     Ok(out)
 }
 
-pub(crate) fn make_compute(d: &NmbDevice, descriptor: &ComputePipelineDescriptor) -> Result<rt::ComputePipelineState, String> {
+pub(crate) fn make_compute(
+    d: &NmbDevice,
+    descriptor: &ComputePipelineDescriptor,
+) -> Result<rt::ComputePipelineState, String> {
     let indices = d.indices.clone();
     d.device.new_compute_pipeline_state(descriptor, |s| indices.sampler_ids(s)).map_err(e("compute pipeline"))
 }
 
-pub(crate) fn make_render(d: &NmbDevice, descriptor: &RenderPipelineDescriptor) -> Result<rt::RenderPipelineState, String> {
+pub(crate) fn make_render(
+    d: &NmbDevice,
+    descriptor: &RenderPipelineDescriptor,
+) -> Result<rt::RenderPipelineState, String> {
     let indices = d.indices.clone();
     d.device.new_render_pipeline_state(descriptor, |s| indices.sampler_ids(s)).map_err(e("render pipeline"))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_compute_pipeline_new(device: *mut NmbDevice, function: *mut NmbFunction) -> *mut NmbComputePipeline {
+pub extern "C" fn nmb_compute_pipeline_new(
+    device: *mut NmbDevice,
+    function: *mut NmbFunction,
+) -> *mut NmbComputePipeline {
     // SAFETY: null options.
     unsafe { nmb_compute_pipeline_new_with_options(device, function, std::ptr::null()) }
 }
@@ -384,20 +847,30 @@ pub extern "C" fn nmb_compute_pipeline_new(device: *mut NmbDevice, function: *mu
 /// # Safety
 /// `options` is null or a valid record (its archives are not read: rt keeps its own pipeline cache).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_compute_pipeline_new_with_options(device: *mut NmbDevice, function: *mut NmbFunction,
-                                                              _options: *const NmbPipelineOptions) -> *mut NmbComputePipeline {
+pub unsafe extern "C" fn nmb_compute_pipeline_new_with_options(
+    device: *mut NmbDevice,
+    function: *mut NmbFunction,
+    _options: *const NmbPipelineOptions,
+) -> *mut NmbComputePipeline {
     guard(std::ptr::null_mut(), || {
-        let descriptor = ComputePipelineDescriptor::new(StageSource::Function(get(function)?.descriptor()));
-        Ok(boxed(NmbComputePipeline(make_compute(get(device)?, &descriptor)?)))
+        let function = get(function)?;
+        let descriptor = ComputePipelineDescriptor::new(StageSource::Function(function.descriptor()));
+        Ok(boxed(NmbComputePipeline(make_compute(get(device)?, &descriptor)?, function.name())))
     })
 }
 
 /// # Safety
 /// As above.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_compute_pipeline_new_with_descriptor(device: *mut NmbDevice, descriptor: *const NmbComputePipelineDescriptor,
-                                                                 _options: *const NmbPipelineOptions) -> *mut NmbComputePipeline {
-    guard(std::ptr::null_mut(), || Ok(boxed(NmbComputePipeline(make_compute(get(device)?, &compute_descriptor(descriptor)?)?))))
+pub unsafe extern "C" fn nmb_compute_pipeline_new_with_descriptor(
+    device: *mut NmbDevice,
+    descriptor: *const NmbComputePipelineDescriptor,
+    _options: *const NmbPipelineOptions,
+) -> *mut NmbComputePipeline {
+    guard(std::ptr::null_mut(), || {
+        let name = get(get(descriptor)?.function)?.name();
+        Ok(boxed(NmbComputePipeline(make_compute(get(device)?, &compute_descriptor(descriptor)?)?, name)))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -483,20 +956,34 @@ pub struct NmbRenderPipelineDescriptor {
 }
 
 fn optional_format(value: u64) -> Result<Option<PixelFormat>, String> {
-    if value == 0 { Ok(None) } else { raw::<PixelFormat>(value, "pixel format").map(Some) }
+    if value == 0 {
+        Ok(None)
+    } else {
+        raw::<PixelFormat>(value, "pixel format").map(Some)
+    }
 }
 
 fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<RenderPipelineDescriptor, String> {
     let d = get(descriptor)?;
     let vertex = get(d.vertex)?
         .descriptor()
-        .with_linked(linked(d.vertex_linked, d.vertex_linked_count, d.vertex_private_linked, d.vertex_private_linked_count)?)
+        .with_linked(linked(
+            d.vertex_linked,
+            d.vertex_linked_count,
+            d.vertex_private_linked,
+            d.vertex_private_linked_count,
+        )?)
         .with_libraries(preloaded(d.vertex_preloaded, d.vertex_preloaded_count)?);
     let mut out = RenderPipelineDescriptor::new(StageSource::Function(vertex));
     if !d.fragment.is_null() {
         let fragment = get(d.fragment)?
             .descriptor()
-            .with_linked(linked(d.fragment_linked, d.fragment_linked_count, d.fragment_private_linked, d.fragment_private_linked_count)?)
+            .with_linked(linked(
+                d.fragment_linked,
+                d.fragment_linked_count,
+                d.fragment_private_linked,
+                d.fragment_private_linked_count,
+            )?)
             .with_libraries(preloaded(d.fragment_preloaded, d.fragment_preloaded_count)?);
         out.fragment = Some(StageSource::Function(fragment));
     }
@@ -504,7 +991,7 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
         if c.format == 0 {
             continue;
         }
-        let mut a = ColorAttachmentDescriptor::new(raw::<PixelFormat>(c.format, "color format")?);
+        let mut a = ColorAttachmentDescriptor::new(super::attachment_format(c.format, "color format")?);
         a.write_mask = raw::<ColorWriteMask>(c.write_mask, "write mask")?;
         a.blending_enabled = c.blending != 0;
         a.source_rgb_blend_factor = raw::<BlendFactor>(c.source_rgb, "blend factor")?;
@@ -526,10 +1013,19 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
             if a.format == 0 {
                 continue;
             }
-            inputs.attributes.insert(i as u32, VertexAttributeDescriptor::new(raw::<VertexFormat>(a.format, "vertex format")?,
-                                                                                a.offset as u32, a.buffer as u32));
+            inputs.attributes.insert(
+                i as u32,
+                VertexAttributeDescriptor::new(
+                    raw::<VertexFormat>(a.format, "vertex format")?,
+                    a.offset as u32,
+                    a.buffer as u32,
+                ),
+            );
             if let Some(l) = d.layouts.get(a.buffer as usize) {
-                let mut layout = VertexBufferLayoutDescriptor::new(Some(l.stride as u32));
+                // MTLBufferLayoutStrideDynamic is NSUIntegerMax (u64::MAX): pass None so metal2vulkan lowers a dynamic
+                // stride instead of truncating to Some(u32::MAX).
+                let stride = if l.stride == u64::MAX { None } else { Some(l.stride as u32) };
+                let mut layout = VertexBufferLayoutDescriptor::new(stride);
                 layout.step_function = raw::<VertexStepFunction>(l.step_function, "step function")?;
                 layout.step_rate = l.step_rate as u32;
                 inputs.layouts.insert(a.buffer as u32, layout);
@@ -540,10 +1036,12 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
     let t = &d.tessellation;
     if t.tessellates != 0 {
         let mut tessellation = TessellationDescriptor::default();
-        tessellation.max_tessellation_factor = u32::try_from(t.max_factor).map_err(|_| "tessellation factor".to_string())?;
+        tessellation.max_tessellation_factor =
+            u32::try_from(t.max_factor).map_err(|_| "tessellation factor".to_string())?;
         tessellation.partition_mode = raw::<TessellationPartitionMode>(t.partition_mode, "partition mode")?;
         tessellation.factor_format = raw::<TessellationFactorFormat>(t.factor_format, "factor format")?;
-        tessellation.factor_step_function = raw::<TessellationFactorStepFunction>(t.factor_step_function, "factor step function")?;
+        tessellation.factor_step_function =
+            raw::<TessellationFactorStepFunction>(t.factor_step_function, "factor step function")?;
         tessellation.output_winding_order = raw::<Winding>(t.output_winding, "output winding")?;
         tessellation.control_point_index_type =
             raw::<TessellationControlPointIndexType>(t.control_point_index_type, "control point index type")?;
@@ -554,7 +1052,10 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_render_pipeline_new(device: *mut NmbDevice, descriptor: *const NmbRenderPipelineDescriptor) -> *mut NmbRenderPipeline {
+pub extern "C" fn nmb_render_pipeline_new(
+    device: *mut NmbDevice,
+    descriptor: *const NmbRenderPipelineDescriptor,
+) -> *mut NmbRenderPipeline {
     // SAFETY: null options.
     unsafe { nmb_render_pipeline_new_with_options(device, descriptor, std::ptr::null()) }
 }
@@ -562,9 +1063,17 @@ pub extern "C" fn nmb_render_pipeline_new(device: *mut NmbDevice, descriptor: *c
 /// # Safety
 /// As for the compute pipelines.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_render_pipeline_new_with_options(device: *mut NmbDevice, descriptor: *const NmbRenderPipelineDescriptor,
-                                                              _options: *const NmbPipelineOptions) -> *mut NmbRenderPipeline {
-    guard(std::ptr::null_mut(), || Ok(boxed(NmbRenderPipeline(make_render(get(device)?, &render_descriptor(descriptor)?)?))))
+pub unsafe extern "C" fn nmb_render_pipeline_new_with_options(
+    device: *mut NmbDevice,
+    descriptor: *const NmbRenderPipelineDescriptor,
+    _options: *const NmbPipelineOptions,
+) -> *mut NmbRenderPipeline {
+    guard(std::ptr::null_mut(), || {
+        let d = get(descriptor)?;
+        let named = if d.fragment.is_null() { d.vertex } else { d.fragment };
+        let name = if named.is_null() { Arc::from("?") } else { get(named)?.name() };
+        Ok(boxed(NmbRenderPipeline(make_render(get(device)?, &render_descriptor(descriptor)?)?, name)))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -614,7 +1123,13 @@ mod reflection_json {
             }
             out.push_str("{\"name\":");
             string(out, m.name());
-            let _ = write!(out, ",\"offset\":{},\"dataType\":{},\"argumentIndex\":{}", m.offset(), m.data_type().as_raw(), m.argument_index());
+            let _ = write!(
+                out,
+                ",\"offset\":{},\"dataType\":{},\"argumentIndex\":{}",
+                m.offset(),
+                m.data_type().as_raw(),
+                m.argument_index()
+            );
             if let Some(t) = m.struct_type() {
                 out.push_str(",\"struct\":");
                 structure(out, t);
@@ -637,8 +1152,14 @@ mod reflection_json {
     }
 
     fn array(out: &mut String, a: &ArrayType) {
-        let _ = write!(out, "{{\"elementType\":{},\"length\":{},\"stride\":{},\"argumentIndexStride\":{}", a.element_type().as_raw(),
-                       a.array_length(), a.stride(), a.argument_index_stride());
+        let _ = write!(
+            out,
+            "{{\"elementType\":{},\"length\":{},\"stride\":{},\"argumentIndexStride\":{}",
+            a.element_type().as_raw(),
+            a.array_length(),
+            a.stride(),
+            a.argument_index_stride()
+        );
         if let Some(t) = a.element_struct_type() {
             out.push_str(",\"struct\":");
             structure(out, t);
@@ -659,8 +1180,15 @@ mod reflection_json {
     }
 
     fn pointer(out: &mut String, p: &PointerType) {
-        let _ = write!(out, "{{\"elementType\":{},\"access\":{},\"alignment\":{},\"size\":{},\"argumentBuffer\":{}", p.element_type().as_raw(),
-                       p.access().as_raw(), p.alignment(), p.data_size(), p.element_is_argument_buffer());
+        let _ = write!(
+            out,
+            "{{\"elementType\":{},\"access\":{},\"alignment\":{},\"size\":{},\"argumentBuffer\":{}",
+            p.element_type().as_raw(),
+            p.access().as_raw(),
+            p.alignment(),
+            p.data_size(),
+            p.element_is_argument_buffer()
+        );
         if let Some(t) = p.element_struct_type() {
             out.push_str(",\"struct\":");
             structure(out, t);
@@ -673,18 +1201,36 @@ mod reflection_json {
     }
 
     fn texture_reference(out: &mut String, t: &TextureReferenceType) {
-        let _ = write!(out, "{{\"dataType\":{},\"textureType\":{},\"access\":{},\"depth\":{}}}", t.texture_data_type().as_raw(),
-                       t.texture_type().as_raw(), t.access().as_raw(), t.is_depth_texture());
+        let _ = write!(
+            out,
+            "{{\"dataType\":{},\"textureType\":{},\"access\":{},\"depth\":{}}}",
+            t.texture_data_type().as_raw(),
+            t.texture_type().as_raw(),
+            t.access().as_raw(),
+            t.is_depth_texture()
+        );
     }
 
     fn binding(out: &mut String, b: &Binding) {
         out.push_str("{\"name\":");
         string(out, b.name());
-        let _ = write!(out, ",\"type\":{},\"access\":{},\"index\":{},\"used\":{},\"argument\":{}", b.binding_type().as_raw(), b.access().as_raw(),
-                       b.index(), b.is_used(), b.is_argument());
+        let _ = write!(
+            out,
+            ",\"type\":{},\"access\":{},\"index\":{},\"used\":{},\"argument\":{}",
+            b.binding_type().as_raw(),
+            b.access().as_raw(),
+            b.index(),
+            b.is_used(),
+            b.is_argument()
+        );
         if let Some(buffer) = b.buffer() {
-            let _ = write!(out, ",\"buffer\":{{\"alignment\":{},\"size\":{},\"dataType\":{}", buffer.buffer_alignment(), buffer.buffer_data_size(),
-                           buffer.buffer_data_type().as_raw());
+            let _ = write!(
+                out,
+                ",\"buffer\":{{\"alignment\":{},\"size\":{},\"dataType\":{}",
+                buffer.buffer_alignment(),
+                buffer.buffer_data_size(),
+                buffer.buffer_data_type().as_raw()
+            );
             if let Some(t) = buffer.buffer_struct_type() {
                 out.push_str(",\"struct\":");
                 structure(out, t);
@@ -696,11 +1242,22 @@ mod reflection_json {
             out.push('}');
         }
         if let Some(t) = b.threadgroup() {
-            let _ = write!(out, ",\"threadgroup\":{{\"alignment\":{},\"size\":{}}}", t.threadgroup_memory_alignment(), t.threadgroup_memory_data_size());
+            let _ = write!(
+                out,
+                ",\"threadgroup\":{{\"alignment\":{},\"size\":{}}}",
+                t.threadgroup_memory_alignment(),
+                t.threadgroup_memory_data_size()
+            );
         }
         if let Some(t) = b.texture() {
-            let _ = write!(out, ",\"texture\":{{\"textureType\":{},\"dataType\":{},\"depth\":{},\"arrayLength\":{}}}", t.texture_type().as_raw(),
-                           t.texture_data_type().as_raw(), t.is_depth_texture(), t.array_length());
+            let _ = write!(
+                out,
+                ",\"texture\":{{\"textureType\":{},\"dataType\":{},\"depth\":{},\"arrayLength\":{}}}",
+                t.texture_type().as_raw(),
+                t.texture_data_type().as_raw(),
+                t.is_depth_texture(),
+                t.array_length()
+            );
         }
         out.push('}');
     }
@@ -724,7 +1281,8 @@ fn reflection_handle(json: String) -> Result<*mut NmbReflection, String> {
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_render_pipeline_reflection(descriptor: *const NmbRenderPipelineDescriptor) -> *mut NmbReflection {
     guard(std::ptr::null_mut(), || {
-        let reflection = render_descriptor(descriptor)?.reflection(&budget()).map_err(e("render pipeline reflection"))?;
+        let reflection =
+            render_descriptor(descriptor)?.reflection(&budget()).map_err(e("render pipeline reflection"))?;
         let mut json = String::from("{");
         reflection_json::stage(&mut json, "vertex", reflection.vertex_bindings());
         json.push(',');
@@ -735,9 +1293,12 @@ pub extern "C" fn nmb_render_pipeline_reflection(descriptor: *const NmbRenderPip
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_compute_pipeline_reflection(descriptor: *const NmbComputePipelineDescriptor) -> *mut NmbReflection {
+pub extern "C" fn nmb_compute_pipeline_reflection(
+    descriptor: *const NmbComputePipelineDescriptor,
+) -> *mut NmbReflection {
     guard(std::ptr::null_mut(), || {
-        let reflection = compute_descriptor(descriptor)?.reflection(&budget()).map_err(e("compute pipeline reflection"))?;
+        let reflection =
+            compute_descriptor(descriptor)?.reflection(&budget()).map_err(e("compute pipeline reflection"))?;
         let mut json = String::from("{");
         reflection_json::stage(&mut json, "bindings", reflection.bindings());
         json.push('}');
@@ -774,7 +1335,10 @@ pub extern "C" fn nmb_binary_archive_release(archive: *mut NmbBinaryArchive) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_binary_archive_add_render(archive: *mut NmbBinaryArchive, descriptor: *const NmbRenderPipelineDescriptor) -> bool {
+pub extern "C" fn nmb_binary_archive_add_render(
+    archive: *mut NmbBinaryArchive,
+    descriptor: *const NmbRenderPipelineDescriptor,
+) -> bool {
     guard(false, || {
         make_render(device_of(get(archive)?.0), &render_descriptor(descriptor)?)?;
         Ok(true)
@@ -791,7 +1355,10 @@ pub extern "C" fn nmb_binary_archive_add_compute(archive: *mut NmbBinaryArchive,
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_binary_archive_add_compute_descriptor(archive: *mut NmbBinaryArchive, descriptor: *const NmbComputePipelineDescriptor) -> bool {
+pub extern "C" fn nmb_binary_archive_add_compute_descriptor(
+    archive: *mut NmbBinaryArchive,
+    descriptor: *const NmbComputePipelineDescriptor,
+) -> bool {
     guard(false, || {
         make_compute(device_of(get(archive)?.0), &compute_descriptor(descriptor)?)?;
         Ok(true)
@@ -848,8 +1415,16 @@ pub extern "C" fn nmb_sampler_new(device: *mut NmbDevice, descriptor: *const Nmb
         let dev = get(device)?;
         let d = get(descriptor)?;
         let mut out = rt::SamplerDescriptor::new();
-        out.min_filter = raw::<SamplerMinMagFilter>(d.min_filter, "min filter")?;
-        out.mag_filter = raw::<SamplerMinMagFilter>(d.mag_filter, "mag filter")?;
+        let filter = |v: u64, what: &str| -> Result<SamplerMinMagFilter, String> {
+            match raw::<SamplerMinMagFilter>(v, what)? {
+                // rt does not implement cubic sampler filters (Gap::CubicSampler); clamp to Linear so
+                // system daemons like iconservicesagent do not crash on a nil sampler.
+                SamplerMinMagFilter::Cubic => Ok(SamplerMinMagFilter::Linear),
+                other => Ok(other),
+            }
+        };
+        out.min_filter = filter(d.min_filter, "min filter")?;
+        out.mag_filter = filter(d.mag_filter, "mag filter")?;
         out.mip_filter = raw::<SamplerMipFilter>(d.mip_filter, "mip filter")?;
         out.s_address_mode = raw::<SamplerAddressMode>(d.s_address, "address mode")?;
         out.t_address_mode = raw::<SamplerAddressMode>(d.t_address, "address mode")?;
@@ -903,6 +1478,18 @@ pub struct NmbDepthStencilDescriptor {
 }
 
 fn stencil(s: &NmbStencil) -> Result<StencilDescriptor, String> {
+    // `MTLDepthStencilDescriptor.frontFaceStencil` and `.backFaceStencil` default to `nil`
+    // (stencil testing disabled for that face -> `Always`, `Keep`, masks `0xFFFFFFFF`).
+    // Objective-C frontends that read properties directly off a `nil` `MTLStencilDescriptor *`
+    // (e.g. `NativeBridgeMetalFrontend.mm` `newDepthStencilStateWithDescriptor:`) pack all
+    // six fields as 0 (`compare = 0 = MTLCompareFunctionNever`, masks = 0), which otherwise
+    // turns a disabled face into `VK_COMPARE_OP_NEVER` and discards every fragment on that
+    // face whenever the render pass has a stencil attachment (breaking `RenderBox`
+    // `path_interior_fragment` +/-1 winding cancellation on back-facing triangles).
+    if s.compare == 0 && s.failure == 0 && s.depth_failure == 0 && s.pass == 0 && s.read_mask == 0 && s.write_mask == 0
+    {
+        return Ok(StencilDescriptor::default());
+    }
     let mut out = StencilDescriptor::default();
     out.stencil_compare_function = raw::<CompareFunction>(s.compare, "stencil compare")?;
     out.stencil_failure_operation = raw::<StencilOperation>(s.failure, "stencil operation")?;
@@ -914,7 +1501,10 @@ fn stencil(s: &NmbStencil) -> Result<StencilDescriptor, String> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_depth_stencil_new(device: *mut NmbDevice, descriptor: *const NmbDepthStencilDescriptor) -> *mut NmbDepthStencil {
+pub extern "C" fn nmb_depth_stencil_new(
+    device: *mut NmbDevice,
+    descriptor: *const NmbDepthStencilDescriptor,
+) -> *mut NmbDepthStencil {
     guard(std::ptr::null_mut(), || {
         let d = get(descriptor)?;
         let mut out = DepthStencilDescriptor::default();
@@ -953,12 +1543,19 @@ pub struct NmbArgumentDescriptor {
 /// # Safety
 /// `arguments` holds `count` descriptors.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_argument_encoder_new(device: *const NmbDevice, arguments: *const NmbArgumentDescriptor, count: usize)
-                                                  -> *mut NmbArgumentEncoder {
+pub unsafe extern "C" fn nmb_argument_encoder_new(
+    device: *const NmbDevice,
+    arguments: *const NmbArgumentDescriptor,
+    count: usize,
+) -> *mut NmbArgumentEncoder {
     guard(std::ptr::null_mut(), || {
         get(device)?;
         // SAFETY: the caller's contract.
-        let list = if count == 0 || arguments.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(arguments, count) } };
+        let list = if count == 0 || arguments.is_null() {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(arguments, count) }
+        };
         let mut descriptors = Vec::with_capacity(list.len());
         for a in list {
             let mut d = ArgumentDescriptor::new(raw::<DataType>(a.data_type as u64, "argument data type")?, a.index);
@@ -968,7 +1565,8 @@ pub unsafe extern "C" fn nmb_argument_encoder_new(device: *const NmbDevice, argu
             d.constant_block_alignment = a.constant_block_alignment;
             descriptors.push(d);
         }
-        let layout = ArgumentBufferLayout::from_descriptors(&descriptors).map_err(|w| format!("argument encoder: {w:?}"))?;
+        let layout =
+            ArgumentBufferLayout::from_descriptors(&descriptors).map_err(|w| format!("argument encoder: {w:?}"))?;
         Ok(boxed(NmbArgumentEncoder { layout: Arc::new(layout), target: None }))
     })
 }
@@ -977,7 +1575,10 @@ pub unsafe extern "C" fn nmb_argument_encoder_new(device: *const NmbDevice, argu
 pub extern "C" fn nmb_function_argument_encoder(function: *const NmbFunction, index: u32) -> *mut NmbArgumentEncoder {
     guard(std::ptr::null_mut(), || {
         let f = get(function)?;
-        let layout = f.function.argument_buffer_layout(index, &f.constants, &budget()).map_err(|w| format!("function argument encoder: {w:?}"))?;
+        let layout = f
+            .function
+            .argument_buffer_layout(index, &f.constants, &budget())
+            .map_err(|w| format!("function argument encoder: {w:?}"))?;
         Ok(boxed(NmbArgumentEncoder { layout: Arc::new(layout), target: None }))
     })
 }
@@ -1001,7 +1602,10 @@ fn member(layout: &ArgumentBufferLayout, index: u32) -> Option<(&metal2vulkan::b
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_argument_encoder_nested(encoder: *const NmbArgumentEncoder, index: u32) -> *mut NmbArgumentEncoder {
+pub extern "C" fn nmb_argument_encoder_nested(
+    encoder: *const NmbArgumentEncoder,
+    index: u32,
+) -> *mut NmbArgumentEncoder {
     guard(std::ptr::null_mut(), || {
         let (m, _) = member(&get(encoder)?.layout, index).ok_or("no argument at the index")?;
         let layout = m.layout.clone().ok_or("the argument points to no argument buffer")?;
@@ -1026,8 +1630,12 @@ pub extern "C" fn nmb_argument_encoder_alignment(encoder: *const NmbArgumentEnco
 
 /// `setArgumentBuffer:startOffset:arrayElement:`; a null buffer clears it.
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_argument_encoder_set_argument_buffer(encoder: *mut NmbArgumentEncoder, buffer: *const NmbBuffer, offset: u64,
-                                                           element: u64) -> bool {
+pub extern "C" fn nmb_argument_encoder_set_argument_buffer(
+    encoder: *mut NmbArgumentEncoder,
+    buffer: *const NmbBuffer,
+    offset: u64,
+    element: u64,
+) -> bool {
     guard(false, || {
         let enc = get_mut(encoder)?;
         enc.target = if buffer.is_null() {
@@ -1055,7 +1663,12 @@ fn write_word(encoder: *const NmbArgumentEncoder, index: u32, word: u64) -> Resu
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_argument_encoder_set_buffer(encoder: *const NmbArgumentEncoder, buffer: *const NmbBuffer, offset: u64, index: u32) -> bool {
+pub extern "C" fn nmb_argument_encoder_set_buffer(
+    encoder: *const NmbArgumentEncoder,
+    buffer: *const NmbBuffer,
+    offset: u64,
+    index: u32,
+) -> bool {
     guard(false, || {
         let word = if buffer.is_null() { 0 } else { get(buffer)?.buffer.gpu_address() + offset };
         write_word(encoder, index, word)
@@ -1063,15 +1676,31 @@ pub extern "C" fn nmb_argument_encoder_set_buffer(encoder: *const NmbArgumentEnc
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_argument_encoder_set_texture(encoder: *const NmbArgumentEncoder, texture: *const NmbTexture, index: u32) -> bool {
+pub extern "C" fn nmb_argument_encoder_set_texture(
+    encoder: *const NmbArgumentEncoder,
+    texture: *const NmbTexture,
+    index: u32,
+) -> bool {
     guard(false, || {
-        let word = if texture.is_null() { 0 } else { get(texture)?.texture.gpu_resource_id().to_bits() };
+        let word = if texture.is_null() {
+            0
+        } else {
+            let texture = get(texture)?;
+            // A ring texture (texture.rs) written into an argument buffer is in use: its image is made again here where
+            // it was let go, for a client that binds it through the buffer alone, with no useResource to say so.
+            texture.rt()?;
+            texture.resource_id()
+        };
         write_word(encoder, index, word)
     })
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_argument_encoder_set_sampler(encoder: *const NmbArgumentEncoder, sampler: *const NmbSampler, index: u32) -> bool {
+pub extern "C" fn nmb_argument_encoder_set_sampler(
+    encoder: *const NmbArgumentEncoder,
+    sampler: *const NmbSampler,
+    index: u32,
+) -> bool {
     guard(false, || {
         let word = if sampler.is_null() { 0 } else { get(sampler)?.state.gpu_resource_id().to_bits() };
         write_word(encoder, index, word)
@@ -1079,12 +1708,20 @@ pub extern "C" fn nmb_argument_encoder_set_sampler(encoder: *const NmbArgumentEn
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_argument_encoder_set_render_pipeline(encoder: *const NmbArgumentEncoder, _pipeline: *const NmbRenderPipeline, index: u32) -> bool {
+pub extern "C" fn nmb_argument_encoder_set_render_pipeline(
+    encoder: *const NmbArgumentEncoder,
+    _pipeline: *const NmbRenderPipeline,
+    index: u32,
+) -> bool {
     guard(false, || write_word(encoder, index, 0))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_argument_encoder_set_compute_pipeline(encoder: *const NmbArgumentEncoder, _pipeline: *const NmbComputePipeline, index: u32) -> bool {
+pub extern "C" fn nmb_argument_encoder_set_compute_pipeline(
+    encoder: *const NmbArgumentEncoder,
+    _pipeline: *const NmbComputePipeline,
+    index: u32,
+) -> bool {
     guard(false, || write_word(encoder, index, 0))
 }
 
@@ -1098,4 +1735,98 @@ pub extern "C" fn nmb_argument_encoder_constant_data(encoder: *const NmbArgument
         // SAFETY: within the mapping (set_argument_buffer).
         Ok(unsafe { base.add((at + offset) as usize) } as *mut c_void)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // lib1/lib2: a kept library is given again for its length and key only. A library made once is kept within
+    // LIBRARY_ONCE_BYTES, the least recently given of those first out; one made again (its key seen) may take the
+    // cache to LIBRARY_CACHE_BYTES, and a library given is not let go for one made once
+    #[test]
+    fn the_library_cache_keeps_what_is_made_again() {
+        let air = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime_examples.air")).expect("the fixture");
+        let library = Library::from_air(&air).expect("the fixture parses");
+        let mut c = LibraryCache { kept: Vec::new(), ghosts: Vec::new(), bytes: 0, clock: 0 };
+        let q = LIBRARY_ONCE_BYTES / 4;
+        for k in 1..=4u8 {
+            assert!(c.keep(q, [k; 32], library.clone()), "made once, within the once bound");
+        }
+        assert!(!c.keep(q, [1; 32], library.clone()), "kept once");
+        assert!(c.find(q, &[9; 32]).is_none() && c.find(q - 2, &[1; 32]).is_none(), "another key or length: none");
+        assert!(c.keep(q, [5; 32], library.clone()));
+        assert_eq!(c.bytes, LIBRARY_ONCE_BYTES);
+        assert!(c.find(q, &[1; 32]).is_none(), "the oldest made once let go for room");
+        assert!(c.keep(q, [1; 32], library.clone()), "made again: kept past the once bound");
+        assert_eq!(c.bytes, LIBRARY_ONCE_BYTES + q);
+        assert!(c.find(q, &[2; 32]).is_some(), "given: no longer let go for a library made once");
+        let big = LIBRARY_ONCE_BYTES / 4 + 2;
+        assert!(!c.keep(big, [7; 32], library.clone()), "over a quarter of the once bound: not kept the first time");
+        assert!(c.keep(big, [7; 32], library.clone()), "made again: kept");
+        for k in 10..=13u8 {
+            assert!(!c.keep(q, [k; 32], library.clone()), "made once, no room left within the once bound");
+        }
+        // the ones made once went for room (and the new ones found none); the given and the made-again stay
+        assert!(c.find(q, &[1; 32]).is_some() && c.find(q, &[2; 32]).is_some() && c.find(big, &[7; 32]).is_some());
+        assert!(c.find(q, &[3; 32]).is_none() && c.find(q, &[4; 32]).is_none());
+        assert!(c.bytes <= LIBRARY_CACHE_BYTES);
+        // never past the whole bound
+        for k in 20..=60u8 {
+            let _ = c.keep(q, [k; 32], library.clone());
+            let _ = c.keep(q, [k; 32], library.clone());
+        }
+        assert!(c.bytes <= LIBRARY_CACHE_BYTES && c.ghosts.len() <= LIBRARY_GHOSTS);
+        let given = c.find(q, &[60; 32]).expect("the latest made again is kept");
+        assert_eq!(given.bytes().len(), library.bytes().len());
+    }
+
+    // lib2: a library file mapped only at its size and with the start the caller saw
+    #[test]
+    fn a_library_file_is_mapped_at_its_size_and_start() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/runtime_examples.air");
+        let bytes = std::fs::read(path).expect("the fixture");
+        let c = std::ffi::CString::new(path).expect("a path");
+        use metal2vulkan::library::LibraryStorage;
+        let mapped = map_library_file(&c, bytes.len(), &bytes[..64]).expect("mapped");
+        assert_eq!(mapped.bytes(), &bytes[..]);
+        assert!(map_library_file(&c, bytes.len() + 1, &bytes[..64]).is_none(), "another size");
+        assert!(map_library_file(&c, bytes.len(), b"MTLB").is_none(), "another start");
+        let none = std::ffi::CString::new("/nonexistent/library.metallib").expect("a path");
+        assert!(map_library_file(&none, bytes.len(), &bytes[..4]).is_none());
+        // bare AIR is no plain metallib: left to the copy
+        assert!(Library::parse_trusted_shared(Arc::new(mapped)).is_none());
+    }
+
+    #[test]
+    fn nil_stencil_descriptor_maps_to_disabled_default() {
+        // Sending ObjC getters to a `nil` MTLStencilDescriptor * yields all zeros.
+        let nil_face = NmbStencil { compare: 0, failure: 0, depth_failure: 0, pass: 0, read_mask: 0, write_mask: 0 };
+        let out = stencil(&nil_face).expect("nil stencil maps to default");
+        let default = StencilDescriptor::default();
+        assert_eq!(out.stencil_compare_function, CompareFunction::Always);
+        assert_eq!(out.stencil_compare_function, default.stencil_compare_function);
+        assert_eq!(out.stencil_failure_operation, StencilOperation::Keep);
+        assert_eq!(out.depth_failure_operation, StencilOperation::Keep);
+        assert_eq!(out.depth_stencil_pass_operation, StencilOperation::Keep);
+        assert_eq!(out.read_mask, u32::MAX);
+        assert_eq!(out.write_mask, u32::MAX);
+    }
+
+    #[test]
+    fn explicit_never_stencil_with_mask_is_preserved() {
+        // Real `[MTLStencilDescriptor new]` starts with readMask = writeMask = 0xFFFFFFFF.
+        let explicit_never = NmbStencil {
+            compare: 0, // MTLCompareFunctionNever
+            failure: 0,
+            depth_failure: 0,
+            pass: 0,
+            read_mask: 0xFFFF_FFFF,
+            write_mask: 0xFFFF_FFFF,
+        };
+        let out = stencil(&explicit_never).expect("explicit Never stencil");
+        assert_eq!(out.stencil_compare_function, CompareFunction::Never);
+        assert_eq!(out.read_mask, u32::MAX);
+        assert_eq!(out.write_mask, u32::MAX);
+    }
 }

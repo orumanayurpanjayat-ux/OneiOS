@@ -25,7 +25,8 @@ pub enum Plist {
 
 impl Plist {
     pub fn load(raw: &[u8]) -> Result<Plist> {
-        let value = plist::Value::from_reader_xml(std::io::Cursor::new(raw)).context("__PRELINK_INFO is not a property list")?;
+        let value = plist::Value::from_reader_xml(std::io::Cursor::new(raw))
+            .context("__PRELINK_INFO is not a property list")?;
         convert(value)
     }
     pub fn get(&self, key: &str) -> Option<&Plist> {
@@ -163,12 +164,19 @@ fn convert(value: plist::Value) -> Result<Plist> {
     Ok(match value {
         plist::Value::String(s) => Plist::Str(s),
         plist::Value::Boolean(b) => Plist::Bool(b),
-        plist::Value::Integer(n) => Plist::Int(n.as_signed().map(i128::from).or_else(|| n.as_unsigned().map(i128::from)).ok_or_else(|| anyhow!("an integer of the property list has no value"))?),
+        plist::Value::Integer(n) => Plist::Int(
+            n.as_signed()
+                .map(i128::from)
+                .or_else(|| n.as_unsigned().map(i128::from))
+                .ok_or_else(|| anyhow!("an integer of the property list has no value"))?,
+        ),
         plist::Value::Real(f) => Plist::Real(f),
         plist::Value::Data(d) => Plist::Data(d),
         plist::Value::Date(d) => Plist::Date(d.to_xml_format()),
         plist::Value::Array(items) => Plist::Array(items.into_iter().map(convert).collect::<Result<_>>()?),
-        plist::Value::Dictionary(items) => Plist::Dict(items.into_iter().map(|(k, v)| Ok((k, convert(v)?))).collect::<Result<_>>()?),
+        plist::Value::Dictionary(items) => {
+            Plist::Dict(items.into_iter().map(|(k, v)| Ok((k, convert(v)?))).collect::<Result<_>>()?)
+        }
         other => bail!("the prelink information holds a value this writer has no element for: {other:?}"),
     })
 }
@@ -182,13 +190,24 @@ mod tests {
         // the layout of kernel.kc since the first prelink
         let value = Plist::Dict(vec![
             ("b".into(), Plist::Int(-5)),
-            ("a".into(), Plist::Array(vec![Plist::Str("x<y&z".into()), Plist::Bool(true), Plist::Real(1.5), Plist::Dict(vec![]), Plist::Array(vec![])])),
+            (
+                "a".into(),
+                Plist::Array(vec![
+                    Plist::Str("x<y&z".into()),
+                    Plist::Bool(true),
+                    Plist::Real(1.5),
+                    Plist::Dict(vec![]),
+                    Plist::Array(vec![]),
+                ]),
+            ),
             ("d".into(), Plist::Dict(vec![("data".into(), Plist::Data((0u8..100).collect()))])),
             ("big".into(), Plist::Int(18446744005107531776)),
         ]);
         assert_eq!(String::from_utf8(value.dumps().unwrap()).unwrap(), include_str!("prelink_xml_expect.in"));
         // quotes stay as they are: the kernel's parser has no `&quot;` or `&apos;`
         let quoted = Plist::Dict(vec![("c".into(), Plist::Str("\"Copyright\" Apple's & <x>".into()))]);
-        assert!(String::from_utf8(quoted.dumps().unwrap()).unwrap().contains("<string>\"Copyright\" Apple's &amp; &lt;x&gt;</string>"));
+        assert!(String::from_utf8(quoted.dumps().unwrap())
+            .unwrap()
+            .contains("<string>\"Copyright\" Apple's &amp; &lt;x&gt;</string>"));
     }
 }

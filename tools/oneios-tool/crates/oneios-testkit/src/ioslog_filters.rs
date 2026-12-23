@@ -14,9 +14,25 @@ use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 
 const COLUMNS: [&str; 19] = [
-    "Timestamp", "Event Type", "Log Type", "Subsystem", "Thread ID", "PID", "EUID", "Persona ID", "Library",
-    "Library UUID", "Activity ID", "Parent Activity ID", "Category", "Process", "Process UUID", "Message",
-    "Raw Message", "Boot UUID", "System Timezone Name",
+    "Timestamp",
+    "Event Type",
+    "Log Type",
+    "Subsystem",
+    "Thread ID",
+    "PID",
+    "EUID",
+    "Persona ID",
+    "Library",
+    "Library UUID",
+    "Activity ID",
+    "Parent Activity ID",
+    "Category",
+    "Process",
+    "Process UUID",
+    "Message",
+    "Raw Message",
+    "Boot UUID",
+    "System Timezone Name",
 ];
 const TIMESTAMP: usize = 0;
 const LOG_TYPE: usize = 2;
@@ -31,7 +47,11 @@ type Row = Vec<String>;
 
 /// The rows of a CSV with unifiedlog_iterator's header, one at a time.
 fn rows(path: &str, mut each: impl FnMut(Row)) -> Result<()> {
-    let mut reader = csv::ReaderBuilder::new().has_headers(false).flexible(true).from_path(path).with_context(|| path.to_string())?;
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_path(path)
+        .with_context(|| path.to_string())?;
     let mut records = reader.records();
     let header = records.next().with_context(|| format!("{path}: no header"))?.with_context(|| path.to_string())?;
     if header.iter().ne(COLUMNS) {
@@ -83,7 +103,12 @@ pub fn run(tool: &str, source: &str, reference: &str, work: &str) -> Result<i32>
     })?;
     // the commonest non-empty name; of two as common, the greater (Python's max of (count, name))
     let top = |kind: &str| -> Option<String> {
-        count.iter().filter(|((k, name), _)| *k == kind && !name.is_empty()).map(|((_, name), v)| (*v, name.clone())).max().map(|(_, n)| n)
+        count
+            .iter()
+            .filter(|((k, name), _)| *k == kind && !name.is_empty())
+            .map(|((_, name), v)| (*v, name.clone()))
+            .max()
+            .map(|(_, n)| n)
     };
     stamps.sort();
     if stamps.is_empty() {
@@ -95,8 +120,14 @@ pub fn run(tool: &str, source: &str, reference: &str, work: &str) -> Result<i32>
     let (Some(proc_), Some(pid)) = (proc_, pid) else { bail!("{reference}: no process or pid to filter by") };
     // the boot `ioslog boots` lists last is what --boot last must choose
     let boot_line = regex::Regex::new(r"^[0-9A-F]{32}\s").unwrap();
-    let boots_txt = std::fs::read_to_string(format!("{work}/boots.txt")).with_context(|| format!("{work}/boots.txt"))?;
-    let last_boot = boots_txt.lines().filter(|l| boot_line.is_match(l)).filter_map(|l| l.split_whitespace().next()).last().map(str::to_string);
+    let boots_txt =
+        std::fs::read_to_string(format!("{work}/boots.txt")).with_context(|| format!("{work}/boots.txt"))?;
+    let last_boot = boots_txt
+        .lines()
+        .filter(|l| boot_line.is_match(l))
+        .filter_map(|l| l.split_whitespace().next())
+        .last()
+        .map(str::to_string);
 
     let grep = r"(?i)fail(ed|ure)?\b.*\d";
     let grep_re = regex::Regex::new(grep).unwrap();
@@ -104,17 +135,29 @@ pub fn run(tool: &str, source: &str, reference: &str, work: &str) -> Result<i32>
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     let p = proc_.clone();
     cases.push((format!("--proc {proc_}"), s(&["--proc", &proc_]), Box::new(move |r| proc_name(r) == p)));
-    cases.push(("--type error,fault".into(), s(&["--type", "error,fault"]), Box::new(|r| r[LOG_TYPE] == "Error" || r[LOG_TYPE] == "Fault")));
+    cases.push((
+        "--type error,fault".into(),
+        s(&["--type", "error,fault"]),
+        Box::new(|r| r[LOG_TYPE] == "Error" || r[LOG_TYPE] == "Fault"),
+    ));
     cases.push(("--grep".into(), s(&["--grep", grep]), Box::new(move |r| grep_re.is_match(&r[MESSAGE]))));
     let (m, l) = (middle.clone(), later.clone());
-    cases.push(("--since/--until".into(), s(&["--since", &middle, "--until", &later]), Box::new(move |r| m <= r[TIMESTAMP] && r[TIMESTAMP] < l)));
+    cases.push((
+        "--since/--until".into(),
+        s(&["--since", &middle, "--until", &later]),
+        Box::new(move |r| m <= r[TIMESTAMP] && r[TIMESTAMP] < l),
+    ));
     let pd = pid.clone();
     cases.push((format!("--pid {pid}"), s(&["--pid", &pid]), Box::new(move |r| r[PID] == pd)));
     if let Some(sub) = sub {
         let chars: Vec<char> = sub.chars().collect();
         let prefix: String = chars[..1.max(chars.len() * 2 / 3)].iter().collect();
         let pre = prefix.clone();
-        cases.push((format!("--subsystem {prefix}"), s(&["--subsystem", &prefix]), Box::new(move |r| r[SUBSYSTEM].starts_with(&pre))));
+        cases.push((
+            format!("--subsystem {prefix}"),
+            s(&["--subsystem", &prefix]),
+            Box::new(move |r| r[SUBSYSTEM].starts_with(&pre)),
+        ));
     }
     if let Some(cat) = cat {
         let c = cat.clone();
@@ -193,7 +236,12 @@ pub fn run(tool: &str, source: &str, reference: &str, work: &str) -> Result<i32>
     if run.status.success() && a == b && got.windows(2).all(|w| w[0][0] <= w[1][0]) {
         println!("ok     --sort: {} rows, the unsorted set, times ascending", got.len());
     } else {
-        println!("FAIL   --sort: status {}, {} rows against {}", run.status.code().unwrap_or(-1), got.len(), plain.len());
+        println!(
+            "FAIL   --sort: status {}, {} rows against {}",
+            run.status.code().unwrap_or(-1),
+            got.len(),
+            plain.len()
+        );
         status = 1;
     }
     let run = show(&s(&["--proc", &proc_, "--type", "error,fault"]), false)?;
@@ -201,12 +249,17 @@ pub fn run(tool: &str, source: &str, reference: &str, work: &str) -> Result<i32>
     let entry = regex::bytes::Regex::new(r"(?m-u)^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{6}Z \S").unwrap();
     let starts = entry.find_iter(&run.stdout).count();
     if run.status.success() && starts >= want_n && (want_n == 0 || starts > 0) {
-        println!("ok     text: {want_n} entries, {starts} lines that start with a time (a message may hold such a line)");
+        println!(
+            "ok     text: {want_n} entries, {starts} lines that start with a time (a message may hold such a line)"
+        );
     } else {
         println!("FAIL   text: status {}, {starts} entry lines for {want_n} entries", run.status.code().unwrap_or(-1));
         status = 1;
     }
-    let run = Command::new(tool).args(["ioslog", "checks", source, "--boot", "all"]).output().with_context(|| format!("starting {tool}"))?;
+    let run = Command::new(tool)
+        .args(["ioslog", "checks", source, "--boot", "all"])
+        .output()
+        .with_context(|| format!("starting {tool}"))?;
     let stdout = String::from_utf8_lossy(&run.stdout);
     if run.status.success() && stdout.contains("entries") {
         println!("ok     checks: {}", stdout.lines().next().unwrap_or(""));

@@ -1,0 +1,25 @@
+From: OneOS <oneos@local>
+Subject: [PATCH] stage.sh: apply kernel/patches/armcpu/*.patch after ArmCpu submodule force-update
+
+`stage_sources` runs `git submodule update --init --force -- drivers/ArmCpu`,
+which resets any earlier patch to `drivers/ArmCpu`. Apply any patches staged
+in `kernel/patches/armcpu/*.patch` right after the submodule update so ArmCpu
+customizations survive every build cleanly and reproducibly.
+
+--- a/kernel/lib/stage.sh
++++ b/kernel/lib/stage.sh
+@@ -33,6 +33,14 @@
+   for sm in drivers/ArmCpu drivers/ArmDTPlatform kits/XnuPrelink; do
+     [ -n "$(ls -A "$UNIXNU/$sm" 2>/dev/null)" ] || { echo "stage: submodule $sm is empty" >&2; return 1; }
+   done
++  local ap
++  for ap in "$ROOT"/kernel/patches/armcpu/*.patch; do
++    [ -e "$ap" ] || continue
++    if git -C "$UNIXNU/drivers/ArmCpu" apply --reverse --check "$ap" 2>/dev/null; then continue; fi
++    git -C "$UNIXNU/drivers/ArmCpu" apply --check "$ap" || { echo "stage: $ap does not apply to ArmCpu" >&2; return 1; }
++    git -C "$UNIXNU/drivers/ArmCpu" apply "$ap"
++    echo "stage: applied $(basename "$ap") to ArmCpu"
++  done
+   # The OS profile lives in the UniXNU checkout (its driver reads profiles/os/<name> there). A copy, replaced each time.
+   rm -rf "${UNIXNU:?}/profiles/os/$OS_PROFILE"
+   cp -R "$ROOT/kernel/unixnu/profiles/os/$OS_PROFILE" "$UNIXNU/profiles/os/$OS_PROFILE"

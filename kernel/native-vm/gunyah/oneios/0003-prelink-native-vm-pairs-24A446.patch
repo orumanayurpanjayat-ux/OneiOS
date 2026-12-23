@@ -1,0 +1,15 @@
+diff --git a/kernel/prelink/pairs-24A446.json b/kernel/prelink/pairs-24A446.json
+index 31aba70..e44d6d2 100644
+--- a/kernel/prelink/pairs-24A446.json
++++ b/kernel/prelink/pairs-24A446.json
+@@ -1594,8 +1594,8 @@
+   {"original": "0xfffffe000b2bfc8c", "native": "__Block_object_assign", "why": "both"},
+   {"original": "0xfffffe000b2bfe30", "native": "__Block_object_dispose", "why": "both"},
+   {"original": "0xfffffe000b2bff0c", "native": "_compression_interface_register", "why": "both"},
+-  {"original": "0xfffffe000b2bff64", "native": "__ZN16OneiOSHostedDisk12doEjectMediaEv", "leaf": true, "why": "leaf: the original is 528058e0 ; 72bc0000 ; d65f03c0; the Mac pairing named __ZN8OSObject8DispatchE5IORPC (by matcher reference-order), whose body differs: bound to a function with the original's body, as the Linux collection did"},
+-  {"original": "0xfffffe000b2bff74", "native": "__ZN16OneiOSHostedDisk12doEjectMediaEv", "leaf": true, "why": "leaf: the original is 528058e0 ; 72bc0000 ; d65f03c0; the Mac pairing named __ZN8OSObject9_DispatchEPS_5IORPC (by matcher reference-order), whose body differs: bound to a function with the original's body, as the Linux collection did"},
++  {"original": "0xfffffe000b2bff64", "native": "__ZN8OSObject8DispatchE5IORPC", "leaf": true, "why": "leaf: identical 528058e0 ; 72bc0000 ; d65f03c0 (return kIOReturnUnsupported); OneiOSHostedDisk is absent in native-EL1 builds"},
++  {"original": "0xfffffe000b2bff74", "native": "__ZN8OSObject8DispatchE5IORPC", "leaf": true, "why": "leaf: identical 528058e0 ; 72bc0000 ; d65f03c0 (return kIOReturnUnsupported); OneiOSHostedDisk is absent in native-EL1 builds"},
+   {"original": "0xfffffe000b2c0ed0", "native": "__ZN8OSActionC2EPK11OSMetaClass", "why": "both"},
+   {"original": "0xfffffe000b2c0efc", "native": "__ZN8OSActionD2Ev", "why": "both"},
+   {"original": "0xfffffe000b2c0f0c", "native": "__ZN8OSAction9_DispatchEPS_5IORPC", "why": "mac: matcher reference-order, score 1.00 against the reference; stub in the Linux collection"},

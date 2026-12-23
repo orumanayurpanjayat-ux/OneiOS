@@ -72,7 +72,8 @@ impl Swaps {
     fn between(&self, from: f64, to: f64) -> Option<(usize, bool)> {
         let (offset, _) = self.offset?;
         let host = |t: f64| t - offset;
-        let inside: Vec<u64> = self.guest_t.iter().filter(|(_, &t)| host(t) >= from && host(t) <= to).map(|(&n, _)| n).collect();
+        let inside: Vec<u64> =
+            self.guest_t.iter().filter(|(_, &t)| host(t) >= from && host(t) <= to).map(|(&n, _)| n).collect();
         let before = self.guest_t.iter().filter(|(_, &t)| host(t) < from).map(|(&n, _)| n).max();
         let after = self.guest_t.iter().filter(|(_, &t)| host(t) > to).map(|(&n, _)| n).min();
         let last_known = self.guest_t.keys().next_back().copied().unwrap_or(0);
@@ -138,20 +139,39 @@ pub fn report(log: &Log) -> String {
                     } else if t.starts_with("guest ready") {
                         row(r, format!("GUEST READY ({t})"));
                     } else if t.starts_with("display: the guest's first frame") {
-                        row(r, format!("the guest's first frame: {}", short(t.trim_start_matches("display: the guest's first frame of its own: "), 100)));
+                        row(
+                            r,
+                            format!(
+                                "the guest's first frame: {}",
+                                short(t.trim_start_matches("display: the guest's first frame of its own: "), 100)
+                            ),
+                        );
                     } else if t.starts_with("memory: the guest's RAM is held:") {
                         row(r, short(t, 120));
                     } else if t.starts_with("return: ") {
                         row(r, format!("RETURN: {}", short(t.trim_start_matches("return: "), 110)));
                     } else if t.starts_with("tasks: pid ") && t.contains(" died on its own") {
                         row(r, format!("host: {}", short(t.trim_start_matches("tasks: "), 110)));
-                    } else if t.starts_with("virtio ") && (t.contains(" none returned in ") || t.contains(" not taken in ") || t.contains(" set FAILED") || t.contains(" reset by the guest's driver")) {
+                    } else if t.starts_with("virtio ")
+                        && (t.contains(" none returned in ")
+                            || t.contains(" not taken in ")
+                            || t.contains(" set FAILED")
+                            || t.contains(" reset by the guest's driver"))
+                    {
                         row(r, short(t, 140));
                     } else if t.starts_with("virtio ") && t.contains(": the guest's driver is up") {
                         if first("virtio up") {
-                            row(r, format!("the guest's first virtio driver is up: {}", short(t.trim_start_matches("virtio "), 90)));
+                            row(
+                                r,
+                                format!(
+                                    "the guest's first virtio driver is up: {}",
+                                    short(t.trim_start_matches("virtio "), 90)
+                                ),
+                            );
                         }
-                    } else if t.starts_with("input: ") && (t.contains(" the oldest are dropped") || t.contains("events dropped by the kernel")) {
+                    } else if t.starts_with("input: ")
+                        && (t.contains(" the oldest are dropped") || t.contains("events dropped by the kernel"))
+                    {
                         row(r, short(t, 140));
                     } else if let Some(touch) = t.strip_prefix("input: touch: ") {
                         let mut s = Scan::new(touch);
@@ -167,7 +187,9 @@ pub fn report(log: &Log) -> String {
                         let counted = match (r.time, span_ms) {
                             (Some(end), Some(ms)) => match swaps.between(end - ms / 1000.0, end + AFTER_LIFT_S) {
                                 Some((n, true)) => format!("; W records: {n} swap(s)"),
-                                Some((n, false)) => format!("; W records: {n} swap(s) or more (they do not hold every swap of that time)"),
+                                Some((n, false)) => format!(
+                                    "; W records: {n} swap(s) or more (they do not hold every swap of that time)"
+                                ),
                                 None => String::new(),
                             },
                             _ => String::new(),
@@ -177,7 +199,11 @@ pub fn report(log: &Log) -> String {
                             _ => short(touch, 60),
                         };
                         row(r, format!("gesture: {what}; {own}{counted}"));
-                    } else if t.starts_with("stopping: ") || t.starts_with("exit ") || t.starts_with("the guest asked for a restart") || t.starts_with("the guest restarted") {
+                    } else if t.starts_with("stopping: ")
+                        || t.starts_with("exit ")
+                        || t.starts_with("the guest asked for a restart")
+                        || t.starts_with("the guest restarted")
+                    {
                         row(r, format!("END: {t}"));
                     } else if t.starts_with("tasks: pid ") && t.contains(" signal ") {
                         row(r, format!("host: a task trapped: {}", short(t.trim_start_matches("tasks: "), 110)));
@@ -203,7 +229,10 @@ pub fn report(log: &Log) -> String {
                         if rest.contains("] exception ") {
                             row(r, format!("CRASH: {rest}"));
                         }
-                    } else if t.starts_with("sheng-exit: ") || (t.starts_with("Process[") && t.contains("] crashed: ")) || t.contains(": killed] exiting with signal") {
+                    } else if t.starts_with("sheng-exit: ")
+                        || (t.starts_with("Process[") && t.contains("] crashed: "))
+                        || t.contains(": killed] exiting with signal")
+                    {
                         row(r, format!("died: {}", short(t, 120)));
                     } else if let Some(rest) = t.strip_prefix("oneios-display: ") {
                         if rest.starts_with("swap ") || rest.starts_with("frame ") {

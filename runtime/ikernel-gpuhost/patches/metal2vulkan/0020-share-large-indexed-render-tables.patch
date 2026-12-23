@@ -1,0 +1,428 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 15 Dec 2026 21:10:00 +0530
+Subject: [PATCH] Share indexed render constants above the private storage floor
+
+The typed constant path can emit a large Private array even when
+an addressable blob is available. Count indexed read-only render
+data together and route it to the stage table before reserving
+private storage. Preserve static accesses and thread-local state.
+
+Exercise both paths, combined tables, payload identity, cache reads,
+SPIR-V validation, the 16 KiB and 1 MiB boundaries and compute.
+
+---
+diff --git a/crates/metal2vulkan/src/memory/plan.rs b/crates/metal2vulkan/src/memory/plan.rs
+--- a/crates/metal2vulkan/src/memory/plan.rs
++++ b/crates/metal2vulkan/src/memory/plan.rs
+@@ -29,10 +29,10 @@
+ //!   within `alloca::MAX_UNSHARED`; every other alloca has a place in the private arena. A
+ //!   pointer-holding alloca is a pointer cell: a closed one holds each stored pointer in its
+ //!   lowered representation, an open one a buffer pointer as its 8-byte guest address.
+-//! - **Constant globals**: a closed, type-consistent constant is a `Private` variable with its
+-//!   initializer, unless its type would take the function's typed objects past
+-//!   `alloca::MAX_UNSHARED`; any other one is placed in the **constant blob**, the byte image the
+-//!   artifact carries (`WriteSource::ConstantBlob`).
++//! - **Constant globals**: closed, type-consistent constants can use `Private` variables.
++//!   Large indexed read-only render tables share a constant blob in device memory. The
++//!   remaining constants that cannot be typed or exceed `alloca::MAX_UNSHARED` use the
++//!   blob as well. Small blobs stay in the module.
+ //!
+ //! Every refusal of a represented construct belongs to the family that lowers it.
+
+@@ -1149,6 +1149,43 @@
+         Ok((out, Some(ConstantBlob { bytes })))
+     }
+
++    /// Count dynamically accessed constant data together. Several individually small arrays
++    /// can exceed the private storage floor in one stage. Thread-local data stays private.
++    fn share_render_tables(&self, m: &mut Meter) -> Result<bool, Error> {
++        use crate::pipeline::sym::Stage;
++        let stage = super::static_root::stage_of(self.e);
++        if !matches!(stage, Stage::Vertex | Stage::Fragment) {
++            return Ok(false);
++        }
++        let mut bytes = 0u64;
++        for (&root, u) in &self.prov.uses {
++            let Root::Global(g) = root else { continue };
++            if !(u.indexed || u.merged || u.stored) || u.write {
++                continue;
++            }
++            m.tick(1)?;
++            let global = self
++                .e
++                .module
++                .global(g)
++                .ok_or_else(|| invariant("a global root out of range"))?;
++            if global.space == AddrSpace::Constant
++                && !global.thread_local
++                && !self.is_static_sampler(g)
++            {
++                let size = self
++                    .layouts
++                    .alloc_size(global.value_ty)
++                    .ok_or_else(|| not_lowered(AccessCause::GlobalVariable))?;
++                bytes = bytes.saturating_add(size);
++            }
++        }
++        Ok(super::blob::render_buffer(
++            stage,
++            usize::try_from(bytes).unwrap_or(usize::MAX),
++        ))
++    }
++
+     /// Decide the form of each program-scope constant into `out`, and place each blob-form one
+     /// at its offset in `placed`, `len` the blob's length so far.
+     ///
+@@ -1169,6 +1206,7 @@
+         // Each placed constant's end in the blob and the nodes writing it visits; the working
+         // list's bytes are released once it is charged.
+         let mut costs: Vec<(usize, u64)> = Vec::new();
++        let share_tables = self.share_render_tables(m)?;
+         let mut working = 0usize;
+         let placing = (|| -> Result<(), Error> {
+             for (&root, u) in &self.prov.uses {
+@@ -1196,10 +1234,13 @@
+                 // writes are its thread's own, which its `Private` variable holds.
+                 let shared = !global.thread_local && u.write;
+                 let closed = !u.merged && !u.escapes && !u.stored && !u.cross_compare && !shared;
+-                // A type no typed object holds stays `Private`: selection refuses it, as before,
+-                // which only sends a typed object past the room to the blob.
+-                let private =
+-                    closed && u.typed && self.fit(global.value_ty, room, m)? != Fit::OverRoom;
++                // Route indexed read-only tables through the blob before reserving any
++                // per-invocation space for the typed object. Static accesses can still fold.
++                let table = share_tables && u.indexed && !u.write && !global.thread_local;
++                let private = closed
++                    && u.typed
++                    && !table
++                    && self.fit(global.value_ty, room, m)? != Fit::OverRoom;
+                 let form = if private {
+                     ConstGlobalForm::Private
+                 } else if global.thread_local {
+diff --git a/crates/metal2vulkan/tests/air_input/flocon_sized_constants.ll b/crates/metal2vulkan/tests/air_input/flocon_sized_constants.ll
+new file mode 100644
+--- /dev/null
++++ b/crates/metal2vulkan/tests/air_input/flocon_sized_constants.ll
+@@ -0,0 +1,43 @@
++; Synthetic Flocon-sized vertex and fragment tables (no Apple shader code).
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++@vt = internal addrspace(2) constant { [49151 x i32], i32 } { [49151 x i32] zeroinitializer, i32 67305985 }, align 4
++@ft = internal addrspace(2) constant { [49152 x i32], i32 } { [49152 x i32] zeroinitializer, i32 134678021 }, align 4
++
++define <4 x float> @blob_vertex(i32 %vid) {
++entry:
++  %k = mul i32 %vid, 3
++  %b = getelementptr inbounds i8, ptr addrspace(2) @vt, i32 %k
++  %byte = load i8, ptr addrspace(2) %b, align 1
++  %z = zext i8 %byte to i32
++  %f = uitofp i32 %z to float
++  %v = insertelement <4 x float> <float poison, float 0.0, float 0.0, float 1.0>, float %f, i64 0
++  ret <4 x float> %v
++}
++
++define <4 x float> @blob_fragment(<4 x float> %pos) {
++entry:
++  %x = extractelement <4 x float> %pos, i64 0
++  %xi = fptoui float %x to i32
++  %k = mul i32 %xi, 7
++  %b = getelementptr inbounds i8, ptr addrspace(2) @ft, i32 %k
++  %byte = load i8, ptr addrspace(2) %b, align 1
++  %z = zext i8 %byte to i32
++  %f = uitofp i32 %z to float
++  %v = insertelement <4 x float> <float poison, float 0.0, float 0.0, float 1.0>, float %f, i64 0
++  ret <4 x float> %v
++}
++
++!air.vertex = !{!0}
++!air.fragment = !{!5}
++!0 = !{ptr @blob_vertex, !1, !3}
++!1 = !{!2}
++!2 = !{!"air.position", !"air.arg_type_name", !"float4"}
++!3 = !{!4}
++!4 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"vid"}
++!5 = !{ptr @blob_fragment, !6, !8}
++!6 = !{!7}
++!7 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
++!8 = !{!9}
++!9 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
+diff --git a/crates/metal2vulkan/tests/render_constants.rs b/crates/metal2vulkan/tests/render_constants.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/metal2vulkan/tests/render_constants.rs
+@@ -0,0 +1,270 @@
++//! Large dynamic render tables use one immutable buffer per stage. Keep the byte-addressed
++//! Flocon case and the typed-array case separate, as their original lowering paths differ.
++mod common;
++
++use metal2vulkan::cache::PipelineArtifact;
++use metal2vulkan::device::{Device, DeviceDescription, VkLimit};
++use metal2vulkan::error::{Capability, Error, Feature, Unsupported};
++use metal2vulkan::library::Library;
++use metal2vulkan::metal::PixelFormat;
++use metal2vulkan::pipeline::{
++    ColorAttachmentDescriptor, ComputePipelineDescriptor, FunctionDescriptor, PrecisionNote,
++    PushField, RenderPipeline, RenderPipelineDescriptor, Stage, StageSource,
++};
++use metal2vulkan::Budget;
++use metal2vulkan_devtools::spirv::{spirv_val, L3Failure};
++
++fn device() -> Device {
++    Device::from_queries(
++        DeviceDescription::from_khronos_json(
++            include_str!("../../metal2vulkan-validation/profiles/runtime-floor.json"),
++            None,
++        )
++        .expect("Vulkan profile"),
++    )
++    .expect("device")
++}
++
++fn library(text: &str) -> Option<Library> {
++    let bytes = common::llvm_as(text, "render constant fixture");
++    assert!(
++        bytes.is_some() || std::env::var_os("ONEIOS_REQUIRE_RENDER_TEST_TOOLS").is_none(),
++        "llvm-as is required for the render constants test"
++    );
++    Some(Library::from_air(&bytes?).expect("library"))
++}
++
++fn descriptor(lib: &Library, vertex: &str, fragment: Option<&str>) -> RenderPipelineDescriptor {
++    let source = |name: &str| {
++        StageSource::Function(FunctionDescriptor::new(lib.function(name).expect("stage")))
++    };
++    let mut desc = RenderPipelineDescriptor::new(source(vertex));
++    desc.fragment = fragment.map(source);
++    desc.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
++    desc
++}
++
++fn render(dev: &Device, lib: &Library, vertex: &str, fragment: Option<&str>) -> RenderPipeline {
++    let desc = descriptor(lib, vertex, fragment);
++    let pipe = dev
++        .compile_render_pipeline(&desc, &Budget::standard())
++        .expect("render pipeline");
++    assert!(pipe.layout.sets.iter().all(|set| set.bindings.is_empty()));
++    for stage in &pipe.stages {
++        assert!(!stage
++            .precision_notes
++            .contains(&PrecisionNote::FunctionStorageAssumed));
++        match spirv_val(&stage.spirv, "vulkan1.3", &[]) {
++            Ok(()) => {}
++            Err(L3Failure::Tooling(why))
++                if std::env::var_os("ONEIOS_REQUIRE_RENDER_TEST_TOOLS").is_none() =>
++            {
++                eprintln!("SKIPPED spirv-val: {why}");
++            }
++            Err(e) => panic!("render constant validation failed: {e:?}"),
++        }
++    }
++    let decoded = RenderPipeline::from_bytes(&pipe.to_bytes(), dev).expect("cache decode");
++    assert!(
++        decoded == pipe,
++        "render pipeline changed on cache round-trip"
++    );
++    pipe
++}
++
++fn address_sizes(pipe: &RenderPipeline, stage: Stage) -> Vec<u32> {
++    pipe.interface
++        .push
++        .iter()
++        .filter(|p| p.stage == stage)
++        .flat_map(|p| &p.fields)
++        .filter_map(|f| match f.field {
++            PushField::RenderConstantAddress(size) => Some(size),
++            _ => None,
++        })
++        .collect()
++}
++
++fn gpu_table(pipe: &RenderPipeline, index: usize, stage: Stage, bytes: usize) -> &[u8] {
++    let module = &pipe.stages[index];
++    let data = module
++        .constant_blob
++        .as_deref()
++        .expect("stage constant data");
++    assert_eq!(data.len(), bytes);
++    assert_eq!(address_sizes(pipe, stage), [bytes as u32]);
++    assert_eq!(module.private_bytes, 0);
++    assert!(module.spirv.len() < 4096, "table expanded into SPIR-V");
++    data
++}
++
++#[test]
++fn identity_render_keeps_flocon_sized_constant_blobs_out_of_private_memory() {
++    let Some(lib) = library(include_str!("air_input/flocon_sized_constants.ll")) else {
++        return;
++    };
++    let pipe = render(&device(), &lib, "blob_vertex", Some("blob_fragment"));
++    assert_eq!(pipe.stages.len(), 2);
++    for (index, stage, bytes, last) in [
++        (0, Stage::Vertex, 196608, [1, 2, 3, 4]),
++        (1, Stage::Fragment, 196612, [5, 6, 7, 8]),
++    ] {
++        let data = gpu_table(&pipe, index, stage, bytes);
++        assert!(data[..bytes - 4].iter().all(|&b| b == 0));
++        assert_eq!(&data[bytes - 4..], &last);
++    }
++}
++
++fn private_limit(required: u64, available: u64) -> Error {
++    Error::Unsupported(Unsupported::needs(
++        Feature::PrivateMemory,
++        Capability::Limit {
++            limit: VkLimit::FunctionStorageBytesPerThread,
++            required,
++            available,
++        },
++    ))
++}
++
++#[test]
++fn stage_buffer_is_bounded_at_one_mib() {
++    let dev = device();
++    // Keep the four-byte marker at the end while changing the size of the zero-filled prefix.
++    let source = include_str!("air_input/flocon_sized_constants.ll");
++    let at_limit = source.replace("[49151 x i32]", "[262143 x i32]");
++    let Some(lib) = library(&at_limit) else {
++        return;
++    };
++    let pipe = render(&dev, &lib, "blob_vertex", None);
++    let data = gpu_table(&pipe, 0, Stage::Vertex, 1024 * 1024);
++    assert_eq!(&data[data.len() - 4..], &[1, 2, 3, 4]);
++
++    let above_limit = source.replace("[49151 x i32]", "[262144 x i32]");
++    let lib = library(&above_limit).expect("llvm-as");
++    let desc = descriptor(&lib, "blob_vertex", None);
++    let err = dev
++        .compile_render_pipeline(&desc, &Budget::standard())
++        .unwrap_err();
++    // Above the cap, the private-storage check counts the inline array in 16-byte units.
++    assert_eq!(err, private_limit(1024 * 1024 + 16, 192 * 1024));
++}
++
++#[test]
++fn indexed_typed_render_tables_move_only_above_the_private_storage_floor() {
++    let dev = device();
++    for words in [4096, 4097, 8192, 49152] {
++        let Some(lib) = library(&typed_assembly(words, false)) else {
++            return;
++        };
++        let pipe = render(&dev, &lib, "lookup_vertex", None);
++        let bytes = words as usize * 4;
++        if bytes == 16384 {
++            assert!(pipe.stages[0].constant_blob.is_none());
++            assert_eq!(pipe.stages[0].private_bytes, 16384);
++            assert!(address_sizes(&pipe, Stage::Vertex).is_empty());
++        } else {
++            let data = gpu_table(&pipe, 0, Stage::Vertex, bytes);
++            assert!(data
++                .iter()
++                .copied()
++                .eq((0..words).flat_map(|i| (i % 256).to_le_bytes())));
++        }
++    }
++}
++
++#[test]
++fn individually_small_tables_share_one_buffer_when_their_sum_exceeds_the_floor() {
++    // Two 12 KiB arrays, each with a different pattern.
++    let words = 3072;
++    let Some(lib) = library(&typed_assembly(words, true)) else {
++        return;
++    };
++    let pipe = render(&device(), &lib, "lookup_vertex", None);
++    let data = gpu_table(&pipe, 0, Stage::Vertex, 24 * 1024);
++    for (offset, table) in [0, 256].into_iter().zip(data.chunks_exact(12 * 1024)) {
++        assert!(table
++            .iter()
++            .copied()
++            .eq((0..words).flat_map(|i| (offset + i % 256).to_le_bytes())));
++    }
++}
++
++#[test]
++fn compute_keeps_its_existing_function_storage_limit() {
++    let dev = device();
++    for words in [4096, 8192] {
++        let Some(lib) = library(&typed_assembly(words, false)) else {
++            return;
++        };
++        let desc = ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(
++            lib.function("lookup_kernel").expect("kernel"),
++        )));
++        let result = dev.compile_compute_pipeline(&desc, &Budget::standard());
++        if words == 4096 {
++            let stage = result.expect("kernel at the private storage floor").stage;
++            assert_eq!(stage.private_bytes, 16384);
++            assert!(stage.constant_blob.is_none());
++        } else {
++            assert_eq!(result.unwrap_err(), private_limit(32768, 16384));
++        }
++    }
++}
++
++// Generate the initializer instead of committing tens of thousands of constants. Both stages
++// index the same non-uniform array using a value unknown at shader compile time.
++fn typed_assembly(words: u32, paired: bool) -> String {
++    let values = |offset: u32| {
++        (0..words)
++            .map(|i| format!("i32 {}", offset + i % 256))
++            .collect::<Vec<_>>()
++            .join(", ")
++    };
++    let (second, sum) = if paired {
++        (
++            format!("@other = internal addrspace(2) constant [{words} x i32] [{}], align 4", values(256)),
++            format!("  %q = getelementptr inbounds [{words} x i32], ptr addrspace(2) @other, i32 0, i32 %vid
++  %other = load i32, ptr addrspace(2) %q, align 4
++  %z = add i32 %first, %other"),
++        )
++    } else {
++        (String::new(), "  %z = add i32 %first, 0".into())
++    };
++    let first = values(0);
++    format!(
++        r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++@table = internal addrspace(2) constant [{words} x i32] [{first}], align 4
++{second}
++
++define <4 x float> @lookup_vertex(i32 %vid) {{
++  %p = getelementptr inbounds [{words} x i32], ptr addrspace(2) @table, i32 0, i32 %vid
++  %first = load i32, ptr addrspace(2) %p, align 4
++{sum}
++  %f = uitofp i32 %z to float
++  %v = insertelement <4 x float> <float poison, float 0.0, float 0.0, float 1.0>, float %f, i64 0
++  ret <4 x float> %v
++}}
++
++define void @lookup_kernel(ptr addrspace(1) %out) {{
++  %index = load i32, ptr addrspace(1) %out, align 4
++  %p = getelementptr inbounds [{words} x i32], ptr addrspace(2) @table, i32 0, i32 %index
++  %z = load i32, ptr addrspace(2) %p, align 4
++  store i32 %z, ptr addrspace(1) %out, align 4
++  ret void
++}}
++
++!air.vertex = !{{!0}}
++!air.kernel = !{{!5}}
++!0 = !{{ptr @lookup_vertex, !1, !3}}
++!1 = !{{!2}}
++!2 = !{{!"air.position", !"air.arg_type_name", !"float4"}}
++!3 = !{{!4}}
++!4 = !{{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"vid"}}
++!5 = !{{ptr @lookup_kernel, !6, !7}}
++!6 = !{{}}
++!7 = !{{!8}}
++!8 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}}
++"#
++    )
++}
+
+--
+2.51.0

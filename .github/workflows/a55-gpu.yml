@@ -1,0 +1,78 @@
+# Build the Galaxy A55's GPU plug-ins (OneiOSRadeonMetal, OneiOSRadeonGL) for iOS 16.5 20F66 (iPhone10,3,
+# arm64) on a macOS runner: Xcode's clang, ld and iPhoneOS SDK, the pinned public sources and this tree's
+# patches. No Apple image, no shared cache: the bundle links against the SDK's stubs (IOS_TBD=$SDK).
+# The artifact is what `oneios-tool build package` takes as METAL_AMD_DIR and what the image build's
+# GPU placement step puts into the image set. This experimental build runs only when explicitly requested.
+name: a55-gpu
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore executable bits (an upload drops them)
+        run: git grep -zIl -e '^#!' | xargs -0 -r chmod +x
+      - name: Xcode with the iPhoneOS SDK
+        run: |
+          set -euo pipefail
+          pick=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1 || true)
+          [ -n "$pick" ] && sudo xcode-select -s "$pick/Contents/Developer"
+          xcodebuild -version
+      - name: Tools
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          brew install gawk ninja bison flex coreutils llvm uv
+          # The GL bundle's generator reads multi-line -v values and entry lists: macOS's awk mangles them
+          # ("newline in string ..."), GNU awk is what the Linux builds run.
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -sf "$(brew --prefix gawk)/bin/gawk" "$RUNNER_TEMP/bin/awk"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+      - name: Mesa's Python
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          uv venv --python 3.12 "$RUNNER_TEMP/py"
+          uv pip install --python "$RUNNER_TEMP/py/bin/python" meson mako pyyaml packaging
+          echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
+      - name: The pinned sources
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          scripts/setup/get-references.sh mesa-droidvm
+          scripts/setup/get-references.sh -l
+      - name: Build the GPU plug-ins for iPhone10,3 20F66
+        timeout-minutes: 120
+        env:
+          IOS_MIN: '16.5'
+          IOS_TARGET: arm64-apple-ios16.5
+          IOS_CODESIGN_ALLOCATE: /usr/bin/codesign_allocate
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/bin:$PATH"   # GNU awk (gen-gld.sh's lists)
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          export IOS_SDK="$sdk" IOS_TBD="$sdk"
+          echo "SDK $sdk"
+          cargo build --locked --release --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+          tools/oneios-tool/target/release/oneios-tool build guest radeon 2>&1 | tee metal-amd-build.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: a55-gpu-20F66
+          if-no-files-found: warn
+          retention-days: 14
+          path: |
+            out/metal-amd/OneiOSRadeonMetal.bundle
+            out/metal-amd/OneiOSRadeonMetal.gpuaddon
+            out/metal-amd/gl/OneiOSRadeonGL.bundle
+            out/metal-amd/ios/liboneios_radeonsi.dylib
+            out/metal-amd/ios/oneios-radeonsi.build.txt
+            out/metal-amd/libdrm-*/amdgpu/amdgpu_bo.c
+            metal-amd-build.log

@@ -149,6 +149,15 @@ fn split(chunks: &[(RawFd, u64)]) -> (Vec<c_int>, Vec<u64>) {
     chunks.iter().copied().unzip()
 }
 
+/// Parks a single dma-buf for the following get_blob without allocating chunk arrays.
+/// Like set_guest_blob_chunks, this hands the descriptor over even on error.
+pub fn set_guest_blob(id: u32, blob_id: u64, fd: OwnedFd, size: u64) -> Result<(), Errno> {
+    let _g = lock();
+    let fd = fd.into_raw_fd();
+    // SAFETY: both stack values live through the call; the renderer takes the fd even on failure.
+    Errno::check(unsafe { ffi::oneios_d2k_set_guest_blob_chunks(id, blob_id, &fd, &size, 1) })
+}
+
 /// patch 0001: a guest BO's pages as dma-bufs in the blob's order, parked for the [`get_blob`] that follows. Takes
 /// every fd, also when it fails.
 pub fn set_guest_blob_chunks(id: u32, blob_id: u64, chunks: Vec<(OwnedFd, u64)>) -> Result<(), Errno> {
@@ -201,7 +210,14 @@ pub fn hold_stats() -> (u64, u64) {
     (holds, keepalives)
 }
 
-/// patch 0008: the GPU's level from xnuhost's policy: the top (true) or the governor's.
+/// patch 0015: 3-tier GPU/CPU level from xnuhost's policy: 0 = Governor, 1 = Interactive Mid (L3 boost + uclamp 384,
+/// no PWR_MAX keep-alives), 2 = Turbo Top (PWR_MAX + L3 boost + keep-alives, uclamp 640).
+pub fn set_tier(tier: u8) {
+    // SAFETY: a plain value (atomics and its own lock in the renderer).
+    unsafe { ffi::drm2kgsl_renderer_set_tier(tier as c_int) }
+}
+
+/// patch 0008: the GPU's level from xnuhost's policy: the top (true -> tier 2) or the governor's (false -> tier 0).
 pub fn set_level(top: bool) {
     // SAFETY: a plain value (atomics and its own lock in the renderer).
     unsafe { ffi::drm2kgsl_renderer_set_level(top as c_int) }
@@ -245,4 +261,38 @@ pub fn policy_priority(cls: u32) -> u32 {
 pub fn policy_class_name(cls: u32) -> String {
     // SAFETY: a static string of the header's.
     unsafe { CStr::from_ptr(ffi::oneios_d2k_policy_class_name(cls)) }.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::net::UnixStream;
+
+    fn assert_closed(mut peer: UnixStream) {
+        // Nonblocking so an ownership regression fails promptly instead of hanging the test.
+        peer.set_nonblocking(true).unwrap();
+        match peer.read(&mut [0]) {
+            Ok(0) => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => panic!("renderer did not consume the descriptor"),
+            other => panic!("unexpected read: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejected_guest_blob_consumes_single_and_multiple_fds() {
+        if crate::AVAILABLE {
+            init(|_, _| {}, |_, _, _| {}).unwrap();
+        }
+        // Context 0 never exists; the C renderer and the absent stub both consume descriptors on failure.
+        let (fd, peer) = UnixStream::pair().unwrap();
+        assert!(set_guest_blob(0, 1, fd.into(), 4096).is_err());
+        assert_closed(peer);
+
+        let (fd1, peer1) = UnixStream::pair().unwrap();
+        let (fd2, peer2) = UnixStream::pair().unwrap();
+        assert!(set_guest_blob_chunks(0, 2, vec![(fd1.into(), 4096), (fd2.into(), 8192)]).is_err());
+        assert_closed(peer1);
+        assert_closed(peer2);
+    }
 }

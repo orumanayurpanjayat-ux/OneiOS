@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 21 Dec 2026 15:15:00 +0300
+Subject: [PATCH] Runtime: Copy live targets for explicit buffer reads
+
+Pair with userland 0004. Its protection against uploads into active
+attachments must not hide the clear or a previous draw from a vertex,
+index or shader buffer explicitly bound over those bytes.
+
+Remember direct copied colour targets at pass setup. On a real overlap
+take a GPU snapshot between renderings, temporarily using the attachment's
+actual layout for both barriers. Keep the final copy owed and retain the
+guard against unbound reads, converted planes and stand-ins.
+
+The existing pitched-buffer regression read zeros instead of white. Check
+that a disjoint vertex buffer in the same block needs no restart too.
+
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index 3d3e835dc2dbfb12addb1b19880af7f8915bad10..305624463cfef36bdb26cd5826afa6290b7cfe57 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -79,7 +79,7 @@ pub(crate) struct Span {
+
+ impl Span {
+     /// Whether the two hold a byte in common.
+-    fn meets(self, other: Span) -> bool {
++    pub(crate) fn meets(self, other: Span) -> bool {
+         self.block == other.block && meets((self.start, self.end), (other.start, other.end))
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index ca50407e35416f09bf0d025503cf363ece331262..03dd12dbb0f08c58a059d9cb15cd8b4aa75d1e1f 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1187,6 +1187,8 @@ pub(crate) struct Pass {
+     /// Whether any attachment resolves: a pass that resolves nothing walks no resolve as its
+     /// encoder begins and ends ([`Pass::resolves`]).
+     pub(crate) resolving: bool,
++    /// Direct colour targets whose buffer can be read through a separate draw binding.
++    pub(crate) copied_colors: u8,
+     /// Whether a converted colour attachment of the pass loads, so its store writes the box its
+     /// draws cover ([`YCbCrTarget::drawn`]): a pass with none takes no box at a draw.
+     pub(crate) boxes_draws: bool,
+@@ -1564,6 +1566,7 @@ impl Pass {
+         }
+         let mut colors = Vec::new();
+         let mut any_resolve = false;
++        let mut copied_colors = 0u8;
+         for (index, c) in d.color_attachments.iter().enumerate() {
+             let Some(texture) = &c.texture else {
+                 continue;
+@@ -1744,6 +1747,12 @@ impl Pass {
+                 resolve,
+             )?;
+             t.ycbcr = ycbcr;
++            if t.ycbcr.is_none()
++                && texture.copied_shared()
++                && texture.object().alpha_plane().is_none()
++            {
++                copied_colors |= 1 << index;
++            }
+             colors[index] = Some(t);
+         }
+         let z = &d.depth_attachment;
+@@ -1900,6 +1909,7 @@ impl Pass {
+             samples: vk::SampleCountFlags::empty(),
+             layers,
+             resolving: any_resolve,
++            copied_colors,
+             boxes_draws,
+             positions: None,
+             objects: None,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index c1a29e27c72c0b01900fdcc2f9d40ea7fce52b00..07684dbf3f457c5f2335f99b3f4c104a46a8f790 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -5024,6 +5024,7 @@ impl RenderCommandEncoder {
+                 || self.declared.copied > 0
+                 || building.overs_ahead());
+         let each = reads.is_some()
++            || self.pass.copied_colors != 0
+             || self.facts.managed
+             || index_buffer.is_some_and(|buffer| buffer.managed_overs().is_some())
+             || arguments.is_some_and(|buffer| buffer.managed_overs().is_some())
+@@ -6270,6 +6271,42 @@ impl RenderCommandEncoder {
+                 }
+             }
+         }
++        // An explicitly bound buffer can read the live bytes of a direct colour target.
++        // Copy back only that overlap between renderings, returning to its actual layout.
++        // This is a snapshot for the draw. Do not retire the end-of-pass copy, upload
++        // over an attachment, or infer an alias from an unbound memory access.
++        let tracked_back = !copies.back.is_empty();
++        let mut copies = copies;
++        if self.pass.copied_colors != 0 && !commands {
++            let bound = draws.buffers.iter().filter_map(|&(table, slot, access)| {
++                access.reads().then(|| tables[table].buffer(slot)).flatten()
++            });
++            let reads = bound.chain(vertex_reads.clone());
++            let mut pending = self.pass.copied_colors;
++            while pending != 0 {
++                let slot = pending.trailing_zeros() as usize;
++                pending &= pending - 1;
++                let target = self.pass.colors[slot]
++                    .as_ref()
++                    .expect("a copied colour attachment");
++                if target.stand_in.is_some()
++                    || (!self.pass_drew
++                        && target.load != vk::AttachmentLoadOp::CLEAR
++                        && !building.overs_ahead())
++                {
++                    continue;
++                }
++                let Some((_, mut copy)) = target.texture.copied_over() else {
++                    continue;
++                };
++                if copy.image == target.attachment.image
++                    && reads.clone().any(|buffer| copy.memory.meets(buffer.span()))
++                {
++                    copy.home = target.layout;
++                    copies.back.push(copy);
++                }
++            }
++        }
+         for buffer in vertex_reads {
+             building.managed_reach(buffer, &mut backs);
+         }
+@@ -6280,7 +6317,7 @@ impl RenderCommandEncoder {
+         }
+         if !copies.is_empty() || !backs.is_empty() {
+             self.shadows_written();
+-            let took = !copies.back.is_empty() || !backs.is_empty();
++            let took = tracked_back || !backs.is_empty();
+             let loaded = self.copies_load(&copies, &backs);
+             self.interrupt(loaded, |building, _| {
+                 building.record_overs(copies)?;
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass_counts.rs b/crates/metal2vulkan-runtime/src/tests/pass_counts.rs
+index 5a22c3ce1201357e51d10a4e3bf9e1d408cfbc6d..d75d43129ca002254ef63fbfa39b265d6414082a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass_counts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass_counts.rs
+@@ -823,10 +823,12 @@ mod on_device {
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+             let pitch = (u64::from(WIDE) * 4).next_multiple_of(align) + align;
+             let len = u64::from(ROWS - 1) * pitch + u64::from(WIDE) * 4;
+-            let block = (device.take_block(MemoryClass::Shared, AT + len))
++            let other_at = (AT + len).next_multiple_of(AT);
++            let block = (device.take_block(MemoryClass::Shared, other_at + len))
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+             let buffer = (device.new_buffer(block.id, AT, len, None))
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let other = device.new_buffer(block.id, other_at, len, None).unwrap();
+             let mut d = TextureDescriptor::new(TextureType::Type2D, format, WIDE, ROWS);
+             d.usage = TextureUsage::RENDER_TARGET;
+             let index = IndexClass::Texture.range().start;
+@@ -849,9 +851,9 @@ mod on_device {
+             // target, whose one draw covers it in the colours the buffer holds at the draw:
+             // renderings ended, and of them before its first draw; and the buffer's first row once
+             // the command buffer ran.
+-            let drawn = |load: LoadAction, held: [u8; 4]| {
++            let drawn = |load: LoadAction, held: [u8; 4], source: &Buffer| {
+                 let bytes = held.repeat(len as usize / 4);
+-                let contents = buffer.contents().expect("a Shared buffer");
++                let contents = source.contents().expect("a Shared buffer");
+                 // SAFETY: the buffer is alive, `len` bytes long, and no pending command reaches it.
+                 unsafe {
+                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents.as_ptr(), bytes.len())
+@@ -865,7 +867,7 @@ mod on_device {
+                     .unwrap_or_else(|error| panic!("{name}: {error}"));
+                 ok(encoder.set_render_pipeline_state(&plain));
+                 ok(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+-                ok(encoder.set_vertex_buffer(Some(&buffer), 0, 1));
++                ok(encoder.set_vertex_buffer(Some(source), 0, 1));
+                 ok(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+                 encoder.end_encoding();
+                 let after = counters.metrics();
+@@ -877,7 +879,7 @@ mod on_device {
+                 (counts, bytes_of(&buffer)[..WIDE as usize * 4].to_vec())
+             };
+             let white = vec![255u8; WIDE as usize * 4];
+-            let (loaded, drawn_over_load) = drawn(LoadAction::Load, one);
++            let (loaded, drawn_over_load) = drawn(LoadAction::Load, one, &buffer);
+             assert_eq!(
+                 loaded,
+                 [0, 0],
+@@ -888,7 +890,7 @@ mod on_device {
+                 drawn_over_load, white,
+                 "{name}: the draw's colours, the loaded texels copied back, drawn and copied back"
+             );
+-            let (cleared, drawn_over_clear) = drawn(LoadAction::Clear, [0; 4]);
++            let (cleared, drawn_over_clear) = drawn(LoadAction::Clear, [0; 4], &buffer);
+             assert_eq!(
+                 cleared,
+                 [1, 1],
+@@ -900,6 +902,10 @@ mod on_device {
+                 "{name}: the draw's colours, the clear's texels copied back after the clear, drawn \
+                  and copied back"
+             );
++            // A different range in the same block must not force a copy or a restart.
++            let (separate, pixels) = drawn(LoadAction::Clear, one, &other);
++            assert_eq!(separate, [0, 0], "{name}: disjoint vertex range");
++            assert_eq!(pixels, white, "{name}: disjoint vertex colours");
+             println!(
+                 "M2V-MATRIX metric {label}/renderings_before_first_draw {}",
+                 cleared[1]
+@@ -909,7 +915,7 @@ mod on_device {
+                  before it after a load, {} after a clear",
+                 loaded[1], cleared[1]
+             );
+-            drop((over, buffer, queue));
++            drop((over, buffer, other, queue));
+             (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
+         });
+     }

@@ -2,9 +2,10 @@
 //! Builds Droid-VM's drm2kgsl renderer from its C, as runtime/xnuhost/Makefile did: the renderer and the few
 //! virglrenderer and mesa-util sources under it from external/virglrenderer (the commit
 //! scripts/setup/get-references.sh pins; `VIRGL=DIR` another checkout), not virglrenderer.c (GL, libdrm).
-//! drm2kgsl_renderer.c and drm_context.c are compiled from copies in OUT_DIR with drm2kgsl/patches applied in name
+//! drm2kgsl_renderer.c, drm_context.c and drm_fence.c are compiled from copies in OUT_DIR with drm2kgsl/patches applied in name
 //! order (each patch names its one file on its `+++ b/` line): the checkout stays at its pin. `-imacros config.h`
-//! stands for what virglrenderer's meson.build would have found. Then our glue (glue/oneios_glue.c: the structures
+//! stands for what virglrenderer's meson.build would have found. virgl_fence.c (the process-wide sync-file export
+//! table) is not built: nothing here reads it and patch 0013 takes drm_fence.c's one call to it out. Then our glue (glue/oneios_glue.c: the structures
 //! and va_lists Rust cannot reach). For Android the NDK's clang (runtime/ndk-cc)
 //! and llvm-ar; for the build host `$CC` (cc) and `$AR` (ar), with host_c11.h (mesa's C11 threads shim beside a new
 //! glibc) and glue/oneios_sys.h (every open and ioctl of the renderer through a table the tests set: no -Wl,--wrap).
@@ -24,7 +25,6 @@ const SOURCES: &[&str] = &[
     "src/virgl_context.c",
     "src/virgl_resource.c",
     "src/virgl_util.c",
-    "src/virgl_fence.c",
     "src/gallium/auxiliary/util/u_hash_table.c",
     "src/mesa/util/hash_table.c",
     "src/mesa/util/ralloc.c",
@@ -220,6 +220,8 @@ fn build_renderer(manifest: &Path, out: &Path, virgl: &Path, tc: &Toolchain, obj
     if tc.host {
         // msm_kgsl.h's layout, for the test that checks xnuhost's stand-in for KGSL mirrors it
         compile(manifest.join("glue/oneios_kgsl_layout.c"), false);
+        // patch 0013's check: sync-file timelines without the export table (sys::tests::fence_timelines)
+        compile(manifest.join("glue/oneios_fence_check.c"), true);
     }
     for (name, mut child) in jobs {
         let status = child.wait().unwrap();

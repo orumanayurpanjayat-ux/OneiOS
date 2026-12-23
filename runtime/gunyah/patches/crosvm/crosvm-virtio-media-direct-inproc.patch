@@ -1,0 +1,1417 @@
+diff --git a/devices/src/virtio/media.rs b/devices/src/virtio/media.rs
+index 6e38d93..00b7ecf 100644
+--- a/devices/src/virtio/media.rs
++++ b/devices/src/virtio/media.rs
+@@ -1211,6 +1211,60 @@ pub fn create_virtio_media_loopback_device(
+     Box::new(device)
+ }
+ 
++/// Create an in-process HAL-free direct `msm_vidc` video decoder device (`/dev/video32`).
++#[cfg(target_os = "android")]
++pub fn create_virtio_media_direct_decoder_device(
++    features: u64,
++    card: &str,
++    pool: Option<MediaPool>,
++) -> anyhow::Result<Box<dyn VirtioDevice>> {
++    use virtio_media::devices::VideoDecoder;
++
++    let backend = android_codec_backend::DirectOnlyDecoderBackend::new()?;
++    let device = CrosvmVirtioMediaDevice::new(
++        features,
++        decoder_config(card),
++        pool,
++        move |event_queue, guest_mapper, mapper, allocator| {
++            Ok(VideoDecoder::new(
++                backend.clone(),
++                event_queue,
++                guest_mapper,
++                mapper,
++                allocator,
++            ))
++        },
++    );
++    Ok(Box::new(device))
++}
++
++/// Create an in-process HAL-free direct `msm_vidc` video encoder device (`/dev/video33`).
++#[cfg(target_os = "android")]
++pub fn create_virtio_media_direct_encoder_device(
++    features: u64,
++    card: &str,
++    pool: Option<MediaPool>,
++) -> anyhow::Result<Box<dyn VirtioDevice>> {
++    use virtio_media::devices::VideoEncoder;
++
++    let backend = android_codec_backend::DirectOnlyEncoderBackend::new()?;
++    let device = CrosvmVirtioMediaDevice::new(
++        features,
++        encoder_config(card),
++        pool,
++        move |event_queue, guest_mapper, mapper, allocator| {
++            Ok(VideoEncoder::new(
++                backend.clone(),
++                event_queue,
++                guest_mapper,
++                mapper,
++                allocator,
++            ))
++        },
++    );
++    Ok(Box::new(device))
++}
++
+ /// Create a proxy device for a host V4L2 device.
+ ///
+ /// Since V4L2 is a Linux-specific API, this is only available on Linux targets.
+diff --git a/devices/src/virtio/media/android_codec_backend.rs b/devices/src/virtio/media/android_codec_backend.rs
+index 5c8afbc..9676a8b 100644
+--- a/devices/src/virtio/media/android_codec_backend.rs
++++ b/devices/src/virtio/media/android_codec_backend.rs
+@@ -40,8 +40,12 @@ pub use android_encoder::MediaCodecEncoderBackend;
+ #[cfg(target_os = "android")]
+ pub use android_encoder::MediaCodecEncoderSession;
+ #[cfg(target_os = "android")]
++pub use direct::DirectOnlyDecoderBackend;
++#[cfg(target_os = "android")]
+ pub use direct::HwDecoderBackend;
+ #[cfg(target_os = "android")]
++pub use direct_enc::DirectOnlyEncoderBackend;
++#[cfg(target_os = "android")]
+ pub use direct_enc::HwEncoderBackend;
+ 
+ #[cfg(not(target_os = "android"))]
+diff --git a/devices/src/virtio/media/android_codec_backend/direct.rs b/devices/src/virtio/media/android_codec_backend/direct.rs
+index 9df6305..3fecee6 100644
+--- a/devices/src/virtio/media/android_codec_backend/direct.rs
++++ b/devices/src/virtio/media/android_codec_backend/direct.rs
+@@ -352,3 +352,150 @@ impl VideoDecoderBackendSession for HwDecoderSession {
+         self.direct.is_some()
+     }
+ }
++
++/// HAL-free direct `msm_vidc` decoder backend (in-process, zero Android MediaCodec / `libmediandk`).
++///
++/// Decodes straight through `/dev/video32` using host `/dev/dma_heap/system` buffers and copies
++/// tightly-packed linear NV12 frames into the guest's `media_host` `CAPTURE` slots (with automatic
++/// 10-bit P010 -> 8-bit NV12 conversion).
++#[derive(Clone)]
++pub struct DirectOnlyDecoderBackend {
++    caps: DecoderCapabilities,
++}
++
++impl DirectOnlyDecoderBackend {
++    pub fn new() -> anyhow::Result<Self> {
++        if !super::vidc::MsmVidc.present() {
++            anyhow::bail!("direct msm-vidc decoder (/dev/video32) is not present on this host");
++        }
++        let caps = super::vidc::probe_decoder_capabilities();
++        if caps.coded_formats.is_empty() {
++            anyhow::bail!("direct msm-vidc decoder (/dev/video32) advertised no supported formats");
++        }
++        Ok(Self { caps })
++    }
++}
++
++pub struct DirectOnlyDecoderSession {
++    id: u32,
++    sink: DecoderSink,
++    vidc: Option<super::vidc::VidcSession>,
++}
++
++impl VideoDecoderBackend for DirectOnlyDecoderBackend {
++    type Session = DirectOnlyDecoderSession;
++
++    fn capabilities(&self) -> &DecoderCapabilities {
++        &self.caps
++    }
++
++    fn new_session(&mut self, id: u32, sink: DecoderSink) -> IoctlResult<DirectOnlyDecoderSession> {
++        Ok(DirectOnlyDecoderSession {
++            id,
++            sink,
++            vidc: None,
++        })
++    }
++
++    fn close_session(&mut self, mut session: DirectOnlyDecoderSession) {
++        if let Some(mut v) = session.vidc.take() {
++            v.stop();
++        }
++    }
++
++    fn min_capture_buffers(&self, _fourcc: PixelFormat) -> Option<u32> {
++        Some(4)
++    }
++
++    fn decode_order(&self) -> bool {
++        false
++    }
++}
++
++impl VideoDecoderBackendSession for DirectOnlyDecoderSession {
++    fn start(&mut self, coded_format: PixelFormat, coded_size: (u32, u32)) -> IoctlResult<()> {
++        if !super::vidc::MsmVidc.takes(coded_format) {
++            return Err(libc::EINVAL);
++        }
++        if let Some(mut old) = self.vidc.take() {
++            old.stop();
++        }
++        match super::vidc::VidcSession::start_bounce(self.id, self.sink.clone(), coded_format, coded_size) {
++            Ok(session) => {
++                self.vidc = Some(session);
++                Ok(())
++            }
++            Err(e) => {
++                warn!("decoder session {}: direct msm-vidc start failed: {}", self.id, e);
++                Err(libc::EIO)
++            }
++        }
++    }
++
++    fn decode(&mut self, buffer: InputBuffer) -> IoctlResult<()> {
++        let Some(vidc) = &mut self.vidc else {
++            return Err(libc::EINVAL);
++        };
++        // SAFETY: the device lends `len` readable bytes at `ptr` until `InputBufferDone`.
++        let bytes = unsafe { std::slice::from_raw_parts(buffer.ptr.as_ptr(), buffer.len) }.to_vec();
++        vidc.decode(bytes, buffer.timestamp)?;
++        vidc.push_event(DecoderEvent::InputBufferDone(buffer.index));
++        self.sink.signal();
++        Ok(())
++    }
++
++    fn use_as_capture(&mut self, buffer: OutputBuffer) -> IoctlResult<()> {
++        let Some(vidc) = &mut self.vidc else {
++            return Err(libc::EINVAL);
++        };
++        vidc.use_as_guest_capture(buffer.index, buffer.ptr, buffer.len, buffer.stride)
++    }
++
++    fn clear_capture_buffers(&mut self) -> IoctlResult<()> {
++        match &mut self.vidc {
++            Some(vidc) => vidc.clear_capture_buffers(),
++            None => Ok(()),
++        }
++    }
++
++    fn flush(&mut self) -> IoctlResult<()> {
++        match &mut self.vidc {
++            Some(vidc) => vidc.flush(),
++            None => Ok(()),
++        }
++    }
++
++    fn reinit(&mut self) -> IoctlResult<()> {
++        Ok(())
++    }
++
++    fn drain(&mut self) -> IoctlResult<()> {
++        match &mut self.vidc {
++            Some(vidc) => vidc.drain(),
++            None => Ok(()),
++        }
++    }
++
++    fn resume(&mut self) {
++        if let Some(vidc) = &mut self.vidc {
++            vidc.resume();
++        }
++    }
++
++    fn stop(&mut self) {
++        if let Some(mut vidc) = self.vidc.take() {
++            vidc.stop();
++        }
++    }
++
++    fn take_events(&mut self) -> Vec<DecoderEvent> {
++        match &mut self.vidc {
++            Some(vidc) => vidc.take_events(),
++            None => Vec::new(),
++        }
++    }
++
++    fn wants_dmabuf(&self) -> bool {
++        false
++    }
++}
+diff --git a/devices/src/virtio/media/android_codec_backend/direct_enc.rs b/devices/src/virtio/media/android_codec_backend/direct_enc.rs
+index d2286da..0e2408a 100644
+--- a/devices/src/virtio/media/android_codec_backend/direct_enc.rs
++++ b/devices/src/virtio/media/android_codec_backend/direct_enc.rs
+@@ -230,3 +230,167 @@ impl VideoEncoderBackendSession for HwEncoderSession {
+         events
+     }
+ }
++
++/// HAL-free direct `msm_vidc` encoder backend (in-process, zero Android MediaCodec / `libmediandk`).
++#[derive(Clone)]
++pub struct DirectOnlyEncoderBackend {
++    caps: EncoderCapabilities,
++}
++
++impl DirectOnlyEncoderBackend {
++    pub fn new() -> anyhow::Result<Self> {
++        use virtio_media::devices::video_encoder::CodedFormat;
++        use virtio_media::devices::video_encoder::ControlRange;
++        use virtio_media::devices::video_encoder::FrameRateRange;
++        use virtio_media::devices::video_encoder::QpRange;
++        use virtio_media::devices::video_encoder::SizeRange;
++        use virtio_media::v4l2r::controls::codec::VideoBitrateMode;
++
++        if !super::vidc_enc::MsmVidcEncoder.present() {
++            anyhow::bail!("direct msm-vidc encoder (/dev/video33) is not present on this host");
++        }
++        let make_fmt = |fourcc: &[u8; 4]| CodedFormat {
++            fourcc: PixelFormat::from_fourcc(fourcc),
++            width: SizeRange::new(96, 4096, 2),
++            height: SizeRange::new(96, 4096, 2),
++            frame_rate: FrameRateRange { min: 1, max: 120 },
++            bitrate: ControlRange::new(64_000, 100_000_000, 4_000_000),
++            gop_size: ControlRange::new(0, 600, 30),
++            bitrate_modes: vec![VideoBitrateMode::VariableBitrate, VideoBitrateMode::ConstantBitrate],
++            profiles: Vec::new(),
++            levels: Vec::new(),
++            qp: Some(QpRange { min: 0, max: 51 }),
++        };
++        let caps = EncoderCapabilities {
++            coded_formats: vec![make_fmt(b"H264"), make_fmt(b"HEVC")],
++            min_output_buffers: 4,
++        };
++        Ok(Self { caps })
++    }
++}
++
++pub struct DirectOnlyEncoderSession {
++    id: u32,
++    sink: EncoderSink,
++    direct: Option<Box<dyn VideoEncoderBackendSession + Send>>,
++    leftover: Vec<EncoderEvent>,
++}
++
++impl DirectOnlyEncoderSession {
++    fn stop_direct(&mut self) {
++        if let Some(mut direct) = self.direct.take() {
++            direct.stop();
++            self.leftover.extend(
++                direct
++                    .take_events()
++                    .into_iter()
++                    .filter(|e| matches!(e, EncoderEvent::InputBufferDone(_) | EncoderEvent::Error(_))),
++            );
++        }
++    }
++}
++
++impl VideoEncoderBackend for DirectOnlyEncoderBackend {
++    type Session = DirectOnlyEncoderSession;
++
++    fn capabilities(&self) -> &EncoderCapabilities {
++        &self.caps
++    }
++
++    fn new_session(&mut self, id: u32, sink: EncoderSink) -> IoctlResult<DirectOnlyEncoderSession> {
++        Ok(DirectOnlyEncoderSession {
++            id,
++            sink,
++            direct: None,
++            leftover: Vec::new(),
++        })
++    }
++
++    fn close_session(&mut self, mut session: DirectOnlyEncoderSession) {
++        session.stop_direct();
++    }
++
++    fn min_capture_buffers(&self, _fourcc: PixelFormat) -> Option<u32> {
++        Some(4)
++    }
++}
++
++impl VideoEncoderBackendSession for DirectOnlyEncoderSession {
++    fn start(&mut self, config: &EncoderConfig) -> IoctlResult<()> {
++        self.stop_direct();
++        let driver = &super::vidc_enc::MsmVidcEncoder;
++        match driver
++            .takes(config)
++            .and_then(|()| driver.start(self.id, self.sink.clone(), config))
++        {
++            Ok(direct) => {
++                self.direct = Some(direct);
++                Ok(())
++            }
++            Err(e) => {
++                warn!("encoder session {}: direct msm-vidc start failed: {}", self.id, e);
++                Err(libc::EINVAL)
++            }
++        }
++    }
++
++    fn encode(&mut self, buffer: InputBuffer) -> IoctlResult<()> {
++        match &mut self.direct {
++            Some(direct) => direct.encode(buffer),
++            None => Err(libc::EINVAL),
++        }
++    }
++
++    fn use_as_capture(&mut self, buffer: OutputBuffer) -> IoctlResult<()> {
++        match &mut self.direct {
++            Some(direct) => direct.use_as_capture(buffer),
++            None => Err(libc::EINVAL),
++        }
++    }
++
++    fn set_bitrate(&mut self, bitrate: u32) -> IoctlResult<()> {
++        match &mut self.direct {
++            Some(direct) => direct.set_bitrate(bitrate),
++            None => Ok(()),
++        }
++    }
++
++    fn force_keyframe(&mut self) -> IoctlResult<()> {
++        match &mut self.direct {
++            Some(direct) => direct.force_keyframe(),
++            None => Ok(()),
++        }
++    }
++
++    fn drain_for_streamoff(&mut self) {
++        if let Some(direct) = &mut self.direct {
++            direct.drain_for_streamoff();
++        }
++    }
++
++    fn flush(&mut self) -> IoctlResult<()> {
++        match &mut self.direct {
++            Some(direct) => direct.flush(),
++            None => Ok(()),
++        }
++    }
++
++    fn drain(&mut self) -> IoctlResult<()> {
++        match &mut self.direct {
++            Some(direct) => direct.drain(),
++            None => Ok(()),
++        }
++    }
++
++    fn stop(&mut self) {
++        self.stop_direct();
++    }
++
++    fn take_events(&mut self) -> Vec<EncoderEvent> {
++        let mut events = std::mem::take(&mut self.leftover);
++        if let Some(direct) = &mut self.direct {
++            events.extend(direct.take_events());
++        }
++        events
++    }
++}
+diff --git a/devices/src/virtio/media/android_codec_backend/vidc.rs b/devices/src/virtio/media/android_codec_backend/vidc.rs
+index 1b6918d..c50fad3 100644
+--- a/devices/src/virtio/media/android_codec_backend/vidc.rs
++++ b/devices/src/virtio/media/android_codec_backend/vidc.rs
+@@ -28,6 +28,7 @@
+ //! This is one direct driver ([`super::direct::DirectDriver`], [`MsmVidc`]); which sessions come
+ //! here and which go to MediaCodec is [`super::direct::HwDecoderBackend`]'s to say.
+ 
++use std::collections::BTreeMap;
+ use std::collections::HashMap;
+ use std::collections::VecDeque;
+ use std::fs::File;
+@@ -37,16 +38,23 @@ use std::os::fd::FromRawFd;
+ use std::os::fd::OwnedFd;
+ use std::os::fd::RawFd;
+ use std::os::unix::fs::OpenOptionsExt;
++use std::sync::atomic::AtomicUsize;
++use std::sync::atomic::Ordering;
+ use std::sync::mpsc;
+ use std::sync::Arc;
+ use std::sync::Mutex;
+ use std::thread::JoinHandle;
+ use std::time::Duration;
++use std::time::Instant;
+ 
+ use base::info;
+ use base::warn;
++use virtio_media::devices::video_decoder::CodedFormat;
++use virtio_media::devices::video_decoder::DecoderCapabilities;
+ use virtio_media::devices::video_decoder::DecoderEvent;
+ use virtio_media::devices::video_decoder::DecoderSink;
++use virtio_media::devices::video_decoder::SendPtr;
++use virtio_media::devices::video_decoder::SizeRange;
+ use virtio_media::ioctl::IoctlResult;
+ use virtio_media::v4l2r::bindings;
+ use virtio_media::v4l2r::PixelFormat;
+@@ -59,10 +67,81 @@ const DEVICE: &str = "/dev/video32";
+ pub(super) const DMA_HEAP: &str = "/dev/dma_heap/system";
+ /// Bitstream buffers in flight: an access unit each.
+ const OUTPUT_BUFFERS: u32 = 8;
++/// Bitstream buffers in bounce mode (2 double-buffered slots save ~17 MiB dma-heap/session vs 4).
++const BOUNCE_OUTPUT_BUFFERS: u32 = 2;
++/// Hard cap on concurrent `msm_vidc` hardware decoder sessions to prevent host DMA-heap exhaustion
++/// while allowing iOS's multi-stream HEVC-with-alpha animations (e.g. AirPods 3D cards, Photos)
++/// to decode 100% on hardware VPU when host non-CMA RAM headroom is healthy.
++const MAX_CONCURRENT_VIDC_DECODERS: usize = 12;
++/// Minimum non-CMA host RAM (`MemAvailable - CmaFree`, MiB) required before opening a new
++/// `msm_vidc` decoder session or allocating its CAPTURE DMA-heap pool.
++const MIN_HOST_NONCMA_OPEN_MIB: usize = 320;
++const MIN_HOST_NONCMA_CAPTURE_MIB: usize = 192;
++
++static ACTIVE_VIDC_DECODERS: AtomicUsize = AtomicUsize::new(0);
++
++/// RAII guard tracking an active `msm_vidc` decoder session slot.
++struct ActiveDecoderSlot;
++
++impl ActiveDecoderSlot {
++    fn acquire(id: u32) -> Result<Self, String> {
++        let mut cur = ACTIVE_VIDC_DECODERS.load(Ordering::Relaxed);
++        loop {
++            if cur >= MAX_CONCURRENT_VIDC_DECODERS {
++                warn!(
++                    "decoder session {}: refusing msm_vidc open ({} active sessions >= cap {}); falling back to guest CPU decode",
++                    id, cur, MAX_CONCURRENT_VIDC_DECODERS
++                );
++                return Err(format!(
++                    "msm_vidc concurrent session cap reached ({}/{})",
++                    cur, MAX_CONCURRENT_VIDC_DECODERS
++                ));
++            }
++            match ACTIVE_VIDC_DECODERS.compare_exchange_weak(
++                cur,
++                cur + 1,
++                Ordering::AcqRel,
++                Ordering::Relaxed,
++            ) {
++                Ok(_) => return Ok(Self),
++                Err(actual) => cur = actual,
++            }
++        }
++    }
++}
++
++impl Drop for ActiveDecoderSlot {
++    fn drop(&mut self) {
++        ACTIVE_VIDC_DECODERS.fetch_sub(1, Ordering::AcqRel);
++    }
++}
++
++/// Returns host non-CMA available RAM (`MemAvailable - CmaFree`) in MiB, if readable.
++fn host_noncma_avail_mib() -> Option<usize> {
++    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
++    let mut avail_kib: Option<usize> = None;
++    let mut cma_free_kib: usize = 0;
++    for line in text.lines() {
++        if let Some(rest) = line.strip_prefix("MemAvailable:") {
++            avail_kib = rest.split_whitespace().next().and_then(|s| s.parse().ok());
++        } else if let Some(rest) = line.strip_prefix("CmaFree:") {
++            cma_free_kib = rest
++                .split_whitespace()
++                .next()
++                .and_then(|s| s.parse().ok())
++                .unwrap_or(0);
++        }
++    }
++    Some(avail_kib?.saturating_sub(cma_free_kib) / 1024)
++}
+ /// `CAPTURE` slots asked of the driver; the guest's buffer indices map onto them one to one.
+ const CAPTURE_SLOTS: u32 = 32;
+-/// The timestamp step the driver is fed: a 240 fps stream, so it clocks for the fastest.
+-const DRIVER_STEP_US: i64 = 4166;
++/// Starting driver timestamp (1.0 s): never 0, because Qualcomm msm_vidc treats ts=0 as
++/// HFI_BUFFERFLAG_TIMESTAMPINVALID and drops/rewrites the first frame's timestamp.
++const DRIVER_START_US: i64 = 1_000_000;
++/// The timestamp step the driver is fed: 200 fps (5000 us = exact integer in us, ms, and 90 kHz
++/// clock ticks = 450, avoiding firmware rounding drift).
++const DRIVER_STEP_US: i64 = 5_000;
+ /// How long the session waits for the worker to answer a command it must finish first.
+ const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
+ /// The worker's poll timeout while the driver holds bitstream, and while it holds
+@@ -77,6 +156,26 @@ const fn fourcc(code: &[u8; 4]) -> u32 {
+ }
+ const NV12: u32 = fourcc(b"NV12");
+ const P010: u32 = fourcc(b"P010");
++const AV01: u32 = fourcc(b"AV01");
++const AV10: u32 = fourcc(b"AV10");
++/// Number of CAPTURE buffers reported to the guest in bounce mode (`DroidVMVTHost` allocates
++/// `min + 2 = 6` slots from `media_host`, while `/dev/video32` gets its full DPB from dma-heap).
++const BOUNCE_GUEST_MIN_CAPTURE: u32 = 4;
++
++/// `struct dma_buf_sync` (`linux/dma-buf.h`) and its flags.
++#[repr(C)]
++struct DmaBufSync {
++    flags: u64,
++}
++const DMA_BUF_IOCTL_SYNC: u32 = ioc(IOC_WRITE, b'b', 0, std::mem::size_of::<DmaBufSync>());
++const DMA_BUF_SYNC_READ: u64 = 1;
++const DMA_BUF_SYNC_WRITE: u64 = 2;
++const DMA_BUF_SYNC_END: u64 = 4;
++
++fn cpu_access(fd: RawFd, flags: u64) {
++    let mut sync = DmaBufSync { flags };
++    let _ = xioctl(fd, DMA_BUF_IOCTL_SYNC, &mut sync);
++}
+ 
+ // The ioctls used, as the kernel's `_IOC` makes them (`'V'` and the type's size).
+ pub(super) const IOC_WRITE: u32 = 1;
+@@ -100,6 +199,7 @@ pub(super) const VIDIOC_STREAMON: u32 = vidioc::<libc::c_int>(IOC_WRITE, 18);
+ pub(super) const VIDIOC_STREAMOFF: u32 = vidioc::<libc::c_int>(IOC_WRITE, 19);
+ const VIDIOC_G_CTRL: u32 = vidioc::<bindings::v4l2_control>(IOC_READ | IOC_WRITE, 27);
+ const VIDIOC_S_CTRL: u32 = vidioc::<bindings::v4l2_control>(IOC_READ | IOC_WRITE, 28);
++const VIDIOC_ENUM_FRAMESIZES: u32 = vidioc::<bindings::v4l2_frmsizeenum>(IOC_READ | IOC_WRITE, 74);
+ const VIDIOC_DQEVENT: u32 = vidioc::<bindings::v4l2_event>(IOC_READ, 89);
+ const VIDIOC_SUBSCRIBE_EVENT: u32 = vidioc::<bindings::v4l2_event_subscription>(IOC_WRITE, 90);
+ const VIDIOC_G_SELECTION: u32 = vidioc::<bindings::v4l2_selection>(IOC_READ | IOC_WRITE, 94);
+@@ -145,7 +245,79 @@ pub(super) fn zeroed<T>() -> T {
+ 
+ /// The msm_vidc coded formats this backend takes.
+ fn vidc_takes(format: PixelFormat) -> bool {
+-    matches!(&format.to_u32().to_le_bytes(), b"HEVC" | b"H264" | b"VP90")
++    matches!(&format.to_u32().to_le_bytes(), b"HEVC" | b"H264" | b"VP90" | b"AV01")
++}
++
++/// Probe `/dev/video32` directly (zero Android HALs) for the coded formats and frame sizes it
++/// decodes, translating Qualcomm's vendor `AV10` fourcc to standard `AV01`.
++pub(super) fn probe_decoder_capabilities() -> DecoderCapabilities {
++    let mut coded_formats = Vec::new();
++    let Ok(dev) = OpenOptions::new()
++        .read(true)
++        .write(true)
++        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
++        .open(DEVICE)
++    else {
++        warn!("decoder: cannot open {} to probe capabilities", DEVICE);
++        return DecoderCapabilities { coded_formats };
++    };
++    let fd = dev.as_raw_fd();
++    for index in 0..32 {
++        let mut desc: bindings::v4l2_fmtdesc = zeroed();
++        desc.index = index;
++        desc.type_ = OUTPUT_MPLANE;
++        if xioctl(fd, VIDIOC_ENUM_FMT, &mut desc).is_err() {
++            break;
++        }
++        let raw_fourcc = desc.pixelformat;
++        let virtio_fourcc = if raw_fourcc == AV10 { AV01 } else { raw_fourcc };
++        let pf = PixelFormat::from_u32(virtio_fourcc);
++        if !vidc_takes(pf) || coded_formats.iter().any(|c: &CodedFormat| c.fourcc == pf) {
++            continue;
++        }
++        let mut width = SizeRange::new(96, 4096, 2);
++        let mut height = SizeRange::new(96, 4096, 2);
++        let mut fsize: bindings::v4l2_frmsizeenum = zeroed();
++        fsize.index = 0;
++        fsize.pixel_format = raw_fourcc;
++        if xioctl(fd, VIDIOC_ENUM_FRAMESIZES, &mut fsize).is_ok()
++            && fsize.type_ == bindings::v4l2_frmsizetypes_V4L2_FRMSIZE_TYPE_STEPWISE
++        {
++            // SAFETY: `type_` was just checked to be STEPWISE.
++            let s = unsafe { fsize.__bindgen_anon_1.stepwise };
++            if s.min_width > 0 && s.max_width >= s.min_width {
++                width = SizeRange::new(s.min_width, s.max_width, s.step_width.max(2));
++            }
++            if s.min_height > 0 && s.max_height >= s.min_height {
++                height = SizeRange::new(s.min_height, s.max_height, s.step_height.max(2));
++            }
++        }
++        coded_formats.push(CodedFormat {
++            fourcc: pf,
++            width,
++            height,
++            dynamic_resolution: true,
++            profiles: Vec::new(),
++            levels: Vec::new(),
++        });
++    }
++    info!(
++        "decoder: {} direct probe found {} format(s): {:?}",
++        DEVICE,
++        coded_formats.len(),
++        coded_formats
++            .iter()
++            .map(|c| format!(
++                "{}({}..{}x{}..{})",
++                String::from_utf8_lossy(&c.fourcc.to_u32().to_le_bytes()),
++                c.width.min,
++                c.width.max,
++                c.height.min,
++                c.height.max
++            ))
++            .collect::<Vec<_>>()
++    );
++    DecoderCapabilities { coded_formats }
+ }
+ 
+ /// A bitstream buffer of ours: a dma-heap buffer, mapped. (The direct encoder, `vidc_enc`, keeps its
+@@ -199,10 +371,40 @@ impl BitstreamBuffer {
+     }
+ }
+ 
++/// A guest `CAPTURE` buffer lent in bounce mode (`V4L2_MEMORY_MMAP` from `media_host`).
++struct GuestCaptureSlot {
++    index: u32,
++    ptr: SendPtr,
++    len: usize,
++    stride: usize,
++}
++
++/// Geometry of `msm_vidc`'s linear capture buffer for bounce-copying into tight NV12.
++#[derive(Clone, Copy)]
++struct BounceCaptureInfo {
++    pixfmt: u32,
++    src_height: u32,
++    src_bpl: u32,
++    vis_left: u32,
++    vis_top: u32,
++    out_w: u32,
++    out_h: u32,
++}
++
++/// A decoded driver buffer waiting for a guest `CAPTURE` slot in bounce mode.
++struct ReadyFrame {
++    slot_idx: usize,
++    bytesused: u32,
++    timestamp: bindings::timeval,
++    is_last: bool,
++    error: bool,
++}
++
+ /// What the session asks of its worker.
+ enum Command {
+     Bitstream(Vec<u8>, bindings::timeval),
+     Capture { index: u32, fd: OwnedFd, len: u32 },
++    GuestCapture(GuestCaptureSlot),
+     ClearCapture(mpsc::Sender<()>),
+     Flush(mpsc::Sender<()>),
+     Drain,
+@@ -212,24 +414,36 @@ enum Command {
+ 
+ /// The worker's state: the driver, its queues, and what is waiting to go into them.
+ struct Stream {
++    _slot: ActiveDecoderSlot,
+     id: u32,
+     dev: File,
++    heap: File,
++    bounce_mode: bool,
+     wake: OwnedFd,
+     events: Arc<Mutex<Vec<DecoderEvent>>>,
+     sink: DecoderSink,
+     bitstream: Vec<BitstreamBuffer>,
+     pending_bitstream: VecDeque<(Vec<u8>, bindings::timeval)>,
+-    /// Guest `CAPTURE` buffers lent before the queue is set up, or not yet queued.
++    /// Guest `CAPTURE` buffers lent before the queue is set up, or not yet queued (zero-copy mode).
+     pending_capture: VecDeque<(u32, OwnedFd, u32)>,
+-    /// Guest `CAPTURE` buffers with the driver, by index; the dma-buf stays open while they are.
++    /// Guest `CAPTURE` buffers with the driver, by index (zero-copy mode).
+     queued_capture: HashMap<u32, OwnedFd>,
++    /// Host dma-heap `CAPTURE` buffers owned by this worker (bounce mode).
++    bounce_capture: Vec<BitstreamBuffer>,
++    bounce_info: Option<BounceCaptureInfo>,
++    /// Guest `MMAP` `CAPTURE` slots waiting for decoded frames (bounce mode).
++    guest_capture: VecDeque<GuestCaptureSlot>,
++    /// Decoded driver buffers waiting for a guest `CAPTURE` slot (bounce mode).
++    ready_frames: VecDeque<ReadyFrame>,
+     capture_ready: bool,
+     capture_streaming: bool,
+     format_announced: bool,
+     min_capture: u32,
+     /// The guest's timestamp of each access unit, by the driver timestamp it was given.
+-    timestamps: HashMap<i64, bindings::timeval>,
++    timestamps: BTreeMap<i64, bindings::timeval>,
+     next_driver_us: i64,
++    last_activity: Instant,
++    ts_logged: u32,
+     drain_wanted: bool,
+     drain_sent: bool,
+     /// The size the guest said the stream is (`S_FMT(OUTPUT)`), the visible size when the driver
+@@ -262,6 +476,9 @@ impl Drop for Stream {
+         }
+         self.queued_capture.clear();
+         self.pending_capture.clear();
++        self.guest_capture.clear();
++        self.ready_frames.clear();
++        self.bounce_capture.clear();
+     }
+ }
+ 
+@@ -276,10 +493,24 @@ impl Stream {
+         coded: PixelFormat,
+         size: (u32, u32),
+         display_delay: Option<u32>,
++        bounce_mode: bool,
+         wake: OwnedFd,
+         events: Arc<Mutex<Vec<DecoderEvent>>>,
+         sink: DecoderSink,
+     ) -> Result<Self, String> {
++        let slot = ActiveDecoderSlot::acquire(id)?;
++        if let Some(noncma_mib) = host_noncma_avail_mib() {
++            if noncma_mib < MIN_HOST_NONCMA_OPEN_MIB {
++                warn!(
++                    "decoder session {}: refusing msm_vidc open (host non-CMA avail {} MiB < {} MiB)",
++                    id, noncma_mib, MIN_HOST_NONCMA_OPEN_MIB
++                );
++                return Err(format!(
++                    "host non-CMA memory low ({} MiB < {} MiB)",
++                    noncma_mib, MIN_HOST_NONCMA_OPEN_MIB
++                ));
++            }
++        }
+         let dev = OpenOptions::new()
+             .read(true)
+             .write(true)
+@@ -287,11 +518,31 @@ impl Stream {
+             .open(DEVICE)
+             .map_err(|e| format!("cannot open {}: {}", DEVICE, e))?;
+         let fd = dev.as_raw_fd();
++        let mut driver_fourcc = coded.to_u32();
++        if driver_fourcc == AV01 {
++            // Qualcomm SM8750 msm_vidc advertises AV1 as vendor fourcc 'AV10' rather than 'AV01'.
++            for index in 0..32 {
++                let mut desc: bindings::v4l2_fmtdesc = zeroed();
++                desc.index = index;
++                desc.type_ = OUTPUT_MPLANE;
++                if xioctl(fd, VIDIOC_ENUM_FMT, &mut desc).is_err() {
++                    break;
++                }
++                if desc.pixelformat == AV01 {
++                    driver_fourcc = AV01;
++                    break;
++                }
++                if desc.pixelformat == AV10 {
++                    driver_fourcc = AV10;
++                    break;
++                }
++            }
++        }
+         let mut format: bindings::v4l2_format = zeroed();
+         format.type_ = OUTPUT_MPLANE;
+         // SAFETY: multi-planar format, the union member for this type.
+         unsafe {
+-            format.fmt.pix_mp.pixelformat = coded.to_u32();
++            format.fmt.pix_mp.pixelformat = driver_fourcc;
+             format.fmt.pix_mp.width = size.0.max(16);
+             format.fmt.pix_mp.height = size.1.max(16);
+             format.fmt.pix_mp.num_planes = 1;
+@@ -321,8 +572,9 @@ impl Stream {
+             xioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &mut sub)
+                 .map_err(|e| format!("SUBSCRIBE_EVENT {}: errno {}", event, e))?;
+         }
++        let want_out = if bounce_mode { BOUNCE_OUTPUT_BUFFERS } else { OUTPUT_BUFFERS };
+         let mut request: bindings::v4l2_requestbuffers = zeroed();
+-        request.count = OUTPUT_BUFFERS;
++        request.count = want_out;
+         request.type_ = OUTPUT_MPLANE;
+         request.memory = MEMORY_DMABUF;
+         xioctl(fd, VIDIOC_REQBUFS, &mut request)
+@@ -331,7 +583,7 @@ impl Stream {
+             .read(true)
+             .open(DMA_HEAP)
+             .map_err(|e| format!("cannot open {}: {}", DMA_HEAP, e))?;
+-        let bitstream = (0..request.count.min(OUTPUT_BUFFERS))
++        let bitstream = (0..request.count.min(want_out))
+             .map(|_| BitstreamBuffer::new(&heap, bitstream_len))
+             .collect::<Result<Vec<_>, _>>()?;
+         let mut kind = OUTPUT_MPLANE as libc::c_int;
+@@ -346,8 +598,11 @@ impl Stream {
+             bitstream_len
+         );
+         Ok(Self {
++            _slot: slot,
+             id,
+             dev,
++            heap,
++            bounce_mode,
+             wake,
+             events,
+             sink,
+@@ -355,12 +610,18 @@ impl Stream {
+             pending_bitstream: VecDeque::new(),
+             pending_capture: VecDeque::new(),
+             queued_capture: HashMap::new(),
++            bounce_capture: Vec::new(),
++            bounce_info: None,
++            guest_capture: VecDeque::new(),
++            ready_frames: VecDeque::new(),
+             capture_ready: false,
+             capture_streaming: false,
+             format_announced: false,
+             min_capture: 1,
+-            timestamps: HashMap::new(),
+-            next_driver_us: 0,
++            timestamps: BTreeMap::new(),
++            next_driver_us: DRIVER_START_US,
++            last_activity: Instant::now(),
++            ts_logged: 0,
+             drain_wanted: false,
+             drain_sent: false,
+             stream_size: size,
+@@ -391,7 +652,11 @@ impl Stream {
+                     revents: 0,
+                 },
+             ];
+-            let busy = self.bitstream.iter().any(|b| !b.free);
++            let busy = self.bitstream.iter().any(|b| !b.free)
++                || !self.pending_bitstream.is_empty()
++                || self.drain_sent
++                || (!self.timestamps.is_empty()
++                    && self.last_activity.elapsed() < Duration::from_millis(500));
+             // SAFETY: two live pollfds.
+             unsafe { libc::poll(fds.as_mut_ptr(), 2, if busy { POLL_BUSY_MS } else { POLL_IDLE_MS }) };
+             let mut count = 0u64;
+@@ -423,15 +688,26 @@ impl Stream {
+         match command {
+             Command::Bitstream(bytes, timestamp) => self.pending_bitstream.push_back((bytes, timestamp)),
+             Command::Capture { index, fd, len } => self.pending_capture.push_back((index, fd, len)),
++            Command::GuestCapture(slot) => self.guest_capture.push_back(slot),
+             Command::ClearCapture(done) => {
+-                if self.capture_streaming {
+-                    let mut kind = CAPTURE_MPLANE as libc::c_int;
+-                    xioctl(self.fd(), VIDIOC_STREAMOFF, &mut kind)
+-                        .map_err(|e| format!("STREAMOFF(CAPTURE): errno {}", e))?;
+-                    self.capture_streaming = false;
++                if self.bounce_mode {
++                    self.guest_capture.clear();
++                    let stale: Vec<ReadyFrame> = self.ready_frames.drain(..).collect();
++                    for frame in stale {
++                        if self.capture_streaming {
++                            let _ = self.queue_bounce_slot(frame.slot_idx);
++                        }
++                    }
++                } else {
++                    if self.capture_streaming {
++                        let mut kind = CAPTURE_MPLANE as libc::c_int;
++                        xioctl(self.fd(), VIDIOC_STREAMOFF, &mut kind)
++                            .map_err(|e| format!("STREAMOFF(CAPTURE): errno {}", e))?;
++                        self.capture_streaming = false;
++                    }
++                    self.queued_capture.clear();
++                    self.pending_capture.clear();
+                 }
+-                self.queued_capture.clear();
+-                self.pending_capture.clear();
+                 let _ = done.send(());
+             }
+             Command::Flush(done) => {
+@@ -442,8 +718,17 @@ impl Stream {
+                     buffer.free = true;
+                 }
+                 self.pending_bitstream.clear();
++                self.timestamps.clear();
+                 self.drain_wanted = false;
+                 self.drain_sent = false;
++                if self.bounce_mode {
++                    let stale: Vec<ReadyFrame> = self.ready_frames.drain(..).collect();
++                    for frame in stale {
++                        if self.capture_streaming {
++                            let _ = self.queue_bounce_slot(frame.slot_idx);
++                        }
++                    }
++                }
+                 xioctl(self.fd(), VIDIOC_STREAMON, &mut kind)
+                     .map_err(|e| format!("STREAMON(OUTPUT): errno {}", e))?;
+                 let _ = done.send(());
+@@ -454,6 +739,15 @@ impl Stream {
+                 cmd.cmd = bindings::V4L2_DEC_CMD_START;
+                 xioctl(self.fd(), VIDIOC_DECODER_CMD, &mut cmd)
+                     .map_err(|e| format!("DECODER_CMD START: errno {}", e))?;
++                if self.bounce_mode && self.capture_streaming {
++                    for slot_idx in 0..self.bounce_capture.len() {
++                        if self.bounce_capture[slot_idx].free
++                            && !self.ready_frames.iter().any(|f| f.slot_idx == slot_idx)
++                        {
++                            self.queue_bounce_slot(slot_idx)?;
++                        }
++                    }
++                }
+             }
+             Command::Stop => {}
+         }
+@@ -473,7 +767,11 @@ impl Stream {
+             self.drain_sent = true;
+         }
+         self.queue_capture()?;
+-        self.take_frames()
++        self.take_frames()?;
++        if self.bounce_mode {
++            self.deliver_ready_frames()?;
++        }
++        Ok(())
+     }
+ 
+     fn take_events(&mut self) -> Result<(), String> {
+@@ -521,11 +819,46 @@ impl Stream {
+         }
+     }
+ 
++    fn queue_bounce_slot(&mut self, slot_idx: usize) -> Result<(), String> {
++        let dev = self.dev.as_raw_fd();
++        let slot = &mut self.bounce_capture[slot_idx];
++        let mut plane: bindings::v4l2_plane = zeroed();
++        plane.length = slot.len as u32;
++        plane.m.fd = slot.fd.as_raw_fd();
++        let mut buffer: bindings::v4l2_buffer = zeroed();
++        buffer.index = slot_idx as u32;
++        buffer.type_ = CAPTURE_MPLANE;
++        buffer.memory = MEMORY_DMABUF;
++        buffer.m.planes = &mut plane;
++        buffer.length = 1;
++        xioctl(dev, VIDIOC_QBUF, &mut buffer)
++            .map_err(|e| format!("QBUF(CAPTURE bounce {}, {} bytes): errno {}", slot_idx, slot.len, e))?;
++        slot.free = false;
++        Ok(())
++    }
++
+     /// The `SOURCE_CHANGE`: a linear `CAPTURE` format, its layout, the slots; then the
+     /// announcement.
+     fn set_capture_up(&mut self) -> Result<(), String> {
+         if self.format_announced {
+-            return Err("a mid-stream resolution change, which this backend does not follow".into());
++            if !self.bounce_mode {
++                return Err("a mid-stream resolution change, which this backend does not follow".into());
++            }
++            // Mid-stream resolution change in bounce mode: tear down our dma-heap capture slots
++            // cleanly and reallocate for the new geometry.
++            if self.capture_streaming {
++                let mut kind = CAPTURE_MPLANE as libc::c_int;
++                let _ = xioctl(self.fd(), VIDIOC_STREAMOFF, &mut kind);
++                self.capture_streaming = false;
++            }
++            let mut req0: bindings::v4l2_requestbuffers = zeroed();
++            req0.count = 0;
++            req0.type_ = CAPTURE_MPLANE;
++            req0.memory = MEMORY_DMABUF;
++            let _ = xioctl(self.fd(), VIDIOC_REQBUFS, &mut req0);
++            self.ready_frames.clear();
++            self.bounce_capture.clear();
++            self.capture_ready = false;
+         }
+         let fd = self.fd();
+         let mut offered = Vec::new();
+@@ -560,6 +893,82 @@ impl Stream {
+             Ok(()) => (control.value.max(1) as u32).min(CAPTURE_SLOTS),
+             Err(_) => 4,
+         };
++        if self.bounce_mode {
++            if let Some(noncma_mib) = host_noncma_avail_mib() {
++                if noncma_mib < MIN_HOST_NONCMA_CAPTURE_MIB {
++                    warn!(
++                        "decoder session {}: refusing msm_vidc bounce CAPTURE alloc (host non-CMA avail {} MiB < {} MiB)",
++                        self.id, noncma_mib, MIN_HOST_NONCMA_CAPTURE_MIB
++                    );
++                    return Err(format!(
++                        "host non-CMA memory low before CAPTURE alloc ({} MiB < {} MiB)",
++                        noncma_mib, MIN_HOST_NONCMA_CAPTURE_MIB
++                    ));
++                }
++            }
++            let want_slots = (self.min_capture + 1).min(CAPTURE_SLOTS);
++            let mut request: bindings::v4l2_requestbuffers = zeroed();
++            request.count = want_slots;
++            request.type_ = CAPTURE_MPLANE;
++            request.memory = MEMORY_DMABUF;
++            xioctl(fd, VIDIOC_REQBUFS, &mut request)
++                .map_err(|e| format!("REQBUFS(CAPTURE bounce): errno {}", e))?;
++            let min_bytes = (bytesperline as usize)
++                .saturating_mul(height as usize)
++                .saturating_mul(3)
++                / 2;
++            let buf_len = ((sizeimage as usize).max(min_bytes).max(4096) + 4095) & !4095;
++            self.bounce_capture = (0..request.count)
++                .map(|_| BitstreamBuffer::new(&self.heap, buf_len))
++                .collect::<Result<Vec<_>, _>>()?;
++            for idx in 0..self.bounce_capture.len() {
++                self.queue_bounce_slot(idx)?;
++            }
++            let mut kind = CAPTURE_MPLANE as libc::c_int;
++            xioctl(fd, VIDIOC_STREAMON, &mut kind)
++                .map_err(|e| format!("STREAMON(CAPTURE bounce): errno {}", e))?;
++            self.capture_ready = true;
++            self.capture_streaming = true;
++            self.format_announced = true;
++            let vis_left = visible.left.max(0) as u32;
++            let vis_top = visible.top.max(0) as u32;
++            let out_w = (visible.width.min(width.saturating_sub(vis_left)) & !1).max(2);
++            let out_h = (visible.height.min(height.saturating_sub(vis_top)) & !1).max(2);
++            self.bounce_info = Some(BounceCaptureInfo {
++                pixfmt: linear,
++                src_height: height,
++                src_bpl: bytesperline,
++                vis_left,
++                vis_top,
++                out_w,
++                out_h,
++            });
++            info!(
++                "decoder session {}: msm_vidc bounce CAPTURE {} {}x{} (visible {},{} {}x{} -> NV12 {}x{}) \
++                 bpl {} sizeimage {}, {} dma-heap slots (guest min {})",
++                self.id,
++                String::from_utf8_lossy(&linear.to_le_bytes()),
++                width,
++                height,
++                vis_left,
++                vis_top,
++                visible.width,
++                visible.height,
++                out_w,
++                out_h,
++                bytesperline,
++                sizeimage,
++                self.bounce_capture.len(),
++                BOUNCE_GUEST_MIN_CAPTURE
++            );
++            // No CaptureLayout: tight NV12 into media_host, with guest min_capture = 4 (6 slots).
++            self.emit(DecoderEvent::FormatChanged {
++                coded_size: (out_w, out_h),
++                visible_rect: Rect::new(0, 0, out_w, out_h),
++                min_capture_buffers: BOUNCE_GUEST_MIN_CAPTURE,
++            });
++            return Ok(());
++        }
+         let mut request: bindings::v4l2_requestbuffers = zeroed();
+         request.count = CAPTURE_SLOTS;
+         request.type_ = CAPTURE_MPLANE;
+@@ -633,11 +1042,14 @@ impl Stream {
+                     len
+                 );
+             }
++            cpu_access(slot.fd.as_raw_fd(), DMA_BUF_SYNC_WRITE);
+             // SAFETY: `len` bytes fit the mapping, which nothing else writes.
+             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), slot.map, len) };
++            cpu_access(slot.fd.as_raw_fd(), DMA_BUF_SYNC_WRITE | DMA_BUF_SYNC_END);
+             let us = self.next_driver_us;
+             self.next_driver_us += DRIVER_STEP_US;
+             self.timestamps.insert(us, guest_timestamp);
++            self.last_activity = Instant::now();
+             // Access units that never make a frame (parameter sets alone, frames the decoder
+             // drops) would leave their entry behind: keep only the most recent few hundred.
+             if self.timestamps.len() > 1024 {
+@@ -665,7 +1077,7 @@ impl Stream {
+ 
+     /// The guest buffers lent since, once the queue exists; streaming from the minimum on.
+     fn queue_capture(&mut self) -> Result<(), String> {
+-        if !self.capture_ready {
++        if self.bounce_mode || !self.capture_ready {
+             return Ok(());
+         }
+         while let Some((index, fd, len)) = self.pending_capture.pop_front() {
+@@ -717,29 +1129,192 @@ impl Stream {
+                 Err(libc::EPIPE) => return Ok(()),
+                 Err(e) => return Err(format!("DQBUF(CAPTURE): errno {}", e)),
+             }
+-            self.queued_capture.remove(&buffer.index);
+             let is_last = buffer.flags & bindings::V4L2_BUF_FLAG_LAST != 0;
+             if is_last {
+                 self.drain_wanted = false;
+                 self.drain_sent = false;
+             }
+             let error = buffer.flags & bindings::V4L2_BUF_FLAG_ERROR != 0;
+-            let timestamp = self
++            let bytesused = if error { 0 } else { plane.bytesused };
++            // In bounce mode, an empty non-LAST buffer (e.g. VP9 invisible altref/golden frame)
++            // carries no visible frame: immediately re-queue it without consuming a guest
++            // timestamp or guest CAPTURE slot.
++            if self.bounce_mode && bytesused == 0 && !is_last {
++                let slot_idx = buffer.index as usize;
++                if slot_idx < self.bounce_capture.len() {
++                    self.bounce_capture[slot_idx].free = true;
++                    if self.capture_streaming {
++                        self.queue_bounce_slot(slot_idx)?;
++                    }
++                }
++                continue;
++            }
++            self.last_activity = Instant::now();
++            let out_us = driver_us(&buffer.timestamp);
++            let timestamp = if is_last && bytesused == 0 {
++                buffer.timestamp
++            } else if let Some(ts) = self.timestamps.remove(&out_us) {
++                if self.ts_logged < 5 {
++                    self.ts_logged += 1;
++                    info!(
++                        "decoder session {}: frame ts match out_us={} -> guest_sec={} (bytes={})",
++                        self.id, out_us, ts.tv_sec, bytesused
++                    );
++                }
++                ts
++            } else if let Some(near_key) = self
+                 .timestamps
+-                .remove(&driver_us(&buffer.timestamp))
+-                .unwrap_or(buffer.timestamp);
++                .keys()
++                .copied()
++                .min_by_key(|&k| (k - out_us).abs())
++                .filter(|&k| (k - out_us).abs() <= 1000)
++            {
++                let ts = self.timestamps.remove(&near_key).unwrap();
++                info!(
++                    "decoder session {}: frame ts near-match out_us={} ~ key={} -> guest_sec={}",
++                    self.id, out_us, near_key, ts.tv_sec
++                );
++                ts
++            } else if let Some((&oldest_key, _)) = self.timestamps.iter().next() {
++                let ts = self.timestamps.remove(&oldest_key).unwrap();
++                warn!(
++                    "decoder session {}: frame ts miss out_us={} (flags={:#x} bytes={}); using oldest key={} -> guest_sec={}",
++                    self.id, out_us, buffer.flags, bytesused, oldest_key, ts.tv_sec
++                );
++                ts
++            } else {
++                warn!(
++                    "decoder session {}: frame ts miss out_us={} with empty map (flags={:#x} bytes={})",
++                    self.id, out_us, buffer.flags, bytesused
++                );
++                buffer.timestamp
++            };
++            if self.bounce_mode {
++                let slot_idx = buffer.index as usize;
++                if let Some(slot) = self.bounce_capture.get_mut(slot_idx) {
++                    slot.free = true;
++                }
++                self.ready_frames.push_back(ReadyFrame {
++                    slot_idx,
++                    bytesused,
++                    timestamp,
++                    is_last,
++                    error,
++                });
++            } else {
++                self.queued_capture.remove(&buffer.index);
++                self.emit(DecoderEvent::FrameDecoded {
++                    index: buffer.index,
++                    bytesused,
++                    timestamp,
++                    is_last,
++                });
++            }
++        }
++    }
++
++    /// Bounce mode: copy decoded frames from host dma-heap buffers into lent guest `media_host`
++    /// NV12 slots, then immediately return the dma-heap buffer to `/dev/video32`.
++    fn deliver_ready_frames(&mut self) -> Result<(), String> {
++        let Some(info) = self.bounce_info else {
++            return Ok(());
++        };
++        while !self.ready_frames.is_empty() && !self.guest_capture.is_empty() {
++            let frame = self.ready_frames.pop_front().unwrap();
++            let guest = self.guest_capture.pop_front().unwrap();
++            let mut out_bytesused: u32 = 0;
++            if !frame.error && frame.bytesused > 0 && frame.slot_idx < self.bounce_capture.len() {
++                let slot = &self.bounce_capture[frame.slot_idx];
++                let out_w = info.out_w as usize;
++                let out_h = info.out_h as usize;
++                let dst_stride = guest.stride.max(out_w);
++                let chroma_h = out_h / 2;
++                let need_bytes = dst_stride.saturating_mul(out_h + chroma_h);
++                if need_bytes <= guest.len {
++                    let src_bpl = info.src_bpl as usize;
++                    let src_y_rows = info.src_height as usize;
++                    let vis_left = info.vis_left as usize;
++                    let vis_top = info.vis_top as usize;
++                    let dst = guest.ptr.as_ptr();
++                    cpu_access(slot.fd.as_raw_fd(), DMA_BUF_SYNC_READ);
++                    if info.pixfmt == NV12 {
++                        let y_need = (vis_top + out_h).saturating_mul(src_bpl);
++                        let uv_base = src_y_rows.saturating_mul(src_bpl);
++                        let uv_need = uv_base + (vis_top / 2 + chroma_h).saturating_mul(src_bpl);
++                        if y_need <= slot.len && uv_need <= slot.len {
++                            // SAFETY: bounds checked against `slot.len` and `guest.len`.
++                            unsafe {
++                                for y in 0..out_h {
++                                    let src_off = (vis_top + y) * src_bpl + vis_left;
++                                    let dst_off = y * dst_stride;
++                                    std::ptr::copy_nonoverlapping(
++                                        slot.map.add(src_off),
++                                        dst.add(dst_off),
++                                        out_w,
++                                    );
++                                }
++                                let dst_uv = dst.add(out_h * dst_stride);
++                                let uv_left = vis_left & !1;
++                                for y in 0..chroma_h {
++                                    let src_off = uv_base + (vis_top / 2 + y) * src_bpl + uv_left;
++                                    let dst_off = y * dst_stride;
++                                    std::ptr::copy_nonoverlapping(
++                                        slot.map.add(src_off),
++                                        dst_uv.add(dst_off),
++                                        out_w,
++                                    );
++                                }
++                            }
++                            out_bytesused = need_bytes as u32;
++                        }
++                    } else if info.pixfmt == P010 {
++                        // 10-bit P010 (16-bit LE samples, MSB-aligned) -> 8-bit NV12 (high byte).
++                        let y_need = (vis_top + out_h).saturating_mul(src_bpl);
++                        let uv_base = src_y_rows.saturating_mul(src_bpl);
++                        let uv_need = uv_base + (vis_top / 2 + chroma_h).saturating_mul(src_bpl);
++                        if y_need <= slot.len && uv_need <= slot.len && (vis_left + out_w) * 2 <= src_bpl {
++                            // SAFETY: bounds checked against `slot.len` and `guest.len`.
++                            unsafe {
++                                for y in 0..out_h {
++                                    let src_row = slot.map.add((vis_top + y) * src_bpl + vis_left * 2);
++                                    let dst_row = dst.add(y * dst_stride);
++                                    for x in 0..out_w {
++                                        *dst_row.add(x) = *src_row.add(x * 2 + 1);
++                                    }
++                                }
++                                let dst_uv = dst.add(out_h * dst_stride);
++                                let uv_left = (vis_left & !1) * 2;
++                                for y in 0..chroma_h {
++                                    let src_row =
++                                        slot.map.add(uv_base + (vis_top / 2 + y) * src_bpl + uv_left);
++                                    let dst_row = dst_uv.add(y * dst_stride);
++                                    for x in 0..out_w {
++                                        *dst_row.add(x) = *src_row.add(x * 2 + 1);
++                                    }
++                                }
++                            }
++                            out_bytesused = need_bytes as u32;
++                        }
++                    }
++                    cpu_access(slot.fd.as_raw_fd(), DMA_BUF_SYNC_READ | DMA_BUF_SYNC_END);
++                }
++            }
++            if !frame.is_last && self.capture_streaming && frame.slot_idx < self.bounce_capture.len() {
++                self.queue_bounce_slot(frame.slot_idx)?;
++            }
+             self.emit(DecoderEvent::FrameDecoded {
+-                index: buffer.index,
+-                bytesused: if error { 0 } else { plane.bytesused },
+-                timestamp,
+-                is_last,
++                index: guest.index,
++                bytesused: out_bytesused,
++                timestamp: frame.timestamp,
++                is_last: frame.is_last,
+             });
+         }
++        Ok(())
+     }
+ }
+ 
+ /// A session on msm_vidc: the worker thread that owns the driver, and the line to it.
+-struct VidcSession {
++pub(super) struct VidcSession {
+     commands: mpsc::Sender<Command>,
+     wake: OwnedFd,
+     events: Arc<Mutex<Vec<DecoderEvent>>>,
+@@ -753,6 +1328,26 @@ impl VidcSession {
+         coded: PixelFormat,
+         size: (u32, u32),
+         display_delay: Option<u32>,
++    ) -> Result<Self, String> {
++        Self::start_with_mode(id, sink, coded, size, display_delay, false)
++    }
++
++    pub(super) fn start_bounce(
++        id: u32,
++        sink: DecoderSink,
++        coded: PixelFormat,
++        size: (u32, u32),
++    ) -> Result<Self, String> {
++        Self::start_with_mode(id, sink, coded, size, None, true)
++    }
++
++    fn start_with_mode(
++        id: u32,
++        sink: DecoderSink,
++        coded: PixelFormat,
++        size: (u32, u32),
++        display_delay: Option<u32>,
++        bounce_mode: bool,
+     ) -> Result<Self, String> {
+         // SAFETY: eventfd takes no pointers; checked before it is owned.
+         let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+@@ -769,7 +1364,16 @@ impl VidcSession {
+         let thread = std::thread::Builder::new()
+             .name(format!("vidc_dec_{}", id))
+             .spawn(move || {
+-                match Stream::open(id, coded, size, display_delay, worker_wake, worker_events, sink) {
++                match Stream::open(
++                    id,
++                    coded,
++                    size,
++                    display_delay,
++                    bounce_mode,
++                    worker_wake,
++                    worker_events,
++                    sink,
++                ) {
+                     Ok(stream) => {
+                         let _ = opened.send(Ok(()));
+                         stream.run(receiver);
+@@ -795,6 +1399,21 @@ impl VidcSession {
+         }
+     }
+ 
++    pub(super) fn use_as_guest_capture(
++        &mut self,
++        index: u32,
++        ptr: SendPtr,
++        len: usize,
++        stride: usize,
++    ) -> IoctlResult<()> {
++        self.send(Command::GuestCapture(GuestCaptureSlot {
++            index,
++            ptr,
++            len,
++            stride,
++        }))
++    }
++
+     fn send(&self, command: Command) -> IoctlResult<()> {
+         self.commands.send(command).map_err(|_| libc::EIO)?;
+         let one: u64 = 1;
+diff --git a/src/crosvm/sys/linux/device_helpers.rs b/src/crosvm/sys/linux/device_helpers.rs
+index a8e67df..ab84a5f 100644
+--- a/src/crosvm/sys/linux/device_helpers.rs
++++ b/src/crosvm/sys/linux/device_helpers.rs
+@@ -1504,6 +1504,23 @@ pub fn create_virtio_media_device(
+             )
+         }
+         MediaDeviceKind::Decoder => {
++            #[cfg(target_os = "android")]
++            if matches!(
++                config.decoder_backend(),
++                devices::virtio::media::DecoderBackendKind::MsmVidc
++                    | devices::virtio::media::DecoderBackendKind::Auto
++            ) {
++                devices::virtio::media::create_virtio_media_direct_decoder_device(
++                    features,
++                    config.card.as_deref().unwrap_or("droidvm decoder"),
++                    pool,
++                )?
++            } else {
++                bail!(
++                    "--virtio-media kind=decoder needs uid=<app uid> (or backend=msm-vidc for HAL-free direct /dev/video32)"
++                )
++            }
++            #[cfg(not(target_os = "android"))]
+             bail!(
+                 "--virtio-media kind=decoder needs uid=<app uid>: the decoder device runs in a \
+                  helper process under the app's uid, because the codec services resolve the \
+@@ -1512,6 +1529,23 @@ pub fn create_virtio_media_device(
+             )
+         }
+         MediaDeviceKind::Encoder => {
++            #[cfg(target_os = "android")]
++            if matches!(
++                config.decoder_backend(),
++                devices::virtio::media::DecoderBackendKind::MsmVidc
++                    | devices::virtio::media::DecoderBackendKind::Auto
++            ) {
++                devices::virtio::media::create_virtio_media_direct_encoder_device(
++                    features,
++                    config.card.as_deref().unwrap_or("droidvm encoder"),
++                    pool,
++                )?
++            } else {
++                bail!(
++                    "--virtio-media kind=encoder needs uid=<app uid> (or backend=msm-vidc for HAL-free direct /dev/video33)"
++                )
++            }
++            #[cfg(not(target_os = "android"))]
+             bail!(
+                 "--virtio-media kind=encoder needs uid=<app uid>: the encoder device runs in a \
+                  helper process under the app's uid, because the codec services resolve the \

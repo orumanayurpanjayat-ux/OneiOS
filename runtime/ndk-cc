@@ -8,6 +8,13 @@ case "$(uname -s)" in
   *)      host=linux-x86_64;  default=$HOME/Android/Sdk/ndk/28.2.13676358 ;;
 esac
 ndk=${NDK:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-$default}}}
+# Used by cc-rs to archive native objects with the same NDK as the compiler.
+if [ "$#" -eq 1 ] && [ "$1" = --oneios-print-ar ]; then
+  ar="$ndk/toolchains/llvm/prebuilt/$host/bin/llvm-ar"
+  [ -x "$ar" ] || { printf 'OneiOS: missing NDK archiver: %s\n' "$ar" >&2; exit 1; }
+  printf '%s\n' "$ar"
+  exit 0
+fi
 for arg do
   shift
   [ "$arg" = -no-pie ] || set -- "$@" "$arg"

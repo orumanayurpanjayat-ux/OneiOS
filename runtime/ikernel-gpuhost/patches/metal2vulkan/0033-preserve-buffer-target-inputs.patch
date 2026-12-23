@@ -1,0 +1,67 @@
+From 4b52e10e17582ef7fdaf4c4734cb3b3e1b4e3241 Mon Sep 17 00:00:00 2001
+From: Akshay <akshaynexus@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 12:47:39 +0300
+Subject: [PATCH] Runtime: preserve input attachments for sampled 2D targets
+ over buffers
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 9e2f6a86a533bbb07edad9315e9202fb4fa13155..4f6277500b99262d7561b80454feb7e37915b6ee 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2851,6 +2851,22 @@ impl Device {
+                         {
+                             checked = Err(OverCause::LinearFeatures);
+                         }
++                        // A sampled linear target can be legal alone but prevent the entire
++                        // MRT pass from taking its own inputs. A fetch-only pipeline has
++                        // no bare variant. Preserve the optimal image's input capability
++                        // via the existing GPU copy path, never for a required alias.
++                        if checked.is_ok()
++                            && matches!(unplaced, Unplaced::Copy)
++                            && needs_fetch_copy(
++                                d.usage,
++                                d.texture_type,
++                                d.sample_count,
++                                plan.usage,
++                                plan.linear_inputs,
++                            )
++                        {
++                            checked = Err(OverCause::LinearFeatures);
++                        }
+                         if let (Err(cause), Unplaced::Refuse) = (checked, unplaced) {
+                             return Err(Error::Refused(Refusal::TextureNotInPlace { cause }));
+                         }
+@@ -12555,3 +12571,32 @@ mod explicit_in_block_tests {
+         ));
+     }
+ }
++
++fn needs_fetch_copy(
++    usage: TextureUsage,
++    kind: TextureType,
++    samples: u32,
++    optimal: vk::ImageUsageFlags,
++    linear_inputs: bool,
++) -> bool {
++    !linear_inputs
++        && samples == 1
++        && kind == TextureType::Type2D
++        && usage == (TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET)
++        && optimal
++            .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::INPUT_ATTACHMENT)
++}
++
++#[test]
++fn sampled_buffer_target_must_not_strip_mrt_inputs() {
++    let target = TextureUsage::RENDER_TARGET;
++    let sampled = target | TextureUsage::SHADER_READ;
++    let optimal = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::INPUT_ATTACHMENT;
++    let copy =
++        |usage, flags, inputs| needs_fetch_copy(usage, TextureType::Type2D, 1, flags, inputs);
++    assert!(copy(sampled, optimal, false));
++    assert!(!copy(sampled, optimal, true));
++    assert!(!copy(sampled, vk::ImageUsageFlags::COLOR_ATTACHMENT, false));
++    assert!(!copy(target, optimal, false));
++    assert!(!copy(sampled | TextureUsage::SHADER_WRITE, optimal, false));
++}

@@ -1,11 +1,11 @@
 //! What the two lead tools (lead_between.rs, lead_imports.rs; were kernel/prelink/lead/between.py and imports.py)
 //! share: the files they read, at the places the scripts had fixed, and llvm-nm's lines of the native kernel.
 //!
-//!   kernel/prelink/reviewed-24A446-v54.json       the reviewed records
+//!   kernel/prelink/reviewed-24B156-v54.json       the default build's reviewed records (24A446's beside it)
 //!   kernel/prelink/lead/lead-reviewed.json        the lead's scratch records (made by --add; none at first)
-//!   out/kernel/24A446/work/match.map.json         kernel/prelink/build.sh's output: the matcher's pairs
-//!   out/kernel/24A446/kernel.kc.prelink.json      and the emitter's report
-//!   out/kernel-inputs/24A446/kernelcache.macho    the original kernelcache
+//!   out/kernel/24B156/work/match.map.json         kernel/prelink/build.sh's output: the matcher's pairs
+//!   out/kernel/24B156/kernel.kc.prelink.json      and the emitter's report
+//!   out/kernel-inputs/24B156/kernelcache.macho    the original kernelcache
 //!   out/kernel/current-hosted/xnu.macho           the native kernel (llvm-nm reads it)
 
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ pub struct Lead {
 impl Lead {
     pub fn open(repo: Option<&str>) -> Result<Lead> {
         let root = Path::new(repo.unwrap_or("."));
-        let kc = root.join("out/kernel/24A446"); // kernel/prelink/build.sh's output
+        let kc = root.join("out/kernel/24B156"); // kernel/prelink/build.sh's output for the default build
         let lead_path = root.join("kernel/prelink/lead/lead-reviewed.json");
         let lead = if lead_path.exists() {
             json::load(&lead_path)?
@@ -38,12 +38,12 @@ impl Lead {
             none
         };
         Ok(Lead {
-            reviewed: json::load(root.join("kernel/prelink/reviewed-24A446-v54.json"))?,
+            reviewed: json::load(root.join("kernel/prelink/reviewed-24B156-v54.json"))?,
             lead,
             lead_path,
             map: json::load(kc.join("work/match.map.json"))?,
             report: json::load(kc.join("kernel.kc.prelink.json"))?,
-            kernelcache: root.join("out/kernel-inputs/24A446/kernelcache.macho"),
+            kernelcache: root.join("out/kernel-inputs/24B156/kernelcache.macho"),
             native: root.join("out/kernel/current-hosted/xnu.macho"),
         })
     }
@@ -57,7 +57,12 @@ impl Lead {
     pub fn nm(&self, args: &[&str]) -> Result<Vec<(u64, String, String)>> {
         let mut command = Command::new("llvm-nm");
         // llvm-nm: keg-only on a Mac
-        let mut path: Vec<PathBuf> = ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"].iter().map(PathBuf::from).filter(|d| d.is_dir()).rev().collect();
+        let mut path: Vec<PathBuf> = ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"]
+            .iter()
+            .map(PathBuf::from)
+            .filter(|d| d.is_dir())
+            .rev()
+            .collect();
         path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
         command.env("PATH", std::env::join_paths(path)?).args(args).arg(&self.native);
         let out = command.output().context("llvm-nm")?;
@@ -65,7 +70,11 @@ impl Lead {
         for line in String::from_utf8_lossy(&out.stdout).lines() {
             let p: Vec<&str> = line.split_whitespace().collect();
             if let [address, kind, name] = p[..] {
-                rows.push((u64::from_str_radix(address, 16).with_context(|| format!("llvm-nm: {line}"))?, kind.to_string(), name.to_string()));
+                rows.push((
+                    u64::from_str_radix(address, 16).with_context(|| format!("llvm-nm: {line}"))?,
+                    kind.to_string(),
+                    name.to_string(),
+                ));
             }
         }
         Ok(rows)
@@ -77,7 +86,8 @@ impl Lead {
     }
 
     pub fn save(&self) -> Result<()> {
-        std::fs::write(&self.lead_path, json::dumps(&self.lead, Some(1), false) + "\n").with_context(|| self.lead_path.display().to_string())
+        std::fs::write(&self.lead_path, json::dumps(&self.lead, Some(1), false) + "\n")
+            .with_context(|| self.lead_path.display().to_string())
     }
 }
 

@@ -1,0 +1,131 @@
+diff --git a/bsd/kern/kern_cs.c b/bsd/kern/kern_cs.c
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -1987,3 +1987,25 @@
+ {
+ 	return lcd->launch_type;
+ }
++
++/*
++ * What iOS 27.3 (24C69) added beside the launch type: facts about how the process is created and by whom.
++ * mac_proc_check_launch_constraints fills them in.
++ */
++int
++launch_constraint_data_is_exec(launch_constraint_data_t lcd)
++{
++	return lcd->is_exec & 1;
++}
++
++int
++launch_constraint_data_caller_is_platform(launch_constraint_data_t lcd)
++{
++	return lcd->caller_is_platform & 1;
++}
++
++int
++launch_constraint_data_caller_is_launchd(launch_constraint_data_t lcd)
++{
++	return lcd->caller_is_launchd & 1;
++}
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -4304,6 +4304,26 @@
+ }
+ 
+ /*
++ * What iOS 27.3's kernel notes about the process that calls exec or posix_spawn, for the launch constraint data that
++ * AMFI's hook reads (mac_proc_check_launch_constraints).
++ */
++static unsigned int
++exec_caller_flags2(proc_t p)
++{
++	const char *identity = cs_identity_get(p);
++	unsigned int flags = 0;
++
++	if (csproc_get_platform_binary(p)) {
++		flags |= IMGPF2_CALLER_PLATFORM;
++	}
++	if (identity != NULL &&
++	    (strcmp(identity, "com.apple.xpc.launchd") == 0 || strcmp(identity, "com.apple.xpc.proxy") == 0)) {
++		flags |= IMGPF2_CALLER_LAUNCHD;
++	}
++	return flags;
++}
++
++/*
+  * posix_spawn
+  *
+  * Parameters:	uap->pid		Pointer to pid return area
+@@ -4440,7 +4460,7 @@
+ 	imgp->ip_px_persona = NULL;
+ 	imgp->ip_px_pcred_info = NULL;
+ 	imgp->ip_cs_error = OS_REASON_NULL;
+-	imgp->ip_flags2 = 0;
++	imgp->ip_flags2 = exec_caller_flags2(p);
+ 	imgp->ip_subsystem_root_path = NULL;
+ 	imgp->ip_inherited_shared_region_id = NULL;
+ 	imgp->ip_inherited_jop_pid = 0;
+@@ -6111,7 +6131,7 @@
+ 	imgp->ip_seg = (is_64 ? UIO_USERSPACE64 : UIO_USERSPACE32);
+ 	imgp->ip_mac_return = 0;
+ 	imgp->ip_cs_error = OS_REASON_NULL;
+-	imgp->ip_flags2 = 0;
++	imgp->ip_flags2 = exec_caller_flags2(p);
+ 	imgp->ip_subsystem_root_path = NULL;
+ 	uthread_set_exec_data(current_uthread(), imgp);
+ 
+diff --git a/bsd/sys/codesign.h b/bsd/sys/codesign.h
+--- a/bsd/sys/codesign.h
++++ b/bsd/sys/codesign.h
+@@ -104,6 +104,9 @@
+ int     cs_restricted(struct proc *);
+ uint8_t *__counted_by_or_null(CS_CDHASH_LEN) cs_get_cdhash(struct proc *);
+ cs_launch_type_t launch_constraint_data_get_launch_type(launch_constraint_data_t lcd);
++int     launch_constraint_data_is_exec(launch_constraint_data_t lcd);
++int     launch_constraint_data_caller_is_platform(launch_constraint_data_t lcd);
++int     launch_constraint_data_caller_is_launchd(launch_constraint_data_t lcd);
+ 
+ struct cs_blob * csproc_get_blob(struct proc *);
+ struct cs_blob * csvnode_get_blob(struct vnode *, off_t);
+diff --git a/bsd/sys/imgact.h b/bsd/sys/imgact.h
+--- a/bsd/sys/imgact.h
++++ b/bsd/sys/imgact.h
+@@ -161,6 +161,10 @@
+ #define IMGPF_ALT_ROSETTA       0x20000000      /* load alternative rosetta runtime */
+ #define IMGPF_NOJOP             0x80000000
+ 
++/* ip_flags2: the process that called exec or posix_spawn (iOS 27.3, the launch constraint data) */
++#define IMGPF2_CALLER_PLATFORM                  0x00000004      /* a platform binary */
++#define IMGPF2_CALLER_LAUNCHD                   0x00000008      /* launchd or xpcproxy */
++
+ #if __x86_64__
+ /*
+  * Simulator binary flags
+diff --git a/osfmk/kern/cs_blobs.h b/osfmk/kern/cs_blobs.h
+--- a/osfmk/kern/cs_blobs.h
++++ b/osfmk/kern/cs_blobs.h
+@@ -311,6 +311,10 @@
+ 
+ struct launch_constraint_data {
+ 	cs_launch_type_t launch_type;
++	/* iOS 27.3: AMFI reads these three through the accessors in kern_cs.c */
++	uint8_t is_exec;                /* an exec, not a spawn */
++	uint8_t caller_is_platform;     /* the caller is a platform binary */
++	uint8_t caller_is_launchd;      /* the caller is launchd or xpcproxy */
+ };
+ typedef struct launch_constraint_data* launch_constraint_data_t;
+ 
+diff --git a/security/mac_process.c b/security/mac_process.c
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -979,6 +979,9 @@
+ 		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
+ 		struct launch_constraint_data lcd;
+ 		lcd.launch_type = CS_LAUNCH_TYPE_NONE;
++		lcd.is_exec = (imgp->ip_flags & IMGPF_EXEC) != 0;
++		lcd.caller_is_platform = (imgp->ip_flags2 & IMGPF2_CALLER_PLATFORM) != 0;
++		lcd.caller_is_launchd = (imgp->ip_flags2 & IMGPF2_CALLER_LAUNCHD) != 0;
+ 
+ 		/* Check to see if psa_launch_type was initalized */
+ 		if (psa != (struct _posix_spawnattr*)NULL) {

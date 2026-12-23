@@ -2,8 +2,8 @@
 //! changed one switch at a time with every other line kept.
 //!
 //! xnuhost's rules, which the checks follow: a line is trimmed of C blanks; an empty line or one that starts with `#`
-//! is skipped; any other line must be `KEY=VALUE` with a key xnuhost reads and a value it takes, else the whole file
-//! is refused and the session does not start (`xnuhost: FILE:N: bad setting KEY`). A key given twice: the last line
+//! is skipped. The editor requires `KEY=VALUE` even where the session loader skips a malformed line with a warning.
+//! A known key with an invalid value can prevent startup. A key given twice: the last line
 //! wins (text-fixup and the disks add one each). `boot-args-add=`'s words are added to the boot arguments, each
 //! unless `boot-args=` names it already; of a word given twice in it the first is used.
 
@@ -11,8 +11,8 @@ use crate::catalog::{Catalog, Known};
 use oneios_common::json::Value;
 use oneios_switches::{check, Place, C_SPACE};
 
-/// xnuhost's limit of boot-args-add= (config.rs `text(value, 512)`).
-pub const BOOT_ARGS_ADD_MAX: usize = 511;
+/// xnuhost's limit of boot-args-add= (config.rs `text(value, BOOT_ARGS_SIZE)`).
+pub const BOOT_ARGS_ADD_MAX: usize = 4095;
 
 /// One finding, at a line (1-based; 0: the file as a whole).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,10 +59,7 @@ fn word_name(word: &str) -> &str {
 
 /// Whether the boot arguments name `name` (config.rs `boot_arg_named`).
 fn names(args: &str, name: &str) -> bool {
-    args.split_whitespace().any(|w| {
-        w.strip_prefix(name)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
-    })
+    args.split_whitespace().any(|w| w.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('=')))
 }
 
 /// Read a file's text against the catalog.
@@ -77,10 +74,15 @@ pub fn parse(cat: &Catalog, text: &str) -> Parsed {
             continue;
         };
         let Some((key, value)) = kv else {
-            p.errors.push(Note {
-                line: n,
-                message: format!("{line:?} is not KEY=VALUE: xnuhost refuses the file"),
-            });
+            let message = match cat.known(line) {
+                Known::Switch(s) if s.rule.place == Place::BootArg => {
+                    format!("Put {line} in boot-args-add. {}", s.rule.value_error(line, true))
+                }
+                Known::Switch(s) => s.rule.value_error(line, true),
+                Known::Key(k) => k.rule.value_error(line, true),
+                _ => "Use KEY=VALUE for a setting or start a comment with #.".into(),
+            };
+            p.errors.push(Note { line: n, message });
             p.unknown.push(line.to_string());
             continue;
         };
@@ -89,7 +91,7 @@ pub fn parse(cat: &Catalog, text: &str) -> Parsed {
                 p.errors.push(Note {
                     line: n,
                     message: format!(
-                        "{key} is a kernel switch, a word of boot-args-add= (`conf set` puts it there); as a key xnuhost refuses the file"
+                        "{key} is a kernel switch, a word of boot-args-add= (`conf set` puts it there); as a key xnuhost ignores it with a warning"
                     ),
                 });
                 p.unknown.push(key.to_string());
@@ -102,38 +104,23 @@ pub fn parse(cat: &Catalog, text: &str) -> Parsed {
                 p.errors.push(Note {
                     line: n,
                     message: format!(
-                        "{key} is not a key of xnuhost.conf: xnuhost refuses the file"
+                        "{key} is not a key of xnuhost.conf (ignored with a warning by xnuhost; older xnuhost refuses the file)"
                     ),
                 });
                 p.unknown.push(key.to_string());
                 continue;
             }
         };
-        if let Some(rule) = rule {
-            if let Err(takes) = check(rule, value) {
-                p.errors.push(Note {
-                    line: n,
-                    message: format!(
-                        "{key}={value}: {key} takes {takes}; xnuhost refuses the file"
-                    ),
-                });
-            }
-        }
-        if let Some(s) = cat
-            .switch(key)
-            .filter(|s| s.warning.is_some() && value != s.default)
-        {
-            p.warnings.push(Note {
-                line: n,
-                message: format!("{key}={value}: {}", s.warning.as_deref().unwrap_or("")),
-            });
+        if let Some(rule) = rule.filter(|r| check(r, value).is_err()) {
+            p.errors.push(Note { line: n, message: rule.value_error(key, value.is_empty()) });
+        } else if let Some(s) = cat.switch(key).filter(|s| s.warning.is_some() && value != s.default) {
+            p.warnings
+                .push(Note { line: n, message: format!("{key}={value}: {}", s.warning.as_deref().unwrap_or("")) });
         }
         if let Some((_, first)) = seen.iter().find(|(k, _)| k == key).filter(|_| !many) {
             p.warnings.push(Note {
                 line: n,
-                message: format!(
-                    "{key} is given again (first on line {first}): this line's value is used"
-                ),
+                message: format!("{key} is given again (first on line {first}): this line's value is used"),
             });
         } else {
             seen.push((key.to_string(), n));
@@ -157,24 +144,30 @@ pub fn parse(cat: &Catalog, text: &str) -> Parsed {
             if p.boot_args_add.iter().any(|(k, _)| k == name) {
                 p.warnings.push(Note {
                     line: n,
-                    message: format!(
-                        "boot-args-add: {name} is given again: its first word is used"
-                    ),
+                    message: format!("boot-args-add: {name} is given again: its first word is used"),
                 });
                 continue;
             }
             p.boot_args_add.push((name.to_string(), v.to_string()));
             match cat.switch(name) {
                 Some(s) if s.rule.place == Place::BootArg => {
-                    if let Err(takes) = check(&s.rule, v) {
-                        p.errors.push(Note { line: n, message: format!("boot-args-add: {word}: {name} takes {takes}") });
+                    if check(&s.rule, v).is_err() {
+                        p.errors.push(Note {
+                            line: n,
+                            message: format!("boot-args-add: {}", s.rule.value_error(name, v.is_empty())),
+                        });
                     } else if s.warning.is_some() && v != s.default {
-                        p.warnings.push(Note { line: n, message: format!("boot-args-add: {word}: {}", s.warning.as_deref().unwrap_or("")) });
+                        p.warnings.push(Note {
+                            line: n,
+                            message: format!("boot-args-add: {word}: {}", s.warning.as_deref().unwrap_or("")),
+                        });
                     }
                 }
                 Some(_) => p.warnings.push(Note {
                     line: n,
-                    message: format!("boot-args-add: {name} is a key of xnuhost.conf, not a boot argument: give it its own line"),
+                    message: format!(
+                        "boot-args-add: {name} is a key of xnuhost.conf, not a boot argument: give it its own line"
+                    ),
                 }),
                 None => {}
             }
@@ -213,17 +206,58 @@ impl Parsed {
     }
 
     pub fn unknown_json(&self) -> Value {
-        Value::List(
-            self.unknown
-                .iter()
-                .map(|u| Value::str(u.as_str()))
-                .collect(),
-        )
+        Value::List(self.unknown.iter().map(|u| Value::str(u.as_str())).collect())
     }
 }
 
 /// One change: a switch (or another key) to a value, or back to its default (None: its line or word removed).
 pub type Change = (String, Option<String>);
+
+/// Build a draft from one broken assignment per requested key. Unlike `set`,
+/// this never adds a setting or replaces a working value. The writer checks
+/// the whole candidate against the catalog before touching the file.
+pub(crate) fn repair(cat: &Catalog, text: &str, pairs: &[String]) -> Result<String, String> {
+    let mut out = text.to_owned();
+    for pair in pairs {
+        let (name, value) = pair.split_once('=').ok_or("Give each repair as NAME=VALUE.")?;
+        if name.starts_with("identity-") {
+            return Err("Edit identity settings directly in the file.".into());
+        }
+        let rule = match cat.known(name) {
+            Known::Switch(s) if s.rule.place == Place::Conf => &s.rule,
+            Known::Key(k) if !k.many && name != "boot-args-add" => &k.rule,
+            _ => return Err(format!("Cannot safely repair {name}. Edit the line directly.")),
+        };
+        if value.is_empty()
+            || value.contains(['\r', '\n'])
+            || value.trim_matches(C_SPACE) != value
+            || check(rule, value).is_err()
+        {
+            return Err(rule.value_error(name, value.is_empty()));
+        }
+        let mut target = None;
+        let mut offset = 0;
+        for raw in out.split_inclusive('\n') {
+            let base = offset;
+            offset += raw.len();
+            let Some((line, kv)) = key_value(raw) else { continue };
+            if kv.map_or(line, |(k, _)| k) != name {
+                continue;
+            }
+            if target.is_some() || kv.is_some_and(|(_, v)| check(rule, v).is_ok()) {
+                return Err(format!("{name} is already valid or appears more than once. Review it before editing."));
+            }
+            if kv.is_some_and(|(_, v)| v.contains(['#', '=']) || v.contains(char::is_whitespace)) {
+                return Err(format!("Review the extra text on the {name} line before editing."));
+            }
+            let start = base + raw.len() - raw.trim_start_matches(C_SPACE).len();
+            target = Some(start..start + line.len());
+        }
+        let range = target.ok_or_else(|| format!("No line for {name}. Use conf set to add a setting."))?;
+        out.replace_range(range, pair);
+    }
+    Ok(out)
+}
 
 /// The text with the changes made; every other line as it was. A conf switch is its own `key=value` line (the last
 /// of its lines kept in its place, the others removed; else added at the end); a boot-arg switch is a word of the
@@ -236,27 +270,21 @@ pub fn edit(cat: &Catalog, text: &str, changes: &[Change]) -> Result<String, Str
         let place = match cat.known(name) {
             Known::Switch(s) => {
                 if let Some(v) = value {
-                    check(&s.rule, v)
-                        .map_err(|takes| format!("{name}={v}: {name} takes {takes}"))?;
+                    check(&s.rule, v).map_err(|takes| format!("{name}={v}: {name} takes {takes}"))?;
                 }
                 s.rule.place
             }
             Known::Key(k) if !k.many && name != "boot-args-add" => {
                 if let Some(v) = value {
-                    check(&k.rule, v)
-                        .map_err(|takes| format!("{name}={v}: {name} takes {takes}"))?;
+                    check(&k.rule, v).map_err(|takes| format!("{name}={v}: {name} takes {takes}"))?;
                 }
                 Place::Conf
             }
             Known::Key(_) => {
-                return Err(format!(
-                    "{name}: not changed by `conf set` (edit the whole file: `conf write`)"
-                ))
+                return Err(format!("{name}: not changed by `conf set` (edit the whole file: `conf write`)"))
             }
             Known::Prefix | Known::None => {
-                return Err(format!(
-                    "{name}: not a switch of the catalog (`oneios-tool switches`)"
-                ))
+                return Err(format!("{name}: not a switch of the catalog (`oneios-tool switches`)"))
             }
         };
         if let Some(v) = value.as_deref().filter(|v| v.contains(['\n', '\r'])) {
@@ -293,7 +321,7 @@ fn like(raw: &str, line: String) -> String {
 
 fn set_line(out: &mut Vec<String>, name: &str, value: Option<&str>) {
     let at: Vec<usize> = (0..out.len())
-        .filter(|&i| line_key(&out[i]) == Some(name))
+        .filter(|&i| key_value(&out[i]).is_some_and(|(line, kv)| kv.map_or(line, |(key, _)| key) == name))
         .collect();
     let keep = match (value, at.last()) {
         (Some(v), Some(&last)) => {
@@ -311,27 +339,11 @@ fn set_line(out: &mut Vec<String>, name: &str, value: Option<&str>) {
     }
 }
 
-fn set_word(
-    cat: &Catalog,
-    out: &mut Vec<String>,
-    name: &str,
-    value: Option<&str>,
-) -> Result<(), String> {
-    let at = (0..out.len())
-        .rev()
-        .find(|&i| line_key(&out[i]) == Some("boot-args-add"));
-    let old = at.map_or(String::new(), |i| {
-        out[i]
-            .trim_matches(C_SPACE)
-            .split_once('=')
-            .map_or("", |(_, v)| v)
-            .to_string()
-    });
-    let mut words: Vec<String> = old
-        .split_whitespace()
-        .filter(|w| word_name(w) != name)
-        .map(str::to_string)
-        .collect();
+fn set_word(cat: &Catalog, out: &mut Vec<String>, name: &str, value: Option<&str>) -> Result<(), String> {
+    let at = (0..out.len()).rev().find(|&i| line_key(&out[i]) == Some("boot-args-add"));
+    let old =
+        at.map_or(String::new(), |i| out[i].trim_matches(C_SPACE).split_once('=').map_or("", |(_, v)| v).to_string());
+    let mut words: Vec<String> = old.split_whitespace().filter(|w| word_name(w) != name).map(str::to_string).collect();
     if let Some(v) = value {
         words.push(format!("{name}={v}"));
     }
@@ -348,10 +360,7 @@ fn set_word(
     words.extend(switches);
     let line = words.join(" ");
     if line.len() > BOOT_ARGS_ADD_MAX {
-        return Err(format!(
-            "boot-args-add= would be {} bytes; xnuhost takes {BOOT_ARGS_ADD_MAX} at most",
-            line.len()
-        ));
+        return Err(format!("boot-args-add= would be {} bytes; xnuhost takes {BOOT_ARGS_ADD_MAX} at most", line.len()));
     }
     match (at, line.is_empty()) {
         (Some(i), true) => {
@@ -377,77 +386,86 @@ mod tests {
     #[test]
     fn reads_as_xnuhost_does() {
         let p = parse(&cat(), SAMPLE);
-        assert!(
-            p.errors.is_empty() && p.unknown.is_empty() && p.warnings.is_empty(),
-            "{p:?}"
-        );
+        assert!(p.errors.is_empty() && p.unknown.is_empty() && p.warnings.is_empty(), "{p:?}");
         assert_eq!(
             p.set,
-            [
-                ("pen", "auto"),
-                ("encoder", "auto"),
-                ("gpu-down", "governor")
-            ]
-            .map(|(a, b)| (a.into(), b.into()))
+            [("pen", "auto"), ("encoder", "auto"), ("gpu-down", "governor")].map(|(a, b)| (a.into(), b.into()))
         );
         assert_eq!(
             p.boot_args_add,
-            [("-v", ""), ("oneios-pool-cut", "0"), ("serial", "3")]
-                .map(|(a, b)| (a.into(), b.into()))
+            [("-v", ""), ("oneios-pool-cut", "0"), ("serial", "3")].map(|(a, b)| (a.into(), b.into()))
         );
         let bad = "gpu-down=top\nnot a setting\npenn=auto\noneios-pool-cut=0\nboot-args-add=oneios-pool-cut=2 oneios-motion=7\nwifi=off\nwifi=auto\n";
         let p = parse(&cat(), bad);
         let lines: Vec<usize> = p.errors.iter().map(|e| e.line).collect();
         assert_eq!(lines, [1, 2, 3, 4, 5], "{:?}", p.errors);
-        assert!(
-            p.errors[0].message.contains("governor, bottom"),
-            "{}",
-            p.errors[0].message
-        );
+        assert!(p.errors[0].message.contains("governor, bottom"), "{}", p.errors[0].message);
         assert_eq!(p.unknown, ["not a setting", "penn", "oneios-pool-cut"]);
-        assert!(
-            p.warnings
-                .iter()
-                .any(|w| w.line == 5 && w.message.contains("AppleSPU")),
-            "{:?}",
-            p.warnings
-        );
-        assert!(
-            p.warnings
-                .iter()
-                .any(|w| w.line == 7 && w.message.contains("given again")),
-            "{:?}",
-            p.warnings
-        );
+        assert!(p.warnings.iter().any(|w| w.line == 5 && w.message.contains("AppleSPU")), "{:?}", p.warnings);
+        assert!(p.warnings.iter().any(|w| w.line == 7 && w.message.contains("given again")), "{:?}", p.warnings);
         assert_eq!(p.set.iter().find(|(k, _)| k == "wifi").unwrap().1, "auto");
         // boot-args names the word: boot-args-add's is not used
-        let p = parse(
-            &cat(),
-            "boot-args=-v oneios-audio-rt=1\nboot-args-add=oneios-audio-rt=0\n",
-        );
-        assert!(
-            p.warnings.iter().any(|w| w.message.contains("not used")),
-            "{:?}",
-            p.warnings
-        );
+        let p = parse(&cat(), "boot-args=-v oneios-audio-rt=1\nboot-args-add=oneios-audio-rt=0\n");
+        assert!(p.warnings.iter().any(|w| w.message.contains("not used")), "{:?}", p.warnings);
         // a missing file reads as an empty one
         let p = parse(&cat(), "");
         assert!(p.set.is_empty() && p.errors.is_empty());
     }
 
     #[test]
+    fn missing_value_is_separate_from_warnings_and_has_explicit_choices() {
+        let cat = cat();
+        for broken in ["native-cellular", "native-cellular="] {
+            let text = format!("{}display-hz=120\n{broken}\n", "# comment\n".repeat(9));
+            let parsed = parse(&cat, &text);
+            assert_eq!(parsed.errors.len(), 1);
+            let error = &parsed.errors[0];
+            assert_eq!(error.line, 11);
+            assert!(error.message.contains("needs a value"));
+            assert!(error.message.contains("native-cellular=1") && error.message.contains("native-cellular=0"));
+            assert!(parsed.warnings.iter().any(|n| n.line == 10));
+            for value in ["0", "1"] {
+                let pair = format!("native-cellular={value}");
+                let fixed = repair(&cat, &text, &[pair]).unwrap();
+                assert!(parse(&cat, &fixed).errors.is_empty());
+                assert_eq!(edit(&cat, &text, &[("native-cellular".into(), Some(value.into()))]).unwrap(), fixed);
+            }
+        }
+        assert!(parse(&cat, "boot-args-add=\n").errors.is_empty());
+        assert!(parse(&cat, "boot-args-add=-v oneios-pool-cut=\n").errors[0].message.contains("oneios-pool-cut=0"));
+    }
+
+    #[test]
+    fn repair_never_guesses_a_target_or_adds_lines() {
+        let cat = cat();
+        for text in [
+            "# native-cellular",
+            "native-cellular=0",
+            "native-cellular=0 # keep my note",
+            "native-cellular=1display-hz=120",
+            "native-cellular\nnative-cellular=",
+            "native-cellular\nnative-cellular=1",
+        ] {
+            assert!(repair(&cat, text, &["native-cellular=1".into()]).is_err());
+        }
+        for pair in [
+            "native-cellular",
+            "native-cellular=",
+            "native-cellular=2",
+            "native-cellular=1\npen=auto",
+            "unknown=1",
+            "oneios-pool-cut=1",
+            "boot-args-add=-v",
+        ] {
+            assert!(repair(&cat, "native-cellular\nunknown\noneios-pool-cut\nboot-args-add\n", &[pair.into()]).is_err());
+        }
+    }
+
+    #[test]
     fn set_keeps_every_other_line() {
         let c = cat();
         let ch = |n: &str, v: Option<&str>| (n.to_string(), v.map(str::to_string));
-        let t = edit(
-            &c,
-            SAMPLE,
-            &[
-                ch("gpu-down", Some("bottom")),
-                ch("display-present", Some("window")),
-            ],
-        )
-        .unwrap();
+        let t = edit(&c, SAMPLE, &[ch("gpu-down", Some("bottom")), ch("display-present", Some("window"))]).unwrap();
         assert_eq!(
             t,
             "# the S24 Ultra\npen=auto\n\n  encoder=auto  \nboot-args-add=-v oneios-pool-cut=0 serial=3\n# gpu-down=bottom\ngpu-down=bottom\ndisplay-present=window\n"
@@ -463,7 +481,10 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(t.contains("\nboot-args-add=-v serial=3 oneios-wifi-rssi=0 oneios-pool-cut=1 oneios-m2v-shader-fix=0\n"), "{t}");
+        assert!(
+            t.contains("\nboot-args-add=-v serial=3 oneios-wifi-rssi=0 oneios-pool-cut=1 oneios-m2v-shader-fix=0\n"),
+            "{t}"
+        );
         assert_eq!(parse(&c, &t).boot_args_add.len(), 5);
         // the same switches set in another order: the same line
         let u = edit(
@@ -478,48 +499,22 @@ mod tests {
         .unwrap();
         assert_eq!(t, u);
         // unset: back to the default (the word or the line gone); unset of the last word removes the line
-        let t = edit(
-            &c,
-            &t,
-            &[
-                ch("oneios-pool-cut", None),
-                ch("oneios-wifi-rssi", None),
-                ch("gpu-down", None),
-            ],
-        )
-        .unwrap();
+        let t =
+            edit(&c, &t, &[ch("oneios-pool-cut", None), ch("oneios-wifi-rssi", None), ch("gpu-down", None)]).unwrap();
         assert!(
-            t.contains("\nboot-args-add=-v serial=3 oneios-m2v-shader-fix=0\n")
-                && !t.contains("\ngpu-down="),
+            t.contains("\nboot-args-add=-v serial=3 oneios-m2v-shader-fix=0\n") && !t.contains("\ngpu-down="),
             "{t}"
         );
         assert!(t.contains("# gpu-down=bottom\n"), "comments kept: {t}");
-        let t = edit(
-            &c,
-            "boot-args-add=oneios-codec-irq=0\n",
-            &[ch("oneios-codec-irq", None)],
-        )
-        .unwrap();
+        let t = edit(&c, "boot-args-add=oneios-codec-irq=0\n", &[ch("oneios-codec-irq", None)]).unwrap();
         assert_eq!(t, "");
         // into an empty file, a file without a last newline, duplicates of a key, Windows lines
         assert_eq!(edit(&c, "", &[ch("astc", Some("0"))]).unwrap(), "astc=0\n");
-        assert_eq!(
-            edit(&c, "pen=auto", &[ch("astc", Some("0"))]).unwrap(),
-            "pen=auto\nastc=0\n"
-        );
-        assert_eq!(
-            edit(&c, "astc=1\npen=auto\nastc=0\n", &[ch("astc", Some("1"))]).unwrap(),
-            "pen=auto\nastc=1\n"
-        );
-        assert_eq!(
-            edit(&c, "astc=0\r\npen=auto\r\n", &[ch("astc", Some("1"))]).unwrap(),
-            "astc=1\r\npen=auto\r\n"
-        );
+        assert_eq!(edit(&c, "pen=auto", &[ch("astc", Some("0"))]).unwrap(), "pen=auto\nastc=0\n");
+        assert_eq!(edit(&c, "astc=1\npen=auto\nastc=0\n", &[ch("astc", Some("1"))]).unwrap(), "pen=auto\nastc=1\n");
+        assert_eq!(edit(&c, "astc=0\r\npen=auto\r\n", &[ch("astc", Some("1"))]).unwrap(), "astc=1\r\npen=auto\r\n");
         // a key that is not a switch may be set too (pen=), boot-args-add itself and the repeatable ones not
-        assert_eq!(
-            edit(&c, "", &[ch("pen", Some("off"))]).unwrap(),
-            "pen=off\n"
-        );
+        assert_eq!(edit(&c, "", &[ch("pen", Some("off"))]).unwrap(), "pen=off\n");
         assert!(edit(&c, "", &[ch("boot-args-add", Some("-v"))]).is_err());
         assert!(edit(&c, "", &[ch("text-fixup", Some("a,0,00,00"))]).is_err());
     }
@@ -538,17 +533,9 @@ mod tests {
         ] {
             assert!(edit(&c, SAMPLE, &[ch(n, v)]).is_err(), "{n}={v}");
         }
-        assert!(
-            edit(
-                &c,
-                SAMPLE,
-                &[ch("gpu-down", "bottom"), ch("gpu-down", "top")]
-            )
-            .is_err(),
-            "all or nothing"
-        );
-        // boot-args-add= stays within xnuhost's 511 bytes
-        let long = format!("boot-args-add=x={}\n", "a".repeat(495));
+        assert!(edit(&c, SAMPLE, &[ch("gpu-down", "bottom"), ch("gpu-down", "top")]).is_err(), "all or nothing");
+        // boot-args-add= stays within xnuhost's 4095 bytes
+        let long = format!("boot-args-add=x={}\n", "a".repeat(4080));
         assert!(edit(&c, &long, &[ch("oneios-pool-cut", "0")]).is_err());
         assert!(edit(&c, &long, &[ch("astc", "0")]).is_ok());
     }

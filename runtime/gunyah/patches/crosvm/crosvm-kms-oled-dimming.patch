@@ -1,0 +1,149 @@
+From: OneOS <oneos@local>
+Subject: [PATCH] gpu_display_kms: add Qualcomm SDE hardware digital dimming via plane alpha + coverage blend
+
+Samsung SM-S931B's SDE_0 OLED panel clamps hardware backlight levels 0..22 to
+1CD (1.0 nit). To preserve iOS's full smooth sub-1-nit fade animation all the
+way to 0.000 nits (#000000) without losing frames or cutting the fade, accept
+4-byte little-endian plane alpha updates (0..=65535) on ONEOS_KMS_DIM_SOCK
+within DisplayKms's existing epoll loop, switching SDE plane blend_op between
+opaque (1) at alpha=65535 and coverage (3) below 65535 over the black CRTC
+background, and re-committing the active framebuffer immediately even on static
+screens.
+
+--- a/gpu_display/src/gpu_display_kms.rs
++++ b/gpu_display/src/gpu_display_kms.rs
+@@ -9,6 +9,7 @@
+ use std::collections::BTreeMap;
+ use std::fs::{File, OpenOptions};
+ use std::os::fd::{AsRawFd, FromRawFd};
++use std::os::unix::net::UnixDatagram;
+ use std::path::Path;
+ use std::rc::{Rc, Weak};
+ 
+@@ -401,6 +402,7 @@
+     cursor_surface: bool,
+     gpu_frames: u64,
+     cpu_frames: u64,
++    dim_alpha: u32,
+ }
+ impl Device {
+     fn open(path: &Path, split: bool) -> Result<Self> {
+@@ -560,6 +562,7 @@
+             cursor_surface: false,
+             gpu_frames: 0,
+             cpu_frames: 0,
++            dim_alpha: 65535,
+         })
+     }
+     fn import(
+@@ -701,13 +704,16 @@
+             if let Some((zpos, _)) = p.props.get("zpos") {
+                 req.add(p.id, *zpos, index as u64);
+             }
+-            // The desktop is opaque even when the guest's unused alpha bytes are zero.
+-            // Never inherit Android's per-layer coverage blending for the main scanout.
++            // Hardware digital dimming below the OLED panel's 1-nit floor:
++            // at full alpha (65535) keep SDE opaque (1) for zero-cost scanout;
++            // below 65535 use SDE coverage blending (3) over the black CRTC background
++            // so the XRGB8888 plane dims smoothly down to 0.000 nits (#000000).
+             if let Some((alpha, _)) = p.props.get("alpha") {
+-                req.add(p.id, *alpha, 65535);
++                req.add(p.id, *alpha, self.dim_alpha as u64);
+             }
+             if let Some((blend, _)) = p.props.get("blend_op") {
+-                req.add(p.id, *blend, 1); // SDE opaque
++                let op = if self.dim_alpha < 65535 { 3 } else { 1 };
++                req.add(p.id, *blend, op);
+             }
+         }
+         let cursor_plane = &self.planes[count];
+@@ -939,26 +945,88 @@
+ pub struct DisplayKms {
+     device: Rc<RefCell<Device>>,
+     event: Event,
++    dim_sock: Option<UnixDatagram>,
++    dim_sock_path: Option<std::path::PathBuf>,
+     _msm_prime: Option<MsmPrime>,
+ }
+ impl DisplayKms {
+     pub fn new(path: &Path, split: bool) -> GpuDisplayResult<Self> {
++        let (dim_sock, dim_sock_path) = match std::env::var_os("ONEOS_KMS_DIM_SOCK") {
++            Some(p) if !p.is_empty() => {
++                let pb = std::path::PathBuf::from(p);
++                let _ = std::fs::remove_file(&pb);
++                match UnixDatagram::bind(&pb) {
++                    Ok(sock) => {
++                        if let Err(e) = sock.set_nonblocking(true) {
++                            base::warn!("kms: dim sock set_nonblocking failed: {e}");
++                            (None, None)
++                        } else {
++                            base::info!("kms: hardware digital dimming listening on {}", pb.display());
++                            (Some(sock), Some(pb))
++                        }
++                    }
++                    Err(e) => {
++                        base::warn!("kms: failed to bind dim sock {}: {e}", pb.display());
++                        (None, None)
++                    }
++                }
++            }
++            _ => (None, None),
++        };
+         Ok(Self {
+             device: Rc::new(RefCell::new(Device::open(path, split).map_err(|e| {
+                 GpuDisplayError::Listen(format!("KMS {}: {e:#}", path.display()))
+             })?)),
+             event: Event::new()?,
++            dim_sock,
++            dim_sock_path,
+             _msm_prime: MsmPrime::enable(),
+         })
+     }
+ }
++impl Drop for DisplayKms {
++    fn drop(&mut self) {
++        if let Some(p) = &self.dim_sock_path {
++            let _ = std::fs::remove_file(p);
++        }
++    }
++}
+ impl AsRawDescriptor for DisplayKms {
+     fn as_raw_descriptor(&self) -> RawDescriptor {
+-        self.event.as_raw_descriptor()
++        if let Some(sock) = &self.dim_sock {
++            sock.as_raw_fd()
++        } else {
++            self.event.as_raw_descriptor()
++        }
+     }
+ }
+ impl SysDisplayT for DisplayKms {}
+ impl DisplayT for DisplayKms {
++    fn flush(&self) {
++        let Some(sock) = &self.dim_sock else {
++            return;
++        };
++        let mut latest = None;
++        let mut buf = [0u8; 4];
++        while let Ok(n) = sock.recv(&mut buf) {
++            if n == 4 {
++                latest = Some(u32::from_le_bytes(buf).min(65535));
++            }
++        }
++        let Some(alpha) = latest else {
++            return;
++        };
++        let mut dev = self.device.borrow_mut();
++        if dev.dim_alpha == alpha {
++            return;
++        }
++        dev.dim_alpha = alpha;
++        if let Some(current) = dev.current.clone() {
++            if let Err(e) = dev.present(current) {
++                base::warn!("kms: hardware dim commit alpha={alpha} failed: {e:#}");
++            }
++        }
++    }
+     fn create_surface(
+         &mut self,
+         parent: Option<u32>,

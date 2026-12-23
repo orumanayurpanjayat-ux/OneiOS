@@ -28,7 +28,7 @@ use crate::backend_stub::StubBackend;
 use crate::decoder::{DecEvent, DecodeBackend, DecodeSink, Decoder, PoolMem, StubDecodeBackend};
 use crate::link::*;
 use crate::pod::Pod;
-use crate::proto::{MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, MEDIA_PIXFMT_P010};
+use crate::proto::{MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_P010};
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd};
@@ -112,9 +112,14 @@ fn decode_sink(link: &Link, id: u32) -> DecodeSink {
         DecEvent::Format(l) => {
             send(&link, EncMsg { a: l.width, b: l.height, c: l.stride, ..EncMsg::new(DEC_MSG_FORMAT, id) }, &[]);
         }
-        DecEvent::Frame { index, bytes, pts, error, decode_us } => {
+        DecEvent::Frame { index, bytes, pts, error, decode_us, wait_us, place_us } => {
             let m = EncMsg { a: index, b: bytes, c: u32::from(error), pts, ..EncMsg::new(DEC_MSG_FRAME, id) };
-            send(&link, m, &decode_us.to_le_bytes());
+            // decode, wait, place (rt-spam3: 12 bytes; a device before it reads the first 4)
+            let mut times = [0u8; 12];
+            for (i, t) in [decode_us, wait_us, place_us].into_iter().enumerate() {
+                times[4 * i..4 * i + 4].copy_from_slice(&t.to_le_bytes());
+            }
+            send(&link, m, &times);
         }
         DecEvent::Eos => send(&link, EncMsg::new(ENC_MSG_EOS, id), &[]),
     })
@@ -138,19 +143,37 @@ fn send_coded(link: &Link, id: u32, p: &Polled, coded: &[u8]) {
     send(link, EncMsg { pts: p.pts_us, a: flags, ..EncMsg::new(ENC_MSG_CODED, id) }, &coded[..p.bytes]);
 }
 
-/// After a feed: every coded unit the session has ready (an error, or nothing more, ends it; so does an eos).
-fn after_feed(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8]) {
-    while let Ok(p) = enc.poll(coded) {
+/// After a feed: every coded unit the session has ready (an error, or nothing more, ends it; so does an eos). The
+/// number of pictures sent. A configuration packet can arrive before the first picture.
+pub(crate) fn after_feed(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8]) -> u64 {
+    let mut pictures = 0;
+    while let Ok((p, config_only)) = enc.poll_with_config(coded) {
         if p.bytes == 0 && !p.eos {
             break;
         }
         if p.bytes > 0 {
             send_coded(link, id, &p, coded);
+            pictures += u64::from(!config_only);
         }
         if p.eos {
             break;
         }
     }
+    pictures
+}
+
+/// The first and the longest wait (ms) for a message while a session has frames fed and not yet coded: each wait that
+/// ends with no message looks for their units ([`after_feed`]), and doubles while none came out. Until 2026-12-12 the
+/// helper looked only after the next feed, so units a codec gave after the feeds stopped waited for a feed that never
+/// came: zm153's 1080p movie, frames in 9, coded 0 for good (VideoToolbox holds each frame until its unit is back, and
+/// the capture graph's 11 buffers ran out: no feed, no preview).
+const OUT_WAIT_MS: [i32; 2] = [2, 64];
+
+/// Whether the link has a message within `ms` (poll(2); an error counts as one, for the read to see).
+fn message_within(fd: i32, ms: i32) -> bool {
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: one pollfd of ours, for the call.
+    unsafe { libc::poll(&mut p, 1, ms) != 0 }
 }
 
 /// After a drain: every coded unit, then the EOS message once the drain's end came, or after about 2 s of nothing
@@ -233,6 +256,97 @@ fn describe(codec: u32, input: u32, w: u32, h: u32) -> String {
     format!("{name} {w}x{h} ({samples})")
 }
 
+/// Lightweight binder stubs registered by `oneios-encoder` only when `system_server` is stopped
+/// (`AServiceManager_checkService` returns null). During a session with `system_server` down,
+/// `libstagefright.so` / `mediametrics` call `waitForService("package_native")` and Samsung's
+/// `libcodecsolutionhelper.so` calls `waitForService("vendor.samsung.frameworks.codecsolution.ISehCodecSolution/default")`,
+/// blocking `AMediaCodec_configure` and `AMediaCodec_start` forever (`Waited one second for package_native`,
+/// 2026-11-28 `ewlogd`). Answering `STATUS_UNKNOWN_TRANSACTION` lets both fall back immediately; when
+/// `oneios-encoder` exits on return, `servicemanager` removes the dead binders automatically.
+#[cfg(target_os = "android")]
+fn register_missing_binder_stubs() -> String {
+    use std::ffi::{c_char, c_void, CStr};
+    type CheckService = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type AddService = unsafe extern "C" fn(*mut c_void, *const c_char) -> i32;
+    type DecStrong = unsafe extern "C" fn(*mut c_void);
+    type OnCreate = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type OnDestroy = unsafe extern "C" fn(*mut c_void);
+    type OnTransact = unsafe extern "C" fn(*mut c_void, u32, *const c_void, *mut c_void) -> i32;
+    type ClassDefine = unsafe extern "C" fn(*const c_char, OnCreate, OnDestroy, OnTransact) -> *mut c_void;
+    type BinderNew = unsafe extern "C" fn(*const c_void, *mut c_void) -> *mut c_void;
+
+    unsafe extern "C" fn on_create(args: *mut c_void) -> *mut c_void {
+        args
+    }
+    unsafe extern "C" fn on_destroy(_user_data: *mut c_void) {}
+    unsafe extern "C" fn on_transact(_binder: *mut c_void, _code: u32, _in: *const c_void, _out: *mut c_void) -> i32 {
+        -libc::EBADMSG // STATUS_UNKNOWN_TRANSACTION
+    }
+
+    let sym = |name: &CStr| onecamera::android::platform_symbol(name);
+    let (Some(check), Some(add), Some(dec), Some(define), Some(new)) = (
+        sym(c"AServiceManager_checkService"),
+        sym(c"AServiceManager_addService"),
+        sym(c"AIBinder_decStrong"),
+        sym(c"AIBinder_Class_define"),
+        sym(c"AIBinder_new"),
+    ) else {
+        return "binder stubs: skipped (no libbinder_ndk service symbols)".to_string();
+    };
+    // SAFETY: platform symbols of libbinder_ndk, matching binder_ibinder.h / binder_manager.h.
+    let (check, add, dec, define, new) = unsafe {
+        (
+            std::mem::transmute::<*mut c_void, CheckService>(check),
+            std::mem::transmute::<*mut c_void, AddService>(add),
+            std::mem::transmute::<*mut c_void, DecStrong>(dec),
+            std::mem::transmute::<*mut c_void, ClassDefine>(define),
+            std::mem::transmute::<*mut c_void, BinderNew>(new),
+        )
+    };
+
+    const SERVICES: &[(&str, &CStr, &CStr)] = &[
+        ("package_native", c"package_native", c"android.content.pm.IPackageManagerNative"),
+        (
+            "ISehCodecSolution",
+            c"vendor.samsung.frameworks.codecsolution.ISehCodecSolution/default",
+            c"vendor.samsung.frameworks.codecsolution.ISehCodecSolution",
+        ),
+    ];
+
+    let mut parts = Vec::with_capacity(SERVICES.len());
+    for &(short, instance, descriptor) in SERVICES {
+        // SAFETY: valid C strings and libbinder_ndk callbacks; the created binder is kept alive for the helper's lifetime.
+        let status = unsafe {
+            let existing = check(instance.as_ptr());
+            if !existing.is_null() {
+                dec(existing);
+                "present".to_string()
+            } else {
+                let clazz = define(descriptor.as_ptr(), on_create, on_destroy, on_transact);
+                if clazz.is_null() {
+                    "class-null".to_string()
+                } else {
+                    let binder = new(clazz, std::ptr::null_mut());
+                    if binder.is_null() {
+                        "binder-null".to_string()
+                    } else {
+                        let rc = add(binder, instance.as_ptr());
+                        if rc == 0 {
+                            // Keep one strong reference for the helper's lifetime so servicemanager retains the stub.
+                            "stubbed".to_string()
+                        } else {
+                            dec(binder);
+                            format!("add-failed({rc})")
+                        }
+                    }
+                }
+            }
+        };
+        parts.push(format!("{short}={status}"));
+    }
+    format!("binder stubs: {}", parts.join(", "))
+}
+
 /// This process's binder threads (Android), as the line says them.
 #[cfg(target_os = "android")]
 pub fn binder_threads() -> String {
@@ -268,7 +382,8 @@ pub fn binder_threads() -> String {
         }
         _ => "libhidlbase not loaded (no hwbinder pool)",
     };
-    format!("binder threads: {binder}; {hidl}")
+    let stubs = register_missing_binder_stubs();
+    format!("binder threads: {binder}; {hidl}; {stubs}")
 }
 
 /// The warm-up (Android, a thread of its own): the codec store's HEVC encoder and one HEVC encoder opened and closed,
@@ -276,6 +391,7 @@ pub fn binder_threads() -> String {
 #[cfg(target_os = "android")]
 fn warm_up(link: Link) {
     use crate::backend_ndk::caps;
+    crate::backend_ndk::ignore_open_step_on_thread();
     let start = Instant::now();
     let found = match caps(MEDIA_PIXFMT_HEVC) {
         Ok(c) => {
@@ -297,7 +413,8 @@ fn warm_up(link: Link) {
     };
     let listed = start.elapsed().as_millis();
     let (w, h) = caps(MEDIA_PIXFMT_HEVC).map_or((96, 96), |c| c.coded_size(96, 96));
-    let opened = crate::backend_ndk::NdkBackend.open(MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, w, h).is_some();
+    let opened =
+        crate::backend_ndk::NdkBackend.open(MEDIA_PIXFMT_HEVC, crate::proto::MEDIA_PIXFMT_NV12, w, h).is_some();
     say(
         &link,
         !opened,
@@ -311,6 +428,8 @@ fn warm_up(link: Link) {
 
 /// The helper's main: its exit code.
 pub fn main() -> i32 {
+    // SAFETY: plain prctl(2): this process gets SIGTERM when xnuhost ends.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
     let fd = std::env::args().nth(1).map_or(3, |a| a.trim().parse().unwrap_or(0));
     // encoder-10bit= and encoder-warmup= of xnuhost (docs/switches.md): its words after the fd
     let words: Vec<String> = std::env::args().skip(2).collect();
@@ -322,7 +441,8 @@ pub fn main() -> i32 {
     #[cfg(target_os = "android")]
     let threads = (!stub_wanted()).then(binder_threads);
     let backend = backend();
-    let mut sessions: Vec<(u32, Box<dyn Session>)> = Vec::with_capacity(HELPER_SESSIONS);
+    // each session: its id, its codec, its frames fed and not yet coded
+    let mut sessions: Vec<(u32, Box<dyn Session>, u64)> = Vec::with_capacity(HELPER_SESSIONS);
     let mut coded = vec![0u8; CODED_CAP];
     let mut payload = Vec::new();
     let hello = EncMsg { a: ENC_LINK_VERSION, ..EncMsg::new(ENC_MSG_HELLO, 0) };
@@ -347,21 +467,35 @@ pub fn main() -> i32 {
         let (watch, link) = (Arc::clone(&watch), Arc::clone(&link));
         let _ = std::thread::Builder::new().name("watchdog".into()).spawn(move || watch.run(&link));
     }
-    while let Ok(m) = EncMsg::receive(&mut reader) {
+    let mut wait_ms = OUT_WAIT_MS[0];
+    loop {
+        if sessions.iter().any(|s| s.2 > 0) && !message_within(reader.as_raw_fd(), wait_ms) {
+            let mut out = 0;
+            for (id, enc, waiting) in sessions.iter_mut().filter(|s| s.2 > 0) {
+                let sent = after_feed(&link, *id, enc.as_mut(), &mut coded);
+                *waiting = waiting.saturating_sub(sent);
+                out += sent;
+            }
+            wait_ms = if out != 0 { OUT_WAIT_MS[0] } else { (wait_ms * 2).min(OUT_WAIT_MS[1]) };
+            continue;
+        }
+        wait_ms = OUT_WAIT_MS[0];
+        let Ok(m) = EncMsg::receive(&mut reader) else { break };
         payload.resize(m.len as usize, 0);
         if reader.read_exact(&mut payload).is_err() {
             break;
         }
-        let slot = sessions.iter().position(|(id, _)| *id == m.session);
+        let slot = sessions.iter().position(|(id, _, _)| *id == m.session);
         let decoder = decoders.iter().position(|(id, _)| *id == m.session);
         match (m.type_, slot) {
             (ENC_MSG_OPEN, _) => {
-                // the input format: the payload's u32 (none: NV12)
-                let input =
-                    payload.get(..4).map_or(MEDIA_PIXFMT_NV12, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                // the input format + optional EncoderConfig (legacy 4-byte payload decodes to default config)
+                let (input, config) = EncOpenPayload::decode(&payload);
                 let what = describe(m.a, input, m.b, m.c);
                 let start = watch.begin(what.clone());
-                let enc = (sessions.len() < HELPER_SESSIONS).then(|| backend.open(m.a, input, m.b, m.c)).flatten();
+                let enc = (sessions.len() < HELPER_SESSIONS)
+                    .then(|| backend.open_with_config(m.a, input, m.b, m.c, &config))
+                    .flatten();
                 watch.end();
                 let took = start.elapsed().as_millis();
                 if took >= u128::from(WATCH_MS[0]) {
@@ -370,19 +504,31 @@ pub fn main() -> i32 {
                 }
                 let (ok, coding) = enc.as_ref().map_or((false, 0), |e| (true, e.coding() as u32));
                 if let Some(enc) = enc {
-                    sessions.push((m.session, enc));
+                    sessions.push((m.session, enc, 0));
                 }
                 send(&link, EncMsg { a: u32::from(ok), b: coding, ..EncMsg::new(ENC_MSG_OPEN_REPLY, m.session) }, &[]);
             }
             (ENC_MSG_FEED, Some(i)) => {
+                let (_, enc, waiting) = &mut sessions[i];
+                let restarts = crate::backend_ndk::RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+                let fed = enc.feed(&payload, m.pts, m.a & 1 != 0);
+                if crate::backend_ndk::RESTARTS.load(std::sync::atomic::Ordering::Relaxed) != restarts {
+                    // once a movie: the codec flushed after its drain (zm110: it took no frame after the first stop)
+                    let how = if fed.is_ok() { "coding again from a key frame" } else { "its first frame refused" };
+                    say(&link, false, &format!("session {}: flushed after its drain, {how}", m.session));
+                }
+                let sent = after_feed(&link, m.session, enc.as_mut(), &mut coded); // whatever came out
+                *waiting = (*waiting + u64::from(fed.is_ok())).saturating_sub(sent);
+            }
+            (ENC_MSG_SET_BITRATE, Some(i)) => {
                 let enc = &mut sessions[i].1;
-                let _ = enc.feed(&payload, m.pts, m.a & 1 != 0);
-                after_feed(&link, m.session, enc.as_mut(), &mut coded); // whatever came out
+                let _ = enc.set_bitrate(m.a);
             }
             (ENC_MSG_DRAIN, Some(i)) => {
-                let enc = &mut sessions[i].1;
+                let (_, enc, waiting) = &mut sessions[i];
                 let _ = enc.drain();
                 after_drain(&link, m.session, enc.as_mut(), &mut coded);
+                *waiting = 0; // the drain took every unit there was
             }
             (ENC_MSG_CLOSE, Some(i)) => drop(sessions.swap_remove(i)),
             // the decoder (2026-11-24)

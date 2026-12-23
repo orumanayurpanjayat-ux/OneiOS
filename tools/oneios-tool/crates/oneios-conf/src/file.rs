@@ -9,10 +9,7 @@ use std::path::{Path, PathBuf};
 
 /// FILE.bak beside FILE.
 pub fn backup_path(path: &Path) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_default();
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(".bak");
     path.with_file_name(name)
 }
@@ -20,9 +17,7 @@ pub fn backup_path(path: &Path) -> PathBuf {
 /// A link is followed: the file it names is replaced, the link stays.
 fn target(path: &Path) -> PathBuf {
     match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => {
-            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-        }
+        Ok(m) if m.file_type().is_symlink() => fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
         _ => path.to_path_buf(),
     }
 }
@@ -62,23 +57,13 @@ pub fn restore(path: &Path) -> io::Result<()> {
 }
 
 fn put(dest: &Path, bytes: &[u8], like: Option<&Metadata>, label_from: &Path) -> io::Result<()> {
-    let dir = dest
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = dest
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let dir = dest.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = dir.join(format!(".{name}.oneios-tool-{}", std::process::id()));
     let _ = fs::remove_file(&tmp);
     let mode = like.map_or(0o644, |m| m.permissions().mode() & 0o7777);
     let result = (|| {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         f.write_all(bytes)?;
         if let Some(m) = like {
             // (as root on the phone the owner is kept; a user who may not give the file away keeps it)
@@ -111,25 +96,10 @@ fn copy_label(from: &Path, to: &File) {
     let name = c"security.selinux";
     let mut buf = [0u8; 256];
     // SAFETY: path and name are NUL-terminated; buf is writable for its length.
-    let n = unsafe {
-        libc::getxattr(
-            path.as_ptr(),
-            name.as_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-        )
-    };
+    let n = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
     if n > 0 {
         // SAFETY: the fd is open; buf holds n bytes the kernel wrote.
-        let _ = unsafe {
-            libc::fsetxattr(
-                to.as_raw_fd(),
-                name.as_ptr(),
-                buf.as_ptr().cast(),
-                n as usize,
-                0,
-            )
-        };
+        let _ = unsafe { libc::fsetxattr(to.as_raw_fd(), name.as_ptr(), buf.as_ptr().cast(), n as usize, 0) };
     }
 }
 
@@ -153,44 +123,20 @@ mod tests {
         let f = d.join("xnuhost.conf");
         replace(&f, b"a=1\n", true).unwrap();
         assert_eq!(fs::read(&f).unwrap(), b"a=1\n");
-        assert!(
-            !backup_path(&f).exists(),
-            "no backup of a file that was not there"
-        );
-        assert_eq!(
-            fs::metadata(&f).unwrap().permissions().mode() & 0o777,
-            0o644
-        );
+        assert!(!backup_path(&f).exists(), "no backup of a file that was not there");
+        assert_eq!(fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o644);
         fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
         replace(&f, b"a=2\n", true).unwrap();
         replace(&f, b"a=3\n", true).unwrap();
         assert_eq!(fs::read(&f).unwrap(), b"a=3\n");
-        assert_eq!(
-            fs::read(backup_path(&f)).unwrap(),
-            b"a=2\n",
-            "one backup: the text before the last write"
-        );
-        assert_eq!(
-            fs::metadata(&f).unwrap().permissions().mode() & 0o777,
-            0o600,
-            "the mode kept"
-        );
-        let left: Vec<_> = fs::read_dir(&d)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
+        assert_eq!(fs::read(backup_path(&f)).unwrap(), b"a=2\n", "one backup: the text before the last write");
+        assert_eq!(fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600, "the mode kept");
+        let left: Vec<_> = fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left.len(), 2, "no temporary file left: {left:?}");
         restore(&f).unwrap();
-        assert_eq!(
-            (fs::read(&f).unwrap(), fs::read(backup_path(&f)).unwrap()),
-            (b"a=2\n".to_vec(), b"a=3\n".to_vec())
-        );
+        assert_eq!((fs::read(&f).unwrap(), fs::read(backup_path(&f)).unwrap()), (b"a=2\n".to_vec(), b"a=3\n".to_vec()));
         restore(&f).unwrap();
-        assert_eq!(
-            fs::read(&f).unwrap(),
-            b"a=3\n",
-            "a second restore undoes the first"
-        );
+        assert_eq!(fs::read(&f).unwrap(), b"a=3\n", "a second restore undoes the first");
         // through a link: the file it names is replaced, the link kept
         let l = d.join("link.conf");
         std::os::unix::fs::symlink(&f, &l).unwrap();

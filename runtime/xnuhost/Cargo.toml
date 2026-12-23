@@ -17,16 +17,23 @@ build = "build.rs"
 path = "src/lib.rs"
 
 [dependencies]
+ash = "0.38"
 libc.workspace = true
 xh-core.workspace = true
 xnuhost-abi.workspace = true
 xnuloader.workspace = true
 onebridges.workspace = true
 onecamera.workspace = true
+onecell.workspace = true
 oneencoder.workspace = true
 oneios-display.workspace = true
 drm2kgsl-sys.workspace = true
 oneios-switches.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[build-dependencies]
+cc = "1"
 
 [lints]
 workspace = true
@@ -44,3 +51,8 @@ path = "tools/gpuctl.rs"
 [[example]]
 name = "machine-smoke"
 path = "examples/machine_smoke.rs"
+
+# Android's shared Vulkan loader requires a dynamic executable. Production stages this separately.
+[[bin]]
+name = "oneios-drm-blit"
+path = "src/display/oneios_drm_blit.rs"

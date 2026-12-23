@@ -1,0 +1,147 @@
+From e3bceae945c9b546e915d3de2056662f0036c259 Mon Sep 17 00:00:00 2001
+From: Akshay <akshaynexus@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 13:14:18 +0300
+Subject: [PATCH] Runtime: keep fetch capability through layout retries and
+ exercise indexed MRT
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index 2c3e85247ff0cbeaf3607c63b7b6d106d7e702ca..bb5da2e23017f9e918eef399d1906a1346e3aad5 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -31,6 +31,97 @@ pub(crate) mod on_device {
+ 
+     /// The draw counts of the passes, each over a target of its own.
+     const DRAWS: [u32; 2] = [1, 4];
++    // Report 61: one over-buffer sampled target beside two render-only
++    // textures. Exercise an indexed framebuffer fetch and check every texel
++    // after the GPU has copied the optimal image back to the pitched buffer.
++    #[test]
++    fn indexed_fetch_over_buffer_with_two_render_only_targets() {
++        let format = PixelFormat::RGBA32Uint;
++        let Some(mut pipeline) = fetching("exf_fetch_count", "exf_fetch_count", format) else {
++            return;
++        };
++        for slot in 1..3 {
++            let mut extra = ColorAttachmentDescriptor::new(format);
++            extra.write_mask = ColorWriteMask::NONE;
++            pipeline.color_attachments[slot] = Some(extra);
++        }
++        each_device(Label::IndexedFetchOver, |name, _, device| {
++            device
++                .core()
++                .linear_inputs_refused
++                .store(true, std::sync::atomic::Ordering::Relaxed);
++            device.grant_indices(IndexClass::Texture, 4096, 3).unwrap();
++            let state = state(name, &device, &pipeline);
++            let pitch = (u64::from(SIDE) * 16)
++                .next_multiple_of(device.minimum_linear_texture_alignment(format).unwrap());
++            let len = u64::from(SIDE) * pitch;
++            let block = device.take_block(MemoryClass::Shared, 65536 + len).unwrap();
++            {
++                let buffer = device.new_buffer(block.id, 65536, len, None).unwrap();
++                let mut d = TextureDescriptor::new(TextureType::Type2D, format, SIDE, SIDE);
++                d.storage_mode = StorageMode::Shared;
++                d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
++                let target = buffer.new_texture(&d, Some(4096), 0, pitch).unwrap();
++                let mut pass = RenderPassDescriptor::default();
++                d.usage = TextureUsage::RENDER_TARGET;
++                for (i, c) in pass.color_attachments.iter_mut().take(3).enumerate() {
++                    c.texture = Some(if i == 0 {
++                        target.clone()
++                    } else {
++                        device.new_texture(&d, Some(4096 + i as u32)).unwrap()
++                    });
++                    c.load_action = LoadAction::Clear;
++                    c.clear_color = ClearColor {
++                        red: 0.0,
++                        green: 0.0,
++                        blue: 0.0,
++                        alpha: 1.0,
++                    };
++                }
++                if device.core().render_pass_inputs
++                    && pass.color_attachments[1]
++                        .texture
++                        .as_ref()
++                        .unwrap()
++                        .takes_input()
++                {
++                    assert!(
++                        target.takes_input(),
++                        "{name}: sampled target lost its input usage"
++                    );
++                }
++                let mut buffers = Buffers::new(&device);
++                let positions = buffers.of(&device, &floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]));
++                let colors = buffers.of(&device, &floats(&[0.0; 12]));
++                let indices = buffers.of(&device, &[0, 0, 1, 0, 2, 0]);
++                let queue = device.new_command_queue(4).unwrap();
++                let cmd = queue.command_buffer().unwrap();
++                let mut enc = cmd.render_command_encoder(&pass).unwrap();
++                enc.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
++                enc.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
++                enc.set_render_pipeline_state(&state).unwrap();
++                let index = IndexBuffer {
++                    buffer: &indices,
++                    offset: 0,
++                    index_type: IndexType::UInt16,
++                };
++                enc.draw_indexed_primitives(PrimitiveType::Triangle, 3, index, 1, 0, 0)
++                    .unwrap();
++                enc.end_encoding();
++                run(name, &cmd);
++                let contents = buffer.contents().unwrap();
++                // SAFETY: the GPU retired and the live shared buffer holds len bytes.
++                let bytes = unsafe { std::slice::from_raw_parts(contents.as_ptr(), len as usize) };
++                let texels: Vec<u8> = bytes
++                    .chunks_exact(pitch as usize)
++                    .flat_map(|r| &r[..SIDE as usize * 16])
++                    .copied()
++                    .collect();
++                assert_eq!(texels, counted_texels(1), "{name}");
++            }
++            device.release_block(block).unwrap();
++        });
++    }
+ 
+     /// The opaque handle of this host.
+     const OPAQUE: ExportHandle = match cfg!(windows) {
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 149a36849323c5b89dd2b9e0d9bf143ee01c2eed..e1e181df01562a4225530563402c319ff67d0c5f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -524,6 +524,7 @@ labels! {
+     FetchOtherColor = "other_color_fetch",
+     FetchMixed = "mixed_fetch",
+     FetchOver = "fetch_over",
++    IndexedFetchOver = "indexed_fetch_over",
+     FetchRenderTarget = "fetch_render_target",
+     FetchSavedColor = "fetch_saved_color",
+     FetchStorage = "fetch_storage",
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 4f6277500b99262d7561b80454feb7e37915b6ee..ed11d8d3f93868ba4bf479effb2c8053930cdfe7 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2982,6 +2982,21 @@ impl Device {
+                 Err(error) => Err(error),
+             },
+             None => fit_linear(&mut plan, bind, |plan, bind| {
++                // An alignment or pitch refusal can arrive after the successful
++                // format query. Let the optimal copy handle that refusal too,
++                // instead of retrying the same target without input usage.
++                if matches!(bind, Bind::InPlace { .. })
++                    && matches!(unplaced, Unplaced::Copy)
++                    && needs_fetch_copy(
++                        d.usage,
++                        d.texture_type,
++                        d.sample_count,
++                        plan.usage,
++                        plan.linear_inputs,
++                    )
++                {
++                    return Err(Unmade::Unfit(OverCause::LinearFeatures));
++                }
+                 // SAFETY: the device is live, and `plan` was checked against its image format query
+                 // (a retry's without the usages its query was asked with first); a heap's or a
+                 // buffer's block is the device's, and the texture holds it.

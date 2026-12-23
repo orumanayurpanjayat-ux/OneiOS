@@ -22,6 +22,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 libc = "0.2"
+# A pure Rust zstd decoder: the phone's `sapd kit-fetch` unpacks the kit's .tar.zst with it, so it needs no `zstd`
+# program on the phone (the tool has no zstd library of its own; the host paths still use the program).
+ruzstd = "0.8"
 oneios-common = { path = "crates/oneios-common" }
 oneios-sym = { path = "crates/oneios-sym" }
 oneios-ksym = { path = "crates/oneios-ksym" }
@@ -35,12 +38,17 @@ oneios-package = { path = "crates/oneios-package" }
 oneios-testkit = { path = "crates/oneios-testkit" }
 oneios-serve = { path = "crates/oneios-serve" }
 oneios-tweaks = { path = "crates/oneios-tweaks" }
+oneios-sapd = { path = "crates/oneios-sapd" }
 oneios-imagebuild = { path = "crates/oneios-imagebuild" }
 oneios-json = { path = "crates/oneios-json" }
 oneios-ios = { path = "crates/oneios-ios" }
 oneios-conf = { path = "crates/oneios-conf" }
+oneios-a64 = { path = "crates/oneios-a64" }
+oneios-corefp = { path = "crates/oneios-corefp" }
 # xnuhost's switch catalog (runtime/switches, a member of runtime/'s workspace): one list for xnuhost and `switches`/`conf`
 oneios-switches = { path = "../../runtime/switches" }
+# The XNU loader's Apple device tree codec: `build gunyah adt` edits the native-VM kernel's ADT with it
+xnuloader = { path = "../../runtime/loader" }
 
 [profile.release]
 opt-level = 3

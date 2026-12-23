@@ -65,7 +65,7 @@ pub fn hevc_picture(rbsp: &[u8], w: u32, h: u32, out: &mut [u8]) -> Option<(u32,
     // The slice header is one byte; each block: two arithmetic-coded bytes (the end of the block before, part_mode,
     // pcm_flag) and its samples; the last end_of_slice_segment_flag: two bytes more.
     let size = rbsp.len();
-    if size < 3 || rbsp[0] != 0xaf || (size - 3) % blocks != 0 {
+    if size < 3 || rbsp[0] != 0xaf || !(size - 3).is_multiple_of(blocks) {
         return None;
     }
     let each = (size - 3) / blocks;

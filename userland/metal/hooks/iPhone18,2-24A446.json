@@ -17,6 +17,19 @@
     {"name": "CA_FORCE_FP16_FRAMEBUFFER", "upstream": 128, "value": 128, "what": "read by framebuffer_pixel_format at 0x1844618c4"},
     {"name": "CA_ALLOW_EDR_MIRRORING", "upstream": 156, "value": 156, "what": "read by framebuffer_pixel_format at 0x1844618d0"}
   ]},
+  "scaler": {
+    "what": "CA::ScalerUtil::get_io_service() dispatch_once token, io_service_t, and the three QuartzCore adrp+ldr/str pairs checked by ScreenRecord.inc before opening the scaler gate (oneios-screenrec=1)",
+    "token": "0x1e7020ae0",
+    "value": "0x1e7020ae8",
+    "checks": [
+      {"address": "0x184548980", "word": "0x903156d4"},
+      {"address": "0x184548984", "word": "0xb90aea80"},
+      {"address": "0x1845c92ec", "word": "0xf03152a8"},
+      {"address": "0x1845c92f0", "word": "0xb94ae908"},
+      {"address": "0x1847b2f24", "word": "0xd0314368"},
+      {"address": "0x1847b2f28", "word": "0xb94ae908"}
+    ]
+  },
   "same": [
     {"value": "0x1846dce88", "what": "CARenderServerStart, the anchor the slide is taken from"},
     {"value": "0x184461838", "what": "framebuffer_pixel_format"},

@@ -1,0 +1,28 @@
+From: OneOS iOS Gunyah bringup
+Subject: [PATCH] arm/pmap: raise native-4k BOOTSTRAP_TABLE_SIZE from 16 to 34 pages (>7 GiB RAM)
+
+With 4 KiB kernel pages, each L2 page covers 1 GiB of VA/PA. Two L1 roots plus
+14 L2 pages (BOOTSTRAP_TABLE_SIZE = ARM_PGBYTES * 16) cap contiguous guest RAM
+at 7 GiB from 0x80000000 (0x240000000). Above 7 GiB (e.g. 7232+ MiB on a 12 GB
+SM8750 host over Gunyah), start.s hits Lbootstrap_tables_exhausted before MMU
+enable.
+
+Raise BOOTSTRAP_TABLE_SIZE to ARM_PGBYTES * 34 (matching ARM_LARGE_MEMORY:
+2 L1 roots + 16 physical L2 + 16 virtual L2 = up to 15 GiB contiguous RAM).
+
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -115,10 +115,10 @@
+  */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-/* Native 4 KiB: two roots plus up to seven L2 pages per 6 GiB mapping.
++/* Native 4 KiB: two roots plus up to sixteen L2 pages (up to 15 GiB mapping).
+  * The physical and virtual bases may each straddle an extra 1 GiB region.
+  */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #else /* defined(ARM_LARGE_MEMORY) */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
+ #endif /* defined(ARM_LARGE_MEMORY) */

@@ -1,0 +1,108 @@
+diff --git a/drivers/haptics/oneios_haptic.c b/drivers/haptics/oneios_haptic.c
+index 05addf8..70cc0a3 100644
+--- a/drivers/haptics/oneios_haptic.c
++++ b/drivers/haptics/oneios_haptic.c
+@@ -73,7 +73,19 @@ static LCK_MTX_DECLARE(oh_wlock, &oh_grp);      /* the stream state */
+ 
+ static bool oh_ready;                           /* the host serves the haptic channel */
+ static uint32_t oh_ui = 1;
++static uint32_t oh_pcm = 1;                     /* direct 48 kHz PCM Actuator stream to CS40L26A via virtio-snd */
+ static bool oh_native_impacts;          /* user opt-in AND host advertised the feature */
++
++/* Weak stubs overridden by DroidVMVirtioSnd.c when liboneiosaudio.a is linked and a 2nd output stream exists. */
++__attribute__((weak)) bool droidvm_snd_haptic_ready(void) { return false; }
++__attribute__((weak)) void droidvm_snd_haptic_running(bool on) { (void)on; }
++__attribute__((weak)) uint32_t droidvm_snd_haptic_play(const int16_t *frames, uint32_t count, uint32_t channels) {
++	(void)frames; (void)count; (void)channels; return 0;
++}
++
++static inline bool oh_use_pcm(void) {
++	return oh_pcm != 0 && droidvm_snd_haptic_ready();
++}
+ static uint32_t oh_part, oh_part_peak;          /* the open 2 ms block */
+ static int16_t oh_last;                         /* the previous sample, for zero crossings */
+ static uint64_t oh_frames, oh_loud_blocks;
+@@ -161,7 +173,7 @@ static uint32_t oh_act_event_said;
+ bool
+ oneios_haptic_actuator_ready(void)
+ {
+-	return oh_ready && oh_ui != 0;
++	return (oh_ready || oh_use_pcm()) && oh_ui != 0;
+ }
+ 
+ /* The audio archive's decision, once: whether an Actuator IOAudio2Device was published. */
+@@ -169,16 +181,17 @@ void
+ oneios_haptic_actuator_published(bool yes)
+ {
+ 	oh_act_decided = yes ? 2u : 1u;
+-	printf("ONEIOS HAPTIC: Actuator audio device %s\n", yes ? "published (UID \"Actuator\", mono 48 kHz S16)" :
+-	    "not published");
++	printf("ONEIOS HAPTIC: Actuator audio device %s%s\n", yes ? "published (UID \"Actuator\", mono 48 kHz S16)" :
++	    "not published", (yes && oh_use_pcm()) ? " [native 48 kHz PCM -> CS40L26A]" : "");
+ }
+ 
+ /* The device's StartIO and StopIO (audiomxd's I/O on VirtualAudioDevice_Actuator). */
+ void
+ oneios_haptic_actuator_running(bool on)
+ {
++	const bool pcm = oh_use_pcm();
+ 	lck_mtx_lock(&oh_alock);
+-	if (!on && oh_act.on) {
++	if (!pcm && !on && oh_act.on) {
+ 		(void)oneios_haptic_vib(0, 0, 0);
+ 	}
+ 	uint32_t starts = on ? ++oh_act_starts : oh_act_starts;
+@@ -188,15 +201,18 @@ oneios_haptic_actuator_running(bool on)
+ 	bzero(&oh_act, sizeof(oh_act));
+ 	oh_act.native_taps = oh_native_impacts;
+ 	lck_mtx_unlock(&oh_alock);
++	if (pcm) {
++		droidvm_snd_haptic_running(on);
++	}
+ 	if (starts <= 3u || !on) {
+ 		char who[32];
+ 		proc_selfname(who, sizeof(who));
+ 		if (on) {
+-			printf("ONEIOS HAPTIC: Actuator: I/O started by %s (start %u)\n", who, starts);
++			printf("ONEIOS HAPTIC: Actuator%s: I/O started by %s (start %u)\n", pcm ? " PCM" : "", who, starts);
+ 		} else if (oh_act_said < OH_LOG) {
+ 			oh_act_said++;
+-			printf("ONEIOS HAPTIC: Actuator: I/O stopped: %llu periods, %llu loud, %llu requests to the motor so far\n",
+-			    oh_act_periods, oh_act_loud, oh_act_requests);
++			printf("ONEIOS HAPTIC: Actuator%s: I/O stopped: %llu periods, %llu loud, %llu requests to the motor so far\n",
++			    pcm ? " PCM" : "", oh_act_periods, oh_act_loud, oh_act_requests);
+ 		}
+ 	}
+ }
+@@ -205,6 +221,23 @@ oneios_haptic_actuator_running(bool on)
+ uint32_t
+ oneios_haptic_actuator_play(const int16_t *frames, uint32_t count, uint32_t channels)
+ {
++	if (oh_use_pcm()) {
++		uint32_t peak = 0;
++		const uint32_t n = count * (channels ? channels : 1u);
++		for (uint32_t i = 0; i < n; i++) {
++			int32_t v = frames[i];
++			uint32_t a = (uint32_t)(v < 0 ? -v : v);
++			if (a > peak) peak = a;
++		}
++		oh_act_periods++;
++		oh_act_frames += count;
++		if (peak != 0) {
++			oh_act_sounding++;
++			if (peak > oh_act_peak) oh_act_peak = peak;
++			if (peak > OH_SILENT) oh_act_loud++;
++		}
++		return droidvm_snd_haptic_play(frames, count, channels ? channels : 1u);
++	}
+ 	/* any sample at all, and the loudest: "samples reach the ring" even when they stay under OA_SILENT */
+ 	uint32_t peak = 0;
+ 	lck_mtx_lock(&oh_alock);
+@@ -522,6 +555,7 @@ oneios_haptic_start(void)
+ 	tried = true;
+ 	(void)PE_parse_boot_argn("oneios_haptic", &on, sizeof(on));
+ 	(void)PE_parse_boot_argn("oneios_haptic_ui", &oh_ui, sizeof(oh_ui));
++	(void)PE_parse_boot_argn("oneios-haptic-pcm", &oh_pcm, sizeof(oh_pcm));
+ 	if (on == 0) {
+ 		printf("ONEIOS HAPTIC: off: oneios_haptic=0\n");
+ 		return -1;

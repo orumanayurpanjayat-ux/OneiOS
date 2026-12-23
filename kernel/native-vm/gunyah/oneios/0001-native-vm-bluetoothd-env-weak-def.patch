@@ -1,0 +1,13 @@
+diff --git a/drivers/bluetooth/oneios_bt.c b/drivers/bluetooth/oneios_bt.c
+index 12c0173..81cfc2f 100644
+--- a/drivers/bluetooth/oneios_bt.c
++++ b/drivers/bluetooth/oneios_bt.c
+@@ -60,6 +60,8 @@ off(const char *why)
+ }
+ 
+ bool obt_vsc_empty;
++/* Weak fallback for non-hosted native-EL1 VM builds (hosted patch 0087 provides the strong definition in kern_exec.c). */
++__attribute__((weak)) char oneios_bluetoothd_env[64];
+ 
+ /*
+  * Bluetooth powers on in a VM (docs/hardware.md 4, "Bluetooth powers on"; oneios_bt_env.h): 24A446's bluetoothd

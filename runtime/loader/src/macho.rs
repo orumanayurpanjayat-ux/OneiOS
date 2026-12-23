@@ -312,7 +312,7 @@ pub fn symbol(data: &[u8], header: u64, name: &str) -> Option<u64> {
             }
             let want = name.as_bytes();
             let strings = &data[stroff..stroff + strsize];
-            return data[symoff..symoff + nsyms * 16].chunks_exact(16).find_map(|n| {
+            return data[symoff..symoff + nsyms * 16].as_chunks::<16>().0.iter().find_map(|n| {
                 let strx = le::u32(n, 0) as usize;
                 // not a stab, defined in a section
                 if n[4] & 0xe0 != 0 || n[4] & 0x0e != 0x0e || strx >= strsize || strsize - strx <= want.len() {

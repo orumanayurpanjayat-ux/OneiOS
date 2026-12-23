@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 08:34:56 +0300
+Subject: [PATCH] Android: turn the display in the direct window's one pass
+
+A panel can be mounted so that its KMS mode is sideways to the phone (the
+Galaxy Z Fold5's inner panel scans 2176x1812 while the phone is upright at
+1812x2176). Let the embedding host name a quarter turn before it creates the
+device. The present pass then uses turned texture coordinates: no extra pass,
+copy or CPU work. The window's layout and the mode offered the guest exchange
+their sides. Without a turn every path is as before.
+---
+ crates/reims-vgpu-c/src/window.rs             |  8 +++
+ crates/reims-vgpu-window/src/lib.rs           |  2 +-
+ crates/reims-vgpu-window/src/native.rs        |  4 +-
+ .../reims-vgpu-window/src/native/android.rs   | 32 ++++++++++-
+ crates/reims-vgpu/src/graphics/sink.rs        | 55 ++++++++++++++++++-
+ crates/reims-vgpu/src/lib.rs                  |  2 +
+ 6 files changed, 97 insertions(+), 6 deletions(-)
+
+diff --git a/crates/reims-vgpu-c/src/window.rs b/crates/reims-vgpu-c/src/window.rs
+index 54f3c27988e73783d954731d039671e7e7d464d6..223c3be4fd38fdc4d3ed139e53958b3206616e40 100644
+--- a/crates/reims-vgpu-c/src/window.rs
++++ b/crates/reims-vgpu-c/src/window.rs
+@@ -411,6 +411,14 @@ pub extern "C" fn rvg_android_set_kms_refresh_mhz(refresh_mhz: u32) {
+     reims_vgpu::set_android_kms_refresh_mhz(refresh_mhz);
+ }
+ 
++/// Turns the display `degrees` clockwise (0, 90 or 270) in the native window, for a panel whose
++/// scanout is not upright. Call it before creating the graphics device. False for another turn.
++#[cfg(target_os = "android")]
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_android_set_panel_turn(degrees: u32) -> bool {
++    reims_vgpu::set_android_panel_turn(degrees)
++}
++
+ /// Replaces the active Android display's native window on its render thread. A true
+ /// result means the old swapchain and Vulkan surface are gone. The host keeps the
+ /// new reader alive while in use. On other hosts or without an active display,
+diff --git a/crates/reims-vgpu-window/src/lib.rs b/crates/reims-vgpu-window/src/lib.rs
+index eeaee2a4a5080f5350db5d9e193131d70882cbc0..167b1e492871c35735cfaa28428d5e14b71a449d 100644
+--- a/crates/reims-vgpu-window/src/lib.rs
++++ b/crates/reims-vgpu-window/src/lib.rs
+@@ -106,7 +106,7 @@ pub use native::replace_native_window;
+ #[cfg(target_os = "android")]
+ pub use native::set_native_window;
+ #[cfg(target_os = "android")]
+-pub use native::set_kms_refresh_mhz;
++pub use native::{panel_turn, set_kms_refresh_mhz, set_panel_turn, turned};
+ pub use present::{Drawn, Look, Presenter, VulkanTarget, WindowSystem};
+ pub use screens::HostScreen;
+ 
+diff --git a/crates/reims-vgpu-window/src/native.rs b/crates/reims-vgpu-window/src/native.rs
+index 83ac02d4b5b0dd824967da566246f8770a277e6c..986768ce73c7ceede710ce60bb115ead851a79c9 100644
+--- a/crates/reims-vgpu-window/src/native.rs
++++ b/crates/reims-vgpu-window/src/native.rs
+@@ -42,7 +42,9 @@ pub(crate) use android::{
+     Surface, close, cursor_changed, guest_mode_changed, host_screens, now, open, pointer_dropped,
+ };
+ #[cfg(target_os = "android")]
+-pub use android::{replace_native_window, set_kms_refresh_mhz, set_native_window};
++pub use android::{
++    panel_turn, replace_native_window, set_kms_refresh_mhz, set_native_window, set_panel_turn, turned,
++};
+ #[cfg(all(target_os = "macos", feature = "macos-sdl"))]
+ pub(crate) use macos::sdl as sdl_os;
+ #[cfg(target_os = "macos")]
+diff --git a/crates/reims-vgpu-window/src/native/android.rs b/crates/reims-vgpu-window/src/native/android.rs
+index 81405341ac9d20b8f858d7709dcb3e04c619591b..8c330746f6c088de5064b201752e93047969a4f5 100644
+--- a/crates/reims-vgpu-window/src/native/android.rs
++++ b/crates/reims-vgpu-window/src/native/android.rs
+@@ -67,6 +67,34 @@ pub fn set_kms_refresh_mhz(refresh_mhz: u32) {
+     KMS_REFRESH_MHZ.store(refresh_mhz, Ordering::Relaxed);
+ }
+ 
++/// The clockwise turn of the image in the host's window, in degrees: 0, 90 or 270.
++static PANEL_TURN: AtomicU32 = AtomicU32::new(0);
++
++/// Turns the image a quarter clockwise (90) or counter-clockwise (270) in the host's window, for a
++/// panel whose scanout is not upright. The guest's display is then the window's height by its
++/// width. Returns whether `degrees` is a turn this takes. Call it before the device is made.
++pub fn set_panel_turn(degrees: u32) -> bool {
++    let known = matches!(degrees, 0 | 90 | 270);
++    if known {
++        PANEL_TURN.store(degrees, Ordering::Relaxed);
++    }
++    known
++}
++
++/// The turn [`set_panel_turn`] set.
++pub fn panel_turn() -> u32 {
++    PANEL_TURN.load(Ordering::Relaxed)
++}
++
++/// `size` with its sides exchanged where the image is turned.
++pub fn turned<T>(size: (T, T)) -> (T, T) {
++    if panel_turn() == 0 {
++        size
++    } else {
++        (size.1, size.0)
++    }
++}
++
+ fn screen_refresh_hz() -> f64 {
+     let kms = KMS_REFRESH_MHZ.load(Ordering::Relaxed);
+     let (mhz, source) = if std::env::var_os("IKERNEL_REFRESH_LEGACY").as_deref() == Some("1".as_ref()) {
+@@ -387,7 +415,7 @@ fn run(window: &Window, mut native: NativeWindow) {
+             (f64::from(width), f64::from(height)),
+             1.0,
+             Insets::default(),
+-            window.mode(),
++            window.mode().map(turned),
+         );
+         retry = presenting.draw(
+             layout.drawable,
+@@ -430,7 +458,7 @@ pub(crate) fn host_screens() -> Vec<HostScreen> {
+     pixels
+         .map(|pixels| {
+             let refresh_hz = screen_refresh_hz();
+-            HostScreen { id: 0, pixels, scale: 1.0, refresh_hz, rates_hz: vec![refresh_hz] }
++            HostScreen { id: 0, pixels: turned(pixels), scale: 1.0, refresh_hz, rates_hz: vec![refresh_hz] }
+         })
+         .into_iter()
+         .collect()
+diff --git a/crates/reims-vgpu/src/graphics/sink.rs b/crates/reims-vgpu/src/graphics/sink.rs
+index caead4a203f2e15350f142c3937098e5076dd189..43e4ca5e23ec6566ac62776c3720eef9de85d247 100644
+--- a/crates/reims-vgpu/src/graphics/sink.rs
++++ b/crates/reims-vgpu/src/graphics/sink.rs
+@@ -594,6 +594,24 @@ const STRIP_POSITIONS: [f32; 16] = [
+     -1.0, -1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0, 1.0, -1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0,
+ ];
+ const STRIP_COORDINATES: [f32; 8] = [0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0];
++
++/// The strip's texture coordinates for an image turned `turn` degrees clockwise in the drawable.
++/// The turn is in the one pass that draws the display, so it adds no pass and no copy.
++const fn strip_coordinates(turn: u32) -> [f32; 8] {
++    match turn {
++        90 => [1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
++        270 => [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0],
++        _ => STRIP_COORDINATES,
++    }
++}
++
++/// The turn of the display in the window's drawable: only an embedding Android host sets one.
++fn panel_turn() -> u32 {
++    #[cfg(target_os = "android")]
++    return reims_vgpu_window::panel_turn();
++    #[cfg(not(target_os = "android"))]
++    0
++}
+ /// `MTLPrimitiveTypeTriangleStrip`.
+ const TRIANGLE_STRIP: u64 = 4;
+ 
+@@ -916,6 +934,8 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+     /// point: the window's size, which the display offers the guest, and its screen's scale,
+     /// which it tells the guest.
+     pub(crate) fn drawn(&self, size: (u64, u64), scale: f64) {
++        #[cfg(target_os = "android")]
++        let size = reims_vgpu_window::turned(size);
+         self.shown.drawn(Drawable {
+             pixels: size,
+             scale,
+@@ -1300,7 +1320,8 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+         }
+         let scanout = (*self.shown.scanout.lock())?;
+         let frame = (u64::from(scanout.width), u64::from(scanout.height));
+-        let unscaled = frame == (region.width, region.height);
++        // The unscaled colour pass reads by the drawable's pixel, which a turned image cannot.
++        let unscaled = panel_turn() == 0 && frame == (region.width, region.height);
+         let command_buffer = match &color {
+             // Its place's size, through its colour: the colour's twin reads its pages in place,
+             // a drawable pixel for each (the module doc, "The display's colour").
+@@ -1573,6 +1594,11 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+         if self.tables_off.load(Ordering::Relaxed) {
+             return None;
+         }
++        if panel_turn() != 0 {
++            // A table is drawn from its ramp with the display's own strip, which is turned: take
++            // the colour's pass, which draws the same colours with no table.
++            return None;
++        }
+         let matrix = usize::try_from(RGFX_COLOR_MATRIX).ok()?;
+         let format = drawable.pixel_format();
+         if color.stages.get(matrix)?.is_some() || !TABLE_DRAWABLES.contains(&format) {
+@@ -1914,7 +1940,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+             };
+             Some(Converter {
+                 positions: buffer(&STRIP_POSITIONS)?,
+-                coordinates: buffer(&STRIP_COORDINATES)?,
++                coordinates: buffer(&strip_coordinates(panel_turn()))?,
+                 pipelines,
+             })
+         })
+@@ -2195,6 +2221,31 @@ mod tests {
+     use super::super::{DisplayHold, ShownTexture, ShownView};
+     use super::*;
+ 
++    /// Where a turned display's corners land in the drawable: the strip's vertices are its bottom
++    /// left, top left, bottom right and top right, and (0, 0) is the display's top left.
++    #[test]
++    fn a_turned_display_s_corners() {
++        let corners = |turn| {
++            let c = strip_coordinates(turn);
++            [(c[0], c[1]), (c[2], c[3]), (c[4], c[5]), (c[6], c[7])]
++        };
++        let top_left = |turn| corners(turn).iter().position(|&c| c == (0.0, 0.0));
++        let top_right = |turn| corners(turn).iter().position(|&c| c == (1.0, 0.0));
++        assert_eq!((top_left(0), top_right(0)), (Some(1), Some(3)));
++        // Clockwise: the display's top is the drawable's right side.
++        assert_eq!((top_left(90), top_right(90)), (Some(3), Some(2)));
++        // Counter-clockwise: the display's top is the drawable's left side.
++        assert_eq!((top_left(270), top_right(270)), (Some(0), Some(1)));
++        // Both triangles of the strip keep every corner once, so nothing is mirrored.
++        for turn in [0, 90, 270] {
++            let [bl, tl, br, tr] = corners(turn);
++            let side = |a: (f32, f32), b: (f32, f32)| (b.0 - a.0, b.1 - a.1);
++            let (right, down) = (side(tl, tr), side(tl, bl));
++            assert!((right.0 * down.1 - right.1 * down.0 - 1.0).abs() < f32::EPSILON, "{turn}");
++            assert_eq!(side(bl, br), right);
++        }
++    }
++
+     const FRAGMENT_BUFFER: &str = "setFragmentBuffer:offset:atIndex:";
+     const DRAW: &str = "drawPrimitives:vertexStart:vertexCount:";
+     /// A blit encoder: a draw makes none with the shown frame's row off, as only render passes
+diff --git a/crates/reims-vgpu/src/lib.rs b/crates/reims-vgpu/src/lib.rs
+index 200258fe6c1c5360e80baf211fc1ecec7c8cff98..23038163ab8c44b050fa2dbb0bff5ccab5393530 100644
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -70,6 +70,8 @@ pub use reims_vgpu_window::replace_native_window as replace_android_native_windo
+ pub use reims_vgpu_window::set_native_window as set_android_native_window;
+ #[cfg(target_os = "android")]
+ pub use reims_vgpu_window::set_kms_refresh_mhz as set_android_kms_refresh_mhz;
++#[cfg(target_os = "android")]
++pub use reims_vgpu_window::set_panel_turn as set_android_panel_turn;
+ pub use reims_vgpu_window::{
+     BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, KeyFn,
+     MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, WheelFn, WindowCallbacks,
+-- 
+2.56.1
+

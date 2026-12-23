@@ -46,12 +46,15 @@ pub fn run(args: Args) -> Result<()> {
     let native = oneios_common::Map::open(&args.native)?;
     let defined: HashSet<String> = Image::new(&native, 0)?.symtab()?.into_iter().map(|row| row.0).collect();
     let mut have: HashMap<String, String> = HashMap::new();
-    for record in merged.get("functions").and_then(Value::as_list).ok_or_else(|| anyhow!("{}: no functions", args.reviewed))? {
+    for record in
+        merged.get("functions").and_then(Value::as_list).ok_or_else(|| anyhow!("{}: no functions", args.reviewed))?
+    {
         have.insert(text(record, "original")?.to_string(), text(record, "native_symbol")?.to_string());
     }
     let (mut added, mut disagreements, mut missing, mut new) = (Value::dict(), Vec::new(), Vec::new(), Vec::new());
     for path in &args.extra {
-        let source = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let source =
+            std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut count = 0;
         let extra = json::load(path)?;
         for record in extra.get("functions").and_then(Value::as_list).unwrap_or(&[]) {
@@ -87,7 +90,8 @@ pub fn run(args: Args) -> Result<()> {
     }
     let Some(Value::List(functions)) = merged.get_mut("functions") else { unreachable!() };
     functions.extend(new);
-    let counts: Vec<(String, i128)> = added.as_dict().unwrap().iter().map(|(k, v)| (k.clone(), v.as_int().unwrap())).collect();
+    let counts: Vec<(String, i128)> =
+        added.as_dict().unwrap().iter().map(|(k, v)| (k.clone(), v.as_int().unwrap())).collect();
     println!(
         "merge-reviewed: {} record(s) added from {} file(s) ({}); {} disagreement(s), {} without a native symbol",
         counts.iter().map(|c| c.1).sum::<i128>(),
@@ -97,7 +101,13 @@ pub fn run(args: Args) -> Result<()> {
         missing.len()
     );
     for item in &disagreements {
-        println!("  disagree {}: kept {}, {} has {}", text(item, "original")?, text(item, "kept")?, text(item, "from")?, text(item, "other")?);
+        println!(
+            "  disagree {}: kept {}, {} has {}",
+            text(item, "original")?,
+            text(item, "kept")?,
+            text(item, "from")?,
+            text(item, "other")?
+        );
     }
     let mut merge = Value::dict();
     merge.set("added", added);

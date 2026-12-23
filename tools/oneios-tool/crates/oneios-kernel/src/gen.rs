@@ -10,7 +10,6 @@
 use crate::drivers_build::{self, Record};
 use anyhow::{anyhow, bail, Context, Result};
 use oneios_common::json::{self, Value};
-use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -57,13 +56,18 @@ impl Ctx {
         let repo = match &from_env {
             Some(r) => pypath(r),
             // DEVICE.resolve().parents[1]
-            None => resolve(&device).parent().and_then(Path::parent).map(Path::to_path_buf)
+            None => resolve(&device)
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
                 .ok_or_else(|| anyhow!("{name}: {} has no directory two levels up", device.display()))?,
         };
         let records = tree.join("build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837");
         let board_path = device.join("board.toml");
-        let board = std::fs::read_to_string(&board_path).with_context(|| format!("{name}: {}", board_path.display()))?;
-        let build = os_build(&board).ok_or_else(|| anyhow!("{name}: {} has no os_profile = \"ios-<version>-<build>\"", board_path.display()))?;
+        let board =
+            std::fs::read_to_string(&board_path).with_context(|| format!("{name}: {}", board_path.display()))?;
+        let build = os_build(&board)
+            .ok_or_else(|| anyhow!("{name}: {} has no os_profile = \"ios-<version>-<build>\"", board_path.display()))?;
         Ok(Ctx { name, tree, repo, repo_from_env: from_env.is_some(), records, build })
     }
 
@@ -72,8 +76,13 @@ impl Ctx {
     pub fn layout(&self, dir: &Path, stem: &str) -> Result<PathBuf> {
         let path = dir.join(format!("{stem}-{}-v54.json", self.build));
         if !path.is_file() {
-            bail!("{}: {} is missing: the records of the original classes for iOS build {} (kernel/prelink/README.md, \
-                   \"Another build\")", self.name, path.display(), self.build);
+            bail!(
+                "{}: {} is missing: the records of the original classes for iOS build {} (kernel/prelink/README.md, \
+                   \"Another build\")",
+                self.name,
+                path.display(),
+                self.build
+            );
         }
         Ok(path)
     }
@@ -153,9 +162,9 @@ pub fn write_json(path: &Path, value: &Value, indent: usize) -> Result<()> {
     write_text(path, &(json::dumps(value, Some(indent), false) + "\n"))
 }
 
-/// `hashlib.sha256(path.read_bytes()).hexdigest()`.
+/// `hashlib.sha256(path.read_bytes()).hexdigest()`, streamed without holding the whole file in RAM.
 pub fn sha256(path: &Path) -> Result<String> {
-    Ok(oneios_common::hex(&Sha256::digest(read_bytes(path)?)))
+    Ok(oneios_common::sha256_file(path)?.1)
 }
 
 /// `int(text, 16)` of a record's address or size ("0x..." or bare hex).
@@ -333,8 +342,11 @@ pub fn archive(archive: &Path, objects: &[PathBuf]) -> Result<()> {
 /// The names of `required` the archive does not define (`llvm-nm -g --defined-only`).
 pub fn missing_definitions(archive: &Path, required: &[&str]) -> Result<Vec<String>> {
     let defined = output(&[which("llvm-nm", "nm"), "-g".into(), "--defined-only".into(), s(archive)])?;
-    Ok(required.iter().filter(|name| !defined.lines().any(|line| line.ends_with(&format!(" {name}"))))
-        .map(|name| name.to_string()).collect())
+    Ok(required
+        .iter()
+        .filter(|name| !defined.lines().any(|line| line.ends_with(&format!(" {name}"))))
+        .map(|name| name.to_string())
+        .collect())
 }
 
 pub fn require_definitions(ctx: &Ctx, archive: &Path, required: &[&str]) -> Result<()> {
@@ -350,7 +362,9 @@ pub fn require_definitions(ctx: &Ctx, archive: &Path, required: &[&str]) -> Resu
 pub fn assemble(record: &Record, out: &Path, files: &[(&str, &str)]) -> Result<Vec<PathBuf>> {
     let arguments = &record.arguments;
     // next(a for a in arguments if 'clang' in Path(a).name)
-    let compiler = arguments.iter().find(|a| name(Path::new(a)).contains("clang"))
+    let compiler = arguments
+        .iter()
+        .find(|a| name(Path::new(a)).contains("clang"))
         .ok_or_else(|| anyhow!("the compile record names no clang"))?;
     let triple = match arguments.iter().position(|a| a == "-target") {
         Some(at) => arguments.get(at + 1).ok_or_else(|| anyhow!("the compile record's -target has no value"))?.clone(),
@@ -361,8 +375,10 @@ pub fn assemble(record: &Record, out: &Path, files: &[(&str, &str)]) -> Result<V
         let source = out.join(format!("{stem}.S"));
         write_text(&source, text)?;
         let object = source.with_extension("o");
-        run(&[compiler.clone(), "-target".into(), triple.clone(), "-c".into(), s(&source), "-o".into(), s(&object)],
-            Some(Path::new(&record.directory)))?;
+        run(
+            &[compiler.clone(), "-target".into(), triple.clone(), "-c".into(), s(&source), "-o".into(), s(&object)],
+            Some(Path::new(&record.directory)),
+        )?;
         objects.push(object);
     }
     Ok(objects)
@@ -427,8 +443,13 @@ impl Stubs {
     }
 
     pub fn stub(&mut self, name: &str, address: u64) {
-        self.lines.extend([format!(".globl {name}"), ".p2align 2".to_string(), format!("{name}:"), " bti c".to_string(),
-                           format!(" b {name}.original")]);
+        self.lines.extend([
+            format!(".globl {name}"),
+            ".p2align 2".to_string(),
+            format!("{name}:"),
+            " bti c".to_string(),
+            format!(" b {name}.original"),
+        ]);
         self.targets.extend([format!(".globl {name}.original"), format!(".set {name}.original, {address:#x}")]);
     }
 

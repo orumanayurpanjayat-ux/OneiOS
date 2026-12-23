@@ -120,9 +120,13 @@ fn cpu() {
     assert_eq!(d.read(0x10, 4), 2265600);
     assert!(d.read(7 * CPUFREQ_WINDOW + 0x08, 4) == 3 && d.read(7 * CPUFREQ_WINDOW + 0x14, 4) == 1);
     d.write(7 * CPUFREQ_WINDOW + 0x04, 4, 3398400);
-    assert!(d.requested(7) == 3398400 && d.read(7 * CPUFREQ_WINDOW, 4) == 3398400);
+    assert!(d.requested(7) == 3398400 && d.read(7 * CPUFREQ_WINDOW, 4) == 3398400 && d.requested_util(7) == 1024);
+    d.write(7 * CPUFREQ_WINDOW + 0x04, 4, 1699200);
+    assert_eq!(d.requested_util(7), 512);
     d.write(7 * CPUFREQ_WINDOW + 0x04, 4, 480000); // the lowest entry drops the request
     assert_eq!(d.requested(7), 0);
+    assert_eq!(d.requested_util(7), 0);
+    assert_eq!(d.requested_util(9), 0);
     assert_eq!(d.read(9 * CPUFREQ_WINDOW + 0x08, 4), 0);
     // A VMM that keeps the clamp itself (xnuhost): each change of a request reaches it once, as a uclamp.min.
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -157,6 +161,36 @@ fn cpu() {
     assert!(plan.n_e == 1 && plan.n_p == 1);
     let plan = CpuPlan::make(&t, 1, false).unwrap();
     assert!(plan.n_e == 0 && plan.v[0].kind == P);
+    // cpu-pin's one core a vCPU (pin_mask) in CPU order: vCPU 2 on CPU 0, the prime cores for vCPUs 6-7, as described.
+    let plan = CpuPlan::make(&t, 8, false).unwrap();
+    let pins: Vec<u64> = (0..8).map(|i| plan.pin_mask(&plan, i)).collect();
+    assert_eq!(pins, [0x10, 0x20, 0x01, 0x02, 0x04, 0x08, 0x40, 0x80]);
+    // fast_first (the S25 Ultra row, ONEIOS_CPU_FAST_FIRST=1): the first P vCPUs, which XNU fills first, on the prime
+    // cores, described as them (their clock table and capacity); the E vCPUs and masks as before.
+    let fast = CpuPlan::make_ordered(&t, 8, false, true).unwrap();
+    let hosts: Vec<u32> = fast.v.iter().map(|v| v.host_cpu).collect();
+    assert_eq!(hosts, [4, 5, 6, 7, 0, 1, 2, 3]);
+    assert!(fast.affinity(0) == 0x30 && fast.affinity(2) == 0xcf && fast.v[2].kind == P && fast.v[0].kind == E);
+    assert!(fast.v[2].max_khz == 4473600 && fast.v[2].capacity == 1024 && fast.v[4].max_khz == 3532800);
+    let pins: Vec<u64> = (0..8).map(|i| fast.pin_mask(&fast, i)).collect();
+    assert_eq!(pins, [0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08]);
+    // No lending (the S25 Ultra row's ONEIOS_CPU_ALL_P=1): eight P vCPUs, fastest first, each pinned to its own core.
+    let all_p = CpuPlan::make_with(&t, 8, false, true, false).unwrap();
+    assert!(all_p.n_e == 0 && all_p.n_p == 8 && all_p.v.iter().all(|v| v.kind == P));
+    let hosts: Vec<u32> = all_p.v.iter().map(|v| v.host_cpu).collect();
+    assert_eq!(hosts, [6, 7, 0, 1, 2, 3, 4, 5]);
+    assert_eq!(all_p.affinity(0), 0xff);
+    let pins: Vec<u64> = (0..8).map(|i| all_p.pin_mask(&all_p, i)).collect();
+    assert_eq!(pins, [0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20]);
+    assert!(all_p.v[0].max_khz == 4473600 && all_p.v[7].max_khz == 3532800);
+    // In CPU order with no lending as well: vCPU i on CPU i.
+    let all_p = CpuPlan::make_with(&t, 8, false, false, false).unwrap();
+    let pins: Vec<u64> = (0..8).map(|i| all_p.pin_mask(&all_p, i)).collect();
+    assert_eq!(pins, [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80]);
+    // A thermal step that takes a core away: the rank in CPU order over what is left, as before.
+    let narrowed = CpuPlan::make_ordered(&t, 8, false, true).unwrap();
+    narrowed.v[2].affinity.store(0x7f, std::sync::atomic::Ordering::Relaxed); // CPU 7 gone, the E cores lent
+    assert_eq!(narrowed.pin_mask(&fast, 2), 0x01);
 
     // The Galaxy S26 Ultra's SM8850 (docs/s26.md), as YMGPwcca/OneiOS read it on its SM-S948B (port-sm8850-s26): cpu0-5
     // capacity 741, 384000..3628800 kHz; cpu6-7 capacity 1024, 768000..4742400 kHz; every MIDR 0x510f0021 (Qualcomm
@@ -192,6 +226,51 @@ fn cpu() {
     assert!(plan.n_e == 1 && plan.n_p == 3 && plan.v[0].kind == E);
     assert!(plan.v[0].host_cpu == 5 && plan.affinity(0) == 0x20); // one lent core; the prime ones stay P
 
+    // Base Galaxy S26 (SC-51G m1q SM8850): cpu0-5 MIDR 0x512f0021, cpu6-7 MIDR 0x513f0021.
+    for i in 0..8 {
+        let prime = i >= 6;
+        let put = |rel: &str, text: &str| tmp.put(&format!("s26m1q/devices/system/cpu/cpu{i}/{rel}"), text);
+        put("cpu_capacity", if prime { "1024\n" } else { "741\n" });
+        put("cpufreq/cpuinfo_max_freq", if prime { "4742400\n" } else { "3628800\n" });
+        put("cpufreq/cpuinfo_min_freq", if prime { "768000\n" } else { "384000\n" });
+        put("cpufreq/related_cpus", if prime { "6 7\n" } else { "0 1 2 3 4 5\n" });
+        put("regs/identification/midr_el1", if prime { "0x00000000513f0021\n" } else { "0x00000000512f0021\n" });
+    }
+    let t = Topology::read(&tmp.at("s26m1q")).unwrap();
+    assert!(t.ncpu() == 8 && t.n_e == 0 && t.n_p == 8 && t.cpu[0].implementer == 0x51 && t.cpu[6].implementer == 0x51);
+    let plan = CpuPlan::make(&t, 8, false).unwrap();
+    assert!(plan.n_e == 2 && plan.n_p == 6 && plan.v[0].host_cpu == 4 && plan.v[1].host_cpu == 5);
+
+    // Xiaomi Mi A3 (laurel_sprout, SM6125): Qualcomm Kryo 260 Silver (0x51af8014, part 0x801, capacity 572) +
+    // Kryo 260 Gold (0x51af8002, part 0x800, capacity 1024). Implementer is 0x51, but part >= 0x800 is Kryo
+    // big.LITTLE (not Oryon), so cpu0-3 are E cores and cpu4-7 are P cores.
+    for i in 0..8 {
+        let big = i >= 4;
+        let put = |rel: &str, text: &str| tmp.put(&format!("mia3/devices/system/cpu/cpu{i}/{rel}"), text);
+        put("cpu_capacity", if big { "1024\n" } else { "572\n" });
+        put("cpufreq/cpuinfo_max_freq", if big { "2016000\n" } else { "1804800\n" });
+        put("cpufreq/cpuinfo_min_freq", "300000\n");
+        put("cpufreq/related_cpus", if big { "4 5 6 7\n" } else { "0 1 2 3\n" });
+        put("regs/identification/midr_el1", if big { "0x0000000051af8002\n" } else { "0x0000000051af8014\n" });
+    }
+    let t = Topology::read(&tmp.at("mia3")).unwrap();
+    assert!(t.ncpu() == 8 && t.n_e == 4 && t.n_p == 4, "Kryo 260 should be 4 E + 4 P, got {} E + {} P", t.n_e, t.n_p);
+    assert!(t.cpu[0].kind == E && t.cpu[3].kind == E && t.cpu[4].kind == P && t.cpu[7].kind == P);
+    let plan = CpuPlan::make(&t, 8, false).unwrap();
+    assert!(plan.n_e == 4 && plan.n_p == 4 && plan.affinity(0) == 0x0f && plan.affinity(4) == 0xf0);
+    let plan4 = CpuPlan::make(&t, 4, false).unwrap();
+    assert!(plan4.n_e == 1 && plan4.n_p == 3 && plan4.affinity(0) == 0x0f && plan4.affinity(1) == 0xf0);
+    assert_eq!(t.core_ctl_mask(), 0);
+    // Qualcomm core_ctl isolating idle P cores (enable=1, min_cpus=2 < max_cpus=4 on cpu4): whole P domain 0xf0.
+    tmp.put("mia3/devices/system/cpu/cpu4/core_ctl/enable", "1\n");
+    tmp.put("mia3/devices/system/cpu/cpu4/core_ctl/min_cpus", "2\n");
+    tmp.put("mia3/devices/system/cpu/cpu4/core_ctl/max_cpus", "4\n");
+    let t_ctl = Topology::read(&tmp.at("mia3")).unwrap();
+    assert_eq!(t_ctl.core_ctl_mask(), 0xf0);
+    tmp.put("mia3/devices/system/cpu/cpu4/core_ctl/min_cpus", "4\n");
+    let t_ctl_all = Topology::read(&tmp.at("mia3")).unwrap();
+    assert_eq!(t_ctl_all.core_ctl_mask(), 0);
+
     // A host with one kind of core: all P.
     for i in 0..4 {
         tmp.put(&format!("flat/devices/system/cpu/cpu{i}/cpu_capacity"), "1024\n");
@@ -201,4 +280,40 @@ fn cpu() {
     let plan = CpuPlan::make(&t, 4, false).unwrap();
     assert!(plan.n_e == 0 && plan.affinity(0) == 0xf);
     assert!(Topology::read("/nonexistent").is_none());
+}
+
+/// Exynos 2600-shaped fixture: six lower-clock cores, three faster cores and one prime core.
+#[test]
+fn mixed_topology_uses_spare_e_cores_before_sharing_p_cores() {
+    let tmp = TempDir::new("exynos2600");
+    for i in 0..10 {
+        let (khz, first, capacity) = match i {
+            0..=5 => (2_750_000, 0, 550),
+            6..=8 => (3_250_000, 6, 750),
+            _ => (3_800_000, 9, 1024),
+        };
+        let cpu = format!("sys/devices/system/cpu/cpu{i}");
+        tmp.put(&format!("{cpu}/cpu_capacity"), format!("{capacity}\n"));
+        let base = format!("{cpu}/cpufreq");
+        tmp.put(&format!("{base}/cpuinfo_max_freq"), format!("{khz}\n"));
+        tmp.put(&format!("{base}/related_cpus"), format!("{first} {i}\n"));
+    }
+    let t = Topology::read(&tmp.at("sys")).unwrap();
+    assert_eq!((t.n_e, t.n_p), (6, 4));
+
+    // xnuhost makes a cluster-wide plan first, then pin_mask places each vCPU within the plan.
+    let plan = CpuPlan::make_ordered(&t, 8, false, true).unwrap();
+    assert_eq!((plan.n_e, plan.n_p), (4, 4));
+    let pins: Vec<_> = (0..8).map(|i| plan.pin_mask(&plan, i)).collect();
+    assert_eq!(pins, [1, 2, 4, 8, 1 << 9, 1 << 6, 1 << 7, 1 << 8]);
+
+    assert_eq!(CpuPlan::make(&t, 1, false).unwrap().n_e, 0);
+    assert_eq!(CpuPlan::make(&t, 4, false).unwrap().n_e, 1);
+    // A truly oversubscribed P cluster still uses the shared mask.
+    let mut small = t.clone();
+    small.cpu.drain(..4);
+    small.n_e = 2;
+    let shared = CpuPlan::make(&small, 8, false).unwrap();
+    assert_eq!((shared.n_e, shared.n_p), (2, 6));
+    assert_eq!(shared.pin_mask(&shared, 2), small.mask_of(P));
 }

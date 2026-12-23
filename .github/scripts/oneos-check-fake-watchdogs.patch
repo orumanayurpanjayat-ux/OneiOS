@@ -1,0 +1,34 @@
+--- a/app-android/core/root/src/test/kotlin/com/fahadali/oneos/core/root/OneiosScriptTest.kt
++++ b/app-android/core/root/src/test/kotlin/com/fahadali/oneos/core/root/OneiosScriptTest.kt
+@@ -2609,16 +2609,18 @@
+                     "echo 'frames: 90 read, 0 missed by the reader; first frame 400 ms after the start'; printf '\\211PNG\\r\\n\\032\\n-picture' > \"\$o\"; echo \"wrote \$o\"",
+             ),
+         )
+-        val (o, run) = checkRun(f, "gpu")
++        // These stand-ins exit immediately; do not leave production-length watchdogs in a fake root.
++        val fakeToolLimit = 5
++        val (o, run) = checkRun(f, "gpu", limit = fakeToolLimit)
+         assertOk(o)
+         assertEquals(0, run!!.exit)
+         assertEquals(listOf("/dev/kgsl-3d0 opens", "args::", "tmp:${f.stage.path}/checks", "to-stderr", "ok"), run.output)
+         assertEquals(OneiosCheckOutcome.PASS, OneiosChecks.classify(OneiosChecks.byId("gpu")!!, run).outcome)
+         // The arguments are the table's, with the stage's folders in them.
+-        assertEquals("args:audio ${f.stage.path}/runtime/bin/oneios-audio:", checkRun(f, "audio").second!!.output.first())
+-        assertEquals("args:haptic 200 1000:", checkRun(f, "haptic").second!!.output.first())
++        assertEquals("args:audio ${f.stage.path}/runtime/bin/oneios-audio:", checkRun(f, "audio", limit = fakeToolLimit).second!!.output.first())
++        assertEquals("args:haptic 200 1000:", checkRun(f, "haptic", limit = fakeToolLimit).second!!.output.first())
+         // A failing tool: its exit code and its lines.
+-        val bt = checkRun(f, "bt").second!!
++        val bt = checkRun(f, "bt", limit = fakeToolLimit).second!!
+         assertEquals(1, bt.exit)
+         val verdict = OneiosChecks.classify(OneiosChecks.byId("bt")!!, bt)
+         assertEquals(OneiosCheckOutcome.FAIL, verdict.outcome)
+@@ -2630,7 +2632,7 @@
+         assertEquals(OneiosCheckOutcome.SKIPPED, OneiosChecks.classify(OneiosChecks.byId("display")!!, missing).outcome)
+         // The camera's picture comes back whole, and only a camera check has one.
+         assertRefused(f.verb(OneiosRoot.Verb.CHECKFILE, listOf("camera")), "left no picture")
+-        assertEquals(OneiosCheckOutcome.PASS, OneiosChecks.classify(OneiosChecks.byId("camera")!!, checkRun(f, "camera").second!!).outcome)
++        assertEquals(OneiosCheckOutcome.PASS, OneiosChecks.classify(OneiosChecks.byId("camera")!!, checkRun(f, "camera", limit = fakeToolLimit).second!!).outcome)
+         val file = f.verb(OneiosRoot.Verb.CHECKFILE, listOf("camera"))
+         assertOk(file)
+         val png = File(f.stage, "checks/camera.png").readBytes()

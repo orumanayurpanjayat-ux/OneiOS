@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 13 Dec 2026 09:34:29 +0530
+Subject: [PATCH] OneiOS: poll for device loss while GPU work is in flight (rt
+ 0009)
+
+Adapt userland/metal/rt/patches/0009-complete-poll-device-lost.patch to
+iDroid's SYNC_FD and eventfd wait in the completion thread.
+
+In v0.1.44-test on SM-S928B (2026-11-28), backboardd hit a KGSL GPU reset on queue 1 (`kgsl_note_reset: queue 1: the GPU
+was reset with this context guilty`, `GPU_COMMAND failed: Resource deadlock would occur`), after which drm2kgsl bumped
+`shmem->global_faults` and `shmem->async_error`. Mesa's `vk_common_WaitSemaphores` only calls `vk_device_check_status`
+(which reads `global_faults + async_error` in Turnip's virtio backend and returns `VK_ERROR_DEVICE_LOST`) *after*
+`vk_sync_wait_many` returns. Because `complete::run` called `device.wait_semaphores(&wait, u64::MAX)`, a reset whose
+timeline fence never signaled left backboardd's completion thread blocked forever, never delivering `DeviceLost` (code
+11) to `NativeBridgeMetalFrontend::endRenderServerAfterGpuLoss()`, freezing iOS instead of restarting backboardd.
+
+Bound each in-flight wait to LOSS_POLL (100 ms). On a sync-file timeout,
+check the timelines with a zero timeout so Mesa can report device loss.
+Retain the fence for a later signal and keep idle waits unbounded.
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index a52321f510d92fb282b878a7fd61a906d48a4e1e..0fb47b2238d8bc8beb562e7bd3ade2825102f280 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -230,7 +230,15 @@ fn signal_eventfd(fd: &OwnedFd) {
+ }
+
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+-fn poll_sync_or_wake(sync_fd: &OwnedFd, wake_fd: &OwnedFd) -> bool {
++#[derive(Debug, PartialEq, Eq)]
++enum SyncWaitResult {
++    Fence,
++    Wake,
++    CheckLoss,
++}
++
++#[cfg(any(target_os = "linux", target_os = "android"))]
++fn poll_sync_or_wake(sync_fd: &OwnedFd, wake_fd: &OwnedFd, timeout_ms: i32) -> SyncWaitResult {
+     let mut fds = [
+         libc::pollfd {
+             fd: sync_fd.as_raw_fd(),
+@@ -245,15 +253,21 @@ fn poll_sync_or_wake(sync_fd: &OwnedFd, wake_fd: &OwnedFd) -> bool {
+     ];
+     loop {
+         // SAFETY: `fds` points to 2 valid `pollfd` entries.
+-        let ret = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
++        let ret = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
++        if ret == 0 {
++            return SyncWaitResult::CheckLoss;
++        }
+         if ret < 0 {
+             if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                 continue;
+             }
+-            return true;
++            return SyncWaitResult::Fence;
+         }
+-        return (fds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL))
+-            != 0;
++        return if fds[0].revents != 0 {
++            SyncWaitResult::Fence
++        } else {
++            SyncWaitResult::Wake
++        };
+     }
+ }
+
+@@ -1427,25 +1441,35 @@ pub(crate) fn run(core: Arc<Core>) {
+             Some((sync, Arc::clone(fd)))
+         });
+         drop(state);
+-        let wait_timelines = || {
++        // A KGSL reset can strand an in-flight fence. Give Mesa a chance to
++        // report DEVICE_LOST on either wait path. An idle queue stays asleep.
++        let timeout = if target.is_some() {
++            nanos(LOSS_POLL)
++        } else {
++            u64::MAX
++        };
++        let wait_timelines = |limit| {
+             let wait = vk::SemaphoreWaitInfo::default()
+                 .flags(vk::SemaphoreWaitFlags::ANY)
+                 .semaphores(&semaphores)
+                 .values(&values);
+             // SAFETY: each timeline semaphore belongs to the device and stays live
+             // while the state holds its event or the core lives.
+-            unsafe { device.wait_semaphores(&wait, u64::MAX) }
++            unsafe { device.wait_semaphores(&wait, limit) }
+         };
+         let began = times::host_time();
+         #[cfg(any(target_os = "linux", target_os = "android"))]
+         let (result, consumed_fd) = if let Some((sync, sync_fd)) = sync_target {
+-            let sync_ready = poll_sync_or_wake(&sync_fd, &sync.wake_fd);
+-            (Ok(()), sync_ready.then_some(sync_fd))
++            match poll_sync_or_wake(&sync_fd, &sync.wake_fd, LOSS_POLL.as_millis() as i32) {
++                SyncWaitResult::Fence => (Ok(()), Some(sync_fd)),
++                SyncWaitResult::Wake => (Ok(()), None),
++                SyncWaitResult::CheckLoss => (wait_timelines(0), None),
++            }
+         } else {
+-            (wait_timelines(), None)
++            (wait_timelines(timeout), None)
+         };
+         #[cfg(not(any(target_os = "linux", target_os = "android")))]
+-        let result = wait_timelines();
++        let result = wait_timelines(timeout);
+         // Apply the device tests' failure after either wait returns.
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         let result =
+@@ -1629,15 +1653,25 @@ mod tests {
+             unsafe { libc::write(sync_write.as_raw_fd(), (&raw const byte).cast(), 1) },
+             1
+         );
+-        assert!(poll_sync_or_wake(&sync_read, &wake_fd));
++        assert_eq!(
++            poll_sync_or_wake(&sync_read, &wake_fd, 0),
++            SyncWaitResult::Fence
++        );
+     }
+
+     #[test]
+-    fn poll_sync_or_wake_returns_false_on_wake_eventfd_and_drains() {
++    fn poll_sync_or_wake_distinguishes_timeout_from_wake_and_drains() {
+         let (sync_read, _sync_write) = pipe_fds();
+         let wake_fd = nonblocking_eventfd();
++        assert_eq!(
++            poll_sync_or_wake(&sync_read, &wake_fd, 0),
++            SyncWaitResult::CheckLoss
++        );
+         signal_eventfd(&wake_fd);
+-        assert!(!poll_sync_or_wake(&sync_read, &wake_fd));
++        assert_eq!(
++            poll_sync_or_wake(&sync_read, &wake_fd, 0),
++            SyncWaitResult::Wake
++        );
+         drain_eventfd(&wake_fd);
+         let mut buf = 0u64;
+         // SAFETY: `buf` is 8 writable bytes and `wake_fd` is non-blocking.

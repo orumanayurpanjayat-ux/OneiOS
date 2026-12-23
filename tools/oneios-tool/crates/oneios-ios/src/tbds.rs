@@ -11,7 +11,10 @@
 //! the rest in `symbols`. What `ipsw dyld tbd` wrote beside that and the linker does not use, the classes and ivars
 //! of the image's Objective-C metadata that it does not export, is not written (README "ios").
 
-use crate::macho::{lc_str, u32_at, version_text, Segment, LC_DYLD_EXPORTS_TRIE, LC_DYLD_INFO, LC_DYLD_INFO_ONLY, LC_ID_DYLIB, LC_REEXPORT_DYLIB, LC_SEGMENT_64, LC_SUB_FRAMEWORK};
+use crate::macho::{
+    lc_str, u32_at, version_text, Segment, LC_DYLD_EXPORTS_TRIE, LC_DYLD_INFO, LC_DYLD_INFO_ONLY, LC_ID_DYLIB,
+    LC_REEXPORT_DYLIB, LC_SEGMENT_64, LC_SUB_FRAMEWORK,
+};
 use crate::tbd::{self, Stub};
 use anyhow::{anyhow, bail, Context, Result};
 use oneios_json::Value;
@@ -76,7 +79,10 @@ pub fn trie_names(trie: &[u8]) -> Result<Vec<(String, u64)>> {
         let count = *trie.get(at).ok_or_else(|| anyhow!("the export trie is cut"))?;
         at += 1;
         for _ in 0..count {
-            let end = trie.get(at..).and_then(|t| t.iter().position(|&b| b == 0)).ok_or_else(|| anyhow!("the export trie is cut"))?;
+            let end = trie
+                .get(at..)
+                .and_then(|t| t.iter().position(|&b| b == 0))
+                .ok_or_else(|| anyhow!("the export trie is cut"))?;
             let mut name = prefix.clone();
             name.extend_from_slice(&trie[at..at + end]);
             at += end + 1;
@@ -122,8 +128,14 @@ pub fn image_stub(cache: &Cache, addr: u64, path: &str) -> Result<Stub> {
     let names = match (trie, &linkedit) {
         (Some((off, size)), Some(le)) if size > 0 => {
             // the trie's offset is in the file that maps __LINKEDIT: its address is the segment's plus the distance
-            let va = le.vmaddr.checked_add(u64::from(off)).and_then(|v| v.checked_sub(le.fileoff)).ok_or_else(|| anyhow!("{path}: the export trie is outside __LINKEDIT"))?;
-            let data = cache.read(va, size as usize).ok_or_else(|| anyhow!("{path}: the export trie at {va:#x} is not in the cache"))?;
+            let va = le
+                .vmaddr
+                .checked_add(u64::from(off))
+                .and_then(|v| v.checked_sub(le.fileoff))
+                .ok_or_else(|| anyhow!("{path}: the export trie is outside __LINKEDIT"))?;
+            let data = cache
+                .read(va, size as usize)
+                .ok_or_else(|| anyhow!("{path}: the export trie at {va:#x} is not in the cache"))?;
             if data.len() != size as usize {
                 bail!("{path}: the export trie at {va:#x} is cut");
             }
@@ -238,11 +250,22 @@ fn cache_dir(repo: &Path, o: &Options) -> Result<(PathBuf, bool)> {
     if !o.image.is_file() {
         bail!("no {} (build the image set first, or give --cache)", o.image.display());
     }
-    eprintln!("tbds: copying /{CACHE_IN_VOLUME} of {} to {} (about 7 GB; kept for the next run)", o.image.display(), copy.display());
+    eprintln!(
+        "tbds: copying /{CACHE_IN_VOLUME} of {} to {} (about 7 GB; kept for the next run)",
+        o.image.display(),
+        copy.display()
+    );
     let part = repo.join("out/ios27-cache.part");
     let _ = std::fs::remove_dir_all(&part);
     let image = o.image.to_string_lossy();
-    let done = oneios_image::apfs_tools::copy_to(&image, CACHE_IN_VOLUME, &part.to_string_lossy(), None, oneios_image::apfs::Pick::Block0).map_err(|e| anyhow!("{image}: {e}"))?;
+    let done = oneios_image::apfs_tools::copy_to(
+        &image,
+        CACHE_IN_VOLUME,
+        &part.to_string_lossy(),
+        None,
+        oneios_image::apfs::Pick::Block0,
+    )
+    .map_err(|e| anyhow!("{image}: {e}"))?;
     std::fs::rename(&part, &copy)?;
     eprintln!("tbds: copied {} files, {} bytes", done.files, done.bytes);
     Ok((copy, true))
@@ -257,7 +280,11 @@ pub fn run(repo: &Path, o: &Options) -> Result<i32> {
     if !o.names.is_empty() {
         wanted.clear();
         for want in &o.names {
-            let hits: Vec<usize> = (0..images.len()).filter(|&i| images[i].1 == *want || Path::new(&images[i].1).file_name().is_some_and(|n| n == want.as_str())).collect();
+            let hits: Vec<usize> = (0..images.len())
+                .filter(|&i| {
+                    images[i].1 == *want || Path::new(&images[i].1).file_name().is_some_and(|n| n == want.as_str())
+                })
+                .collect();
             if hits.len() != 1 {
                 bail!("{want}: {} images of the cache have that name", hits.len());
             }
@@ -318,7 +345,8 @@ pub fn run(repo: &Path, o: &Options) -> Result<i32> {
     aliases(&o.out)?;
     let mut record = oneios_json::Map::new();
     let main = dir.join(cache.main_name);
-    let shown = if copied { format!("{} (copied from {})", rel(repo, &main), rel(repo, &o.image)) } else { rel(repo, &main) };
+    let shown =
+        if copied { format!("{} (copied from {})", rel(repo, &main), rel(repo, &o.image)) } else { rel(repo, &main) };
     record.insert("cache".into(), Value::String(shown));
     record.insert("uuid".into(), Value::String(uuid_text(&cache.uuid)));
     record.insert("images_in_cache".into(), Value::Number(images.len().into()));
@@ -394,15 +422,31 @@ mod tests {
     fn paths_and_aliases() {
         let out = Path::new("/o");
         assert_eq!(stub_path(out, "/usr/lib/libSystem.B.dylib"), PathBuf::from("/o/usr/lib/libSystem.B.tbd"));
-        assert_eq!(stub_path(out, "/System/Library/Frameworks/Metal.framework/Metal"), PathBuf::from("/o/System/Library/Frameworks/Metal.framework/Metal.tbd"));
+        assert_eq!(
+            stub_path(out, "/System/Library/Frameworks/Metal.framework/Metal"),
+            PathBuf::from("/o/System/Library/Frameworks/Metal.framework/Metal.tbd")
+        );
         let dir = std::env::temp_dir().join(format!("oneios-ios-aliases-{}", std::process::id()));
         let lib = dir.join("usr/lib");
         std::fs::create_dir_all(&lib).unwrap();
-        for n in ["libSystem.B.tbd", "libc++.1.tbd", "libz.1.2.12.tbd", "libobjc.A.tbd", "libplain.tbd", "libicucore.A.tbd", "libicucore.tbd"] {
+        for n in [
+            "libSystem.B.tbd",
+            "libc++.1.tbd",
+            "libz.1.2.12.tbd",
+            "libobjc.A.tbd",
+            "libplain.tbd",
+            "libicucore.A.tbd",
+            "libicucore.tbd",
+        ] {
             std::fs::write(lib.join(n), "").unwrap();
         }
         assert_eq!(aliases(&dir).unwrap(), 4);
-        for (link, to) in [("libSystem.tbd", "libSystem.B.tbd"), ("libc++.tbd", "libc++.1.tbd"), ("libz.tbd", "libz.1.2.12.tbd"), ("libobjc.tbd", "libobjc.A.tbd")] {
+        for (link, to) in [
+            ("libSystem.tbd", "libSystem.B.tbd"),
+            ("libc++.tbd", "libc++.1.tbd"),
+            ("libz.tbd", "libz.1.2.12.tbd"),
+            ("libobjc.tbd", "libobjc.A.tbd"),
+        ] {
             assert_eq!(std::fs::read_link(lib.join(link)).unwrap(), PathBuf::from(to));
         }
         assert!(std::fs::symlink_metadata(lib.join("libicucore.tbd")).unwrap().file_type().is_file());

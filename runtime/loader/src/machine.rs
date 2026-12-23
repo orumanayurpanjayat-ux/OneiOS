@@ -87,10 +87,25 @@ pub enum Mac {
 pub const CAMERA_REAR: u32 = 1;
 /// the front camera
 pub const CAMERA_FRONT: u32 = 2;
-/// The default /product unique-model with the cameras (`XL_CAMERA_MODEL`): in neither AVGestalt's nor
-/// CMCaptureGestalt's table of 41 iPhone models (so AVGestalt answers false, as with no name), and CMCapture's folder
-/// "OneiOS" is the hosted kernel's link to V54 (0088).
-pub const CAMERA_MODEL: &str = "OneiOSAP";
+/// The default /product unique-model with the cameras (`XL_CAMERA_MODEL`). Two readers go by it, and they want
+/// opposite things:
+///
+/// - CMCapture's folder and AVFCapture's AVGestalt look the name up in their tables of 41 iPhone models (the
+///   upper-cased value less a trailing "AP"). A name in neither table makes AVGestalt answer as with no name, so
+///   VirtualAudio builds no webcam subport and audio starts; the iPhone18,2's own "V54AP" is in both and stops
+///   all audio (2026-11-23).
+/// - CommCenter parses the same string with `TelephonyUtilParseHardwareModel` (24B156's
+///   libTelephonyUtilDynamic), which reads it **from the end**: everything before the last
+///   `<one letter><digits>` run is dropped, at least one digit is required, and the trailing letters decide the
+///   release type (`AP` = 2). "OneiOSAP" has no digit at all, so on 24B156 CommCenter aborted
+///   (`stripLongPrefix: received string parameter with no suffix (non-numeric) characters` ->
+///   `unrecognized machine/model` -> `NoBBRadioModule`) and the native radio never came up (2026-12-10).
+///
+/// "ONEIOSV54AP" satisfies both: CommCenter parses it to exactly what the working `V54AP` boot gave (prefix `V`,
+/// number 54, suffix `AP`, release type 2), while the name the two tables look up is `ONEIOSV54`, which is in
+/// neither. All upper case, so `FigCaptureGetModelSpecificName`'s `uppercaseString` is a no-op and the folder
+/// hosted 0088 links (`CMCapture.framework/ONEIOSV54`) is the folder CMCapture opens.
+pub const CAMERA_MODEL: &str = "ONEIOSV54AP";
 
 // The board xnuhost emulates: where its windows are (physical addresses inside /arm-io).
 pub const BOARD_ARMIO_BASE: u64 = 0x1000;
@@ -198,6 +213,15 @@ pub struct Machine {
     pub display_height: u32,
     pub display_scale: u32,
     pub display_hz: u32,
+    /// The panel's rounded corners in points (0 = say nothing): /product display-corner-radius, two little-endian
+    /// u32s, the radius and 1 (24A446's V54 tree has 62 and 1 on the 62-point Pro Max). iOS insets the status bar and
+    /// masks the screen by it; without it the guest lays out for square corners and the phone's own corner cut clips
+    /// the picture (the Galaxy S25's is 34: its stock ROM's framework overlay says rounded_corner_radius_top and
+    /// _bottom = 34 dp, 102 px at the UI scale of 3).
+    pub corner_radius: u32,
+    /// /product artwork-device-subtype (0 = from the panel): 2340 on a 1080x2340 panel (at @3x that is the iPhone
+    /// 12/13 mini's 360x780-point grid), else 2868 (the iPhone18,2's Pro Max set).
+    pub artwork_subtype: u32,
     /// The cameras iOS is told about (CAMERA_*; 0 = none), used only with an "oneios,camera" device: /arm-io/isp
     /// camera-rear and camera-front (MobileGestalt's rear-facing-camera, front-facing-camera and still-camera, which
     /// SpringBoard shows Camera.app by), an empty /product/camera (video-camera), and /product unique-model
@@ -207,17 +231,50 @@ pub struct Machine {
     /// /product product-id when there is no identity tree: the 20 bytes iOS 16's MobileGestalt finds its product by
     /// (libMobileGestalt 20F66 copies IODeviceTree:/product product-id and looks it up in its table of 363 products; with
     /// none, MGGetProductType is -1, every MGIsDeviceOneOfType is false and bluetoothd's chip factory finds no chip).
-    /// xnuhost gives the iPhone X's for an iOS 16.5 image set (docs/userland.md, "The iOS 16.5 identity"); iOS 27 reads
-    /// none. With it, /product product-description is product-name too. None: no property, as before.
+    /// xnuhost gives the iPhone X's for an iOS 16.5 image set (docs/userland.md, "The iOS 16.5 identity") and, since
+    /// 2026-12-06, the iPhone18,2's for iOS 27 (its MGIsDeviceOfType compares it too: CoreMotion's platform, the motion
+    /// sensors; xnuhost's product-id=). With it, /product product-description is product-name too. None: no property.
     pub product_id: Option<[u8; 20]>,
-    /// The root's serial-number, as text: written in the layout XNU's IODTPlatformExpert (ArmDTPlatform's base) turns
-    /// into IOPlatformExpertDevice IOPlatformSerialNumber, which MobileGestalt answers SerialNumber from (Settings >
-    /// General > About). 11 characters of A-Z and 0-9 ([`serial_number_property`]). None: no property, as before.
+    /// The root's serial-number, as text: 32 bytes, the serial NUL-padded, as Apple's `syscfg/SrNm/0x20` fills it. On
+    /// ARM XNU's IOPlatformExpertDevice::configureDefaults (pe_init.c's ConfigureIOKit, before any platform expert)
+    /// publishes it as IOPlatformSerialNumber, which MobileGestalt answers SerialNumber from (Settings > General >
+    /// About). 8 to 20 characters of A-Z and 0-9 ([`serial_number_property`]). None: no property, as before.
     pub serial_number: Option<String>,
+    /// The root's mlb-serial-number (the main logic board's serial; libMobileGestalt reads it, MLBSerialNumber): 32
+    /// bytes, NUL-padded, as `syscfg/MLB#/0x20`. 12 to 20 characters of A-Z and 0-9. None: no property, as before.
+    pub mlb_serial_number: Option<String>,
+    /// /baseband device-imei: the IMEI's 15 digits, NUL-padded to 32 bytes (24A446 DeviceTree.v54ap has a 32-byte
+    /// device-imei in /baseband; libMobileGestalt names both `IODeviceTree:/baseband` and `device-imei`). The node
+    /// holds only this property (no compatible: nothing matches it). None: no /baseband, as before.
+    pub imei: Option<String>,
+    pub native_cellular: bool,
+    /// The opt-in S26 Ultra variant of the guest baseband descriptor.
+    pub s26_baseband_node: bool,
+    /// /product udid-version (24A446 V54's is 2: MobileGestalt's UniqueDeviceID is then CHIPID-ECID; without it adid
+    /// and MobileGestaltHelper log `missing value for property udid-version`). None: no property, as before.
+    pub udid_version: Option<u32>,
+    /// The root's model-number (the part number, e.g. `MXYZ3HN/A`): MobileGestalt answers ModelNumber and the region
+    /// of RegionInfo from it, and Settings > General > About shows it as "Model Number". 6 to 15 of A-Z, 0-9 and `/`
+    /// ([`model_number_property`]). None: no property, as before. (xnuhost's identity-model=.)
+    pub model_number: Option<String>,
+    /// Production-fused device-tree identity (`identity-production-fuses=1`, default false):
+    /// sets `/chosen` `certificate-production-status`, `effective-production-status-ap`, `certificate-security-mode`,
+    /// `effective-security-mode-ap`, and `effective-security-mode-sep` to `1`, and populates root `region-info`
+    /// (`LL/A` unless `region_info` is set) and `regulatory-model-number` (public model code unless
+    /// `regulatory_model_number` is set). Opt-in only: requires `liboneios-activation.dylib` staged in
+    /// `/System/Library/Extensions/` so `mobileactivationd` still hactivates; keeping default `false` (dev-fused)
+    /// lets `mobileactivationd` hactivate natively and skips `Setup.app` cleanly on release runtimes (issue #109).
+    pub production_fuses: bool,
+    /// Optional override for root `region-info` (e.g. `LL/A`, NUL-padded to 32 bytes). Default None (emits `LL/A`
+    /// only when `production_fuses` is true).
+    pub region_info: Option<String>,
+    /// Optional override for root `regulatory-model-number` (e.g. `A3257`, NUL-padded to 32 bytes). Default None
+    /// (emits the model's public regulatory code only when `production_fuses` is true).
+    pub regulatory_model_number: Option<String>,
     /// /product unique-model with the cameras (xnuhost's camera-model=): None gives an identity tree's own, else
     /// [`CAMERA_MODEL`]. A name that AVFCapture's AVGestalt knows ("V54AP") makes VirtualAudio build a webcam subport
     /// it has no DSP chain for, and audio never starts (2026-11-23); [`CAMERA_MODEL`] is in no such table, and the
-    /// hosted kernel (0088) shows CMCapture.framework/OneiOS as a link to V54.
+    /// hosted kernel (0088) shows CMCapture.framework/ONEIOSV54 (the name less AP) as a link to V54.
     pub unique_model: Option<String>,
     /// NUL-separated list for /chosen text-fixups (None or empty: no property)
     pub text_fixups: Option<Vec<u8>>,
@@ -230,6 +287,10 @@ pub struct Machine {
     /// first address iOS tasks may not use
     pub user_va_limit: u64,
     pub host_page_size: u32,
+    /// /product device-perf-memory-class (CoreUI's memory performance class, [`MemoryClass`]): off unless
+    /// ONEIOS_MEMORY_CLASS is set in the environment ([`MemoryClass::from_env`], read by [`Machine::default`]), so an
+    /// S24 Ultra boot keeps the /product (and the identity hash) it had until a phone boot compares the two.
+    pub memory_class: MemoryClass,
 }
 
 impl Default for Machine {
@@ -282,18 +343,119 @@ impl Default for Machine {
             display_height: 0,
             display_scale: 0,
             display_hz: 0,
+            corner_radius: 0,
+            artwork_subtype: 0,
             cameras: 0,
             unique_model: None,
             product_id: None,
             serial_number: None,
+            mlb_serial_number: None,
+            imei: None,
+            native_cellular: false,
+            s26_baseband_node: false,
+            udid_version: None,
+            model_number: None,
+            production_fuses: false,
+            region_info: None,
+            regulatory_model_number: None,
             text_fixups: None,
             host_vector: 0,
             host_io_base: 0,
             host_io_size: 0,
             user_va_limit: 0,
             host_page_size: 0,
+            memory_class: MemoryClass::from_env(),
         }
     }
+}
+
+// ---- CoreUI's memory class (/product device-perf-memory-class) ------------------------------------------------------
+// Ported from YumikoHayamato/OneiOS take23 (d851adef; take19's whole-GiB rule was 01a98305): CoreUI's own table,
+// _gThemeMemoryPerformanceClasses, read in 24A446's shared cache (value, size): 0 512MB, 1 1GB, 15 1.5GB, 2 2GB, 4 3GB,
+// 3 4GB, 6 6GB, 8 8GB, 9 9GB, 12 12GB, 16 16GB. The value is NOT the GiB: 3 is the 4 GB class and 4 the 3 GB one, and
+// there is no 5, 7, 10 or 11 (take19 wrote the whole GiB: 4 for 4608 MiB, which CoreUI reads as its 3 GB class).
+
+/// CoreUI's memory performance classes, the largest first: (the value, its size in MiB).
+pub const MEMORY_CLASSES: [(u32, u32); 11] = [
+    (16, 16384),
+    (12, 12288),
+    (9, 9216),
+    (8, 8192),
+    (6, 6144),
+    (3, 4096),
+    (4, 3072),
+    (2, 2048),
+    (15, 1536),
+    (1, 1024),
+    (0, 512),
+];
+
+/// The iPhone18,2's own class (its device tree's /product device-perf-memory-class, docs/userland.md): the bound when
+/// the machine has no identity tree that says otherwise.
+pub const IPHONE_MEMORY_CLASS: u32 = 12;
+
+/// The environment variable that turns the memory class on (xnuhost's environment): `auto` or a class of
+/// [`MEMORY_CLASSES`]; unset, empty or `off`: no property (the tree as before).
+pub const MEMORY_CLASS_ENV: &str = "ONEIOS_MEMORY_CLASS";
+
+/// The size in MiB of the class `value`; None for a value CoreUI's table does not hold (5, 7, 10, ...).
+pub fn memory_class_mib(value: u32) -> Option<u32> {
+    MEMORY_CLASSES.iter().find(|(v, _)| *v == value).map(|(_, mib)| *mib)
+}
+
+/// The class of a machine with `ram_mib` of RAM: the largest of CoreUI's classes whose size the RAM holds and that is no
+/// larger than Apple's own class `most` (a bound by size, not by number; a `most` the table does not hold bounds
+/// nothing). Under 1 GiB: 0, the 512 MB class.
+pub fn memory_class_of(ram_mib: u64, most: u32) -> u32 {
+    let most_mib = memory_class_mib(most).unwrap_or(u32::MAX);
+    MEMORY_CLASSES
+        .iter()
+        .find(|(v, mib)| (*v == 0 || u64::from(*mib) <= ram_mib) && *mib <= most_mib)
+        .map_or(0, |(v, _)| *v)
+}
+
+/// /product device-perf-memory-class: off (the default: no property, an identity tree's own value kept), auto (the
+/// class of the RAM the device is said to have, [`memory_class_of`]), or one of CoreUI's classes (at most Apple's own
+/// by size: a larger one is written as Apple's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MemoryClass {
+    #[default]
+    Off,
+    Auto,
+    Fixed(u32),
+}
+
+impl MemoryClass {
+    /// `off` (or ""), `auto`, or a value of [`MEMORY_CLASSES`]; Err for any other text.
+    pub fn parse(text: &str) -> Result<MemoryClass, Error> {
+        match text.trim() {
+            "" | "off" => Ok(MemoryClass::Off),
+            "auto" => Ok(MemoryClass::Auto),
+            n => match n.parse::<u32>() {
+                Ok(v) if memory_class_mib(v).is_some() => Ok(MemoryClass::Fixed(v)),
+                _ => Err(Error("ONEIOS_MEMORY_CLASS: off, auto or one of CoreUI's classes 0 1 15 2 4 3 6 8 9 12 16")),
+            },
+        }
+    }
+
+    /// [`MEMORY_CLASS_ENV`] of this process; off when unset or not one of [`MemoryClass::parse`]'s words (a typing
+    /// mistake changes nothing: the tree stays as it was).
+    pub fn from_env() -> MemoryClass {
+        std::env::var(MEMORY_CLASS_ENV).ok().and_then(|v| MemoryClass::parse(&v).ok()).unwrap_or_default()
+    }
+}
+
+/// The identity tree's own /product device-perf-memory-class: (its value, its width in bytes) when it is a
+/// little-endian integer of 1 to 8 bytes and 1 to 65535.
+fn identity_memory_class(id_product: Option<&Node>) -> Option<(u32, usize)> {
+    let p = id_product?.get("device-perf-memory-class")?;
+    if p.value.is_empty() || p.value.len() > 8 {
+        return None;
+    }
+    let mut b = [0u8; 8];
+    b[..p.value.len()].copy_from_slice(&p.value);
+    let v = u64::from_le_bytes(b);
+    (1..=65535).contains(&v).then_some((v as u32, p.value.len()))
 }
 
 fn adler32(p: &[u8]) -> u32 {
@@ -387,18 +549,106 @@ impl Put for Node {
     }
 }
 
-/// The root's serial-number for `serial`, 11 characters of A-Z and 0-9 (None for any other text): 32 bytes laid out
-/// as XNU's IODTPlatformExpert::createSystemSerialNumberString reads a serial without a hyphen (iokit/Kernel/
-/// IOPlatformExpert.cpp): IOPlatformSerialNumber = bytes 13..21 then bytes 0..3. So bytes 0..3 are its last three
-/// characters, 13..21 its first eight, the rest zero (as on a Mac; a '-' anywhere would select the CTO layout).
+/// The root's serial-number for `serial`, 8 to 20 characters of A-Z and 0-9 (None for any other text): the text,
+/// NUL-padded to 32 bytes, as Apple's `syscfg/SrNm/0x20` fills the iPhone's. On ARM, XNU's
+/// IOPlatformExpertDevice::configureDefaults (iokit/Kernel/IOPlatformExpert.cpp, called by pexpert/arm/pe_init.c's
+/// ConfigureIOKit before any platform expert starts) publishes IOPlatformSerialNumber as this C string, and
+/// IOPlatformExpert::publishPlatformUUIDAndSerial keeps a key that is already there. (Until 2026-12-05 the loader
+/// wrote the Mac layout IODTPlatformExpert::createSystemSerialNumberString reads, bytes 13..21 then 0..3: on ARM that
+/// published the serial's last three characters only, "A56" for ONEIOS16A56.)
 pub fn serial_number_property(serial: &str) -> Option<[u8; 32]> {
-    let s = serial.as_bytes();
-    if s.len() != 11 || !s.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+    text_field(serial, 8)
+}
+
+/// The root's mlb-serial-number for `mlb`, 12 to 20 characters of A-Z and 0-9, NUL-padded to 32 bytes (None for any
+/// other text).
+pub fn mlb_property(mlb: &str) -> Option<[u8; 32]> {
+    text_field(mlb, 12)
+}
+
+/// The root's model-number for `model`, 6 to 15 of A-Z, 0-9 and `/`, starting `M` and ending `/A`, NUL-padded to 32
+/// bytes (None for any other text). MobileGestalt reads ModelNumber and the RegionInfo region from it.
+pub fn model_number_property(model: &str) -> Option<[u8; 32]> {
+    let s = model.as_bytes();
+    if !(6..=15).contains(&s.len())
+        || !model.starts_with('M')
+        || !model.ends_with("/A")
+        || !s.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'/')
+        || s.iter().filter(|c| **c == b'/').count() != 1
+    {
         return None;
     }
     let mut p = [0u8; 32];
-    p[..3].copy_from_slice(&s[8..]);
-    p[13..21].copy_from_slice(&s[..8]);
+    p[..s.len()].copy_from_slice(s);
+    Some(p)
+}
+
+/// NUL-pads an ASCII string of 1..=31 bytes to 32 bytes (Apple's `syscfg` root DT property layout).
+pub fn padded32(text: &str) -> Option<[u8; 32]> {
+    let s = text.as_bytes();
+    if s.is_empty() || s.len() >= 32 || !s.iter().all(|b| b.is_ascii() && *b != 0) {
+        return None;
+    }
+    let mut p = [0u8; 32];
+    p[..s.len()].copy_from_slice(s);
+    Some(p)
+}
+
+/// The root's `region-info` (e.g. `LL/A`), 3..=15 of A-Z, 0-9 and `/`, containing one `/`, NUL-padded to 32 bytes.
+pub fn region_info_property(region: &str) -> Option<[u8; 32]> {
+    let s = region.as_bytes();
+    if !(3..=15).contains(&s.len())
+        || !s.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'/')
+        || s.iter().filter(|c| **c == b'/').count() != 1
+        || s[0] == b'/'
+        || *s.last().unwrap() == b'/'
+    {
+        return None;
+    }
+    padded32(region)
+}
+
+/// The root's `regulatory-model-number` (e.g. `A3257`), 4..=12 of A-Z and 0-9 starting with `A`, NUL-padded to 32 bytes.
+pub fn regulatory_model_property(reg: &str) -> Option<[u8; 32]> {
+    let s = reg.as_bytes();
+    if !(4..=12).contains(&s.len())
+        || !reg.starts_with('A')
+        || !s.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    {
+        return None;
+    }
+    padded32(reg)
+}
+
+/// Public Apple regulatory model identifier for a guest `model` string (no personal serial or IMEI).
+pub fn default_regulatory_model(model: &str) -> &'static str {
+    match model {
+        "iPhone18,2" => "A3257",
+        "iPhone10,6" => "A1865",
+        _ => "A3257",
+    }
+}
+
+/// /baseband device-imei for `imei`, 15 digits, NUL-padded to 32 bytes (None for any other text; the Luhn digit is
+/// xnuhost's config check, oneios_switches::identity).
+pub fn imei_property(imei: &str) -> Option<[u8; 32]> {
+    let s = imei.as_bytes();
+    if s.len() != 15 || !s.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut p = [0u8; 32];
+    p[..15].copy_from_slice(s);
+    Some(p)
+}
+
+/// A text of `min` to 20 characters of A-Z and 0-9, NUL-padded to 32 bytes.
+fn text_field(text: &str, min: usize) -> Option<[u8; 32]> {
+    let s = text.as_bytes();
+    if !(min..=20).contains(&s.len()) || !s.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+        return None;
+    }
+    let mut p = [0u8; 32];
+    p[..s.len()].copy_from_slice(s);
     Some(p)
 }
 
@@ -458,7 +708,19 @@ impl Machine {
 
     fn check(&self) -> Result<(), Error> {
         if self.serial_number.as_deref().is_some_and(|s| serial_number_property(s).is_none()) {
-            return Err(Error("the serial number must be 11 characters of A-Z and 0-9"));
+            return Err(Error("the serial number must be 8 to 20 characters of A-Z and 0-9"));
+        }
+        if self.mlb_serial_number.as_deref().is_some_and(|s| mlb_property(s).is_none()) {
+            return Err(Error("the MLB serial must be 12 to 20 characters of A-Z and 0-9"));
+        }
+        if self.imei.as_deref().is_some_and(|s| imei_property(s).is_none()) {
+            return Err(Error("the IMEI must be 15 digits"));
+        }
+        if self.region_info.as_deref().is_some_and(|s| region_info_property(s).is_none()) {
+            return Err(Error("region-info must be 3 to 15 of A-Z, 0-9 and one '/'"));
+        }
+        if self.regulatory_model_number.as_deref().is_some_and(|s| regulatory_model_property(s).is_none()) {
+            return Err(Error("regulatory-model-number must be 4 to 12 of A-Z and 0-9 starting with 'A'"));
         }
         if self.ncpu == 0 || self.ncpu as usize > MAX_CPUS {
             return Err(Error("1 to 8 CPUs"));
@@ -529,9 +791,41 @@ impl Machine {
         }
         compatible.extend_from_slice(b"oneios,xnuhost\0");
         root.put("compatible", compatible);
-        // The serial number Settings shows (xnuhost: an iOS 16.5 image set's; a made-up value, never an Apple serial).
+        // The serial number Settings shows (xnuhost: an iOS 16.5 image set's, or identity-serial=; a made-up value, never
+        // an Apple serial in the repo).
         if let Some(p) = self.serial_number.as_deref().and_then(serial_number_property) {
             root.put("serial-number", p);
+        }
+        // The device-identity profile (xnuhost's identity-mlb=; docs/userland.md "The device identity").
+        if let Some(p) = self.mlb_serial_number.as_deref().and_then(mlb_property) {
+            root.put("mlb-serial-number", p);
+        }
+        // identity-model=: the root's model-number (MobileGestalt ModelNumber/RegionInfo, About "Model Number").
+        if let Some(p) = self.model_number.as_deref().and_then(model_number_property) {
+            root.put("model-number", p);
+        }
+        // Opt-in production-fused root identity metadata (identity-production-fuses=1; ported from
+        // brunostjohn/ios-on-switch-lmao 9f681c3358): region-info (LL/A) and public regulatory-model-number.
+        let effective_model = id
+            .and_then(|i| i.get("model"))
+            .and_then(|p| std::str::from_utf8(xh_core::text::until_nul(&p.value)).ok())
+            .or(self.model.as_deref())
+            .unwrap_or("oneios-xnuhost");
+        if let Some(p) = self
+            .region_info
+            .as_deref()
+            .and_then(region_info_property)
+            .or_else(|| self.production_fuses.then(|| padded32("LL/A").unwrap()))
+        {
+            root.put("region-info", p);
+        }
+        if let Some(p) = self
+            .regulatory_model_number
+            .as_deref()
+            .and_then(regulatory_model_property)
+            .or_else(|| self.production_fuses.then(|| padded32(default_regulatory_model(effective_model)).unwrap()))
+        {
+            root.put("regulatory-model-number", p);
         }
         root.put_u32("#address-cells", 2);
         root.put_u32("#size-cells", 2);
@@ -591,8 +885,35 @@ impl Machine {
             0
         };
         self.product(root.add("product"), id_product, cameras);
+        self.baseband(&mut root);
         self.arm_io(root.add("arm-io"), cameras)?;
         Ok(root)
+    }
+
+    fn baseband(&self, root: &mut Node) {
+        let imei = self.imei.as_deref().and_then(imei_property);
+        if !self.native_cellular && imei.is_none() {
+            return;
+        }
+        let bb = root.add("baseband");
+        if self.native_cellular {
+            bb.put_str("compatible", "baseband,n41");
+            bb.put_str("device_type", "baseband");
+            bb.put_u32("class", 3);
+            bb.put_u32("imeisv", if self.s26_baseband_node { 14 } else { 13 });
+            if self.s26_baseband_node {
+                // Only scalar compatibility properties: this virtual board has no Apple GPIO, SMC,
+                // power-controller links, or firmware configuration blob to import.
+                bb.put_u32("smc-thermal-report-version", 2);
+                bb.put_u32("backpowering-pin-count", 0);
+                bb.put_u32("default-options", 4);
+            }
+        }
+        if let Some(value) = imei {
+            bb.put("device-imei", value);
+        } else if self.native_cellular && self.s26_baseband_node {
+            bb.put("device-imei", [0u8; 32]); // No real handset identifier requested from Android.
+        }
     }
 
     fn chosen(&self, chosen: &mut Node) -> Result<(), Error> {
@@ -602,9 +923,16 @@ impl Machine {
             chosen.put_u32("chip-id", c.chip);
         }
         chosen.put_str("osenvironment", "main");
-        chosen.put_u32("certificate-production-status", 0);
-        chosen.put_u32("effective-production-status-ap", 0);
+        // Default (production_fuses == false): dev-fused (0) so mobileactivationd hactivates natively without shims.
+        // Opt-in (identity-production-fuses=1): report production-fused globally (all 5 keys = 1); requires
+        // liboneios-activation.dylib staged alongside oneios-appleid-compat=1 so mobileactivationd stays activated.
+        let prod = u32::from(self.production_fuses);
+        chosen.put_u32("certificate-production-status", prod);
+        chosen.put_u32("effective-production-status-ap", prod);
         chosen.put_u32("certificate-security-mode", 1);
+        if self.production_fuses {
+            chosen.put_u32("effective-security-mode-ap", 1);
+        }
         chosen.put_u32("effective-security-mode-sep", 1);
         let any_ramdisk = self.ramdisk || self.packed_ramdisk;
         if any_ramdisk {
@@ -724,6 +1052,23 @@ impl Machine {
         }
     }
 
+    /// What [`Machine::memory_class`] writes as /product device-perf-memory-class: (the class, its width in bytes), None
+    /// when off. Auto: the class of the RAM the device is said to have (view_size, xnuhost's ram-view=, else the
+    /// kernel's window dram_size: the RAM less the frame, the GPU and the media pools), at most Apple's own class (the
+    /// identity tree's, else [`IPHONE_MEMORY_CLASS`]) by size; a fixed class likewise at most Apple's.
+    pub fn memory_class_value(&self, id_product: Option<&Node>) -> Option<(u32, usize)> {
+        let own = identity_memory_class(id_product);
+        let most = own.map_or(IPHONE_MEMORY_CLASS, |(v, _)| v);
+        let width = own.map_or(4, |(_, w)| w);
+        let ram_mib = if self.view_size != 0 { self.view_size } else { self.dram_size } >> 20;
+        let value = match self.memory_class {
+            MemoryClass::Off => return None,
+            MemoryClass::Auto => memory_class_of(ram_mib, most),
+            MemoryClass::Fixed(v) => memory_class_of(memory_class_mib(v).map_or(0, u64::from), most),
+        };
+        Some((value, width))
+    }
+
     fn product(&self, product: &mut Node, id_product: Option<&Node>, cameras: u32) {
         if let Some(idp) = id_product {
             for p in idp.props.iter().filter(|p| !product_dropped(&p.name)) {
@@ -741,9 +1086,9 @@ impl Machine {
             }
         } else {
             product.put_str("product-name", "OneiOS guest");
-            // iOS 16's product (xnuhost, an iOS 16.5 image set): MobileGestalt finds it by product-id and reads the
-            // marketing name and the description from /product (product-name, product-description); iOS 27 reads no
-            // product-id, so its tree stays as it was.
+            // The product (xnuhost: the iPhone X's for an iOS 16.5 image set, the iPhone18,2's for iOS 27): MobileGestalt
+            // finds it by product-id (MGIsDeviceOfType compares it) and reads the marketing name and the description from
+            // /product (product-name, product-description).
             if let Some(id) = &self.product_id {
                 product.put("product-id", id);
                 product.put_str("product-description", "OneiOS guest");
@@ -758,7 +1103,17 @@ impl Machine {
             // the display's (sRGB unless display_gamut says so: the helper tags the frames sRGB), and the GPU
             // fallbacks lose APPLE2 and MTL2,2 as with an identity unless astc (set_featuresets).
             product.put_str("artwork-device-idiom", "phone");
-            product.put_u32("artwork-device-subtype", 2868);
+            // The subtype names the artwork and the layout metrics: the panel's own (2340 for a 1080x2340 panel, the
+            // iPhone 12/13 mini's grid) unless the host says otherwise; 2868 (the iPhone18,2's Pro Max) for every
+            // other panel, as before.
+            let subtype = if self.artwork_subtype != 0 {
+                self.artwork_subtype
+            } else if (self.display_width, self.display_height) == (1080, 2340) {
+                2340
+            } else {
+                2868
+            };
+            product.put_u32("artwork-device-subtype", subtype);
             product.put_str("artwork-display-gamut", self.display_gamut.as_deref().unwrap_or("sRGB"));
             product.put_str("artwork-dynamic-displaymode", "0");
             product.put_str("graphics-featureset-class", "APPLE10");
@@ -769,10 +1124,40 @@ impl Machine {
                 self.astc,
             );
         }
-        // The artwork scale follows the UI scale (the identity tree's is the iPhone panel's 3). The artwork subtype
-        // stays the identity's (2868 for iPhone18,2): it names a set of assets, and no set exists for another height.
+        // The artwork scale follows the UI scale (the identity tree's is the iPhone panel's 3). The artwork subtype is
+        // the identity's own, or (no identity) the panel's: 2340 on a 1080x2340 panel (the iPhone 12/13 mini's grid),
+        // else 2868 (the iPhone18,2's). docs/userland.md, "The artwork answers".
         if self.display_scale != 0 {
             product.put_u32("artwork-scale-factor", self.display_scale);
+        }
+        // The panel's corners, in points: two little-endian u32s (the radius, then 1, as the V54 tree has 62 and 1 on
+        // the Pro Max). iOS insets the status bar and masks the screen by it; an identity tree's own value stays
+        // unless corner-radius= was given (xnuhost's config.corner_radius, the host phone's row).
+        if self.corner_radius != 0 {
+            let mut v = [0u8; 8];
+            v[..4].copy_from_slice(&self.corner_radius.to_le_bytes());
+            v[4..].copy_from_slice(&1u32.to_le_bytes());
+            product.put("display-corner-radius", v);
+        }
+
+        // /product island-notch-location (24A446 V54's is the u32 144): a non-zero value tells the userland's
+        // s25u-ui addon (`liboneios-s25u-ui.dylib`, its `dt_has_island`: a CFData of 4 bytes, the first u32
+        // read little-endian and compared to zero) that the guest has a Dynamic Island, so it hooks
+        // SpringBoard's SBSystemAperture instead of drawing its static fallback pill. An identity tree's own
+        // value stays.
+        if product.get("island-notch-location").is_none() {
+            product.put_u32("island-notch-location", 144);
+        }
+        // CoreUI's memory class (ONEIOS_MEMORY_CLASS, off by default: an identity tree's own value stays, a tree without
+        // one has none). CoreUI sizes its caches by it; Apple's 12 is the 12 GB iPhone's, not a VM's. Written in the
+        // width the identity's property has (4 bytes without one).
+        if let Some((value, width)) = self.memory_class_value(id_product) {
+            product.put("device-perf-memory-class", &u64::from(value).to_le_bytes()[..width]);
+        }
+        // /product udid-version (xnuhost's identity-udid-version=): 2 as on the iPhone18,2, so MobileGestalt's
+        // UniqueDeviceID is CHIPID-ECID. An identity tree's own value stays unless it is given.
+        if let Some(v) = self.udid_version {
+            product.put_u32("udid-version", v);
         }
         product.put_str("model", "oneios,xnuhost");
         // The cameras (with the camera device only, so a host without one keeps the tree it had). 24A446's
@@ -787,12 +1172,15 @@ impl Machine {
         // its table of 41 iPhone models and answers its webcam key true, VirtualAudio's RoutingSettings_N71 then builds
         // a webcam subport whose DSP list exists only with input processing on (here it is off), its precondition
         // fails, and VirtualAudio never starts: no speaker, no volume, no haptics (iOS's log, v0.1.16, 2026-11-23: "Need
-        // valid DSPConfig for webcam recording", VA Init Status: 1). CAMERA_MODEL ("OneiOSAP") is in no such table, so
-        // AVGestalt answers as with no name, and the hosted kernel (0088) shows CMCapture.framework/OneiOS as a link to
-        // the sealed V54 folder. self.unique_model (xnuhost's camera-model=) wins; without it an identity tree's
-        // /product keeps its own.
+        // valid DSPConfig for webcam recording", VA Init Status: 1). CAMERA_MODEL ("ONEIOSV54AP") is in no such table,
+        // so AVGestalt answers as with no name, and the hosted kernel (0088) shows CMCapture.framework/ONEIOSV54 as a
+        // link to the sealed V54 folder. self.unique_model (xnuhost's camera-model=) wins; without it an identity
+        // tree's /product keeps its own.
         if cameras != 0 {
-            product.add("camera");
+            let cam = product.add("camera");
+            if cameras & CAMERA_REAR != 0 {
+                cam.put_u32("flash", 1);
+            }
             if self.unique_model.is_some() || product.get("unique-model").is_none() {
                 product.put_str("unique-model", self.unique_model.as_deref().unwrap_or(CAMERA_MODEL));
             }
@@ -940,6 +1328,11 @@ pub fn identity_hash(tree: &Node) -> u64 {
     }
     // /chosen's own properties (the chip ID, the MAC addresses, display-scale, the root's volume, ...) and the display
     // mode of /chosen/xnuhost; not its memory map (addresses of this boot) nor the host vector (xnuhost's own ASLR).
+    // /baseband (identity-imei=) only when present: a tree without one keeps the number it had.
+    if let Some(n) = tree.child("baseband") {
+        h = fnv(h, b"+baseband");
+        h = hash_node(h, n, true, None);
+    }
     let chosen = tree.child("chosen");
     let host = chosen.and_then(|c| c.child("xnuhost"));
     h = fnv(h, if chosen.is_some() { b"+" } else { b"-" });
@@ -959,4 +1352,278 @@ pub fn identity(tree: &mut Node) -> u64 {
     let h = identity_hash(tree);
     tree.add("chosen").put_u64("oneios-identity", h);
     h
+}
+
+#[cfg(test)]
+mod memory_class_tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    fn machine(class: MemoryClass, dram_mib: u64) -> Machine {
+        let mut m = Machine { memory_class: class, ..Machine::default() };
+        m.board(2, &[DeviceKind::Block, DeviceKind::Input]);
+        m.timebase_hz = 19_200_000;
+        m.dram_base = 0x8_0000_4000;
+        m.dram_size = dram_mib * MIB;
+        m.model = Some("iPhone18,2".into());
+        m.host_vector = 0x20_0010_0000;
+        m.user_va_limit = 0x7e_0000_0000;
+        m.host_page_size = 4096;
+        m
+    }
+
+    fn class_in(t: &Node) -> Option<Vec<u8>> {
+        t.child("product").and_then(|p| p.get("device-perf-memory-class")).map(|p| p.value.clone())
+    }
+
+    /// An identity tree (the iPhone's own decoded DeviceTree) whose /product has `class` in `width` bytes.
+    fn identity(class: u64, width: usize) -> Node {
+        let mut id = Node::new("device-tree");
+        id.put_str("model", "iPhone18,2");
+        id.put_str("target-type", "V54");
+        id.add("product").put("device-perf-memory-class", &class.to_le_bytes()[..width]);
+        id
+    }
+
+    /// Every tier of CoreUI's table (_gThemeMemoryPerformanceClasses), and the RAM between them: the largest class the
+    /// RAM holds, at most Apple's 12 (YumikoHayamato/OneiOS take23's sizes).
+    #[test]
+    fn every_tier() {
+        let want = [
+            (0, 0),
+            (512, 0),
+            (1023, 0),
+            (1024, 1),
+            (1535, 1),
+            (1536, 15),
+            (2047, 15),
+            (2048, 2),
+            (3071, 2),
+            (3072, 4),
+            (4095, 4),
+            (4096, 3),
+            (4352, 3),
+            (4608, 3),
+            (5120, 3),
+            (5632, 3),
+            (6143, 3),
+            (6144, 6),
+            (6656, 6),
+            (7168, 6),
+            (8191, 6),
+            (8192, 8),
+            (9215, 8),
+            (9216, 9),
+            (12287, 9),
+            (12288, 12),
+            (16384, 12),
+            (65536, 12),
+        ];
+        for (ram, class) in want {
+            assert_eq!(memory_class_of(ram, IPHONE_MEMORY_CLASS), class, "{ram} MiB");
+        }
+        // Unbounded (Apple's 16, or a bound the table does not hold): the 16 GB class is reachable.
+        assert_eq!(memory_class_of(16384, 16), 16);
+        assert_eq!(memory_class_of(16384, 7), 16);
+        // A smaller Apple class bounds by size: 6 (6 GB) keeps 8 GiB at 6, and 4 (3 GB) keeps 4 GiB at 4, not 3.
+        assert_eq!(memory_class_of(8192, 6), 6);
+        assert_eq!(memory_class_of(4096, 4), 4);
+        assert_eq!(memory_class_of(4096, 3), 3);
+        // The sizes: the value is not the GiB.
+        let sizes = [(0, 512), (1, 1024), (15, 1536), (2, 2048), (4, 3072), (3, 4096), (6, 6144), (8, 8192), (9, 9216)];
+        for (v, mib) in sizes.into_iter().chain([(12, 12288), (16, 16384)]) {
+            assert_eq!(memory_class_mib(v), Some(mib), "class {v}");
+        }
+        for v in [5, 7, 10, 11, 13, 14, 17] {
+            assert_eq!(memory_class_mib(v), None, "class {v}");
+        }
+    }
+
+    #[test]
+    fn parse_and_env() {
+        assert_eq!(MemoryClass::parse(""), Ok(MemoryClass::Off));
+        assert_eq!(MemoryClass::parse("off"), Ok(MemoryClass::Off));
+        assert_eq!(MemoryClass::parse("auto"), Ok(MemoryClass::Auto));
+        assert_eq!(MemoryClass::parse(" 6 "), Ok(MemoryClass::Fixed(6)));
+        for (v, _) in MEMORY_CLASSES {
+            assert_eq!(MemoryClass::parse(&v.to_string()), Ok(MemoryClass::Fixed(v)));
+        }
+        for bad in ["5", "7", "10", "-1", "Auto", "6GB", "4096"] {
+            assert!(MemoryClass::parse(bad).is_err(), "{bad}");
+        }
+        // The default is off (no test of this crate sets the variable).
+        assert!(std::env::var_os(MEMORY_CLASS_ENV).is_none());
+        assert_eq!(Machine::default().memory_class, MemoryClass::Off);
+    }
+
+    #[test]
+    fn s26_baseband_is_gated_and_uses_one_node_without_host_identity() {
+        let mut m = Machine { s26_baseband_node: true, ..Default::default() };
+        let mut root = Node::new("device-tree");
+        m.baseband(&mut root);
+        assert!(root.children.is_empty());
+
+        m.native_cellular = true;
+        m.baseband(&mut root);
+        assert_eq!(root.children.len(), 1);
+        let node = &root.children[0];
+        assert_eq!(node.name(), b"baseband");
+        assert_eq!(node.get("compatible").and_then(|p| p.str()), Some("baseband,n41"));
+        assert_eq!(node.get("imeisv").and_then(|p| p.u32()), Some(14));
+        assert_eq!(node.get("device-imei").unwrap().value, [0u8; 32]);
+        assert!(node.get("interrupt-parent").is_none());
+        assert!(node.get("config").is_none());
+
+        let mut root = Node::new("device-tree");
+        m.s26_baseband_node = false;
+        m.imei = Some("000000000000000".into());
+        m.baseband(&mut root);
+        assert_eq!(root.children.len(), 1);
+        assert_eq!(root.children[0].get("imeisv").and_then(|p| p.u32()), Some(13));
+        assert_eq!(root.children[0].get("device-imei").unwrap().value[0], b'0');
+    }
+
+    /// Off (the default): no property and the same tree, so the S24 Ultra's /product and identity hash stay as they
+    /// were. Auto and a fixed class: the property, 4 bytes without an identity tree.
+    #[test]
+    fn tree_without_identity() {
+        let off = machine(MemoryClass::Off, 6144).tree().unwrap();
+        assert_eq!(class_in(&off), None);
+        assert_eq!(identity_hash(&off), identity_hash(&machine(MemoryClass::default(), 6144).tree().unwrap()));
+        let auto = machine(MemoryClass::Auto, 6144).tree().unwrap();
+        assert_eq!(class_in(&auto), Some(6u32.to_le_bytes().to_vec()));
+        assert_ne!(identity_hash(&auto), identity_hash(&off));
+        // The kernel's window a little under 8 GiB is the 6 GB class; ram-view= (the RAM the device is said to have) wins.
+        let mut m = machine(MemoryClass::Auto, 8000);
+        assert_eq!(m.memory_class_value(None), Some((6, 4)));
+        m.view_size = 8192 * MIB;
+        assert_eq!(m.memory_class_value(None), Some((8, 4)));
+        // At most the iPhone's 12, by size.
+        assert_eq!(machine(MemoryClass::Auto, 20480).memory_class_value(None), Some((12, 4)));
+        assert_eq!(machine(MemoryClass::Fixed(16), 6144).memory_class_value(None), Some((12, 4)));
+        let fixed = machine(MemoryClass::Fixed(4), 6144).tree().unwrap();
+        assert_eq!(class_in(&fixed), Some(4u32.to_le_bytes().to_vec()));
+        assert_eq!(machine(MemoryClass::Fixed(0), 6144).memory_class_value(None), Some((0, 4)));
+    }
+
+    /// With an identity tree: off keeps its own value; auto writes the VM's class in the identity's width, at most its own.
+    #[test]
+    fn tree_with_identity() {
+        let mut m = machine(MemoryClass::Off, 4608);
+        m.identity = Some(identity(12, 4));
+        assert_eq!(class_in(&m.tree().unwrap()), Some(vec![12, 0, 0, 0]));
+        m.memory_class = MemoryClass::Auto;
+        assert_eq!(class_in(&m.tree().unwrap()), Some(vec![3, 0, 0, 0])); // 4608 MiB: the 4 GB class
+        m.identity = Some(identity(6, 1));
+        m.dram_size = 9216 * MIB;
+        assert_eq!(class_in(&m.tree().unwrap()), Some(vec![6])); // at most the identity's own 6 GB class, its 1 byte
+        m.identity = Some(identity(0, 4)); // not a class it can be bounded by: the iPhone's 12, 4 bytes
+        assert_eq!(m.memory_class_value(m.identity.as_ref().and_then(|i| i.child("product"))), Some((9, 4)));
+    }
+}
+
+#[cfg(test)]
+mod production_fuses_tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    fn base_machine() -> Machine {
+        let mut m = Machine::default();
+        m.board(2, &[DeviceKind::Block, DeviceKind::Input]);
+        m.timebase_hz = 19_200_000;
+        m.dram_base = 0x8_0000_4000;
+        m.dram_size = 4096 * MIB;
+        m.model = Some("iPhone18,2".into());
+        m.host_vector = 0x20_0010_0000;
+        m.user_va_limit = 0x7e_0000_0000;
+        m.host_page_size = 4096;
+        m
+    }
+
+    fn u32_prop(node: &Node, name: &str) -> Option<u32> {
+        let p = node.get(name)?;
+        let bytes: [u8; 4] = p.value.as_slice().try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    }
+
+    #[test]
+    fn default_dev_fuses_keeps_no_extra_root_properties() {
+        let m = base_machine();
+        assert!(!m.production_fuses);
+        let t = m.tree().unwrap();
+        let chosen = t.child("chosen").unwrap();
+        assert_eq!(u32_prop(chosen, "certificate-production-status"), Some(0));
+        assert_eq!(u32_prop(chosen, "effective-production-status-ap"), Some(0));
+        assert_eq!(u32_prop(chosen, "certificate-security-mode"), Some(1));
+        assert_eq!(u32_prop(chosen, "effective-security-mode-ap"), None);
+        assert_eq!(u32_prop(chosen, "effective-security-mode-sep"), Some(1));
+        assert!(t.get("region-info").is_none());
+        assert!(t.get("regulatory-model-number").is_none());
+        assert!(t.get("serial-number").is_none());
+        assert!(t.get("mlb-serial-number").is_none());
+    }
+
+    #[test]
+    fn opt_in_production_fuses_sets_all_five_chosen_keys_and_root_metadata() {
+        let off = base_machine();
+        let off_tree = off.tree().unwrap();
+        let mut m = base_machine();
+        assert!(!m.production_fuses);
+        m.production_fuses = true;
+        let t = m.tree().unwrap();
+        let chosen = t.child("chosen").unwrap();
+        for key in [
+            "certificate-production-status",
+            "effective-production-status-ap",
+            "certificate-security-mode",
+            "effective-security-mode-ap",
+            "effective-security-mode-sep",
+        ] {
+            assert_eq!(u32_prop(chosen, key), Some(1), "chosen/{key}");
+        }
+        assert_eq!(t.get("region-info").unwrap().value, padded32("LL/A").unwrap());
+        assert_eq!(t.get("regulatory-model-number").unwrap().value, padded32("A3257").unwrap());
+        // Never fabricates personal serial or IMEI.
+        assert!(t.get("serial-number").is_none());
+        assert!(t.get("mlb-serial-number").is_none());
+        assert!(t.child("baseband").is_none());
+        // Flipping production_fuses changes identity_hash so hosted 0084 refreshes MobileGestalt cache once.
+        assert_ne!(identity_hash(&t), identity_hash(&off_tree));
+
+        // iPhone10,6 maps to its own public regulatory model number; explicit overrides also work.
+        m.model = Some("iPhone10,6".into());
+        let t16 = m.tree().unwrap();
+        assert_eq!(t16.get("regulatory-model-number").unwrap().value, padded32("A1865").unwrap());
+
+        m.region_info = Some("HN/A".into());
+        m.regulatory_model_number = Some("A3296".into());
+        let custom = m.tree().unwrap();
+        assert_eq!(custom.get("region-info").unwrap().value, padded32("HN/A").unwrap());
+        assert_eq!(custom.get("regulatory-model-number").unwrap().value, padded32("A3296").unwrap());
+    }
+
+    #[test]
+    fn validates_region_and_regulatory_overrides() {
+        assert_eq!(padded32("LL/A").unwrap().len(), 32);
+        assert!(padded32("").is_none());
+        assert!(padded32(&"A".repeat(32)).is_none());
+        assert!(region_info_property("LL/A").is_some());
+        assert!(region_info_property("HN/A").is_some());
+        assert!(region_info_property("LL").is_none());
+        assert!(region_info_property("/A").is_none());
+        assert!(region_info_property("ll/a").is_none());
+        assert!(regulatory_model_property("A3257").is_some());
+        assert!(regulatory_model_property("B3257").is_none());
+        assert!(regulatory_model_property("A12").is_none());
+
+        let mut bad_region = base_machine();
+        bad_region.region_info = Some("bad".into());
+        assert!(bad_region.tree().is_err());
+
+        let mut bad_reg = base_machine();
+        bad_reg.regulatory_model_number = Some("Z9999".into());
+        assert!(bad_reg.tree().is_err());
+    }
 }

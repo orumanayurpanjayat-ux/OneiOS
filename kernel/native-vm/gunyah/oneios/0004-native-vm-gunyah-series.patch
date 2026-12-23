@@ -1,0 +1,35 @@
+diff --git a/kernel/device/patches/xnu-12377/series b/kernel/device/patches/xnu-12377/series
+index f7fad4d..4526f8a 100644
+--- a/kernel/device/patches/xnu-12377/series
++++ b/kernel/device/patches/xnu-12377/series
+@@ -9,9 +9,13 @@
+ #    node of the device tree must carry cluster-type.
+ ../../../../external/UniXNU-droidvm/ipados27/patches/xnu-12377/ipados27-bringup.patch
+ ../../../../external/UniXNU-droidvm/ipados27/patches/xnu-12377/native-board-launch-policy.patch
++../../../../external/UniXNU-droidvm/ipados27/patches/xnu-12377/non-apple-vcpu-park.patch
++../../../../external/UniXNU-droidvm/ipados27/patches/xnu-12377/non-apple-vcpu-start-flush.patch
++../../../../external/UniXNU-droidvm/ipados27/patches/xnu-12377/non-apple-idle-wfi.patch
+ ../../../../external/UniXNU-droidvm/ipados27/patches/xnu-12377/zzx-pmap-sync-flush.patch
+ ../../../../external/UniXNU-droidvm/ipados27/patches/xnu-12377/zzw-native-sandbox-grant-patterns.patch
+ ../../../../external/UniXNU-droidvm/ipados27/patches/xnu-12377/source-storage-start.patch
++../../../../external/UniXNU-droidvm/ipados27/patches/xnu-12377/non-apple-sigp-recover.patch
+ ../../../../external/UniXNU-droidvm/ipados27/patches/xnu-12377/droidvm-amp.patch
+ ../../../../external/UniXNU-droidvm/ipados27/patches/xnu-12377/droidvm-native4k-once.patch
+ ../../../../external/UniXNU-droidvm/ipados27/patches/xnu-12377/droidvm-pressure-pageable.patch
+@@ -32,5 +36,16 @@
+ #
+ # 3. OneiOS's own (this directory).
+ oneios-stock-clang-ptrauth.patch
++oneos-gunyah-stock-clang-blocks.patch
++oneos-gunyah-shared-region-8g.patch
+ oneios-no-apple-iig.patch
+ oneios-board-start.patch
++oneos-gunyah-phase5b.patch
++oneos-gunyah-pl011-serial.patch
++oneos-gunyah-gpu-addon.patch
++oneos-gunyah-cpu-opt.patch
++oneos-gunyah-bootstrap-34p.patch
++oneos-gunyah-malloc-reclaim.patch
++oneos-gunyah-display-power-request.patch
++oneos-gunyah-rotation-pref.patch
++oneos-gunyah-bluetoothd-env.patch

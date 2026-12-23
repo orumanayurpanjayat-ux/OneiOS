@@ -42,7 +42,9 @@ fn ascii(bytes: &[u8]) -> String {
 pub fn cmd_aea_info(path: &str) -> Result<String, Fail> {
     use std::io::Read;
     let mut head = Vec::new();
-    std::fs::File::open(path).and_then(|f| f.take(1 << 16).read_to_end(&mut head)).map_err(|e| crash!("{}", py::os_error(&e, path)))?;
+    std::fs::File::open(path)
+        .and_then(|f| f.take(1 << 16).read_to_end(&mut head))
+        .map_err(|e| crash!("{}", py::os_error(&e, path)))?;
     let (profile, fields) = aea_info(&head)?;
     let mut out = format!("profile {profile}\n");
     for (key, value) in &fields {

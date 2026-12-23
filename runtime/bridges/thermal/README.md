@@ -28,15 +28,16 @@ are 50-60 C above it. This bridge does, inside xnuhost only.
 
 | Reading | Node | Note |
 |---|---|---|
-| cpu | the hottest genuine `cpu-*` / `cpuss-*` temperature zone of `/sys/class/thermal` | millidegrees; an off sensor (-273 C) is skipped; `cpu-hw-trip-*` hardware trip pseudo-zones are excluded |
+| cpu | the hottest genuine `cpu-*`, `cpuss-*`, or Exynos `CPUCL0` / `CPUCL1` / `CPUCL2` temperature zone of `/sys/class/thermal` | millidegrees; an off sensor (-273 C) is skipped; `cpu-hw-trip-*` hardware trip pseudo-zones are excluded |
 | gpu | the hottest `gpuss-*` zone | |
-| ddr, xo | `ddr`, `xo-therm` | |
+| ddr, xo | `ddr` (Exynos: `MIF`), `xo-therm` | |
 | soc | the hottest of cpu, gpu, ddr, with the zone's name | |
 | ap (board) | `/sys/class/sec/sec-ap-thermistor/temperature` | tenths; Samsung's board thermistor by the SoC |
 | battery | `/sys/class/power_supply/battery/temp` | tenths |
 | lrp (case) | `/sys/class/power_supply/battery/lrp` | tenths. Samsung's charger limits current by it from 37-39 C with the screen on and acts again at 46 C (the phone's device tree: `battery,temp_table_LRP_NORMAL` 390/380/380/370, `battery,mix_v2_lrp_cond` 460). Taken as the case temperature [inference]; `ap` when there is no `lrp` |
 
 Read every 5 s from xnuhost's start (about 40 files), whether or not iOS listens.
+The [native S25 Ultra policy](#native-s25-ultra-background-work) uses a 1 s interval.
 
 ### The two backends of the sensors (hw-backend-thermal, 2026-11-15)
 
@@ -49,10 +50,14 @@ Only the sensors differ: the levels, the hysteresis, xnuhost's step and the load
 - **treble**: the thermal HAL `android.hardware.thermal.IThermal/default` by name from servicemanager (`hal/`),
   one `getTemperatures()` (code 3 of the frozen `IThermal.aidl`) per reading. `thermal::from_hal`: cpu and gpu the
   hottest of their `TemperatureType`, soc the hottest of CPU, GPU and SOC (its name in `soc_zone`), battery, and the
-  case = the hottest SKIN (the HAL's own skin sensor, where samsung takes Samsung's `lrp`). ddr, xo, ap and lrp are
-  unknown. Values below -40 C or above 200 C (an off sensor) are skipped.
-- Not registered, or no temperature at the open: `hw: thermal: treble: missing: ...; the bridge stays off`, or the
-  files with `hw-backend-fallback=1`. A HAL that stops answering: one line, the readings unknown until it answers
+  case = the hottest SKIN (the HAL's own skin sensor, where samsung takes Samsung's `lrp`). A type the HAL leaves out
+  keeps the files' reading for skin (`lrp`/`ap`, or a generic Treble skin thermal zone on non-Samsung devices) and
+  battery, and the open line says which answered (`(lrp)`, `(ap thermistor)`, or `(skin zone)` in place of `(SKIN)`).
+  ddr, xo, ap and lrp are unknown unless supplemented. Values below -40 C or above 200 C (an off sensor) are skipped.
+- Not registered, or no temperature at the open: `hw: thermal: treble: missing: ...; the bridge stays off`, or with
+  `hw-backend-fallback=1` the Samsung files on Samsung hosts and multi-SoC `TrebleZones` (`hw::treble::classify_thermal_zone`,
+  covering Qualcomm, Exynos, MediaTek, Google Tensor, and generic Linux thermal zones with kernel `trip_point_*` medians)
+  on non-Samsung hosts (`docs/treble.md`). A HAL that stops answering: one line, the readings unknown until it answers
   (each reading then counts as a missing file does).
 
 `thermalctl` (no argument) reads `ONEIOS_HW_BACKEND`, `ONEIOS_HW_BACKEND_THERMAL`, `ONEIOS_HW_FALLBACK` and prints
@@ -167,6 +172,28 @@ pin at steps 0-2). Not run on the phone. Only xnuhost's own threads and its task
 the process is written, so a SIGKILL leaves nothing to restore. No cpufreq or devfreq node, nothing under `/sys/power`.
 `ONEIOS_THERMAL_CAP=0` in xnuhost's environment: the level is still sent to iOS, the step stays 0.
 
+**The cap's dwell (`thermal-cap-dwell-ms`, 2026-12-03):** the S24 Ultra rides its 48-50 C SLEEPING threshold under a
+load that does not end: the step in at 50.0 C pins the vCPUs to the E cores and the slow P domain (SoC 95 -> 61 C in
+one poll), out again under 48.0 C (the hysteresis), the workload crowded back on the cores it lost and the case at
+50.0 C within 30-60 s — 15 SLEEPING-in and 12 out across the 2026-12-03 sessions, periods of 60-90 s. Each toggle
+goes through `thermal_step`: `CpuPlan::cap`, a bump of the place epoch, and a `sched_setaffinity` per vCPU, and the
+crowding the step is meant to relieve is itself reload each time it flips. `thermal-cap-dwell-ms=MILLISECONDS` (also
+`ONEIOS_THERMAL_CAP_DWELL_MS`; 0, the default: today's behaviour) holds the last applied step until it has stood
+`MILLISECONDS` — a raise applies at once, a drop waits; iOS still sees every level at once (only the host's own step
+is held, `dwell_cap` in `mod.rs`, applied in `session.rs`'s worker before the listeners). 120000-180000 (4-6
+polls at the 5 s poll) is the starting point for an A/B. The open line names it (`; the cap's dwell N ms
+(thermal-cap-dwell-ms)`). Tests: `cargo test -p onebridges thermal::tests::dwell_cap_zero_is_today` and
+`...::dwell_cap_holds_a_drop_until_it_has_stood`. Not run on the phone.
+
+**`thermal-cap-uclamp-max` vCPU ceiling fix (2026-12-06):** in S24 Ultra boot11 (`thermal-cap-uclamp-max=448`),
+`thermal_step` passed `UTIL_CLAMP_MAX` alone to `sched_setattr(2)` on vCPU threads; Linux returns `EINVAL` whenever the
+thread's current `uclamp.min` exceeds the requested `uclamp.max`, so 7 of 8 vCPU threads rejected the ceiling
+(`uclamp.max 448 on 1 vCPU threads`). `thermal_step` (`runtime/xnuhost/src/session/bridges.rs`) now lowers `uclamp.min`
+and `uclamp.max` atomically (`UTIL_CLAMP_MIN | UTIL_CLAMP_MAX` with `lo <= hi` bucket-aligned so `quantize_uclamp` never
+rounds above `hi`), clamps `v.ui_clamp`, `cpufreq_apply`, `vcpu_uclamp`, and late-starting vCPU threads in `place(0,
+vcpu)` to `THERMAL_UCLAMP_MAX`, and lifts with `UTIL_CLAMP_MAX` alone before restoring `THERMAL_UCLAMP_MAX = 1024`.
+Host-tested (`cargo test -p xnuhost --lib session::bridges::tests::thermal_ceiling_uclamp_helpers`); awaiting phone boot.
+
 Log lines (xnuhost's log): `thermal: on: 29 zones; case 31.9 C (lrp), SoC 37.4 C (cpu-2-1-1), battery 29.2 C; nominal;
 read every 5000 ms`, then `thermal: heavy (was moderate; by case): ...` at each new level and `thermal: step 2 (sleeping): P
 vCPUs on host CPUs 0x63` (and `thermal: step 0 (...): ... (all of their kind)` when it lifts) at each new step: since 2026-11-15 only with the case or the cell at 50 C.
@@ -181,8 +208,7 @@ From named files only, read by the bridge's worker (`HostLoad::read`, `HostLoad:
 `/proc/stat`'s `cpu` line (busy = all ticks less idle and iowait; sys, user + nice, irq + softirq) and its `cpuN`
 count, `/proc/vmstat`'s `pswpin`/`pswpout` (pages swapped in and out per second, as KiB: on the phone that is zram
 compressing and decompressing, much of it the guest's RAM), `/proc/self/stat`'s utime + stime (xnuhost itself, its
-task processes not included), and `power_supply/battery/temp`, `current_now` (as the phone gives it: Samsung's is mA,
-positive while charging) and `status`, with the case and SoC readings this bridge already has. Percentages are of one
+task processes not included), and `power_supply/battery/temp`, `current_now` (normalized to mA, preserving the sign) and `status`, with the case and SoC readings this bridge already has. Percentages are of one
 CPU, as top shows them (all eight busy = 800). A part that cannot be read says `-`. Read only; nothing is written.
 How to read it: high `swap` with high `sys` is the host swapping the guest's RAM (the memory fix is another agent's,
 `ram=` held fixed); `xnuhost` far below `host CPU` is other processes (the display helper, surfaceflinger, KGSL's
@@ -225,7 +251,7 @@ limits parser, each rule and its hysteresis, the steps' CPUs and pins on the S24
 sysfs reader on a fake tree (an off zone, no `lrp`), the base S25's five thermistors (ap, cf, lp, pa, wf; only ap is a
 reading, `lrp` wins for the case, an off sensor is missing; NoNameBuilder/OneiOS), the kernel's trips (the S25 Ultra's
 zones: a 135 C placeholder, 105, 118 and 125 C hot; the median, the start line with and without `soc_trips`), the trips
-rule and the N-reading window (the S25 Ultra's session 2 replayed), the worker's two listeners, and the guest header's
+rule and the N-reading window (the S25 Ultra's session 2 replayed), the worker's listeners, and the guest header's
 `OB_THERMAL_*` numbers. History of the C test: 158 checks on
 2026-11-22 (the test files are written whole and renamed: a truncated `lrp` read as missing made `test_worker` (now `worker`) fail
 about 1 run in 6). 99 with the merge of hw-backend (79 on fix-ram-locked's own, 2026-11-15: the step at the case or the cell at 50 C only, none at "heavy" or for
@@ -245,5 +271,65 @@ thermalctl top -i 10        # in a session: xnuhost's busiest threads and the bu
 ```
 
 "CPU% phone" is all eight cores (800 = all busy), "xnuhost" its own threads, "session" every process in xnuhost's mount
-namespace (iOS's processes). "battery mA" is `current_now` as the phone gives it: on USB power it is the battery's net
-current, not the phone's draw.
+namespace (iOS's processes). "battery mA" is the battery’s net current, not the phone’s draw on USB power. Like the periodic runtime log, it uses
+the battery bridge’s sticky µA detection or the `ONEIOS_BATTERY_CURRENT_UNIT=u|m` override.
+
+### S25 Ultra load accounting
+
+Environment-backed sessions on SM-S938 or pa3q read process CPU deltas at the existing load interval.
+SM8750 alone does not select this path. The `processes:` line separates xnuhost, descendants of the hosted
+task factory, helpers, kernel workers and other host programs. A native session without that factory cannot
+attribute guest CPU by hosted task PID. The `busy threads:` line samples threads of busy processes across
+intervals. PID and start time identify a process even when a worker changes its name.
+
+The clocks line adds `ceiling now N MHz` when a readable policy limit is below 95% of its maximum.
+This reports the combined cpufreq limit without attributing it to a specific governor or changing it.
+Host fixtures cover profile selection, process grouping, thread deltas, clock
+limits and missing files. Native phone validation is pending.
+
+### Native S25 Ultra background work
+
+On SM-S938 or pa3q, iKernel requests 1 s sensor readings on the existing worker.
+Its optional `on_sample` listener runs outside the thermal lock on every reading.
+It can bring newly started daemons under background backoff while the SoC stays
+hot, even when the guest pressure level holds steady. The ordinary `on_report`
+listener still runs on pressure changes and every 30 s. The periodic sensor
+log retains its 5 s spacing.
+
+At SoC heavy pressure (95 °C by default), xnuhost requires 1 s of sustained
+heavy pressure before applying `uclamp.max=192` to eligible background
+threads, refreshes new threads every 5 s while hot, and holds the clamp across
+a 5 s cooldown before releasing so transient spikes do not oscillate; trapping
+pressure remains immediate and descendant `/proc` scans run on a dedicated
+backoff worker thread off the thermal loop. Foreground media, Now Playing,
+widget, camera and audio processes (`MediaRemoteUI`, `mediaremoted`,
+`WidgetRenderer_`, `chronod`, `MobileSafari`, `com.apple.WebKi`,
+`cameracaptured`, `Camera`, `coreaudiod`, `avconferenced`) are excluded from
+background clamps. The guest pressure thresholds, kernel trips and GPU clocks
+are unchanged. All native profiles retain any tighter pre-existing scheduler
+ceiling and restore the previous value when pressure eases. Backoff adopts
+an external change to a thread's ceiling as its new baseline.
+
+An explicit `ONEIOS_THERMAL_SOC`, `ONEIOS_THERMAL_SOC_TRIPS`
+or `ONEIOS_THERMAL_SOC_SAMPLES` retains the ordinary 5 s interval and
+backoff policy. `ONEIOS_THERMAL_BG_CAP=0` still disables background backoff.
+See [native thermal reporting](../../../docs/booter.md#native-thermal-and-network-reporting)
+for the incident and verification.
+
+### Native S24 Ultra enclosure warning
+
+On SM-S928, native iKernel reports heavy pressure when the SoC alone
+reaches the trapping level and both case and battery sensors are readable.
+A case or battery trapping event is reported immediately, even if the SoC
+already raised the host level. Missing readings or an explicit
+`ONEIOS_THERMAL_SOC` retain the aggregate level. The raw log, background
+backoff, emergency cap and kernel thermal controls are unchanged.
+
+Host tests cover the warning transitions. Boot 48 ran this build on SM-S928B.
+Its initial heavy report at a 42.3 °C case and 95.0 °C SoC did not exercise
+the SoC-only trapping threshold.
+
+For short frame benchmarks the worker emits `thermal: sample-ms` with
+the monotonic observation time, case and SoC in degrees Celsius. It uses
+the existing sensor pass at most once every five seconds. A dash means
+the reading was unavailable. Spikes between readings may be missed.

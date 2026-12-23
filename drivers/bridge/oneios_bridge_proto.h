@@ -24,7 +24,21 @@ struct ob_header {
   uint32_t length;                       // payload bytes after the header
 };
 
-enum { OB_CH_CONTROL = 0, OB_CH_HAPTIC = 1, OB_CH_HCI = 2, OB_CH_CAMERA = 3, OB_CH_BRIGHTNESS = 4, OB_CH_BATTERY = 5, OB_CH_THERMAL = 6, OB_CH_COUNT = 7 };
+enum { OB_CH_CONTROL = 0, OB_CH_HAPTIC = 1, OB_CH_HCI = 2, OB_CH_CAMERA = 3, OB_CH_BRIGHTNESS = 4, OB_CH_BATTERY = 5, OB_CH_THERMAL = 6, OB_CH_KEYSTORE = 7, OB_CH_OSLOG = 8, OB_CH_BASEBAND = 9, OB_CH_COUNT = 10 };
+
+// ---- Android KeyMint keystore ---------------------------------------------------------------
+// The payload is the helper's complete seqpacket. Channel availability comes from HELLO.
+enum { OB_KEYSTORE_REQUEST = 1, OB_KEYSTORE_REPLY = 2 };
+enum { OB_KS_WRAP = 1, OB_KS_UNWRAP = 2 };
+enum { OB_KS_OK = 0, OB_KS_INVALID = 1, OB_KS_FAILED = 2 };
+enum { OB_KS_OVERHEAD = 36, OB_KS_MAX_PAYLOAD = 548 };
+struct ob_keystore_header {
+    uint64_t id;
+    uint16_t code;                 // operation in a request, status in a reply
+    uint8_t scope;                 // low five class bits
+    uint8_t reserved;              // zero
+    uint32_t length;
+};
 
 // ---- control ----------------------------------------------------------------------------------
 // guest -> host OB_CTL_HELLO { u32 version }; host -> guest OB_CTL_HELLO { u32 version, u32 channels }
@@ -72,6 +86,8 @@ enum {
   OB_BRIGHT_STATE = 3,                   // host -> guest: struct ob_bright_state
   OB_BRIGHT_ALS = 4,                     // host -> guest: struct ob_bright_als, when the light changes and every 2 s
   OB_BRIGHT_POWER = 5,                   // guest -> host: struct ob_bright_power, iOS's display on or off (its framebuffer's power request)
+  // 6 (OB_BRIGHT_PROXIMITY) and 7 (OB_BRIGHT_PRESSURE), host -> guest, are #defines with their payloads in
+  // drivers/brightness/oneios_als_hid.h (an enum entry here would clash with those macros); Rust: proto/bridge.rs.
 };
 enum { OB_BRIGHT_LINEAR = 1u };          // ob_bright_set.flags: the level is a fraction of the light, not of the slider
 enum { OB_BRIGHT_HAS_PANEL = 1u, OB_BRIGHT_HAS_ALS = 2u };      // ob_bright_state.flags
@@ -130,4 +146,39 @@ struct ob_thermal_state {
                                          // 2 on the slowest P cores and the E cores, 3 on the E cores only
   int32_t  case_temp, soc, cpu, gpu, ddr, xo, board, battery;   // tenths of a degree C, or OB_THERMAL_UNKNOWN
 };
+
+// ---- live os_log (guest -> host only: /dev/oneios-oslog in OneiOSBridge.c) --------------------
+// Raw UTF-8 line chunks written by the root-only guest helper (oneios-oslog); the host writes
+// them to its live oslog sink. Each frame stays safely under OB_MAX_PAYLOAD (4088 bytes).
+enum { OB_OSLOG_DATA = 1 };
+enum { OB_OSLOG_MAX_CHUNK = 3840 };
+// ---- baseband (drivers/baseband, runtime/bridges/baseband) ------------------------------------
+// The guest's AppleBaseband* services carry CommCenter's baseband interfaces over this channel. Every message names an
+// interface by libPCITransport's PCITransportInterface number (OB_BB_IF_*); the bytes of qmux1 and qmux2 are whole QMUX
+// frames (0x01 | u16 length | flags | service | client id | QMI SDU), one frame per message; any other interface is
+// opened and closed but carries nothing yet. The guest checks bit OB_CH_BASEBAND of the hello's channels before it
+// publishes anything: the host must not set it until the matching backend is active.
+enum {
+  OB_BB_OPEN = 1,                        // guest -> host: struct ob_bb_if; the host answers OB_BB_STATE (link up)
+  OB_BB_CLOSE = 2,                       // guest -> host: struct ob_bb_if
+  OB_BB_DATA = 3,                        // both ways: struct ob_bb_if, then the bytes of one frame
+  OB_BB_STATE = 4,                       // host -> guest: struct ob_bb_state, after an OPEN and when the modem changes
+  OB_BB_QUERY = 5,                       // guest -> host: no payload; the host answers OB_BB_STATE
+  OB_BB_PACKET = 6,                      // both ways: struct ob_bb_packet, then one IP packet of the data interface pdp_ip<unit>
+};
+enum {                                   // PCITransportInterface (libPCITransport's table, 24A446)
+  OB_BB_IF_PBL = 0, OB_BB_IF_SAHARA = 1, OB_BB_IF_DIAG = 2, OB_BB_IF_REFS = 3, OB_BB_IF_QMUX1 = 4, OB_BB_IF_QMUX2 = 5,
+  OB_BB_IF_ROM = 6, OB_BB_IF_BOOT = 7, OB_BB_IF_ARI = 8, OB_BB_IF_TRACE = 9, OB_BB_IF_AT = 10, OB_BB_IF_DPL = 11,
+  OB_BB_IF_MEDIACTL = 12, OB_BB_IF_VCOM = 13, OB_BB_IF_GNSS = 14, OB_BB_IF_QDSS = 15, OB_BB_IF_TIMESYNC = 17,
+  OB_BB_IF_BOOT_LOGGER = 22,
+};
+enum { OB_BB_LINK_DOWN = 0, OB_BB_LINK_UP = 1 };
+enum { OB_BB_STAGE_DOWN = 0, OB_BB_STAGE_AMSS = 3 };     // ob_bb_state.stage: what the control service's `bootstage` says
+struct ob_bb_if { uint32_t iface; };
+struct ob_bb_state { uint32_t link, stage; };
+#define OB_BB_MAX_FRAME (OB_MAX_PAYLOAD - sizeof(struct ob_bb_if))
+// The data interfaces: CommCenter's packet context N sends and receives on pdp_ipN (raw IPv4 / IPv6 packets, no link header).
+struct ob_bb_packet { uint32_t unit; };
+#define OB_BB_DATA_UNITS 10u
+#define OB_BB_MAX_PACKET (OB_MAX_PAYLOAD - sizeof(struct ob_bb_packet))
 #endif

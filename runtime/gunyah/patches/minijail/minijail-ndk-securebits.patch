@@ -1,0 +1,11 @@
+--- a/system.c
++++ b/system.c
+@@ -73,7 +73,7 @@
+  * When this is detected, remove the new bits and try the prctl call again.
+  */
+ #if defined(__ANDROID__)
+-_Static_assert(SECURE_ALL_BITS == 0x555, "SECURE_ALL_BITS == 0x555.");
++_Static_assert(SECURE_ALL_BITS == 0x55 || SECURE_ALL_BITS == 0x555, "SECURE_ALL_BITS == 0x55 or 0x555.");
+ #endif
+ 
+ #define SECURE_BITS_6_14                                                       \

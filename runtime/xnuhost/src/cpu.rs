@@ -20,6 +20,44 @@ use xnuhost_abi::{XhCpu, XhFrame, XhUpcalls};
 
 pub use crate::config::MAX_CPUS;
 
+static TIMEBASE_NUM: AtomicU32 = AtomicU32::new(1);
+static TIMEBASE_DEN: AtomicU32 = AtomicU32::new(1);
+
+/// Records the guest virtual timebase scale `(num, den)` (`droidvm-timebase-hz / CNTFRQ_EL0`).
+pub fn set_timebase_scale(num: u32, den: u32) {
+    let (n, d) = if num != 0 && den != 0 { (num, den) } else { (1, 1) };
+    TIMEBASE_NUM.store(n, Relaxed);
+    TIMEBASE_DEN.store(d, Relaxed);
+}
+
+/// Active virtual timebase scale `(num, den)`.
+pub fn timebase_scale() -> (u32, u32) {
+    (TIMEBASE_NUM.load(Relaxed), TIMEBASE_DEN.load(Relaxed))
+}
+
+/// Scales a raw host counter value into guest `mach_absolute_time` ticks (matching `timebase_from_counter`).
+#[inline]
+pub fn scale_counter(c: u64, num: u32, den: u32) -> u64 {
+    if num == den || den == 0 {
+        return c;
+    }
+    let (num, den) = (u64::from(num), u64::from(den));
+    (c / den).wrapping_mul(num).wrapping_add((c % den).wrapping_mul(num) / den)
+}
+
+/// Current host counter scaled to the guest's `mach_absolute_time` rate (for HID scan timestamps).
+#[inline]
+pub fn guest_counter() -> u64 {
+    let (num, den) = timebase_scale();
+    scale_counter(counter(), num, den)
+}
+
+/// Effective guest timebase frequency in Hz for a host counter frequency `host_hz`.
+pub fn guest_timebase_hz(host_hz: u64) -> u64 {
+    let (num, den) = timebase_scale();
+    scale_counter(host_hz, num, den)
+}
+
 /// `struct xh_cpu` with every field an atomic: the kernel, the signal handlers and other vCPUs read and write it at
 /// once. The same layout as [`XhCpu`] (checked below); the kernel gets a `*mut XhCpu` to it.
 #[repr(C)]
@@ -148,6 +186,11 @@ pub struct Vcpu {
     /// timer-coalesce: the deadline the host timer was last armed for, 0 when it is not armed or has fired (its signal
     /// clears it first). Written on the vCPU's own thread only (timer_set and the timer signal).
     pub timer_host_at: AtomicU64,
+    /// Same-thread exclusion between `timer_set` and its asynchronous `SIG_TIMER` handler (`YMGPwcca/OneiOS` 96372fd7):
+    /// while `timer_programming` is true, `SIG_TIMER` records `timer_signal_pending` and returns so `timer_set` drains
+    /// it once guest and host deadline state are consistent.
+    timer_programming: AtomicBool,
+    timer_signal_pending: AtomicBool,
     /// 1 while in cpu_idle
     pub idle: AtomicU32,
     pub sys: SysregState,
@@ -163,6 +206,18 @@ pub struct Vcpu {
     pub run_kicked_at: AtomicU64,
     /// The uclamp.min this vCPU's own thread carries ([`own_uclamp`], set on that thread only; 0 = Linux's default).
     pub own_uclamp: AtomicU32,
+    /// Counter tick when `own_uclamp` was last raised or refreshed during active execution (2 ms downward hysteresis).
+    pub own_uclamp_at: AtomicU64,
+    /// cpu-ui-hold-ms (fix/120fps-latency): the last interactive (realtime/UI) turn's clamp, held by [`idle_clamp`]
+    /// until this counter tick (0: expired) so the next beat's work does not start on a cold host core.
+    pub ui_until: AtomicU64,
+    /// The clamp held over that window ([`stamp_ui_turn`]).
+    pub ui_clamp: AtomicU32,
+    /// The previous flush's probe sample. Written only while the probe is on.
+    gap_wall: AtomicU64,
+    gap_busy: AtomicU64,
+    gap_idle: AtomicU64,
+    gap_wait_ns: AtomicU64,
     /// b'E' or b'P' as the CPU plan made it (0: no plan), for the perf lines.
     pub kind: AtomicU8,
     pub perf: Perf,
@@ -184,6 +239,8 @@ impl Vcpu {
             timer_armed: AtomicBool::new(false),
             timer_deadline: AtomicU64::new(0),
             timer_host_at: AtomicU64::new(0),
+            timer_programming: AtomicBool::new(false),
+            timer_signal_pending: AtomicBool::new(false),
             idle: AtomicU32::new(0),
             sys: SysregState::new(),
             stat: CpuStats::new(),
@@ -193,6 +250,13 @@ impl Vcpu {
             run_seq: AtomicU64::new(0),
             run_kicked_at: AtomicU64::new(0),
             own_uclamp: AtomicU32::new(0),
+            own_uclamp_at: AtomicU64::new(0),
+            ui_until: AtomicU64::new(0),
+            ui_clamp: AtomicU32::new(0),
+            gap_wall: AtomicU64::new(0),
+            gap_busy: AtomicU64::new(0),
+            gap_idle: AtomicU64::new(0),
+            gap_wait_ns: AtomicU64::new(0),
             kind: AtomicU8::new(0),
             perf: Perf::new(),
         }
@@ -291,16 +355,63 @@ impl Upcalls {
 /// Puts a Linux thread (0 = the caller) on the host CPUs of a vCPU. Called by each vCPU thread for itself and for
 /// the iOS thread a vCPU runs, when that vCPU changes.
 pub type PlaceFn = fn(tid: i32, vcpu: usize);
+/// Returns the host CPU affinity bitmask currently assigned to `vcpu` (0 when unknown / no plan). Used by `task.rs`
+/// to skip redundant `sched_setaffinity` syscalls when an iOS thread moves between vCPUs sharing the same cluster mask
+/// and to detect multi-core masks for bounded adaptive hand-off spinning.
+pub type PlaceMaskFn = fn(vcpu: usize) -> u64;
 /// The guest's cpufreq request for a vCPU as a utilisation clamp (uclamp.min, 0-1024; DroidVMCpufreq's SET_PERF).
 /// thread_run gives the iOS thread it releases [`release_floor`] of it: the vCPU thread itself waits while user code
 /// runs, so a clamp on it alone never reached iOS's own code (host-overhead, 2026-11-15).
 pub type UclampFn = fn(vcpu: usize) -> u32;
 
 static PLACE: AtomicUsize = AtomicUsize::new(0);
+static PLACE_MASK: AtomicUsize = AtomicUsize::new(0);
 static UCLAMP: AtomicUsize = AtomicUsize::new(0);
 /// drm2kgsl's vCPU clamp while a constrained queue animates (its patch 0008 calls drm2kgsl_vcpu_uclamp): 0 = none.
 /// Only [`release_floor`] reads it: the frame's threads get it at their release, nothing else (2026-11-23).
 pub static GPU_VCPU_BOOST: AtomicU32 = AtomicU32::new(0);
+
+/// The uclamp.max every iOS thread gets at its release (1024: no ceiling, the default). Only the thermal step of
+/// `thermal-cap-uclamp-max` (session/bridges.rs `thermal_step`, opt-in) lowers it, while the case or the cell is at its
+/// critical temperature, in place of narrowing the vCPUs to fewer host cores: in the 2026-12-05 session (S24 Ultra) the
+/// cores step put eight vCPUs and the iOS threads they run on four cores (0x63) and the guest all but stopped for each
+/// 30 s step, six times in 13 minutes (`perf:` task traps 47000/s -> 5500/s; `perf: cpuN: ... 86-95% kernel, 3-8% an
+/// iOS thread's turn, waited for a host CPU 51-59%`; iOS's 10 s `oneios-cpu-sys` lines 17-25 s apart; Safari's video
+/// `dfrm to Demt ... max 1478575 us`): vCPUs spinning in XNU on locks held by vCPUs the host had preempted.
+pub static THERMAL_UCLAMP_MAX: AtomicU32 = AtomicU32::new(1024);
+
+/// `thermal-cap-uclamp-max=N` (`ONEIOS_THERMAL_CAP_UCLAMP_MAX`): the step's ceiling, 1..=1023; anything else (0, unset,
+/// 1024 or more, not a number) is 0: the step narrows the cores as before.
+pub fn parse_thermal_ceiling(text: &str) -> u32 {
+    match text.trim().parse::<u32>() {
+        Ok(n) if (1..1024).contains(&n) => n,
+        _ => 0,
+    }
+}
+
+/// The uclamp.max for thermal step `cap` under `thermal-cap-uclamp-max=ceiling`: None with no ceiling (0: the cores
+/// step, as before), else the ceiling while a step stands and 1024 (none) at step 0.
+#[inline]
+pub const fn thermal_ceiling(cap: u32, ceiling: u32) -> Option<u32> {
+    if ceiling == 0 || ceiling >= 1024 {
+        None
+    } else if cap != 0 {
+        Some(ceiling)
+    } else {
+        Some(1024)
+    }
+}
+
+/// An iOS thread's (uclamp.min, uclamp.max) at its release: `lo` never above `hi` (sched_setattr refuses a pair with
+/// its min above its max, EINVAL, and the thread would keep its old clamp).
+#[inline]
+pub const fn thread_clamp(lo: u32, hi: u32) -> (u32, u32) {
+    if lo > hi {
+        (hi, hi)
+    } else {
+        (lo, hi)
+    }
+}
 
 /// The uclamp.min an iOS thread gets at its release, and its vCPU's thread with it (the kernel's work after the
 /// thread's trap is done for it): `hint` the kernel's perf_hint (0075), `request` its vCPU's request ([`UclampFn`]),
@@ -392,15 +503,67 @@ pub const fn hint_class(hint: u32) -> usize {
     }
 }
 
+/// Quantizes a requested `uclamp.min` (`0..=1024`) to 64-unit buckets (Linux's `UCLAMP_BUCKETS = 20` has ~51-unit
+/// buckets). Preserves `0` and `1024` exactly, rounds non-zero values up so floors are never weakened, and eliminates
+/// redundant `sched_setattr` syscalls when XNU's cpufreq oscillates within a single scheduler bucket.
+#[inline]
+pub const fn quantize_uclamp(lo: u32) -> u32 {
+    if lo == 0 {
+        0
+    } else if lo >= 1024 {
+        1024
+    } else {
+        let q = (lo + 63) & !63;
+        if q > 1024 {
+            1024
+        } else {
+            q
+        }
+    }
+}
+
+/// Whether an active (non-idle) vCPU thread carrying `cur` should issue `sched_setattr` for quantized `want`:
+/// upward changes apply immediately; downward changes are held for `hold_ticks` (~2 ms) so alternating UI/default
+/// thread dispatches do not thrash `sched_setattr` every 50 us (`idle()` still drops to `0` immediately).
+#[inline]
+pub const fn should_apply_own_uclamp(cur: u32, want: u32, elapsed_ticks: u64, hold_ticks: u64) -> bool {
+    if want == cur {
+        false
+    } else if want > cur {
+        true
+    } else {
+        elapsed_ticks >= hold_ticks
+    }
+}
+
+/// The Galaxy S25 Ultra keeps an existing UI floor through WFI but does not restore one that was already dropped.
+pub static IDLE_UCLAMP_NO_BOOST: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn idle_uclamp_target(quantized: u32, current: u32, no_boost: bool) -> u32 {
+    if no_boost {
+        quantized.min(current)
+    } else {
+        quantized
+    }
+}
+
 /// Sets the uclamp.min of vCPU `v`'s own thread (call it on that thread) when it differs from what the thread carries:
-/// the floor of the work it does now. thread_run gives it the floor of the iOS thread it releases, [`idle`] 0, the guest's
-/// cpufreq request its value. One sched_setattr per change, none otherwise (perf: `vCPU threads N`).
+/// the floor of the work it does now. [`idle`] clears it to 0 immediately; active execution uses
+/// [`own_uclamp_active`] to coalesce fine-grained cpufreq jitter and rapid UI/default dispatch alternation.
 pub fn own_uclamp(v: &Vcpu, lo: u32) {
+    set_own_uclamp(v, lo, false);
+}
+
+fn set_own_uclamp(v: &Vcpu, lo: u32, idle: bool) {
     if UCLAMP_ALL.load(Relaxed) {
         return; // uclamp-rule=all: the cpufreq device and drm2kgsl set the vCPU thread's clamp, as before 03d85ac
     }
-    let lo = lo.min(1024);
-    if v.own_uclamp.load(Relaxed) == lo {
+    let hi = THERMAL_UCLAMP_MAX.load(Relaxed);
+    let (clamped, _) = thread_clamp(lo, hi);
+    let current = v.own_uclamp.load(Relaxed);
+    let lo = idle_uclamp_target(quantize_uclamp(clamped).min(hi), current, idle && IDLE_UCLAMP_NO_BOOST.load(Relaxed));
+    if current == lo {
         return;
     }
     // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN: the policy stays SCHED_OTHER. A host without uclamp (ENOSYS,
@@ -411,11 +574,144 @@ pub fn own_uclamp(v: &Vcpu, lo: u32) {
     v.perf.count(crate::perf::Count::VcpuUclampSets, 1);
 }
 
+/// Active-execution variant of [`own_uclamp`]: quantizes `lo` to 64-unit buckets, applies upward changes immediately,
+/// and holds downward drops for 2 ms (`counter_hz / 500`) so rapid context switches between UI and default/background
+/// threads do not hammer `sched_setattr`.
+pub fn own_uclamp_active(v: &Vcpu, lo: u32, now_ticks: u64) {
+    if UCLAMP_ALL.load(Relaxed) {
+        return;
+    }
+    let hi = THERMAL_UCLAMP_MAX.load(Relaxed);
+    let (clamped, _) = thread_clamp(lo, hi);
+    let want = quantize_uclamp(clamped).min(hi);
+    let cur = v.own_uclamp.load(Relaxed);
+    if want == cur {
+        if want != 0 {
+            v.own_uclamp_at.store(now_ticks, Relaxed);
+        }
+        return;
+    }
+    let hold_ticks = counter_hz() / 500; // 2 ms
+    let elapsed = now_ticks.saturating_sub(v.own_uclamp_at.load(Relaxed));
+    if !should_apply_own_uclamp(cur, want, elapsed, hold_ticks) {
+        return;
+    }
+    own_uclamp(v, want);
+    v.own_uclamp_at.store(now_ticks, Relaxed);
+}
+
+/// cpu-ui-hold-ms in counter ticks. The session sets this before starting vCPUs.
+pub static UI_HOLD_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// What cpu-ui-hold-ms gives an idle vCPU's thread at `now` (`config.rs`'s switch): the clamp of its last interactive
+/// turn ([`stamp_ui_turn`]) while the hold lasts, else 0 as before. Pure apart from the loads.
+#[inline]
+pub fn idle_clamp(v: &Vcpu, now: u64) -> u32 {
+    if now < v.ui_until.load(Relaxed) {
+        v.ui_clamp.load(Relaxed)
+    } else {
+        0
+    }
+}
+
+/// session.rs: cpu-ui-hold-ms (ms) as counter ticks.
+pub fn set_ui_hold(ms: u64) {
+    UI_HOLD_TICKS.store(ms * counter_hz() / 1000, Relaxed);
+}
+
+// ---- frame-gap-probe (fix/120fps-latency) --------------------------------------------------------------------------
+
+/// frame-gap-probe's accounting unit (doc comment on the type, 2026-12-04): one vCPU's counter ticks since the last
+/// probe sample spent in an iOS thread's turn (`busy`, all four hint classes summed), asleep in the guest's idle
+/// ([`idle`]), in the host's kernel on its behalf (its traps: hostcalls, faults, signal and timer service; wall -
+/// busy - idle, saturated), and runnable-but-not-running on the host (`wait`, from the thread's schedstat, converted
+/// to counter ticks). All zero for a vCPU that has not started. Wait is reported separately because it can
+/// overlap any guest state. Turn and idle counters are credited when those spans end, so individual
+/// samples are approximate.
+#[derive(Default, Clone, Copy)]
+pub struct GapPart {
+    pub busy: u64,
+    pub idle: u64,
+    pub kernel: u64,
+    pub wait: u64,
+}
+
+/// The whole probe sample: the per-vCPU parts (indexed by vCPU; not-started ones zero) of the wall to `now`.
+#[derive(Clone, Copy)]
+pub struct GapSample {
+    pub part: [GapPart; MAX_GAP_PARTS],
+}
+
+pub const MAX_GAP_PARTS: usize = 16;
+
+/// The four hint classes' tick counts, for [`gap_sample`].
+const CLASS_OF: [crate::perf::Count; 4] = [
+    crate::perf::Count::TicksRt,
+    crate::perf::Count::TicksUi,
+    crate::perf::Count::TicksDefault,
+    crate::perf::Count::TicksBg,
+];
+
+/// Each started vCPU's deltas from the previous flush. The first sample establishes a baseline.
+pub fn gap_sample() -> GapSample {
+    let now = counter();
+    let hz = counter_hz().max(1);
+    let mut out = GapSample { part: [GapPart::default(); MAX_GAP_PARTS] };
+    for (i, v) in vcpus().iter().enumerate().take(MAX_GAP_PARTS) {
+        if !v.started.load(Acquire) {
+            continue;
+        }
+        let p = &v.perf;
+        let busy = CLASS_OF.into_iter().map(|class| p.get(class)).sum();
+        let idle = p.get(crate::perf::Count::TicksIdle);
+        let wait_ns = crate::perf::thread_wait_ns(v.tid.load(Relaxed));
+        out.part[i] = v.gap_delta(now, busy, idle, wait_ns, hz);
+    }
+    out
+}
+
+impl Vcpu {
+    fn gap_delta(&self, now: u64, busy: u64, idle: u64, wait_ns: u64, hz: u64) -> GapPart {
+        let prev_wall = self.gap_wall.swap(now, Relaxed);
+        let prev_busy = self.gap_busy.swap(busy, Relaxed);
+        let prev_idle = self.gap_idle.swap(idle, Relaxed);
+        let prev_wait = self.gap_wait_ns.swap(wait_ns, Relaxed);
+        if prev_wall == 0 {
+            return GapPart::default();
+        }
+        let wall = now.saturating_sub(prev_wall);
+        let busy = busy.saturating_sub(prev_busy).min(wall);
+        let idle = idle.saturating_sub(prev_idle).min(wall - busy);
+        let wait = wait_ns.saturating_sub(prev_wait).saturating_mul(hz) / 1_000_000_000;
+        GapPart { busy, idle, kernel: wall - busy - idle, wait: wait.min(wall) }
+    }
+}
+
+/// The end of an interactive (realtime/UI) turn at `entered` (task.rs' release, where the hint's class is known):
+/// latch the turn's clamp as this idle thread's held clamp and extend the hold. Default-class turns refresh neither
+/// (the held value only ever relaxes back at the expiry), and a background turn leaves both as they are.
+pub fn stamp_ui_turn(v: &Vcpu, class: usize, now: u64, clamp_lo: u32) {
+    if class > 1 {
+        return; // default or background
+    }
+    if clamp_lo != 0 {
+        v.ui_clamp.store(clamp_lo, Relaxed);
+    }
+    // Held until `now + hold` always, so the switch off (0 ticks) also expires what came before.
+    v.ui_until.store(now + UI_HOLD_TICKS.load(Relaxed), Relaxed);
+}
+
 pub fn set_place(f: Option<PlaceFn>) {
     PLACE.store(fn_bits(f), Release);
 }
 pub fn place_hook() -> Option<PlaceFn> {
     bits_fn(PLACE.load(Acquire))
+}
+pub fn set_place_mask(f: Option<PlaceMaskFn>) {
+    PLACE_MASK.store(fn_bits(f), Release);
+}
+pub fn place_mask_for(vcpu: usize) -> u64 {
+    bits_fn::<PlaceMaskFn>(PLACE_MASK.load(Acquire)).map_or(0, |f| f(vcpu))
 }
 pub fn set_uclamp(f: Option<UclampFn>) {
     UCLAMP.store(fn_bits(f), Release);
@@ -433,6 +729,76 @@ pub enum StartError {
     Already,
 }
 
+/// Whether an armed host timer at `host_at` (`0` = disarmed or failed/unknown) already covers guest `deadline` at
+/// `now` without another `SYS_timer_settime`: it must be known armed, still in the future, no later than `deadline`,
+/// and `deadline` must not be the cancel sentinel (`u64::MAX`) (`YMGPwcca/OneiOS` `96372fd7`).
+#[inline]
+pub const fn timer_can_coalesce(host_at: u64, now: u64, deadline: u64) -> bool {
+    host_at != 0 && deadline != u64::MAX && host_at > now && host_at <= deadline
+}
+
+/// Whether a repeated `timer_set` with the exact same future `deadline` can skip `SYS_timer_settime`: requires the
+/// guest timer to be armed at `deadline > now` AND the host timer to be known armed (`host_at != 0`) for an on-time
+/// wake (`host_at == deadline`, or an earlier wake when `coalesce` is enabled).
+#[inline]
+pub const fn timer_same_future_skip(
+    armed: bool,
+    cur_deadline: u64,
+    host_at: u64,
+    now: u64,
+    deadline: u64,
+    coalesce: bool,
+) -> bool {
+    deadline != u64::MAX
+        && armed
+        && cur_deadline == deadline
+        && deadline > now
+        && host_at != 0
+        && (host_at == deadline || (coalesce && timer_can_coalesce(host_at, now, deadline)))
+}
+
+/// What the vCPU's `SIG_TIMER` handler (`timer_signal`) should do when a host timer fires under `timer-coalesce`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimerWakeAction {
+    /// Guest timer is disarmed/cancelled: suppress the interrupt.
+    Ignore,
+    /// Guest deadline is due (`deadline <= now`): assert the timer interrupt line.
+    Raise,
+    /// Host timer fired early for a later guest deadline: rearm the host timer and do not assert yet.
+    Rearm,
+}
+
+/// Pure wake decision for `timer_signal` given the guest's current `(armed, deadline)` and counter `now`
+/// (`YMGPwcca/OneiOS` `96372fd7`).
+#[inline]
+pub const fn timer_wake_action(armed: bool, deadline: u64, now: u64) -> TimerWakeAction {
+    if !armed {
+        TimerWakeAction::Ignore
+    } else if deadline <= now {
+        TimerWakeAction::Raise
+    } else {
+        TimerWakeAction::Rearm
+    }
+}
+
+/// Same-thread `SIG_TIMER` exclusion exit for `timer_set`: drains any timer signal deferred into
+/// `timer_signal_pending` while `timer_programming` was held, closing the window between the last check and clearing
+/// `timer_programming` (`YMGPwcca/OneiOS` `96372fd7`). Returns `true` if any deferred signal asked to raise the line.
+pub fn timer_drain_pending(v: &Vcpu, mut on_signal: impl FnMut() -> bool) -> bool {
+    let mut raise = false;
+    loop {
+        if v.timer_signal_pending.swap(false, AcqRel) && on_signal() {
+            raise = true;
+        }
+        v.timer_programming.store(false, Release);
+        if !v.timer_signal_pending.load(Acquire) {
+            break;
+        }
+        v.timer_programming.store(true, Release);
+    }
+    raise
+}
+
 /// The level of a CPU's virtual timer line (INTID 27), for the GIC.
 pub fn timer_due(index: usize) -> bool {
     index < ncpu() && {
@@ -441,9 +807,18 @@ pub fn timer_due(index: usize) -> bool {
     }
 }
 
-/// Counter ticks to nanoseconds without overflow for any realistic count.
+/// Exact `floor(ticks * 1e9 / hz)` without overflow for any realistic count.
+/// Fast paths avoid general 64-bit division by `hz` at 19.2 MHz (`ticks * 625 / 12`, bit-identical
+/// since `1e9 / 19.2e6 == 625 / 12`) and for counts within `u64::MAX / 1e9`.
+#[inline]
 pub fn ticks_to_ns(ticks: u64, hz: u64) -> u64 {
-    ticks / hz * 1_000_000_000 + ticks % hz * 1_000_000_000 / hz
+    if hz == 19_200_000 && ticks <= u64::MAX / 625 {
+        return ticks * 625 / 12;
+    }
+    if ticks <= u64::MAX / 1_000_000_000 {
+        return ticks * 1_000_000_000 / hz;
+    }
+    (ticks / hz).wrapping_mul(1_000_000_000).wrapping_add((ticks % hz).wrapping_mul(1_000_000_000) / hz)
 }
 
 pub use machine::*;
@@ -548,11 +923,13 @@ mod machine {
     }
 
     // ---- the interrupt line ----------------------------------------------------------------------------------------
-    /// The interrupt line of a CPU (the GIC's notify). Lowering is done only by the CPU itself, by recomputing:
-    /// `pending` is the GIC's answer (the GIC passes its own, under its lock).
-    pub fn line_with(index: usize, line: bool, pending: impl FnOnce() -> bool) {
+    /// Updates the interrupt line of CPU `index` under the caller's GIC lock (preserving the `SeqCst` publication
+    /// invariant before any wake). Lowering is done only by the CPU itself, by recomputing: `pending` is the GIC's
+    /// answer (the GIC passes its own, under its lock). Returns `true` when the caller must call [`wake_irq(index)`]
+    /// AFTER dropping the GIC lock.
+    pub fn line_with(index: usize, line: bool, pending: impl FnOnce() -> bool) -> bool {
         if index >= ncpu() {
-            return;
+            return false;
         }
         let v = &VCPUS[index];
         let me = current();
@@ -566,7 +943,7 @@ mod machine {
                     v.cpu.irq_pending.store(1, Release);
                 }
             }
-            return;
+            return false;
         }
         // A line that is up already was signalled when it rose (host-overhead, 2026-11-15). The GIC tells every CPU
         // its line at each change (an ack, an EOI, an SGI on any vCPU), so a vCPU with an interrupt pending while it
@@ -579,12 +956,20 @@ mod machine {
             if let Some(m) = me {
                 m.perf.count(crate::perf::Count::KicksSkipped, 1);
             }
-            return;
+            return false;
         }
         v.cpu.irq_pending.store(1, SeqCst);
-        if is_me || !v.started.load(Acquire) {
+        !(is_me || !v.started.load(Acquire))
+    }
+
+    /// Wakes CPU `index` after [`line_with`] raised its interrupt line. Must be called AFTER dropping the GIC lock so
+    /// `futex`/`tgkill`/`task::kick` never execute under `GIC`.
+    pub fn wake_irq(index: usize) {
+        if index >= ncpu() {
             return;
         }
+        let v = &VCPUS[index];
+        let me = current();
         if let Some(m) = me {
             m.perf.count(crate::perf::Count::Kicks, 1);
         }
@@ -602,66 +987,90 @@ mod machine {
 
     /// `xh_cpu_line`: from outside the GIC (host calls, the timer): a lowering asks the GIC.
     pub fn line(index: usize, line: bool) {
-        line_with(index, line, || gic::pending(index))
+        if line_with(index, line, || gic::pending(index)) {
+            wake_irq(index);
+        }
     }
 
-    fn settime(v: &Vcpu, spec: &libc::itimerspec) {
+    fn settime(v: &Vcpu, spec: &libc::itimerspec) -> bool {
         // SAFETY: the kernel's timer_settime on the vCPU's own timer id; spec is live.
         unsafe {
-            libc::syscall(libc::SYS_timer_settime, v.timer.load(Relaxed), 0, spec as *const _, ptr::null::<u8>())
-        };
+            libc::syscall(libc::SYS_timer_settime, v.timer.load(Relaxed), 0, spec as *const _, ptr::null::<u8>()) == 0
+        }
     }
 
     pub fn timer_set(v: &Vcpu, deadline: u64) {
         let index = v.index();
         v.perf.count(crate::perf::Count::TimerSets, 1);
-        // The same future deadline again (XNU sets it at each dispatch and idle exit, often unchanged): the host timer
-        // is armed for it already, so no timer_settime (host-overhead, 2026-11-15: the PC's boot made 2,000 a second,
-        // each a host call).
-        if deadline != u64::MAX
-            && v.timer_armed.load(Acquire)
-            && v.timer_deadline.load(Acquire) == deadline
-            && deadline > counter()
-        {
+        // Serialize against this thread's own asynchronous SIG_TIMER handler (YMGPwcca/OneiOS 96372fd7).
+        v.timer_programming.store(true, Release);
+        let due = timer_set_inner(v, deadline);
+        let wake_raise = timer_drain_pending(v, || timer_signal(v));
+        if due {
+            line(index, gic::pending(index));
+        } else if wake_raise && v.timer_armed.load(Acquire) && v.timer_host_at.load(Acquire) == 0 {
+            // Preserve wake-on-error (or non-coalescing wake) if a deferred signal could not arm the host timer;
+            // the GIC still evaluates the real deadline.
+            line(index, true);
+        } else {
             line(index, false);
-            return;
         }
+    }
+
+    /// Programs the guest deadline and host timer under `timer_programming` exclusion. Returns `true` when the
+    /// requested deadline is already due (`deadline <= now`) so `timer_set` raises the line via `gic::pending`.
+    fn timer_set_inner(v: &Vcpu, deadline: u64) -> bool {
         let coalesce = TIMER_COALESCE.load(Relaxed);
+        let now = counter();
+        let host_at = v.timer_host_at.load(Acquire);
+        // The same future deadline again (XNU sets it at each dispatch and idle exit, often unchanged): skip
+        // timer_settime only when the host timer is actually known armed for an on-time wake (`host_at != 0`).
+        if timer_same_future_skip(
+            v.timer_armed.load(Acquire),
+            v.timer_deadline.load(Acquire),
+            host_at,
+            now,
+            deadline,
+            coalesce,
+        ) {
+            return false;
+        }
         if deadline == u64::MAX {
             v.timer_armed.store(false, Release);
-            if coalesce && v.timer_host_at.load(Acquire) != 0 {
+            if host_at == 0 {
+                // Already disarmed (never armed, already fired, or already cleared): skip a redundant timer_settime(0)
+                // syscall (YMGPwcca/OneiOS 257f7ee7).
+                return false;
+            }
+            if coalesce {
                 // timer-coalesce: the host timer stays armed; its signal finds nothing armed and raises nothing
                 v.perf.count(crate::perf::Count::TimerKept, 1);
-                line(index, false);
-                return;
+                return false;
             }
             v.perf.count(crate::perf::Count::TimerCalls, 1);
+            let _ = settime(v, &ZERO_SPEC);
             v.timer_host_at.store(0, Release);
-            settime(v, &ZERO_SPEC);
-            line(index, false);
-            return;
+            return false;
         }
         v.timer_deadline.store(deadline, Release);
         v.timer_armed.store(true, Release);
-        let now = counter();
         if deadline <= now {
-            v.perf.count(crate::perf::Count::TimerCalls, 1);
-            v.timer_host_at.store(0, Release);
-            settime(v, &ZERO_SPEC);
-            line(index, gic::pending(index));
-            return;
+            if host_at != 0 {
+                v.perf.count(crate::perf::Count::TimerCalls, 1);
+                let _ = settime(v, &ZERO_SPEC);
+                v.timer_host_at.store(0, Release);
+            }
+            return true;
         }
         // timer-coalesce: armed for an earlier time still to come. It fires then, and its signal arms the host timer for
-        // this deadline (read after the stores above: a signal between the two sees this deadline and arms for it).
-        let host_at = v.timer_host_at.load(Acquire);
-        if coalesce && host_at != 0 && host_at <= deadline && host_at > now {
+        // this deadline.
+        if coalesce && timer_can_coalesce(host_at, now, deadline) {
             v.perf.count(crate::perf::Count::TimerKept, 1);
-            line(index, false);
-            return;
+            return false;
         }
         v.perf.count(crate::perf::Count::TimerCalls, 1);
-        arm_host(v, deadline, now);
-        line(index, false);
+        let _ = arm_host(v, deadline, now);
+        false
     }
 
     const ZERO_SPEC: libc::itimerspec = libc::itimerspec {
@@ -669,10 +1078,11 @@ mod machine {
         it_value: libc::timespec { tv_sec: 0, tv_nsec: 0 },
     };
 
-    /// The vCPU's host timer at `deadline` (> `now`). On the vCPU's own thread (timer_set, or its timer signal).
-    fn arm_host(v: &Vcpu, deadline: u64, now: u64) {
+    /// The vCPU's host timer at `deadline` (> `now`). On the vCPU's own thread (under `timer_programming` in
+    /// `timer_set`, or in `timer_signal` with `SIG_TIMER` masked). Records `timer_host_at` only when
+    /// `SYS_timer_settime` succeeds, else clears it to 0 so future calls never coalesce on a failed arm.
+    fn arm_host(v: &Vcpu, deadline: u64, now: u64) -> bool {
         let mut spec = ZERO_SPEC;
-        v.timer_host_at.store(deadline, Release);
         let ns = ticks_to_ns(deadline - now, hostcalls::info().timebase_hz);
         spec.it_value.tv_sec = (ns / 1_000_000_000) as libc::time_t;
         spec.it_value.tv_nsec = (ns % 1_000_000_000) as libc::c_long + 1;
@@ -680,27 +1090,35 @@ mod machine {
             spec.it_value.tv_sec += 1;
             spec.it_value.tv_nsec -= 1_000_000_000;
         }
-        settime(v, &spec);
+        let ok = settime(v, &spec);
+        v.timer_host_at.store(if ok { deadline } else { 0 }, Release);
+        ok
     }
 
     /// The vCPU's timer signal (xh_cpu_signal): whether to raise the line. With timer-coalesce the host timer may have
     /// been armed for an earlier deadline than the one set now, or a cancelled one: then it is armed for the deadline
-    /// (one timer_settime) and nothing is raised. Without, every signal raises the line, as before.
+    /// (one timer_settime) and nothing is raised unless rearming fails or the deadline has already arrived. Without,
+    /// every signal raises the line, as before.
     fn timer_signal(v: &Vcpu) -> bool {
         v.timer_host_at.store(0, Release);
         if !TIMER_COALESCE.load(Relaxed) {
             return true;
         }
-        if !v.timer_armed.load(Acquire) {
-            return false;
+        let armed = v.timer_armed.load(Acquire);
+        let deadline = v.timer_deadline.load(Acquire);
+        let now = counter();
+        match timer_wake_action(armed, deadline, now) {
+            TimerWakeAction::Ignore => false,
+            TimerWakeAction::Raise => true,
+            TimerWakeAction::Rearm => {
+                v.perf.count(crate::perf::Count::TimerRearms, 1);
+                if !arm_host(v, deadline, now) {
+                    // Preserve wake-on-error behavior; the GIC still evaluates the real deadline.
+                    return true;
+                }
+                counter() >= deadline
+            }
         }
-        let (now, deadline) = (counter(), v.timer_deadline.load(Acquire));
-        if deadline > now {
-            v.perf.count(crate::perf::Count::TimerRearms, 1);
-            arm_host(v, deadline, now);
-            return false;
-        }
-        true
     }
 
     pub fn idle(v: &Vcpu) {
@@ -709,12 +1127,18 @@ mod machine {
         // An idle vCPU's thread carries no floor: what wakes it (a timer, an IPI) is the kernel's own short work, and a
         // clamp left from the last thread it ran made each of those wakes ask the host for that thread's clock (the
         // guest's request "keeps its request" while idle, DroidVMCpufreq.c). Its next release or request sets it again.
-        own_uclamp(v, 0);
+        // cpu-ui-hold-ms (fix/120fps-latency): except within the hold after the last interactive turn, whose clamp
+        // stays so the next beat's work begins on a warm core. On the S25 Ultra, don't restore a floor
+        // already dropped by an earlier default/background turn, or touch the clamp when WFI won't wait.
+        if !IDLE_UCLAMP_NO_BOOST.load(Relaxed) || v.cpu.irq_pending.load(Acquire) == 0 {
+            set_own_uclamp(v, idle_clamp(v, began), true);
+        }
+        if session::stopping() {
+            park_stopping(v);
+        }
         while v.cpu.irq_pending.load(Acquire) == 0 {
             if session::stopping() {
-                // SAFETY: waits for a signal.
-                unsafe { libc::pause() };
-                continue;
+                park_stopping(v);
             }
             // Sleep until woken, but no longer than to the timer's deadline: inside an emulated WFI the timer's
             // signal is blocked, so the deadline is watched here.
@@ -728,10 +1152,8 @@ mod machine {
                     }
                     // due but not enabled or masked at the GIC: nothing to deliver; sleep the step
                 } else if (deadline - now) / hz == 0 {
-                    step = libc::timespec {
-                        tv_sec: 0,
-                        tv_nsec: ((deadline - now) * 1_000_000_000 / hz) as libc::c_long + 1000,
-                    };
+                    step =
+                        libc::timespec { tv_sec: 0, tv_nsec: ticks_to_ns(deadline - now, hz) as libc::c_long + 1000 };
                 }
             }
             futex(&v.cpu.irq_pending, libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG, 0, Some(&step));
@@ -1060,9 +1482,25 @@ mod machine {
             return restore();
         }
         if signo == sig_kick() || signo == sig_timer() {
-            let Some(v) = v else { return };
-            // timer-coalesce: a signal before the deadline (or after a cancel) arms the host timer again, raises nothing
-            if signo == sig_timer() && timer_signal(v) {
+            let Some(v) = v else { return restore() };
+            if session::stopping() && v.cpu.in_host.load(Relaxed) == 0 {
+                // Safe to park immediately: `in_host == 0` means the vCPU was running guest kernel code and holds no
+                // host Rust locks. Disarm the guest timer flag so nothing re-raises and wait for process exit.
+                v.timer_armed.store(false, Release);
+                loop {
+                    // SAFETY: parks this vCPU until end_session() exits the process.
+                    unsafe { libc::pause() };
+                }
+            }
+            if signo == sig_timer() {
+                if v.timer_programming.load(Acquire) {
+                    v.timer_signal_pending.store(true, Release);
+                    return restore();
+                }
+                // timer-coalesce: a signal before the deadline (or after a cancel) arms the host timer again, raises nothing
+                if !timer_signal(v) {
+                    return restore();
+                }
                 v.cpu.irq_pending.store(1, Release);
             }
             maybe_interrupt(v, uc);
@@ -1081,6 +1519,7 @@ mod machine {
         let mut regs = xh_core::regs::Regs { x: mc.regs, sp: mc.sp, pc: mc.pc, pstate: mc.pstate };
         let far = info.si_addr;
         let mut handled = false;
+        let mut check_irq = true;
         if signo == libc::SIGSEGV || signo == libc::SIGBUS {
             let m = mem::state();
             let io = m.io_host as u64;
@@ -1096,6 +1535,13 @@ mod machine {
             // SAFETY: as above: the undefined kernel instruction at pc.
             let insn = unsafe { *(regs.pc as *const u32) };
             handled = sysreg::emulate(v, &mut regs, insn);
+            if !handled && crate::arm64_emu::is_active() {
+                // Architectural ARMv8.1-v8.3 instruction (PAC/LSE/RCpc) never modifies DAIF/irq_masked:
+                // skip maybe_interrupt so an unacknowledged level SPI cannot re-divert cpu0 in a livelock
+                // on every LSE SIGILL (observed: 324,472 IRQs in 16 s on Mi A3).
+                handled = crate::arm64_emu::emulate_kernel(&mut regs, insn);
+                check_irq = false;
+            }
             v.cpu.in_host.store(0, Relaxed);
         }
         let mc = &mut uc.uc_mcontext;
@@ -1103,7 +1549,9 @@ mod machine {
             mc.regs = regs.x;
             mc.sp = regs.sp;
             mc.pc = regs.pc;
-            maybe_interrupt(v, uc);
+            if check_irq {
+                maybe_interrupt(v, uc);
+            }
             return restore();
         }
         let exception = UPCALLS.exception.load(Acquire);
@@ -1285,6 +1733,11 @@ mod machine {
             a1 = a0;
             a0 = v.cpu.as_ptr() as u64;
         }
+        if index > 0 && crate::arm64_emu::is_active() {
+            // Secondary CPUs come up after com.apple.kec.corecrypto's FIPS Kernel POST has passed; allow
+            // in-place 1:1 ARMv8.0 patching of corecrypto text for all subsequent APFS/AMFI/KeyStore calls.
+            crate::arm64_emu::set_kernel_patch_excludes(&[]);
+        }
         xh_core::logi!("cpu{}: entering the kernel at 0x{:x}", index, entry);
         v.started.store(true, Release);
         // SAFETY: the boot stack is this vCPU's, mapped; the kernel's entry takes it from here for good.
@@ -1365,6 +1818,55 @@ mod machine {
         Ok(())
     }
 
+    fn park_stopping(v: &Vcpu) -> ! {
+        v.timer_armed.store(false, Release);
+        own_uclamp(v, 0);
+        loop {
+            // SAFETY: parks this vCPU until end_session() exits the process.
+            unsafe { libc::pause() };
+        }
+    }
+
+    /// Clears `GPU_VCPU_BOOST` and resets every started vCPU thread's `uclamp.min` to 0 so no stale animation/GPU
+    /// boost pins host CPU clocks during shutdown or while headless.
+    pub fn clear_gpu_boost() {
+        GPU_VCPU_BOOST.store(0, Relaxed);
+        for v in vcpus() {
+            let tid = v.tid.load(Acquire);
+            if !v.started.load(Acquire) || tid <= 0 {
+                continue;
+            }
+            // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN: policy stays SCHED_OTHER.
+            let _ = crate::task::sched_setattr_uclamp(tid, 0x18 | 0x20, 0, 0);
+            v.own_uclamp.store(0, Relaxed);
+        }
+    }
+
+    /// Halts all started vCPUs during `end_session()`: clears vCPU uclamps, disarms every vCPU's host POSIX timer,
+    /// and kicks running vCPUs/tasks so no vCPU keeps executing guest kernel code while bridges close and disks sync.
+    pub fn stop_all() {
+        clear_gpu_boost();
+        let pid = getpid();
+        for v in vcpus() {
+            if !v.started.load(Acquire) {
+                continue;
+            }
+            v.timer_armed.store(false, Release);
+            v.timer_host_at.store(0, Release);
+            if v.timer.load(Acquire) >= 0 {
+                let _ = settime(v, &ZERO_SPEC);
+            }
+            if v.idle.load(Acquire) != 0 {
+                futex(&v.cpu.irq_pending, libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG, 1, None);
+            } else if !crate::task::kick(v) {
+                let tid = v.tid.load(Acquire);
+                if tid > 0 {
+                    tgkill(pid, tid, sig_kick());
+                }
+            }
+        }
+    }
+
     pub fn dump_all() {
         for v in vcpus() {
             if v.started.load(Acquire) {
@@ -1429,13 +1931,17 @@ mod machine {
         None
     }
     pub fn line(index: usize, line: bool) {
-        line_with(index, line, || false)
+        if line_with(index, line, || false) {
+            wake_irq(index);
+        }
     }
-    pub fn line_with(index: usize, line: bool, _pending: impl FnOnce() -> bool) {
+    pub fn line_with(index: usize, line: bool, _pending: impl FnOnce() -> bool) -> bool {
         if index < ncpu() {
             VCPUS[index].cpu.irq_pending.store(line as u32, Relaxed);
         }
+        false
     }
+    pub fn wake_irq(_index: usize) {}
     pub fn timer_set(v: &Vcpu, deadline: u64) {
         v.timer_armed.store(deadline != u64::MAX, Relaxed);
         v.timer_deadline.store(deadline, Relaxed);
@@ -1449,6 +1955,19 @@ mod machine {
         Ok(())
     }
     pub fn dump_all() {}
+    pub fn clear_gpu_boost() {
+        GPU_VCPU_BOOST.store(0, Relaxed);
+        for v in vcpus() {
+            v.own_uclamp.store(0, Relaxed);
+        }
+    }
+    pub fn stop_all() {
+        clear_gpu_boost();
+        for v in vcpus() {
+            v.timer_armed.store(false, Release);
+            v.timer_host_at.store(0, Release);
+        }
+    }
     pub fn start(index: usize, _entry: u64, _a0: u64, _a1: u64, _a2: u64) -> Result<(), StartError> {
         if index >= ncpu() {
             return Err(StartError::Invalid);
@@ -1470,6 +1989,88 @@ pub(crate) mod tests {
 
     pub(crate) fn machine() -> std::sync::MutexGuard<'static, ()> {
         MACHINE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) use super::*;
+
+    #[test]
+    fn idle_clamp_only_lowers_or_preserves_current_floor_on_s25_ultra() {
+        assert_eq!(super::idle_uclamp_target(768, 0, true), 0);
+        assert_eq!(super::idle_uclamp_target(768, 320, true), 320);
+        assert_eq!(super::idle_uclamp_target(512, 1024, true), 512);
+        assert_eq!(super::idle_uclamp_target(0, 512, true), 0);
+        assert_eq!(super::idle_uclamp_target(768, 0, false), 768);
+    }
+
+    /// thermal-cap-uclamp-max: the switch's values, the step's ceiling, and the release pair never min above max.
+    #[test]
+    fn thermal_ceiling_and_thread_clamp() {
+        assert_eq!(parse_thermal_ceiling("448"), 448);
+        assert_eq!(parse_thermal_ceiling(" 1 "), 1);
+        for off in ["0", "1024", "4096", "", "-1", "high"] {
+            assert_eq!(parse_thermal_ceiling(off), 0, "{off:?} is off");
+        }
+        assert_eq!(thermal_ceiling(2, 0), None); // off: the cores step, as before
+        assert_eq!(thermal_ceiling(0, 0), None);
+        assert_eq!(thermal_ceiling(2, 1024), None);
+        assert_eq!(thermal_ceiling(2, 448), Some(448)); // a step stands: the ceiling
+        assert_eq!(thermal_ceiling(1, 448), Some(448));
+        assert_eq!(thermal_ceiling(0, 448), Some(1024)); // step 0: no ceiling again
+        assert_eq!(thread_clamp(0, 1024), (0, 1024));
+        assert_eq!(thread_clamp(1024, 1024), (1024, 1024));
+        assert_eq!(thread_clamp(768, 448), (448, 448)); // a UI floor above the ceiling: the pair stays valid
+        assert_eq!(thread_clamp(384, 448), (384, 448));
+        assert_eq!(THERMAL_UCLAMP_MAX.load(Relaxed), 1024); // the default: no ceiling
+    }
+
+    #[test]
+    fn gap_delta_uses_consecutive_samples() {
+        let v = Vcpu::new();
+        let hz = 20_000_000;
+        let first = v.gap_delta(1000, 600, 100, 10_000, hz);
+        assert_eq!((first.busy, first.idle, first.kernel, first.wait), (0, 0, 0, 0));
+        let delta = v.gap_delta(1100, 630, 125, 11_000, hz);
+        assert_eq!((delta.busy, delta.idle, delta.kernel, delta.wait), (30, 25, 45, 20));
+        // An idle span crossing the sample boundary can be credited all at once.
+        let delta = v.gap_delta(1200, 640, 300, 11_000, hz);
+        assert_eq!((delta.busy, delta.idle, delta.kernel, delta.wait), (10, 90, 0, 0));
+    }
+
+    /// cpu-ui-hold-ms (fix/120fps-latency): a UI turn latches its clamp and extends the hold; idle keeps it while it
+    /// lasts and 0 after; default turns extend nothing and cannot hold a 0; the switch off (0 ticks) holds nothing.
+    #[test]
+    fn ui_hold() {
+        let _m = machine();
+        init(2).unwrap();
+        use super::{counter_hz, idle_clamp, set_ui_hold, stamp_ui_turn, vcpu};
+        use std::sync::atomic::Ordering::Relaxed;
+        let hz = counter_hz();
+        let v = vcpu(0);
+        set_ui_hold(10);
+        let hold = 10 * hz / 1000;
+        let (now, lo) = (100 * hz, 1024u32);
+        stamp_ui_turn(v, 1, now, lo); // a UI turn
+        assert_eq!(v.ui_clamp.load(Relaxed), 1024);
+        assert_eq!(v.ui_until.load(Relaxed), now + hold);
+        assert_eq!(idle_clamp(v, now + hold - 1), 1024); // held to the last tick
+        assert_eq!(idle_clamp(v, now + hold), 0); // expired
+        assert_eq!(idle_clamp(v, now), 1024);
+        // a default-class turn neither holds nor refreshes
+        stamp_ui_turn(v, 2, now + 5 * hz, 512);
+        assert_eq!(v.ui_until.load(Relaxed), now + hold);
+        // a background turn neither
+        stamp_ui_turn(v, 3, now + 5 * hz, 0);
+        assert_eq!(v.ui_until.load(Relaxed), now + hold);
+        // a realtime turn refreshes the window, keeping the older clamp when its own is 0
+        stamp_ui_turn(v, 0, now + 8 * hz, 0);
+        assert_eq!(v.ui_until.load(Relaxed), now + 8 * hz + hold);
+        assert_eq!(v.ui_clamp.load(Relaxed), 1024);
+        // off: the window expires at once (and clears what came before)
+        set_ui_hold(0);
+        stamp_ui_turn(v, 1, now + 20 * hz, 768);
+        assert_eq!(v.ui_until.load(Relaxed), now + 20 * hz);
+        assert_eq!(idle_clamp(v, now + 20 * hz), 0);
+        set_ui_hold(10);
     }
 
     /// The floor a release gives (2026-11-23): drm2kgsl's animation clamp only reaches the frame's threads.
@@ -1512,10 +2113,51 @@ pub(crate) mod tests {
 
     #[test]
     fn ticks() {
+        let reference = |ticks: u64, hz: u64| {
+            (ticks / hz).wrapping_mul(1_000_000_000).wrapping_add((ticks % hz).wrapping_mul(1_000_000_000) / hz)
+        };
         assert_eq!(super::ticks_to_ns(24_000_000, 24_000_000), 1_000_000_000);
-        // ten years of a 24 MHz counter
-        let ticks = 24_000_000u64 * 86_400 * 3650;
-        assert_eq!(super::ticks_to_ns(ticks + 12, 24_000_000), ticks / 24 * 1000 + 500);
+        assert_eq!(super::ticks_to_ns(19_200_000, 19_200_000), 1_000_000_000);
+        // ten years of 19.2 MHz and 24 MHz counters
+        let ticks24 = 24_000_000u64 * 86_400 * 3650;
+        assert_eq!(super::ticks_to_ns(ticks24 + 12, 24_000_000), ticks24 / 24 * 1000 + 500);
+        let ticks19 = 19_200_000u64 * 86_400 * 3650;
+        assert_eq!(
+            super::ticks_to_ns(ticks19 + 12, 19_200_000),
+            ((u128::from(ticks19 + 12) * 1_000_000_000) / 19_200_000) as u64
+        );
+        // Bit-identical across common frequencies, randomized inputs, and fast-path boundaries.
+        let mut rng = 0x0001_3a42_fcdf_1124_u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let edges = [
+            0,
+            1,
+            11,
+            12,
+            13,
+            u64::MAX / 625,
+            u64::MAX / 625 + 1,
+            u64::MAX / 1_000_000_000,
+            u64::MAX / 1_000_000_000 + 1,
+            u64::MAX,
+        ];
+        for hz in [19_200_000u64, 24_000_000, 1_000_000_000, 32_768] {
+            for n in 0..25_000u32 {
+                let mut t = next();
+                if n & 1 != 0 {
+                    t %= 20_000_000_000;
+                }
+                assert_eq!(super::ticks_to_ns(t, hz), reference(t, hz), "ticks={t} hz={hz}");
+            }
+            for &t in &edges {
+                assert_eq!(super::ticks_to_ns(t, hz), reference(t, hz), "edge ticks={t} hz={hz}");
+            }
+        }
     }
 
     /// test_xnuhost.c's test_cpu_window: the oneios-cpu window's arithmetic (host-overhead 2026-11-15) is the kernel's
@@ -1576,5 +2218,121 @@ int main(void)
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Exhaustive transition checks for `timer_can_coalesce`, `timer_wake_action`, and `timer_same_future_skip`
+    /// (`YMGPwcca/OneiOS` `96372fd7`).
+    #[test]
+    fn timer_coalesce_and_wake_exhaustive() {
+        use super::{timer_can_coalesce, timer_same_future_skip, timer_wake_action, TimerWakeAction};
+
+        for now in 0u64..32 {
+            for host in 0u64..32 {
+                for deadline in 0u64..32 {
+                    let expect_coalesce = host != 0 && host > now && host <= deadline;
+                    assert_eq!(
+                        timer_can_coalesce(host, now, deadline),
+                        expect_coalesce,
+                        "coalesce host={host} now={now} deadline={deadline}"
+                    );
+                    assert_eq!(
+                        timer_wake_action(false, deadline, now),
+                        TimerWakeAction::Ignore,
+                        "disarmed deadline={deadline} now={now}"
+                    );
+                    assert_eq!(
+                        timer_wake_action(true, deadline, now),
+                        if deadline <= now { TimerWakeAction::Raise } else { TimerWakeAction::Rearm },
+                        "armed deadline={deadline} now={now}"
+                    );
+                    // Same-future fast path requires `host != 0` and an on-time host arm.
+                    assert_eq!(
+                        timer_same_future_skip(true, deadline, host, now, deadline, true),
+                        deadline > now && expect_coalesce,
+                        "same_future coalesce=true host={host} now={now} deadline={deadline}"
+                    );
+                    assert_eq!(
+                        timer_same_future_skip(true, deadline, host, now, deadline, false),
+                        deadline > now && host == deadline,
+                        "same_future coalesce=false host={host} now={now} deadline={deadline}"
+                    );
+                    assert!(!timer_same_future_skip(false, deadline, host, now, deadline, true));
+                    assert!(!timer_same_future_skip(true, deadline.wrapping_add(1), host, now, deadline, true));
+                }
+            }
+        }
+        // Cancel sentinel (`u64::MAX`) and disarmed/failed `host_at == 0` boundaries.
+        assert!(!timer_can_coalesce(10, 0, u64::MAX));
+        assert!(!timer_can_coalesce(0, 0, 10));
+        assert!(!timer_can_coalesce(u64::MAX, u64::MAX - 1, u64::MAX));
+        assert!(timer_can_coalesce(u64::MAX - 1, u64::MAX - 2, u64::MAX - 1));
+        assert!(!timer_same_future_skip(true, 100, 0, 50, 100, true));
+        assert!(!timer_same_future_skip(true, 100, 0, 50, 100, false));
+        assert!(!timer_same_future_skip(true, u64::MAX, 10, 0, u64::MAX, true));
+        assert_eq!(timer_wake_action(true, u64::MAX, u64::MAX), TimerWakeAction::Raise);
+        assert_eq!(timer_wake_action(true, u64::MAX, u64::MAX - 1), TimerWakeAction::Rearm);
+        assert_eq!(timer_wake_action(false, 0, 0), TimerWakeAction::Ignore);
+    }
+
+    /// Same-thread `SIG_TIMER` exclusion exit (`timer_drain_pending`): drains deferred signals and closes the window
+    /// right before clearing `timer_programming`.
+    #[test]
+    fn timer_signal_exclusion_drain_loop() {
+        use super::{timer_drain_pending, Vcpu};
+        use std::sync::atomic::Ordering::*;
+
+        let v = Vcpu::new();
+        // No deferred signal: clears `timer_programming`, does not run callback.
+        v.timer_programming.store(true, Release);
+        let mut calls = 0u32;
+        assert!(!timer_drain_pending(&v, || {
+            calls += 1;
+            false
+        }));
+        assert_eq!(calls, 0);
+        assert!(!v.timer_programming.load(Acquire));
+        assert!(!v.timer_signal_pending.load(Acquire));
+
+        // Deferred signal arrives while programming; a second arrives during the first drain.
+        v.timer_programming.store(true, Release);
+        v.timer_signal_pending.store(true, Release);
+        let raised = timer_drain_pending(&v, || {
+            calls += 1;
+            assert!(v.timer_programming.load(Acquire));
+            if calls == 1 {
+                v.timer_signal_pending.store(true, Release);
+                false
+            } else {
+                true
+            }
+        });
+        assert!(raised);
+        assert_eq!(calls, 2);
+        assert!(!v.timer_programming.load(Acquire));
+        assert!(!v.timer_signal_pending.load(Acquire));
+    }
+
+    #[test]
+    fn stop_all_clears_boost_and_timers() {
+        use super::{init, stop_all, vcpu, GPU_VCPU_BOOST};
+        use std::sync::atomic::Ordering::*;
+
+        let _m = machine();
+        init(2).unwrap();
+        GPU_VCPU_BOOST.store(1024, Relaxed);
+        for i in 0..2 {
+            let v = vcpu(i);
+            v.own_uclamp.store(1024, Relaxed);
+            v.timer_armed.store(true, Release);
+            v.timer_host_at.store(99_999, Release);
+        }
+        stop_all();
+        assert_eq!(GPU_VCPU_BOOST.load(Relaxed), 0);
+        for i in 0..2 {
+            let v = vcpu(i);
+            assert_eq!(v.own_uclamp.load(Relaxed), 0);
+            assert!(!v.timer_armed.load(Acquire));
+            assert_eq!(v.timer_host_at.load(Acquire), 0);
+        }
     }
 }

@@ -22,11 +22,8 @@ pub fn constant(source: &str, name: &str) -> Result<String> {
     // Python reads a source file with universal newlines.
     let source = source.replace("\r\n", "\n").replace('\r', "\n");
     let re = Regex::new(&format!(r"(?m)^{}[ \t]*=[ \t]*", regex::escape(name))).unwrap();
-    let starts: Vec<usize> = re
-        .find_iter(&source)
-        .filter(|m| !source[m.end()..].starts_with('='))
-        .map(|m| m.end())
-        .collect();
+    let starts: Vec<usize> =
+        re.find_iter(&source).filter(|m| !source[m.end()..].starts_with('=')).map(|m| m.end()).collect();
     let at = match starts[..] {
         [at] => at,
         [] => bail!("host-cc: no {name} = '...' in setup-toolchain.py"),
@@ -116,9 +113,16 @@ fn unescape(body: &str) -> Result<String> {
                 out.push(char::from_u32(v).context("an octal escape")?);
             }
             'x' | 'u' | 'U' => {
-                let n = match e { 'x' => 2, 'u' => 4, _ => 8 };
+                let n = match e {
+                    'x' => 2,
+                    'u' => 4,
+                    _ => 8,
+                };
                 let digits: String = (0..n).filter_map(|_| chars.next()).collect();
-                let v = u32::from_str_radix(&digits, 16).ok().filter(|_| digits.len() == n).with_context(|| format!("a \\{e} escape"))?;
+                let v = u32::from_str_radix(&digits, 16)
+                    .ok()
+                    .filter(|_| digits.len() == n)
+                    .with_context(|| format!("a \\{e} escape"))?;
                 out.push(char::from_u32(v).with_context(|| format!("a \\{e} escape"))?);
             }
             'N' => bail!("a \\N{{...}} escape is not read"),
@@ -178,7 +182,10 @@ pub fn files(source: &str, clt: &Path, clang: &str, machine: &str) -> Result<Vec
     let include = clt.join("include");
     let arch = if machine == "aarch64" { "-D__arm64__ -fsigned-char" } else { "" };
     let (include_s, lib_s) = (include.display().to_string(), clt.join("lib").display().to_string());
-    let cc = format(&constant(source, "HOST_CC")?, &[("clang", clang), ("arch_defs", arch), ("include", &include_s), ("lib", &lib_s)])?;
+    let cc = format(
+        &constant(source, "HOST_CC")?,
+        &[("clang", clang), ("arch_defs", arch), ("include", &include_s), ("lib", &lib_s)],
+    )?;
     Ok(vec![
         (include.join("unixnu-host-prefix.h"), constant(source, "HOST_PREFIX_H")?, 0o644),
         (include.join("copyfile.h"), constant(source, "COPYFILE_H")?, 0o644),
@@ -204,7 +211,8 @@ pub fn main(setup: &Path, clt: &Path, clang: &str) -> Result<()> {
         std::fs::write(&path, text).with_context(|| path.display().to_string())?;
         if mode == 0o755 {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).with_context(|| path.display().to_string())?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                .with_context(|| path.display().to_string())?;
         }
     }
     Ok(())
@@ -242,11 +250,14 @@ def install_host_cc(clt):
     fn the_three_files_of_a_stand_in() {
         let files = files(SETUP, Path::new("/t//unixnu/./CommandLineTools/usr/"), "/usr/bin/clang", "aarch64").unwrap();
         let names: Vec<String> = files.iter().map(|f| f.0.display().to_string()).collect();
-        assert_eq!(names, [
-            "/t/unixnu/CommandLineTools/usr/include/unixnu-host-prefix.h",
-            "/t/unixnu/CommandLineTools/usr/include/copyfile.h",
-            "/t/unixnu/CommandLineTools/usr/bin/xnu-host-cc"
-        ]);
+        assert_eq!(
+            names,
+            [
+                "/t/unixnu/CommandLineTools/usr/include/unixnu-host-prefix.h",
+                "/t/unixnu/CommandLineTools/usr/include/copyfile.h",
+                "/t/unixnu/CommandLineTools/usr/bin/xnu-host-cc"
+            ]
+        );
         assert_eq!(files[0].1, "/* prefix */\n#define X \"a\tb\"\n");
         assert_eq!(files[1].1, "/* copyfile */ static int n = 'A';\n");
         assert_eq!(
@@ -261,9 +272,18 @@ def install_host_cc(clt):
     #[test]
     fn what_is_refused() {
         let twice = format!("{SETUP}\nHOST_CC = 'x'\n");
-        assert_eq!(constant(&twice, "HOST_CC").unwrap_err().to_string(), "host-cc: HOST_CC is assigned 2 times in setup-toolchain.py");
-        assert_eq!(constant("X = 1\n", "HOST_CC").unwrap_err().to_string(), "host-cc: no HOST_CC = '...' in setup-toolchain.py");
-        assert!(constant("HOST_CC = 'a' 'b'\n", "HOST_CC").unwrap_err().to_string().starts_with("host-cc: HOST_CC is not one string literal"));
+        assert_eq!(
+            constant(&twice, "HOST_CC").unwrap_err().to_string(),
+            "host-cc: HOST_CC is assigned 2 times in setup-toolchain.py"
+        );
+        assert_eq!(
+            constant("X = 1\n", "HOST_CC").unwrap_err().to_string(),
+            "host-cc: no HOST_CC = '...' in setup-toolchain.py"
+        );
+        assert!(constant("HOST_CC = 'a' 'b'\n", "HOST_CC")
+            .unwrap_err()
+            .to_string()
+            .starts_with("host-cc: HOST_CC is not one string literal"));
         assert!(constant("HOST_CC = '''a'''.strip()\n", "HOST_CC").is_err());
         assert!(format!("{:#}", constant("HOST_CC = f'{x}'\n", "HOST_CC").unwrap_err()).contains("f-string"));
         assert!(constant("HOST_CC = '''a\n", "HOST_CC").is_err());

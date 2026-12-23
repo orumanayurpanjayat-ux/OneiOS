@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 15 Dec 2026 23:27:00 +0530
+Subject: [PATCH] Sample the shader dump directory once per device
+
+Share the device's optional M2V_DUMP_SPIRV setting with both shader
+creation and render pipeline diagnostics. Keep the existing single
+diagnostic read in device.rs. It still selects no rendering path.
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index b8232ac0cc7890e73728a7c30d706e436a59a097..1a464c4b9d0a6ee504ec3b1e9d01a9f2682a87d4 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -285,6 +285,8 @@ pub(crate) struct Core {
+     /// Whether the device needs the Adreno 840 FlexRender two-subpass own-inputs workaround
+     /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`).
+     pub(crate) adreno_two_subpasses: bool,
++    /// Optional SPIR-V output directory, sampled with device diagnostics.
++    pub(crate) dump_spirv: Option<std::ffi::OsString>,
+     /// Whether a command buffer binds sets 1 and 2 again before a draw or a dispatch recorded
+     /// after one of their elements was written (`Arrays::writes`): on Qualcomm's driver
+     /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`), whose commands read an update-after-bind set as it
+@@ -1301,7 +1303,8 @@ impl Device {
+         let rebinds_arrays = qualcomm;
+         let adreno_drain_compute_bda = qualcomm;
+         let driver_id = vulkan12.driver_id.as_raw();
+-        if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
++        let dump_spirv = std::env::var_os("M2V_DUMP_SPIRV");
++        if dump_spirv.is_some() {
+             eprintln!(
+                 "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} render_pass_inputs={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} driver_bugs={} ({:?})",
+                 driver_id,
+@@ -1376,6 +1379,7 @@ impl Device {
+             lazily_allocated,
+             unified_memory,
+             adreno_two_subpasses,
++            dump_spirv,
+             rebinds_arrays,
+             adreno_drain_compute_bda,
+             counters,
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index e043912bf9f37b3016d5c236a9f1f334dabe3a1d..dbf6353452ca845d925463053ab4521979587b83 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3864,7 +3864,7 @@ impl RenderCompiled {
+                 pass.is_some(),
+             )
+         };
+-        let kept = std::env::var_os("M2V_DUMP_SPIRV").is_some();
++        let kept = core.dump_spirv.is_some();
+         if kept {
+             eprintln!("metal2vulkan: pipeline: {}", described());
+         }
+@@ -3950,11 +3950,11 @@ fn stage_module(
+     let module = unsafe { core.device.create_shader_module(&info, None) }
+         .map_err(Error::vulkan("vkCreateShaderModule"))?;
+     // The module's words, by its handle, where a directory is named to keep them in.
+-    if let Some(dir) = std::env::var_os("M2V_DUMP_SPIRV") {
++    if let Some(dir) = &core.dump_spirv {
+         use ash::vk::Handle as _;
+         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+         let name = format!("{:x}.spv", module.as_raw());
+-        let _ = std::fs::write(std::path::Path::new(&dir).join(name), bytes);
++        let _ = std::fs::write(std::path::Path::new(dir).join(name), bytes);
+     }
+     Ok(Module {
+         module,
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index c59ed75a7738a662a8b6dda67c6d8a6dd3675823..c91fd87ff6d44f23332cd8e760a51fe27cb5d989 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -101,7 +101,7 @@ const ALLOWED: &[(&str, &str)] = &[
+     ),
+     (
+         "metal2vulkan-runtime/src/device.rs",
+-        "if std::env::var_os(\"M2V_DUMP_SPIRV\").is_some() {",
++        "let dump_spirv = std::env::var_os(\"M2V_DUMP_SPIRV\");",
+     ),
+     (
+         "metal2vulkan-runtime/src/device.rs",

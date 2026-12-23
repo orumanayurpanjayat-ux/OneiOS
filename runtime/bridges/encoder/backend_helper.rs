@@ -25,7 +25,7 @@
 //! helper writes the decoded pictures straight into the guest's CAPTURE buffers there, and says each one
 //! (DEC_MSG_FRAME), which the receive thread hands to the session's [`DecodeSink`]; the frames go over the socket
 //! (they are small).
-use crate::backend::{Backend, Coding, Polled, Session, Wakeup};
+use crate::backend::{Backend, Coding, EncoderConfig, Polled, Session, Wakeup};
 use crate::decoder::{CapLayout, DecEvent, DecodeBackend, DecodeSink, Decoder};
 use crate::link::*;
 use crate::pod::Pod;
@@ -263,9 +263,20 @@ impl Shared {
                         result = s.sink.clone().map(|k| (k, DecEvent::Format(layout)));
                     }
                     DEC_MSG_FRAME => {
-                        let decode_us = payload.get(..4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-                        let frame =
-                            DecEvent::Frame { index: m.a, bytes: m.b, pts: m.pts, error: m.c & 1 != 0, decode_us };
+                        // decode, wait, place (rt-spam3); a helper before it sends the decode time alone
+                        let word = |i: usize| {
+                            payload.get(4 * i..4 * i + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        };
+                        let (decode_us, wait_us, place_us) = (word(0), word(1), word(2));
+                        let frame = DecEvent::Frame {
+                            index: m.a,
+                            bytes: m.b,
+                            pts: m.pts,
+                            error: m.c & 1 != 0,
+                            decode_us,
+                            wait_us,
+                            place_us,
+                        };
                         result = s.sink.clone().map(|k| (k, frame));
                     }
                     _ => {}
@@ -558,8 +569,20 @@ impl Backend for HelperBackend {
     }
 
     fn open(&self, codec: u32, input: u32, width: u32, height: u32) -> Option<Box<dyn Session>> {
+        self.open_with_config(codec, input, width, height, &EncoderConfig::default())
+    }
+
+    fn open_with_config(
+        &self,
+        codec: u32,
+        input: u32,
+        width: u32,
+        height: u32,
+        config: &EncoderConfig,
+    ) -> Option<Box<dyn Session>> {
         let open = EncMsg { a: codec, b: width, c: height, ..EncMsg::new(ENC_MSG_OPEN, 0) };
-        let (id, coding) = self.open_session(open, &input.to_le_bytes(), None)?;
+        let payload = EncOpenPayload::new(input, config);
+        let (id, coding) = self.open_session(open, payload.as_bytes(), None)?;
         Some(Box::new(HelperSession { shared: Arc::clone(&self.shared), id, coding }))
     }
 
@@ -613,6 +636,11 @@ impl Session for HelperSession {
 
     fn drain(&mut self) -> Result<(), i32> {
         self.send(EncMsg::new(ENC_MSG_DRAIN, self.id), &[], "did not take a drain").map_err(|_| libc::EIO)
+    }
+
+    fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), i32> {
+        let m = EncMsg { a: bitrate_bps, ..EncMsg::new(ENC_MSG_SET_BITRATE, self.id) };
+        self.send(m, &[], "did not take a bitrate change").map_err(|_| libc::EIO)
     }
 
     /// The receive thread wakes the worker with each coded unit and EOS of this session, and when the helper ends

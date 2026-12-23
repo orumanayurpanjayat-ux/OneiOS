@@ -122,7 +122,8 @@ pub fn members(data: &[u8]) -> Result<Vec<(String, u64, u64)>> {
     let mut out = Vec::new();
     for (cmd, off, _) in cmds {
         if cmd == LC_FILESET_ENTRY {
-            let (vmaddr, fileoff, name_at) = (u64_at(data, off + 8), u64_at(data, off + 16), u32_at(data, off + 24) as usize);
+            let (vmaddr, fileoff, name_at) =
+                (u64_at(data, off + 8), u64_at(data, off + 16), u32_at(data, off + 24) as usize);
             out.push((cstr(&data[off + name_at..]), vmaddr, fileoff));
         }
     }
@@ -190,9 +191,14 @@ fn forward(kc_path: &str, kernel_path: &str, names: &[String]) -> Result<i32> {
         };
         let seg = segs.iter().find(|s| s.holds(addr));
         match seg.and_then(|s| in_kc.get(&s.name).map(|k| (s, k))) {
-            Some((s, k)) => println!("{name} {addr:#x} {} {:#x}", s.name, addr.wrapping_add(k.vmaddr).wrapping_sub(s.vmaddr)),
+            Some((s, k)) => {
+                println!("{name} {addr:#x} {} {:#x}", s.name, addr.wrapping_add(k.vmaddr).wrapping_sub(s.vmaddr))
+            }
             None => {
-                println!("{name} {addr:#x} {} - (the segment is not in the collection)", seg.map_or("-", |s| s.name.as_str()));
+                println!(
+                    "{name} {addr:#x} {} - (the segment is not in the collection)",
+                    seg.map_or("-", |s| s.name.as_str())
+                );
                 status = 1;
             }
         }

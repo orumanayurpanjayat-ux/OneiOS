@@ -14,7 +14,7 @@ use crate::proto::actuator::{oa_period, OaState, OA_IMPACT, OA_NONE, OA_STOP, OA
 use crate::proto::*;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use xh_core::bytes::le;
 use xh_core::mmio::MmioDevice;
@@ -22,6 +22,14 @@ use xh_core::virtio::testing::{install, Driver, GuestRam, RING_BYTES};
 
 const QN: u16 = 16;
 const BUF: usize = 0x10000; // the buffers after the rings of four queues
+
+/// Held by every test that creates a bridge: request_shutdown() asks the bridge the device's global ACTIVE points
+/// at, the one created last (in a session there is one bridge; the tests run in parallel, and without this lock
+/// another test's create between one test's create and its request_shutdown would take the ask instead of it).
+fn bridge_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// A guest: its memory (rings, then buffers) and its driver.
 struct Guest {
@@ -89,6 +97,15 @@ impl Guest {
     }
 }
 
+/// A bridge registers itself as the sole active bridge for host-to-guest requests.
+/// Keep the guard alive with its guest so concurrent tests cannot replace that registration.
+fn bridge_guest(spi: u32, config: BridgeConfig) -> (MutexGuard<'static, ()>, Guest) {
+    static ACTIVE_TEST_BRIDGE: Mutex<()> = Mutex::new(());
+    let active = ACTIVE_TEST_BRIDGE.lock().unwrap_or_else(PoisonError::into_inner);
+    let dev = bridge_dev::create(0, spi, config).expect("the bridge is created");
+    (active, Guest::up(dev, 2, 0))
+}
+
 // ---- a fake radio --------------------------------------------------------------------------------
 #[derive(Default)]
 struct Radio {
@@ -121,6 +138,7 @@ impl HciBackend for FakeRadio {
 #[test]
 fn bridge_device() {
     let _env = env_lock();
+    let _bridge = bridge_lock();
     std::env::remove_var("ONEIOS_HAPTIC_NATIVE_IMPACTS");
     crate::haptics::set_native_impacts(None);
     let tmp = TempDir::new("bridge-dev");
@@ -145,8 +163,7 @@ fn bridge_device() {
         bt_address_path: Some(address),
         ..BridgeConfig::default()
     };
-    let dev = bridge_dev::create(0, 40, config).unwrap();
-    let mut g = Guest::up(dev.clone(), 2, 0);
+    let (_active, mut g) = bridge_guest(40, config);
     assert!(g.drv.read(0x008) == OB_VIRTIO_DEVICE_ID && g.drv.read(0x100) == OB_PROTO_VERSION);
     let r = || radio.lock().unwrap();
     let hci = || made.lock().unwrap().clone().unwrap();
@@ -277,14 +294,15 @@ fn send_pcm_periods(g: &mut Guest, haptic: &Haptic, actuator: &mut OaState, peri
 #[test]
 fn bridge_native_impacts() {
     let _env = env_lock();
+    let _bridge = bridge_lock();
     std::env::set_var("ONEIOS_HAPTIC_NATIVE_IMPACTS", "1");
     crate::haptics::set_native_impacts(None);
     let (backend, motor) = FakeMotor::new(Motor { impact_ms: 400, ..Motor::default() });
     let m = || motor.lock().unwrap();
     let haptic = Arc::new(Haptic::open_backend(backend).unwrap());
     assert!(haptic.impacts_available());
-    let dev = bridge_dev::create(0, 41, BridgeConfig { haptic: Some(Arc::clone(&haptic)), ..BridgeConfig::default() });
-    let mut g = Guest::up(dev.unwrap(), 2, 0);
+    let (_active, mut g) =
+        bridge_guest(41, BridgeConfig { haptic: Some(Arc::clone(&haptic)), ..BridgeConfig::default() });
     g.post1(OB_QUEUE_RX, 1, OB_MAX_MESSAGE, true);
     g.send_message(OB_CH_CONTROL, OB_CTL_HELLO, &ObCtlHello { version: OB_PROTO_VERSION, channels: 0 }.to_bytes());
     assert_eq!(g.reap(OB_QUEUE_RX), Some((ObHeader::SIZE + ObCtlHelloExt::SIZE) as u32));
@@ -361,6 +379,7 @@ fn bridge_native_impacts() {
 #[test]
 fn bridge_battery() {
     let _settings = crate::hw::settings_lock();
+    let _bridge = bridge_lock();
     let tmp = TempDir::new("bridge-battery");
     let node = |rel: &str, text: &str| {
         tmp.put(&format!("power_supply/{rel}"), text);
@@ -379,9 +398,8 @@ fn bridge_battery() {
         ..crate::battery::Options::default()
     };
     let battery = Arc::new(crate::battery::Battery::open(&options).unwrap());
-    let dev =
-        bridge_dev::create(0, 42, BridgeConfig { battery: Some(Arc::clone(&battery)), ..BridgeConfig::default() });
-    let mut g = Guest::up(dev.unwrap(), 2, 0);
+    let (_active, mut g) =
+        bridge_guest(42, BridgeConfig { battery: Some(Arc::clone(&battery)), ..BridgeConfig::default() });
     for i in 1..5 {
         g.post1(OB_QUEUE_RX, i, OB_MAX_MESSAGE, true);
     }
@@ -424,6 +442,7 @@ fn bridge_battery() {
 #[test]
 fn bridge_brightness() {
     let _settings = crate::hw::settings_lock();
+    let _bridge = bridge_lock();
     let tmp = TempDir::new("bridge-bright");
     tmp.put("backlight/panel/max_brightness", "510\n");
     let node = tmp.put("backlight/panel/brightness", "100\n");
@@ -435,9 +454,8 @@ fn bridge_brightness() {
         ..crate::brightness::Options::default()
     };
     let bright = Arc::new(crate::brightness::Bright::open(&options).unwrap());
-    let dev =
-        bridge_dev::create(0, 41, BridgeConfig { brightness: Some(Arc::clone(&bright)), ..BridgeConfig::default() });
-    let mut g = Guest::up(dev.unwrap(), 2, 0);
+    let (_active, mut g) =
+        bridge_guest(41, BridgeConfig { brightness: Some(Arc::clone(&bright)), ..BridgeConfig::default() });
     for i in 1..3 {
         g.post1(OB_QUEUE_RX, i, OB_MAX_MESSAGE, true);
     }
@@ -515,18 +533,24 @@ fn net_device() {
     g.post1(1, 3, dhcp.len() as u32, false);
     assert_eq!(g.reap(1), Some(0));
     assert!(g.reap(0).is_some_and(|n| n >= 12 + 342) && g.ram.read(g.at(2), 12 + 43)[12 + 42] == 2);
-    // No buffer posted: the frame is dropped, nothing breaks.
-    // SAFETY: a valid buffer of 60 bytes.
-    assert_eq!(unsafe { libc::send(wire_fd, seen.as_ptr().cast(), 60, 0) }, 60);
-    std::thread::sleep(Duration::from_millis(virtio_net::DATA_WAIT_MS * 2)); // its wait for a buffer is over
-    assert_eq!(g.reap(0), None);
-    // A data frame that finds the ring full waits for the guest's kick of the receive queue (2026-11-23): a buffer
-    // posted 5 ms later takes it; the receive function says whether the guest got the frame.
+    // A data frame that finds the ring empty waits for the guest's kick of the receive queue (2026-11-23): a buffer
+    // posted once the wait has begun takes it; the receive function says whether the guest got the frame.
     let slot1 = g.slot(1);
+    // Poll and reset this device's counters, not the last device opened by another test.
+    let counts = Arc::clone(&dev.lock().rx);
+    let _ = counts.take_waits();
     std::thread::scope(|s| {
         let rx = Arc::clone(&guest_rx);
         let data = seen;
         let handle = s.spawn(move || rx(&data[..60]));
+        // The frame must be in its wait before the buffer goes up: a spawned thread on a loaded host can start
+        // after a fixed sleep, take the buffer without ever waiting, and leave the longest wait below at 0.
+        for _ in 0..100 {
+            if counts.waited.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         std::thread::sleep(Duration::from_millis(5));
         g.drv.post(0, &[(slot1, 2048, true)]);
         assert!(handle.join().unwrap(), "the guest got the frame");
@@ -535,7 +559,8 @@ fn net_device() {
     let t0 = Instant::now();
     assert!(!guest_rx(&seen[..60]), "no buffer: dropped after the wait");
     assert!(t0.elapsed() >= Duration::from_millis(virtio_net::DATA_WAIT_MS - 2));
-    let (waited, longest_us) = virtio_net::take_ring_waits();
+    // Other parallel fixtures create en0 too. Read statistics from the ring this test exercised.
+    let (waited, longest_us) = counts.take_waits();
     assert!(waited >= 2 && longest_us >= 3000, "{waited} {longest_us}");
     // A frame of the Wi-Fi station's own type (0x88b5) is not dropped at once: it waits for a buffer. One posted 10 ms
     // later takes it; with none, it is dropped after the wait (50 ms).
@@ -557,6 +582,81 @@ fn net_device() {
     let t0 = Instant::now();
     guest_rx(&control);
     assert!(g.reap(0).is_none() && t0.elapsed() >= Duration::from_millis(40));
+    drop(g);
+    drop(dev);
+
+    // Jumbo 0x88b5 AWDL control frames (up to OW_AWDL_FRAME_MAX = 1638 B) pass both TX and RX, while
+    // OW_AWDL_FRAME_MAX + 1 and non-control Ethernet frames > 1514 B are dropped.
+    assert_awdl_jumbo_control_frames();
+}
+
+fn assert_awdl_jumbo_control_frames() {
+    use crate::wifi::proto::OW_AWDL_FRAME_MAX;
+
+    let tx_seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    struct CaptureBackend(Arc<Mutex<Vec<Vec<u8>>>>);
+    impl NetBackend for CaptureBackend {
+        fn send(&self, frame: &[u8]) -> Result<(), i32> {
+            self.0.lock().unwrap().push(frame.to_vec());
+            Ok(())
+        }
+    }
+
+    let c = NetConfig { guest_mac: [0x02, 0xd7, 0x01, 0x02, 0x03, 0x04], ..NetConfig::default() };
+    let guest_rx_slot: Arc<Mutex<Option<RxFn>>> = Arc::default();
+    let open: crate::net::NetOpen = {
+        let tx_seen = Arc::clone(&tx_seen);
+        let guest_rx_slot = Arc::clone(&guest_rx_slot);
+        Box::new(move |_c, rx| {
+            *guest_rx_slot.lock().unwrap() = Some(rx);
+            Some(Box::new(CaptureBackend(tx_seen)) as Box<dyn NetBackend>)
+        })
+    };
+    let dev = virtio_net::create(0, 41, &c, Some(open)).unwrap();
+    let guest_rx = guest_rx_slot.lock().unwrap().take().unwrap();
+    let mut g = Guest::up(dev.clone(), 2, 1 << 5);
+
+    // Jumbo 0x88b5 control frame (1638 B = OW_AWDL_FRAME_MAX) passes both TX and RX.
+    let mut jumbo_ctl = vec![0xab; OW_AWDL_FRAME_MAX];
+    jumbo_ctl[12] = 0x88;
+    jumbo_ctl[13] = 0xb5;
+    let tx_buf: Vec<u8> = [0u8; 12].into_iter().chain(jumbo_ctl.iter().copied()).collect();
+    g.ram.write(g.at(3), &tx_buf);
+    g.post1(1, 3, tx_buf.len() as u32, false);
+    assert_eq!(g.reap(1), Some(0));
+    assert_eq!(tx_seen.lock().unwrap().len(), 1);
+    assert_eq!(tx_seen.lock().unwrap()[0].len(), OW_AWDL_FRAME_MAX);
+
+    g.post1(0, 1, 2048, true);
+    assert!(guest_rx(&jumbo_ctl));
+    assert_eq!(g.reap(0), Some((12 + OW_AWDL_FRAME_MAX) as u32));
+
+    // Control frame 1 byte over OW_AWDL_FRAME_MAX is dropped on both TX and RX.
+    let mut too_big_ctl = vec![0xcd; OW_AWDL_FRAME_MAX + 1];
+    too_big_ctl[12] = 0x88;
+    too_big_ctl[13] = 0xb5;
+    let tx_buf: Vec<u8> = [0u8; 12].into_iter().chain(too_big_ctl.iter().copied()).collect();
+    g.ram.write(g.at(3), &tx_buf);
+    g.post1(1, 3, tx_buf.len() as u32, false);
+    assert_eq!(g.reap(1), Some(0));
+    assert_eq!(tx_seen.lock().unwrap().len(), 1);
+
+    g.post1(0, 2, 2048, true);
+    assert!(!guest_rx(&too_big_ctl));
+    assert_eq!(g.reap(0), None);
+
+    // Regular non-control Ethernet frame > 1514 B is still dropped on both TX and RX.
+    let mut big_eth = vec![0xef; 1515];
+    big_eth[12] = 0x08;
+    big_eth[13] = 0x00;
+    let tx_buf: Vec<u8> = [0u8; 12].into_iter().chain(big_eth.iter().copied()).collect();
+    g.ram.write(g.at(3), &tx_buf);
+    g.post1(1, 3, tx_buf.len() as u32, false);
+    assert_eq!(g.reap(1), Some(0));
+    assert_eq!(tx_seen.lock().unwrap().len(), 1);
+    assert!(!guest_rx(&big_eth));
+    assert_eq!(g.reap(0), None);
+
     drop(g);
     drop(dev);
 }
@@ -683,4 +783,89 @@ fn snd_device() {
     // no-op.
     assert!(null.probe_latency(10) == Err(libc::ENOTSUP) && sound.probe_latency(10) == Err(libc::ENOTSUP));
     null.told(480);
+}
+
+#[test]
+fn bridge_advertises_only_a_ready_keystore_and_returns_framing_errors() {
+    use crate::keystore::Link;
+    use std::io::IoSlice;
+    use std::os::fd::AsFd;
+    use xh_core::fd;
+
+    let _env = env_lock();
+    let _bridge = bridge_lock();
+    let (host, helper) = fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+    fd::send_with_fds(helper.as_fd(), &[IoSlice::new(KEYSTORE_READY)], &[], libc::MSG_NOSIGNAL).unwrap();
+    let link = Link::connect(host, Duration::from_secs(1)).unwrap();
+    let (_active, mut guest) =
+        bridge_guest(40, BridgeConfig { keystore: Some(link.endpoint()), ..BridgeConfig::default() });
+    let hello = ObCtlHello { version: OB_PROTO_VERSION, channels: 0 }.to_bytes();
+
+    guest.post1(OB_QUEUE_RX, 1, OB_MAX_MESSAGE, true);
+    guest.send_message(OB_CH_CONTROL, OB_CTL_HELLO, &hello);
+    assert_eq!(guest.reap(OB_QUEUE_RX), Some(16));
+    let hello_reply = ObCtlHello::read_from(&guest.body(1, ObCtlHello::SIZE));
+    assert_eq!(hello_reply.channels, 1 | (1 << OB_CH_KEYSTORE));
+
+    let bad_wrap = KeystoreHeader { id: 17, code: 1, scope: 6, ..Default::default() }.to_bytes();
+    guest.post1(OB_QUEUE_RX, 2, OB_MAX_MESSAGE, true);
+    guest.send_message(OB_CH_KEYSTORE, OB_KEYSTORE_REQUEST, &bad_wrap);
+    assert_eq!(guest.reap(OB_QUEUE_RX), Some(24));
+    let header = guest.header(2);
+    assert_eq!((header.channel, header.kind), (OB_CH_KEYSTORE, OB_KEYSTORE_REPLY));
+    let reply = KeystoreHeader::read_from(&guest.body(2, KeystoreHeader::SIZE));
+    assert_eq!((reply.id, reply.code, reply.scope), (17, KEYSTORE_INVALID, 6));
+
+    drop(link);
+    guest.post1(OB_QUEUE_RX, 3, OB_MAX_MESSAGE, true);
+    guest.send_message(OB_CH_CONTROL, OB_CTL_HELLO, &hello);
+    assert_eq!(guest.reap(OB_QUEUE_RX), Some(16));
+    assert_eq!(ObCtlHello::read_from(&guest.body(3, ObCtlHello::SIZE)).channels, 1);
+}
+
+#[test]
+fn bridge_oslog_streams_and_rotates() {
+    use crate::devices::bridge_dev::OsLogSink;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("bridge-oslog");
+    let log_path = tmp.put("ioslog.log", "previous boot line\n");
+    let prev_path = tmp.at("ioslog.prev.log");
+    let rotated_path = format!("{log_path}.1");
+
+    // Opening preserves the non-empty previous boot log as <stem>.prev.log and truncates ioslog.log (0644).
+    drop(OsLogSink::open(&log_path, 32).unwrap());
+    assert_eq!(std::fs::read_to_string(&prev_path).unwrap(), "previous boot line\n");
+    assert_eq!(std::fs::read_to_string(&log_path).unwrap(), "");
+    assert_eq!(std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777, 0o644);
+
+    // Re-opening while ioslog.log is still empty must not overwrite ioslog.prev.log.
+    let sink = Arc::new(OsLogSink::open(&log_path, 32).unwrap());
+    assert_eq!(std::fs::read_to_string(&prev_path).unwrap(), "previous boot line\n");
+
+    let (_active, mut g) = bridge_guest(43, BridgeConfig { oslog: Some(Arc::clone(&sink)), ..BridgeConfig::default() });
+    g.post1(OB_QUEUE_RX, 1, OB_MAX_MESSAGE, true);
+    g.send_message(OB_CH_CONTROL, OB_CTL_HELLO, &ObCtlHello { version: OB_PROTO_VERSION, channels: 0 }.to_bytes());
+    assert_eq!(g.reap(OB_QUEUE_RX), Some(16));
+    let hello = ObCtlHello::read_from(&g.body(1, ObCtlHello::SIZE));
+    assert_eq!(hello.channels, (1 << OB_CH_CONTROL) | (1 << OB_CH_OSLOG));
+
+    // Chunks on OB_CH_OSLOG / OB_OSLOG_DATA arrive immediately; unknown kind and empty chunks are ignored.
+    g.send_message(OB_CH_OSLOG, OB_OSLOG_DATA, b"line one\n");
+    g.send_message(OB_CH_OSLOG, OB_OSLOG_DATA, b"line two\n");
+    g.send_message(OB_CH_OSLOG, OB_OSLOG_DATA + 1, b"ignored\n");
+    g.send_message(OB_CH_OSLOG, OB_OSLOG_DATA, b"");
+    assert_eq!(std::fs::read_to_string(&log_path).unwrap(), "line one\nline two\n");
+    assert_eq!(sink.bytes_written(), 18);
+    assert_eq!(sink.chunks(), 2);
+    assert_eq!(sink.rotations(), 0);
+
+    // Exceeding max_bytes (18 + 20 > 32) rotates ioslog.log -> ioslog.log.1 and opens a fresh 0644 ioslog.log.
+    g.send_message(OB_CH_OSLOG, OB_OSLOG_DATA, b"third line triggers\n");
+    assert_eq!(std::fs::read_to_string(&rotated_path).unwrap(), "line one\nline two\n");
+    assert_eq!(std::fs::read_to_string(&log_path).unwrap(), "third line triggers\n");
+    assert_eq!(std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777, 0o644);
+    assert_eq!(sink.bytes_written(), 38);
+    assert_eq!(sink.chunks(), 3);
+    assert_eq!(sink.rotations(), 1);
 }

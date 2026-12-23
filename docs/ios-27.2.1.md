@@ -1,8 +1,10 @@
 # iOS 27.2.1 (24B156) beside 27.0.1 (24A446)
 
-The owner's goal (2026-11-25): iOS 27.2.1 (24B156, iPhone18,2, the only build Apple signs since 2026-11-09) as a
-build the user can select on the S24 Ultra and every phone the app offers iOS 27 on (not the A56), with 27.0.1
-(24A446) the default and first choice until a phone boot of 27.2.1 passes. One runtime release serves both.
+The owner's goal (2026-11-25): iOS 27.2.1 (24B156, iPhone18,2, the only build Apple signs since 2026-11-09) as the
+default build on the S24 Ultra and every phone the app offers iOS 27 on (not the A56), with 27.0.1
+(24A446) remaining as the other shipped build. One runtime release serves both. The 27.2.1 phone boot
+has since passed (README: 27.2.1 to Home Screen), and since v0.1.73 the release layout, the Metal
+plug-in targets and the toolchain stubs all default to 24B156.
 
 ## State at the hand-off of 2026-11-25
 
@@ -99,7 +101,9 @@ Left 1 and 2 done, on `ios272/base` (kernel/prelink/README.md "Another build" ha
   checks the record against the class record. Every field offset we use is the same.
 - The kernel build picks the build: `ONEIOS_OS_PROFILE=ios-27.2.1-24B156 kernel/build-hosted.sh` (written into the
   device copy's `board.toml`; the generators read `<Class>-<build>-v54.json` from it); `BUILD=24B156
-  kernel/prelink/build.sh`.
+  kernel/prelink/build.sh`. Both are the defaults since 2026-12-04 (`ios-27.0.1-24A446` and `BUILD=24A446` build
+  iOS 27.0.1's): the S24 Ultra boots iOS 27.2.1, and a kernel or Metal plug-in built for 27.2.1 on a 27.0.1 image
+  crash-looped `backboardd` (docs/gpu.md, "The plug-in and the image must be of one iOS build").
 
 Left 3 and 4 done (2026-11-25, on `ios272/userland`, which has `ios272/base` merged and is the branch to merge):
 - **The 24B156 kernel**: `HOSTED_OUT=ios272 ONEIOS_OS_PROFILE=ios-27.2.1-24B156 ONEIOS_CRYPTO=original
@@ -111,7 +115,7 @@ Left 3 and 4 done (2026-11-25, on `ios272/userland`, which has `ios272/base` mer
 - **The app's pairing files**: `oneios-tool app kb 24B156` wrote the fork's `assets/kb-24B156/`; `prelink build`
   from them alone gives the same `09df2833` (the phone's Update the kernel and Make iOS image path).
 - **The runtime carries both**: `runtime/package.sh` `KERNEL_MORE_DIRS` (`kernel/24B156/`, runtime.json
-  `"kernels"`) and `METAL_MORE_DIRS` (`lib/guest/24B156/`, `"metals"`, `"cameras"`); `scripts/release/release.sh`
+  `"kernels"`) and `METAL_MORE_DIRS` (`lib/guest/24B156/`, `"metals"`, `"cameras"`); `oneios-tool release`
   takes each extra line of `kernel/release-kernel.txt` and builds the Metal plug-in for both targets. `serve
   make-image` picks the plug-in, the kernel and `kb-<build>/` of the image's build; the app names them too.
 - **The Metal plug-in for 24B156**: `userland/metal/hooks/iPhone18,2-24B156.json` (the userland helper's, reviewed);

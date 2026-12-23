@@ -1,0 +1,279 @@
+# OneOS Gunyah: expose Apple AOP SPU 9-axis DeviceMotion ({0xff0c, 4}), 6-axis DeviceMotion
+# ({0xff0c, 5}), and AOP Compass ({0xff0c, 8}) on AppleSPUHIDDevice via stock IOHIDEventDriver
+# PrimaryVendorUsages + Apple Vendor Message {0xff00, 0x23}, fed by 5 extra virtio-input ABS
+# axes (0x13..0x17: attitude quaternion qx,qy,qz,qw * 1e6 and magnetic heading millidegrees).
+#
+# Preserves all 17 staged/hid_motion.rs anchor lines verbatim so oneios-tool needs no rebuild.
+diff --git a/package/DroidVMMotionHid.inc b/package/DroidVMMotionHid.inc
+index dc027ee..e99cf5b 100644
+--- a/package/DroidVMMotionHid.inc
++++ b/package/DroidVMMotionHid.inc
+@@ -21,12 +21,22 @@
+ // ("HID Sensor") names {0xff0c, 3}: each descriptor ends with an empty application collection carrying that pair.
+ // The values come from the virtio motion device (droidvm_motion): the gravity vector, 256 per g, and the angular velocity, 16 per
+ // degree per second, counter-clockwise positive, in the frame of the guest's panel -- the frame and the signs iOS uses.
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSNumber.h>
+ extern "C" {
+ struct droidvm_motion { volatile uint32_t seq; int32_t orientation, accel[3], gyro[3]; };
+ extern struct droidvm_motion droidvm_motion;
++extern int32_t oneos_fusion_data[5];
++volatile uint64_t oneos_fusion_reports[3];
+ }
+ 
+ enum { DROIDVM_MOTION_ACCELEROMETER, DROIDVM_MOTION_GYROSCOPE, DROIDVM_MOTION_ORIENTATION };
++enum {
++    ONEOS_MOTION_SPU_9AXIS = 4,
++    ONEOS_MOTION_SPU_6AXIS = 5,
++    ONEOS_MOTION_SPU_COMPASS = 6,
++};
++static IOTimerEventSource *volatile oneos_fusion_timers[3];
+ // An input report: the public IOHIDDevice header (NATIVE_HID_SOURCE_API, iPadOS 27) types it IOHIDReportType, the iPadOS 17
+ // generated ABI header an unsigned.
+ #if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+@@ -64,6 +74,65 @@ class AppleSPUHIDDevice : public IOHIDDevice {
+         return value > 1000000 ? 1000000 : value < -1000000 ? -1000000 : (int32_t)value;
+     }
+ 
++    // Pure-integer signed rational -> IEEE-754 binary32 bits (zero FPU/SIMD registers in XNU EL1).
++    static uint32_t int_div_to_f32(int64_t num, int64_t den) {
++        if (num == 0 || den == 0) return 0;
++        uint32_t sign = 0;
++        uint64_t n = num < 0 ? (sign ^= 1u, (uint64_t)(-num)) : (uint64_t)num;
++        uint64_t d = den < 0 ? (sign ^= 1u, (uint64_t)(-den)) : (uint64_t)den;
++        int bn = 64 - __builtin_clzll(n);
++        int bd = 64 - __builtin_clzll(d);
++        int exp = (bn - bd) - 1;
++        int shift = 23 - exp;
++        uint64_t q = shift >= 0 ? ((shift < 64 ? (n << shift) : 0) / d)
++                                : (n / (-shift < 64 ? (d << (-shift)) : ~0ULL));
++        while (q >= (1ULL << 24)) {
++            exp++;
++            shift--;
++            q = shift >= 0 ? ((shift < 64 ? (n << shift) : 0) / d)
++                           : (n / (-shift < 64 ? (d << (-shift)) : ~0ULL));
++        }
++        while (q > 0 && q < (1ULL << 23)) {
++            exp--;
++            shift++;
++            q = shift >= 0 ? ((shift < 64 ? (n << shift) : 0) / d)
++                           : (n / (-shift < 64 ? (d << (-shift)) : ~0ULL));
++        }
++        int biased = exp + 127;
++        if (biased <= 0) return sign << 31;
++        if (biased >= 255) return (sign << 31) | (0xffu << 23);
++        return (sign << 31) | ((uint32_t)biased << 23) | ((uint32_t)q & 0x7fffffu);
++    }
++
++    // Apple AOP SPU DeviceMotion/Compass packet v2 (108 B) and 6-axis packet v3 (60 B).
++    struct __attribute__((packed)) spu_dm_v2 {
++        uint8_t  version;
++        int8_t   cal_level;
++        uint16_t flags;
++        uint64_t reserved4;
++        uint32_t reserved12;
++        uint32_t raw_mag[3];
++        uint32_t quat[4];
++        uint32_t gyro[3];
++        uint32_t user_accel[3];
++        uint32_t heading;
++        uint32_t heading_acc;
++        uint32_t mag_bias[3];
++        uint32_t mag_bias_var[3];
++        uint32_t extra[2];
++    };
++    struct __attribute__((packed)) spu_dm_v3 {
++        uint8_t  version;
++        uint16_t flags;
++        uint8_t  pad3;
++        uint64_t reserved4;
++        uint32_t quat[4];
++        uint32_t gyro[3];
++        uint32_t user_accel[3];
++        uint32_t extra[2];
++    };
++    static_assert(sizeof(spu_dm_v2) == 108 && sizeof(spu_dm_v3) == 60, "Apple SPU v2/v3 packet sizes");
++
+     static void tick(OSObject *owner, IOTimerEventSource *source) {
+         AppleSPUHIDDevice *self = OSDynamicCast(AppleSPUHIDDevice, owner);
+         if (!self) return;
+@@ -73,13 +142,57 @@ class AppleSPUHIDDevice : public IOHIDDevice {
+         if ((before & 1) || before == self->lastSeq) return;
+         __asm__ volatile("dmb ish" ::: "memory");
+         int32_t raw[3], orientation = droidvm_motion.orientation;
++        int32_t gyro_s[3], mag_s[3], fus[5];
+         for (unsigned i = 0; i < 3; ++i)
+             raw[i] = self->kind == DROIDVM_MOTION_GYROSCOPE ? droidvm_motion.gyro[i] : droidvm_motion.accel[i];
++        if (self->kind >= ONEOS_MOTION_SPU_9AXIS) {
++            for (unsigned i = 0; i < 3; ++i) {
++                gyro_s[i] = droidvm_motion.gyro[i];
++                mag_s[i] = oneios_motion_mag[i];
++            }
++            for (unsigned i = 0; i < 5; ++i) fus[i] = oneos_fusion_data[i];
++        }
+         __asm__ volatile("dmb ish" ::: "memory");
+         if (droidvm_motion.seq != before) return;  // torn read: the next tick has it
+         self->lastSeq = before;
+         IOBufferMemoryDescriptor *buffer = nullptr;
+-        if (self->kind == DROIDVM_MOTION_ORIENTATION) {
++        if (self->kind >= ONEOS_MOTION_SPU_9AXIS && self->kind <= ONEOS_MOTION_SPU_COMPASS) {
++            bool has_q = (fus[0] | fus[1] | fus[2] | fus[3]) != 0;
++            uint32_t q[4] = {
++                has_q ? int_div_to_f32(fus[0], 1000000) : 0u,
++                has_q ? int_div_to_f32(fus[1], 1000000) : 0u,
++                has_q ? int_div_to_f32(fus[2], 1000000) : 0u,
++                has_q ? int_div_to_f32(fus[3], 1000000) : 0x3f800000u,
++            };
++            if (self->kind == ONEOS_MOTION_SPU_6AXIS) {
++                spu_dm_v3 pkt = {};
++                pkt.version = 3;
++                pkt.flags = 0x0304u; // gravityCorrection | initialized | gyroCalibration
++                for (unsigned i = 0; i < 4; ++i) pkt.quat[i] = q[i];
++                for (unsigned i = 0; i < 3; ++i) pkt.gyro[i] = int_div_to_f32((int64_t)gyro_s[i] * 174533, 160000000);
++                buffer = IOBufferMemoryDescriptor::withBytes(&pkt, sizeof(pkt), kIODirectionNone);
++            } else {
++                spu_dm_v2 pkt = {};
++                bool has_hdg = fus[4] >= 0;
++                pkt.version = 2;
++                pkt.cal_level = has_hdg ? 2 : 0;
++                // Apple AOP SPU status bits (locationd CLCompass7 checks bit 8 = initialized before notifying!):
++                // bit2=gravityCorrection, bit3=yawCorrection, bit8=initialized, bit9=gyroCal, bit10=compassCal, bit13=north
++                pkt.flags = has_hdg ? 0x270cu : 0x0304u;
++                for (unsigned i = 0; i < 3; ++i) {
++                    pkt.raw_mag[i] = int_div_to_f32(mag_s[i], 16);
++                    pkt.gyro[i] = int_div_to_f32((int64_t)gyro_s[i] * 174533, 160000000);
++                }
++                for (unsigned i = 0; i < 4; ++i) pkt.quat[i] = q[i];
++                pkt.heading = has_hdg ? int_div_to_f32(fus[4], 1000) : 0u;
++                pkt.heading_acc = has_hdg ? 0x40a00000u : 0xbf800000u;
++                buffer = IOBufferMemoryDescriptor::withBytes(&pkt, sizeof(pkt), kIODirectionNone);
++            }
++            if (buffer) {
++                unsigned idx = self->kind - ONEOS_MOTION_SPU_9AXIS;
++                oneos_fusion_reports[idx] = oneos_fusion_reports[idx] + 1;
++            }
++        } else if (self->kind == DROIDVM_MOTION_ORIENTATION) {
+             // The event goes out when a bit turns on: on a change, and again later (all bits off, then the bit), because a
+             // client that opens the service after the report -- backboardd at boot, or restarted -- hears only events. Every
+             // 2 s for 2 minutes after a change (boot included), then every 30 s: each one is a backboardd log line and an
+@@ -111,6 +224,12 @@ class AppleSPUHIDDevice : public IOHIDDevice {
+         }
+         if (buffer) self->handleReport(buffer, DROIDVM_MOTION_INPUT_REPORT, 0);
+         OSSafeReleaseNULL(buffer);
++        if (self->kind == DROIDVM_MOTION_ACCELEROMETER) {
++            for (unsigned k = 0; k < 3; ++k) {
++                IOTimerEventSource *ft = oneos_fusion_timers[k];
++                if (ft) ft->setTimeoutUS(1);
++            }
++        }
+     }
+ 
+ public:
+@@ -118,6 +237,9 @@ public:
+     IOWorkLoop *getWorkLoop() const override { return loop; }
+     OSString *newTransportString() const override { return OSString::withCString("SPU"); }
+     OSString *newProductString() const override {
++        if (kind == ONEOS_MOTION_SPU_9AXIS) return OSString::withCString("OneOS SPU 9-axis");
++        if (kind == ONEOS_MOTION_SPU_6AXIS) return OSString::withCString("OneOS SPU 6-axis");
++        if (kind == ONEOS_MOTION_SPU_COMPASS) return OSString::withCString("OneOS SPU compass");
+         return OSString::withCString(kind == DROIDVM_MOTION_GYROSCOPE     ? "DroidVM gyroscope"
+                                      : kind == DROIDVM_MOTION_ORIENTATION ? "DroidVM device orientation"
+                                                                           : "DroidVM accelerometer");
+@@ -135,6 +257,31 @@ public:
+                                                     0x75, 0x08, 0x95, 0x08, 0x81, 0x02, 0xc0, 0xc0,
+                                                     0x06, 0x0c, 0xff, 0x09, 0x03, 0xa1, 0x01, 0xc0};
+         if (!out) return kIOReturnBadArgument;
++        if (kind >= ONEOS_MOTION_SPU_9AXIS && kind <= ONEOS_MOTION_SPU_COMPASS) {
++            static const unsigned char spu_9axis[] = {
++                0x06, 0x0c, 0xff, 0x09, 0x04, 0xa1, 0x01,
++                0x06, 0x00, 0xff, 0x09, 0x23, 0xa1, 0x00,
++                0x06, 0x0c, 0xff, 0x09, 0x04, 0x15, 0x00, 0x26, 0xff, 0x00,
++                0x75, 0x08, 0x95, 0x6c, 0x81, 0x02, 0xc0, 0xc0
++            };
++            static const unsigned char spu_6axis[] = {
++                0x06, 0x0c, 0xff, 0x09, 0x05, 0xa1, 0x01,
++                0x06, 0x00, 0xff, 0x09, 0x23, 0xa1, 0x00,
++                0x06, 0x0c, 0xff, 0x09, 0x05, 0x15, 0x00, 0x26, 0xff, 0x00,
++                0x75, 0x08, 0x95, 0x3c, 0x81, 0x02, 0xc0, 0xc0
++            };
++            static const unsigned char spu_compass[] = {
++                0x06, 0x0c, 0xff, 0x09, 0x08, 0xa1, 0x01,
++                0x06, 0x00, 0xff, 0x09, 0x23, 0xa1, 0x00,
++                0x06, 0x0c, 0xff, 0x09, 0x08, 0x15, 0x00, 0x26, 0xff, 0x00,
++                0x75, 0x08, 0x95, 0x6c, 0x81, 0x02, 0xc0, 0xc0
++            };
++            const unsigned char *desc = kind == ONEOS_MOTION_SPU_9AXIS ? spu_9axis
++                                      : kind == ONEOS_MOTION_SPU_6AXIS ? spu_6axis : spu_compass;
++            size_t len = kind == ONEOS_MOTION_SPU_6AXIS ? sizeof(spu_6axis) : sizeof(spu_9axis);
++            *out = IOBufferMemoryDescriptor::withBytes(desc, len, kIODirectionNone);
++            return *out ? kIOReturnSuccess : kIOReturnNoMemory;
++        }
+         *out = kind == DROIDVM_MOTION_GYROSCOPE ? IOBufferMemoryDescriptor::withBytes(gyro, sizeof(gyro), kIODirectionNone)
+              : kind == DROIDVM_MOTION_ORIENTATION
+                  ? IOBufferMemoryDescriptor::withBytes(orientation, sizeof(orientation), kIODirectionNone)
+@@ -147,6 +294,18 @@ public:
+         // IOHIDEventDriver's personalities carry HIDDefaultBehavior, and IOHIDFamily's matching wants the device to have it too.
+         if (!setProperty("HIDDefaultBehavior", true)) return false;
+         setProperty("Built-In", true);
++        if (kind >= ONEOS_MOTION_SPU_9AXIS && kind <= ONEOS_MOTION_SPU_COMPASS) {
++            uint32_t usage = kind == ONEOS_MOTION_SPU_9AXIS ? 0x04u
++                           : kind == ONEOS_MOTION_SPU_6AXIS ? 0x05u : 0x08u;
++            OSArray *arr = OSArray::withCapacity(1);
++            OSNumber *num = OSNumber::withNumber((unsigned long long)((0xff0cu << 16) | usage), 32);
++            if (arr && num) {
++                arr->setObject(num);
++                setProperty("PrimaryVendorUsages", arr);
++            }
++            OSSafeReleaseNULL(num);
++            OSSafeReleaseNULL(arr);
++        }
+         // The sensor processor's command channel CoreMotion's orientation notifier opens on this device through AppleSPULib
+         // (DroidVMSensorProcessor.cpp): the plug-in type and the user client IOServiceOpen makes.
+         if (kind == DROIDVM_MOTION_ORIENTATION) {
+@@ -167,10 +326,14 @@ public:
+             IOHIDDevice::stop(provider);
+             return false;
+         }
++        if (kind >= ONEOS_MOTION_SPU_9AXIS && kind <= ONEOS_MOTION_SPU_COMPASS)
++            oneos_fusion_timers[kind - ONEOS_MOTION_SPU_9AXIS] = timer;
+         timer->setTimeoutMS(10);
+         return true;
+     }
+     void stop(IOService *provider) override {
++        if (kind >= ONEOS_MOTION_SPU_9AXIS && kind <= ONEOS_MOTION_SPU_COMPASS)
++            oneos_fusion_timers[kind - ONEOS_MOTION_SPU_9AXIS] = nullptr;
+         if (timer) {
+             timer->cancelTimeout();
+             loop->removeEventSource(timer);
+diff --git a/package/DroidVMVirtioInput.c b/package/DroidVMVirtioInput.c
+index 4b8fbca..1a53b5f 100644
+--- a/package/DroidVMVirtioInput.c
++++ b/package/DroidVMVirtioInput.c
+@@ -362,6 +362,10 @@ static int32_t motion_orientation(int32_t previous, const int32_t accel[3]) {
+     return y > 0 ? ORIENTATION_UPSIDE_DOWN : ORIENTATION_PORTRAIT;
+ }
+ 
++// OneOS: 9-axis attitude quaternion (qx,qy,qz,qw * 1e6) and magnetic heading (millidegrees, -1 if unavailable)
++// sent by oneos-hw-bridge on EV_ABS codes 0x13..0x17 (ABS_HAT1Y..ABS_HAT3Y).
++static int32_t oneos_fusion_raw[5] = {0, 0, 0, 1000000, -1};
++int32_t oneos_fusion_data[5] = {0, 0, 0, 1000000, -1};
+ static void motion_publish(const struct droidvm_input *d) {
+     droidvm_motion.seq = droidvm_motion.seq + 1;
+     input_barrier();
+@@ -369,6 +373,7 @@ static void motion_publish(const struct droidvm_input *d) {
+         droidvm_motion.accel[i] = d->motion[i];
+         droidvm_motion.gyro[i] = d->motion[3 + i];
+     }
++    for (unsigned i = 0; i < 5; ++i) oneos_fusion_data[i] = oneos_fusion_raw[i];
+     droidvm_motion.orientation = motion_orientation(droidvm_motion.orientation, d->motion);
+     input_barrier();
+     droidvm_motion.seq = droidvm_motion.seq + 1;
+@@ -742,6 +747,8 @@ static bool input_event(struct droidvm_input *d, const struct droidvm_input_even
+         keyboard_key(d, e->code, e->value != 0);
+     } else if (d->kind == KIND_MOTION && e->type == EV_ABS && e->code <= ABS_RZ) {
+         d->motion[e->code] = e->value;
++    } else if (d->kind == KIND_MOTION && e->type == EV_ABS && e->code >= 0x13 && e->code <= 0x17) {
++        oneos_fusion_raw[e->code - 0x13] = e->value;
+     } else if (d->kind == KIND_PEN && e->type == EV_ABS) {
+         switch (e->code) {
+         case ABS_X: d->pen_x = e->value; break;

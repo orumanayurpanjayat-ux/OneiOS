@@ -1,8 +1,9 @@
-# Build the Metal plug-in (NativeAdrenoMetal.bundle) on a macOS runner. The iPhone X 20F66 target derives ARM64 linker
-# stubs from its pinned SystemOS shared cache; other targets use Xcode SDK stubs and their committed hook maps. Apple
-# inputs stay in the job and are never uploaded. This is reusable by the runtime workflow and can also be run manually.
+# Build the Metal plug-in (NativeAdrenoMetal.bundle) and capture plug-in on a macOS runner: Xcode's iPhoneOS SDK, the pins'
+# public sources, this tree's patches — no Apple image, no shared cache (the link uses the SDK's .tbd
+# stubs; the plug-in's shared-cache addresses come from userland/metal/hooks/<product>-<build>.json, which
+# is committed). This is reusable by the runtime workflow; it can also be run manually for a stageable artifact.
 #
-#   Actions -> metal-plugin -> Run workflow, target "iPhone18,2 24A446"
+#   Actions -> metal-plugin -> Run workflow, target "iPhone18,2 24B156"
 #
 # What it builds, and why the flags: docs/gpu.md section 7, userland/metal/build.sh. The bundle's
 # oneios-target must be the guest's (the image set's build id), or `oneios-tool image tweaks` will not
@@ -10,33 +11,121 @@
 name: metal-plugin
 on:
   workflow_call:
+    outputs:
+      guest_toolchain:
+        value: ${{ jobs.reims.outputs.guest_toolchain }}
     inputs:
+      reims_only:
+        description: Build only the native iKernel guest bundle for the runtime job
+        type: boolean
+        default: false
       target:
         description: 'The guest to build for: "<product> <build>" (userland/metal/hooks/<product>-<build>.json)'
         required: false
         type: string
-        default: 'iPhone18,2 24A446'
-      artifact_name:
-        description: 'The uploaded artifact name'
-        required: false
-        type: string
-        default: 'NativeAdrenoMetal'
+        default: 'iPhone18,2 24B156'
   workflow_dispatch:
     inputs:
       target:
         description: 'The guest to build for: "<product> <build>" (userland/metal/hooks/<product>-<build>.json)'
         required: true
-        type: string
-        default: 'iPhone18,2 24A446'
-      artifact_name:
-        description: 'The uploaded artifact name'
-        required: false
-        type: string
-        default: 'NativeAdrenoMetal'
+        default: 'iPhone18,2 24B156'
 permissions:
   contents: read
 jobs:
+  reims:
+    if: inputs.reims_only
+    runs-on: xcode-27
+    timeout-minutes: 45
+    outputs:
+      guest_toolchain: ${{ steps.toolchain.outputs.guest_toolchain }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select Xcode and Rust for the Reims build
+        id: toolchain
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup override set stable
+          # The native linker and SDK are inputs to cached host objects too.
+          sdk_build=$(xcrun --sdk iphoneos --show-sdk-build-version)
+          xcode_build=$(xcodebuild -version | awk '/^Build version / { print $3 }')
+          [ -n "$sdk_build" ] && [ -n "$xcode_build" ]
+          rust_build=$(rustc +stable --version | awk '{ print substr($3, 2) }')
+          [[ $rust_build =~ ^[0-9a-f]{9}$ ]]
+          echo "guest_toolchain=$xcode_build-$sdk_build-$rust_build" >> "$GITHUB_OUTPUT"
+          echo "REIMS_TOOLCHAIN_KEY=$xcode_build-$sdk_build" >> "$GITHUB_ENV"
+      - name: Reuse compiled Cargo inputs for the Reims builder
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/oneios-tool
+          shared-key: reims-host-no-lto-v1
+          key: ${{ env.REIMS_TOOLCHAIN_KEY }}
+          cache-workspace-crates: true
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Build the Mac-only oneios-tool without release link-time optimization
+        # This executable orchestrates the guest build; it is never packaged or uploaded.
+        # Scope these overrides to the host command, not the iPhoneOS build below.
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+          CARGO_PROFILE_RELEASE_DEBUG: '0'
+        run: time cargo +stable build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+      - name: Build and verify the signed arm64e Reims guest with Xcode
+        run: |
+          set -euo pipefail
+          tools/oneios-tool/target/release/oneios-tool build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app
+          (
+            cd out/ikernel/guest
+            audio=Library/Audio/Plug-Ins/HAL/iDroidAudio.driver
+            app=Applications/OneiOS.app
+            shasum -a 256 "$audio/iDroidAudio" "$audio/Info.plist" System/Library/MediaCapture/ISP.mediacapture \
+              "$app/OneiOS" "$app/Info.plist" "$app/AppIcon60x60@2x.png" "$app/AppIcon60x60@3x.png" \
+              usr/libexec/idroid-dns usr/libexec/ikernel-gpsd usr/local/lib/liboneios-ultra-island.dylib > guest.sha256
+          )
+          cd out/ikernel/guest/System/Library/Extensions
+          bundle=reims-graphics.bundle
+          test "$(plutil -extract CFBundleExecutable raw -o - "$bundle/Info.plist")" = reims-graphics
+          test -f "$bundle/wire-version-3"
+          xcrun lipo "$bundle/reims-graphics" -verify_arch arm64e
+          # The guest signer seals the Mach-O only. Inside the bundle codesign also
+          # looks for a macOS resource envelope. Verify identical bytes in isolation.
+          standalone=$(mktemp "$RUNNER_TEMP/reims-graphics.XXXXXX")
+          trap 'rm -f "$standalone"' EXIT
+          cp -p "$bundle/reims-graphics" "$standalone"
+          codesign --verify "$standalone"
+          shasum -a 256 "$bundle/reims-graphics" "$bundle/Info.plist" "$bundle/wire-version-3" > reims.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ikernel-reims
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            out/ikernel/guest/System/Library/Extensions/reims-graphics.bundle/reims-graphics
+            out/ikernel/guest/System/Library/Extensions/reims-graphics.bundle/Info.plist
+            out/ikernel/guest/System/Library/Extensions/reims-graphics.bundle/wire-version-3
+            out/ikernel/guest/System/Library/Extensions/reims.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ikernel-guest
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            out/ikernel/guest/guest.sha256
+            out/ikernel/guest/Applications/OneiOS.app/OneiOS
+            out/ikernel/guest/Applications/OneiOS.app/Info.plist
+            out/ikernel/guest/Applications/OneiOS.app/AppIcon60x60@2x.png
+            out/ikernel/guest/Applications/OneiOS.app/AppIcon60x60@3x.png
+            out/ikernel/guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio
+            out/ikernel/guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist
+            out/ikernel/guest/System/Library/MediaCapture/ISP.mediacapture
+            out/ikernel/guest/usr/libexec/idroid-dns
+            out/ikernel/guest/usr/libexec/ikernel-gpsd
+            out/ikernel/guest/usr/local/lib/liboneios-ultra-island.dylib
+
   build:
+    if: ${{ !inputs.reims_only }}
     # xcode-27 is the image that carries the toolchain and SDK this plug-in is built for (iOS 27, arm64e); the
     # generic macos-15 label only has Xcode 26 and its queue was starved ("The job was not acquired by Runner of
     # type hosted even after multiple attempts"), so two runs in a row built nothing at all.
@@ -61,23 +150,17 @@ jobs:
             echo "::error::Target must be '<product> <build>': $ONEIOS_METAL_TARGET"
             exit 1
           fi
+          # The Galaxy A56 guest uses OneiOSRadeonMetal, not this Adreno plug-in.
+          case "$ONEIOS_METAL_TARGET" in
+            *iPhone10,3*|*20F66*)
+              echo "::error::$ONEIOS_METAL_TARGET is the Galaxy A56's guest: build OneiOSRadeonMetal with userland/metal-amd/build.sh instead."
+              exit 1 ;;
+          esac
           hooks="userland/metal/hooks/$target_slug.json"
           [ -s "$hooks" ] || { echo "::error::No checked-in shared-cache hooks for $ONEIOS_METAL_TARGET ($hooks)"; exit 1; }
-          case "$ONEIOS_METAL_TARGET" in
-            'iPhone10,3 20F66')
-              echo 'IOS_TBD=out/ios16-tbd' >> "$GITHUB_ENV"
-              echo 'IOS_MIN=16.5' >> "$GITHUB_ENV"
-              echo 'IOS_TARGET=arm64-apple-ios16.5' >> "$GITHUB_ENV"
-              ;;
-            'iPhone18,2 24A446'|'iPhone18,2 24B156')
-              ;;
-            *) echo "::error::Unsupported Metal build target: $ONEIOS_METAL_TARGET"; exit 1 ;;
-          esac
           echo "Using target $ONEIOS_METAL_TARGET with $hooks"
       - name: Xcode with the iPhoneOS SDK
         timeout-minutes: 5
-        env:
-          ONEIOS_METAL_TARGET: ${{ inputs.target }}
         run: |
           set -euo pipefail
           # The newest Xcode the runner has; the build only needs its clang, ld and iPhoneOS SDK.
@@ -86,21 +169,15 @@ jobs:
           xcodebuild -version
           sdk=$(xcrun --sdk iphoneos --show-sdk-path)
           echo "iPhoneOS SDK: $sdk"
-          if [ "$ONEIOS_METAL_TARGET" = 'iPhone10,3 20F66' ]; then
-            min=16.5
-            target=arm64-apple-ios16.5
-          else
-            # The iOS 27 builds use arm64e; an iOS 16.5 bundle is built separately as plain arm64.
-            ver=$(sed -n 's/.*"Version" *: *"\([0-9.]*\)".*/\1/p' "$sdk/SDKSettings.json" | head -1)
-            case "$ver" in
-              2[7-9]*|[3-9][0-9]*) min=27.0 ;;
-              *) min=${ver%.*} ; [ -n "$min" ] || min=26.0 ;;
-            esac
-            target=arm64e-apple-ios$min
-          fi
-          echo "iPhoneOS SDK $sdk, plug-in deployment target $min ($target)"
+          # The plug-in's deployment target: 27.0 when the SDK is 27 or newer, else the SDK's own.
+          ver=$(sed -n 's/.*"Version" *: *"\([0-9.]*\)".*/\1/p' "$sdk/SDKSettings.json" | head -1)
+          case "$ver" in
+            2[7-9]*|[3-9][0-9]*) min=27.0 ;;
+            *) min=${ver%.*} ; [ -n "$min" ] || min=26.0 ;;
+          esac
+          echo "SDK $ver, the plug-in's deployment target $min"
           echo "IOS_MIN=$min" >> "$GITHUB_ENV"
-          echo "IOS_TARGET=$target" >> "$GITHUB_ENV"
+          echo "IOS_TARGET=arm64e-apple-ios$min" >> "$GITHUB_ENV"
       - name: Homebrew's build tools
         timeout-minutes: 20
         run: brew install ninja glslang shaderc spirv-tools bison llvm uv
@@ -119,10 +196,6 @@ jobs:
           rustup toolchain install 1.98.0 --profile minimal
           rustup +1.98.0 component add rust-src
           cargo +1.98.0 --version
-      - name: Rust ARM64 iOS standard library for the iPhone X guest
-        if: inputs.target == 'iPhone10,3 20F66'
-        timeout-minutes: 10
-        run: rustup +1.98.0 target add aarch64-apple-ios
       - name: The pinned sources
         timeout-minutes: 45
         run: |
@@ -131,33 +204,11 @@ jobs:
           kernel/fetch.sh Droid-VM-UniXNU
           scripts/setup/get-references.sh NativeMetal NativeAdreno NativeMobileDisplay AdrenoPM4 metal2vulkan mesa-droidvm
           scripts/setup/get-references.sh -l
-      - name: Build oneios-tool for the iPhone X guest stubs
-        if: inputs.target == 'iPhone10,3 20F66'
-        timeout-minutes: 30
-        run: cargo +1.98.0 build --locked --release --manifest-path tools/oneios-tool/Cargo.toml
-      - name: Fetch only iPhone X SystemOS and derive its iOS 16.5 linker stubs
-        if: inputs.target == 'iPhone10,3 20F66'
-        timeout-minutes: 45
-        run: |
-          set -euo pipefail
-          tool=tools/oneios-tool/target/release/oneios-tool
-          "$tool" image fetch profiles/ios-16.5-a56.toml inputs/20F66 -j 8 --only systemos
-          "$tool" image apfs-copy inputs/20F66/096-04666-078.dmg System/Library/Caches/com.apple.dyld out/ios16-cache
-          "$tool" ios tbds --cache out/ios16-cache --out out/ios16-tbd
-          [ -s out/ios16-tbd/tbd.json ] && [ -s out/ios16-tbd/usr/lib/libSystem.B.tbd ] || {
-            echo "::error::iPhone X 20F66 did not produce its ARM64 dyld stubs"; exit 1;
-          }
-          echo "Derived iOS 16.5 ARM64 link stubs from the pinned 20F66 SystemOS cache. Apple inputs remain local to this job."
       - name: Check the toolchain (the image's custom stubs are optional)
         timeout-minutes: 5
-        env:
-          ONEIOS_METAL_TARGET: ${{ inputs.target }}
         run: |
           set -euo pipefail
-          if [ "$ONEIOS_METAL_TARGET" = 'iPhone10,3 20F66' ]; then
-            report=$(scripts/setup/ios-toolchain.sh 2>&1) || { printf '%s\n' "$report" >&2; echo "::error::The iOS 16.5 guest-stub toolchain check failed."; exit 1; }
-            printf '%s\n' "$report"
-          elif report=$(scripts/setup/ios-toolchain.sh 2>&1); then
+          if report=$(scripts/setup/ios-toolchain.sh 2>&1); then
             printf '%s\n' "$report"
           elif [[ "$report" == "ios toolchain: missing: the iOS 27 stubs in "*" (scripts/setup/ios-toolchain.sh --tbd, after the image set is built)" ]]; then
             printf '%s\n' "$report"
@@ -171,15 +222,15 @@ jobs:
         timeout-minutes: 120
         env:
           ONEIOS_METAL_TARGET: ${{ inputs.target }}
-          METAL_OUT: out/userland
-          JOBS: '6'
         run: |
           set -euo pipefail
-          userland/metal/build.sh all 2>&1 | tee metal-build.log
+          cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+          tools/oneios-tool/target/release/oneios-tool build guest metal --build "${ONEIOS_METAL_TARGET##* }" --out out/userland 2>&1 | tee metal-build.log
       - name: Build the capture plug-in for the same guest runtime
-        if: inputs.target != 'iPhone10,3 20F66'
         timeout-minutes: 10
-        run: userland/camera/build.sh out/userland/camera
+        env:
+          ONEIOS_METAL_TARGET: ${{ inputs.target }}
+        run: tools/oneios-tool/target/release/oneios-tool build guest camera --build "${ONEIOS_METAL_TARGET##* }" --out out/userland
       - name: Verify the target-tagged bundle and GPU addon
         env:
           ONEIOS_METAL_TARGET: ${{ inputs.target }}
@@ -192,30 +243,23 @@ jobs:
           check=out/userland/NativeAdrenoMetal.check.txt
           runtime=out/userland/NativeAdrenoMetal.runtime
           camera=out/userland/camera/H9ISP.mediacapture
-          for file in "$bundle/NativeAdrenoMetal" "$bundle/libvulkan_freedreno.dylib" "$bundle/oneios-target" "$addon" "$cdhashes" "$record" "$check" "$runtime"; do
+          for file in "$bundle/NativeAdrenoMetal" "$bundle/libvulkan_freedreno.dylib" "$bundle/oneios-target" "$addon" "$cdhashes" "$record" "$check" "$runtime" "$camera"; do
             [ -s "$file" ] || { echo "::error::Required Metal build output is missing or empty: $file"; exit 1; }
           done
           [ "$(cat "$bundle/oneios-target")" = "$ONEIOS_METAL_TARGET" ] || { echo "::error::Bundle target does not match $ONEIOS_METAL_TARGET"; exit 1; }
+          [ "$(cat "$runtime")" = rt ] || { echo "::error::Metal workflow produced runtime '$(cat "$runtime")'; expected rt"; exit 1; }
           grep -Fq "\"target\": \"$ONEIOS_METAL_TARGET\"" "$record" || { echo "::error::Build record target does not match $ONEIOS_METAL_TARGET"; exit 1; }
-          expected_arch=arm64e
-          if [ "$ONEIOS_METAL_TARGET" = 'iPhone10,3 20F66' ]; then
-            expected_arch=arm64
-          else
-            [ -s "$camera" ] || { echo "::error::The iOS 27 capture plug-in is missing"; exit 1; }
-          fi
-          grep -Fq "\"arch\": \"$expected_arch\"" "$record" || { echo "::error::Build record does not identify $expected_arch binaries"; exit 1; }
+          grep -Fq '"arch": "arm64e"' "$record" || { echo "::error::Build record does not identify arm64e binaries"; exit 1; }
           grep -Fq 'ios macho-check passed' "$record" || { echo "::error::Build record does not confirm the Mach-O check"; exit 1; }
           manifest=out/userland/NativeAdrenoMetal.sha256
           find "$bundle" -type f -print0 | xargs -0 shasum -a 256 > "$manifest"
-          shasum -a 256 "$addon" "$cdhashes" "$record" "$check" "$runtime" >> "$manifest"
-          if [ -s "$camera" ]; then shasum -a 256 "$camera" >> "$manifest"; fi
+          shasum -a 256 "$addon" "$cdhashes" "$record" "$check" "$runtime" "$camera" >> "$manifest"
           cat "$manifest"
           {
             echo "### Metal plug-in outputs verified"
             echo "- Target: \`$ONEIOS_METAL_TARGET\`"
-            echo "- Bridge runtime: \`$(cat "$runtime")\`"
-            echo "- Bundle, $expected_arch binaries, Mach-O check, build record, NGPUADD2 sidecar, and its phone-staging CDHashes are present."
-            if [ -s "$camera" ]; then echo "- Capture plug-in is present."; else echo "- Capture plug-in omitted; it has not been ported to this guest."; fi
+            echo "- Bridge runtime: \`$(cat "$runtime")\` (required S24 Ultra runtime)"
+            echo "- Bundle, arm64e binaries, Mach-O check, build record, capture plug-in, NGPUADD2 sidecar, and its phone-staging CDHashes are present."
             echo "- SHA-256 manifest: \`out/userland/NativeAdrenoMetal.sha256\`"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: What was built
@@ -230,7 +274,7 @@ jobs:
         if: always()
         timeout-minutes: 10
         with:
-          name: ${{ inputs.artifact_name }}
+          name: NativeAdrenoMetal
           if-no-files-found: error
           retention-days: 14
           path: |

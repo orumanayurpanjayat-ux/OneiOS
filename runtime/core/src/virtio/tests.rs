@@ -525,3 +525,104 @@ fn no_interrupt_is_honoured_only_on_the_queues_the_device_names() {
     assert_eq!(e.send(0, &[(ram2.pa(0x10000), 4, false)], true), Some(0));
     assert_eq!(testing::spi_raised(71), before + 1);
 }
+
+#[test]
+fn raise_calls_set_spi_only_on_isr_zero_to_nonzero() {
+    let reg = Registry::new();
+    let dev = echo(72, &reg);
+    let ram = GuestRam::new(0x20000);
+    let mut d = up(&dev, &ram, 0).unwrap();
+    let buf = [(ram.pa(0x10000), 4, false), (ram.pa(0x11000), 4, true)];
+    let raised = testing::spi_raised(72);
+
+    // 0 -> ISR_QUEUE raises the level line once.
+    assert_eq!(d.send(0, &buf, true), Some(4));
+    assert_eq!(
+        (testing::spi_raised(72), testing::spi_level(72), dev.mmio_read(0x60, 4)),
+        (raised + 1, true, ISR_QUEUE as u64)
+    );
+
+    // Additional used buffers and config changes while isr != 0 do not re-assert the level line.
+    assert_eq!(d.send(0, &buf, true), Some(4));
+    dev.config_changed();
+    assert_eq!(
+        (testing::spi_raised(72), testing::spi_level(72), dev.mmio_read(0x60, 4)),
+        (raised + 1, true, (ISR_QUEUE | ISR_CONFIG) as u64)
+    );
+
+    // Partial ack keeps isr != 0 (line stays asserted), so another completion still skips set_spi.
+    dev.mmio_write(0x64, 4, ISR_QUEUE as u64);
+    assert!(testing::spi_level(72));
+    assert_eq!(d.send(0, &buf, true), Some(4));
+    assert_eq!(testing::spi_raised(72), raised + 1);
+
+    // Full ack lowers the line (isr -> 0); the next completion transitions 0 -> non-zero and calls set_spi.
+    dev.mmio_write(0x64, 4, (ISR_QUEUE | ISR_CONFIG) as u64);
+    assert!(!testing::spi_level(72));
+    assert_eq!(d.send(0, &buf, true), Some(4));
+    assert_eq!((testing::spi_raised(72), testing::spi_level(72)), (raised + 2, true));
+}
+
+#[test]
+fn push_quiet_and_signal_queue_batch_interrupt() {
+    let reg = Registry::new();
+    let dev = echo(73, &reg);
+    let ram = GuestRam::new(0x20000);
+    let mut d = up(&dev, &ram, 0).unwrap();
+    for i in 0..3usize {
+        d.send(2, &[(ram.pa(0x10000 + i * 8), 8, true)], false);
+    }
+    let raised = testing::spi_raised(73);
+    let mut iov = [Viov::EMPTY; 4];
+    for _ in 0..3 {
+        let (head, _) = dev.pop(2, &mut iov).unwrap();
+        dev.push_quiet(2, head, 8);
+    }
+    // All 3 descriptors are in the used ring, yet no interrupt was raised before signal_queue.
+    assert_eq!(d.used_idx(2), 3);
+    assert_eq!(testing::spi_raised(73), raised);
+    assert_eq!(dev.mmio_read(0x60, 4), 0);
+
+    dev.signal_queue(2);
+    assert_eq!(testing::spi_raised(73), raised + 1);
+    assert_eq!(dev.mmio_read(0x60, 4), ISR_QUEUE as u64);
+}
+
+#[test]
+fn push_batch_returns_chains_in_order_and_respects_interrupt_suppression() {
+    testing::install();
+    let reg = Registry::new();
+    let info = Info { device_id: 96, nqueues: 2, ..Info::default() };
+    let dev = Virtio::create_in(&reg, 0, 78, info, Quiet, "virtio-quiet").unwrap();
+    let ram = GuestRam::new(0x20000);
+    let mut d = Driver::up(dev.clone(), 0, 2, 8, ram.pa(0)).unwrap();
+    let raised = testing::spi_raised(78);
+
+    let collect = |d: &mut Driver, q| {
+        let mut chains = Vec::new();
+        let mut iov = [Viov::EMPTY; 4];
+        for i in 0..3 {
+            d.send(q, &[(ram.pa(0x10000 + i * 16), 16, true)], false);
+        }
+        for len in [4, 8, 12] {
+            let (head, _) = dev.pop(q, &mut iov).unwrap();
+            chains.push((head, len));
+        }
+        chains
+    };
+
+    dev.lock().push_batch(0, []);
+    assert_eq!(testing::spi_raised(78), raised);
+    ram.set_u16(0x1000, 1);
+    let chains = collect(&mut d, 0);
+    dev.lock().push_batch(0, chains);
+    assert_eq!([d.reap(0), d.reap(0), d.reap(0)].map(|item| item.map(|(_, len)| len)), [Some(4), Some(8), Some(12)]);
+    assert_eq!(testing::spi_raised(78), raised);
+
+    ram.set_u16(0x1000, 0);
+    let chains = collect(&mut d, 0);
+    dev.lock().push_batch(0, chains);
+    assert_eq!(d.used_idx(0), 6);
+    assert_eq!([d.reap(0), d.reap(0), d.reap(0)].map(|item| item.map(|(_, len)| len)), [Some(4), Some(8), Some(12)]);
+    assert_eq!(testing::spi_raised(78), raised + 1);
+}

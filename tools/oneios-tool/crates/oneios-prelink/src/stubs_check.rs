@@ -47,7 +47,8 @@ fn symbols(d: &[u8], kernel: usize) -> BTreeMap<String, u64> {
     let mut out = BTreeMap::new();
     for (c, off, _) in commands(d, kernel) {
         if c == 2 {
-            let (symoff, nsyms, stroff) = (u32_at(d, off + 8) as usize, u32_at(d, off + 12) as usize, u32_at(d, off + 16) as usize);
+            let (symoff, nsyms, stroff) =
+                (u32_at(d, off + 8) as usize, u32_at(d, off + 12) as usize, u32_at(d, off + 16) as usize);
             for i in 0..nsyms {
                 let at = stroff + u32_at(d, symoff + 16 * i) as usize;
                 let end = at + d[at..].iter().position(|&b| b == 0).unwrap_or(d.len() - at);
@@ -62,19 +63,28 @@ fn symbols(d: &[u8], kernel: usize) -> BTreeMap<String, u64> {
 pub fn check(d: &[u8]) -> Result<(usize, Vec<String>)> {
     let (segments, kernel) = collection(d);
     let symbols = symbols(d, kernel.context("stubs-check: the collection has no com.apple.kernel member")?);
-    let word = |a: u64| segments.iter().find(|(vm, vs, _)| *vm <= a && a < vm + vs).map(|(vm, _, fo)| u32_at(d, (fo + a - vm) as usize));
+    let word = |a: u64| {
+        segments.iter().find(|(vm, vs, _)| *vm <= a && a < vm + vs).map(|(vm, _, fo)| u32_at(d, (fo + a - vm) as usize))
+    };
     let (mut good, mut bad) = (0, Vec::new());
     for (name, &value) in &symbols {
-        let Some(&want) = (if name.ends_with(".original") { None } else { symbols.get(&format!("{name}.original")) }) else { continue };
+        let Some(&want) = (if name.ends_with(".original") { None } else { symbols.get(&format!("{name}.original")) })
+        else {
+            continue;
+        };
         // the instruction after `bti c`: b <target>
         let target = word(value.wrapping_add(4)).filter(|w| w & 0xfc00_0000 == 0x1400_0000).map(|w| {
             let imm = (w & 0x3ff_ffff) as i64;
-            value.wrapping_add(4).wrapping_add(((if imm & 0x200_0000 != 0 { imm - 0x400_0000 } else { imm }) * 4) as u64)
+            value
+                .wrapping_add(4)
+                .wrapping_add(((if imm & 0x200_0000 != 0 { imm - 0x400_0000 } else { imm }) * 4) as u64)
         });
         match target {
             // the target must be mapped, and hold an instruction
             Some(target) if target == want && word(target).is_some_and(|w| w != 0) => good += 1,
-            Some(target) if target != 0 => bad.push(format!("{name} at {value:#x}: branch to {target:#x} , .original {want:#x}")),
+            Some(target) if target != 0 => {
+                bad.push(format!("{name} at {value:#x}: branch to {target:#x} , .original {want:#x}"))
+            }
             _ => bad.push(format!("{name}: not a branch")),
         }
     }

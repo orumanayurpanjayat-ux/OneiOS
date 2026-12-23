@@ -7,6 +7,58 @@
 //! and 1 for wrong arguments, everything else exits 2.
 
 use clap::{Parser, Subcommand};
+use std::io::IsTerminal;
+
+mod build_all;
+mod build_bars;
+mod build_guest;
+mod build_gunyah;
+mod build_helpers;
+mod build_ikernel;
+mod build_ikernel_gpu;
+mod build_ikernel_guest;
+mod build_kernel;
+mod build_kit;
+mod build_package;
+mod build_progress;
+mod build_runtime;
+#[allow(dead_code)]
+mod jailbreak;
+mod release;
+
+#[derive(Subcommand)]
+enum BuildCommand {
+    /// Build the complete runtime, guest kit, kernel and image
+    All,
+    /// Download and prepare local IPSW inputs
+    Fetch(oneios_image::build_fetch::FetchArgs),
+    /// Compile hosted XNU and prelink the matching kernel collection
+    Kernel(build_kernel::Args),
+    /// Build the Android runtime and display helpers
+    Runtime,
+    /// Build the Rust ikernel, ikernel-gpuhost, and pinned iDroid artifacts for Android ARM64
+    Ikernel(build_ikernel::Args),
+    /// Build the guest Metal and camera plugins or pack a boot addon
+    Guest,
+    /// Build the Gunyah native-VM host stack (crosvm, firmware, modules), boot disk and policies, or stage them
+    Gunyah,
+    /// Assemble and verify an iOS image set
+    Image,
+    /// Assemble a runtime stage or release package
+    Package,
+    /// Build optional guest service and debug helpers
+    Helpers,
+    /// Build, check and pack the SAPD kit release archive (sapd-kit-<VERSION>.tar.zst)
+    Kit,
+}
+
+fn build_root() -> Result<std::path::PathBuf, String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("current directory: {e}"))?;
+    cwd.ancestors()
+        .find(|dir| dir.join("kernel/build-hosted.sh").is_file() && dir.join("tools/oneios-tool/Cargo.toml").is_file())
+        .map(std::path::Path::to_path_buf)
+        .ok_or_else(|| "run this build command from a OneiOS source checkout".to_owned())
+}
 
 #[derive(Parser)]
 #[command(name = "oneios-tool", about = "OneiOS's host tools (tools/oneios-tool/README.md)", args_override_self = true)]
@@ -17,9 +69,19 @@ struct Top {
 
 #[derive(Subcommand)]
 enum Tool {
+    /// Build the kernel, runtime, guest plugins, or image
+    Build {
+        /// Progress display (standard logs are preserved in all modes)
+        #[arg(long, value_enum, default_value = "text")]
+        progress: build_progress::Mode,
+        #[command(subcommand)]
+        command: BuildCommand,
+    },
     /// Name user addresses of a boot log in the image's dyld shared cache (scripts/debug/dsc.py); `sym kernel`
     /// names the kernel addresses of a panic in kernel.kc and xnu.macho (`oneios-tool sym kernel --help`)
     Sym(oneios_sym::Cli),
+    /// Build, verify, and optionally publish a full OneiOS release
+    Release(release::Args),
     /// Read an xnuhost session log: stacks, timeline, diff, gpu, cpu, display, perf
     Log {
         #[command(subcommand)]
@@ -45,7 +107,7 @@ enum Tool {
         #[command(subcommand)]
         command: oneios_ioslog::Command,
     },
-    /// The phone on adb: status, switch, return, stage, sums, log, pull-data, sparse-write
+    /// The phone on adb: status, sim, switch, return, stage, sums, log, pull-data, sparse-write
     Phone(oneios_phone::Cli),
     /// The OneOS fork's app: version, build, doctor, install, stage-scripts
     App(oneios_phone::AppCli),
@@ -53,6 +115,13 @@ enum Tool {
     Cycle(oneios_phone::cycle::Args),
     /// Single members of a ZIP (an IPSW) without downloading it: ls, cat, get, head (scripts/fetch/remotezip.py)
     Remotezip {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// The Rust fwprep (install, job, registry, ...) inside this binary, for a phone whose runtime has no bin/fwprep
+    /// (`phone ikernel prepare-macos --local` falls back to it)
+    #[command(hide = true)]
+    Fwprep {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -88,10 +157,26 @@ enum Tool {
     /// xnuhost's switch catalog (docs/switches.md) for the OneOS app's Switches screen; --json, --runtime DIR
     /// (README "switches")
     Switches(oneios_conf::SwitchesCli),
+    /// The supported OneiOS host phones (runtime/bridges/hw/host_device.rs, the source of truth) as lib/devices.json,
+    /// for the OneOS app's device-support check and the switch's host-row warning; --json, --runtime DIR (README
+    /// "devices")
+    Devices(oneios_phone::DevicesCli),
+    /// Hardware checks catalog (`--json` -> `lib/checks.json`) and output classifier (`checks classify <id>`)
+    Checks(oneios_phone::ChecksCli),
     /// An image's xnuhost.conf: show, check, set, unset, write, restore (README "conf")
     Conf {
         #[command(subcommand)]
         command: oneios_conf::Command,
+    },
+    /// ARM64 arm64e (PAC / LSE / RCpc / FP16 / DIT) -> arm64 (ARMv8.0) lowering toolchain for non-PAC Project Treble devices: census, lower, verify, preflight, selftest
+    A64 {
+        #[command(subcommand)]
+        command: oneios_a64::Command,
+    },
+    /// Apple's libCoreFP.so (Apple Music for Android) on Linux: unpack, deps, run (the bootstrap stub under qemu-aarch64; README "corefp")
+    Corefp {
+        #[command(subcommand)]
+        command: oneios_corefp::Command,
     },
 }
 
@@ -108,7 +193,11 @@ fn own_options(args: &mut Vec<String>) -> Result<(), String> {
         let value = args.get(2).cloned().ok_or(format!("{option} needs a number"))?;
         match option.as_str() {
             "--jobs" => {
-                let n: usize = value.parse().ok().filter(|n| (1..=oneios_common::job::JOBS_MAX).contains(n)).ok_or(format!("--jobs {value}: 1 to {}", oneios_common::job::JOBS_MAX))?;
+                let n: usize = value
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=oneios_common::job::JOBS_MAX).contains(n))
+                    .ok_or(format!("--jobs {value}: 1 to {}", oneios_common::job::JOBS_MAX))?;
                 oneios_common::job::set_jobs(n);
             }
             _ => nice = Some(value.parse().map_err(|_| format!("--nice {value}: 10 to 19"))?),
@@ -124,7 +213,10 @@ fn own_options(args: &mut Vec<String>) -> Result<(), String> {
         oneios_common::job::set_nice(n).map_err(|e| format!("--nice {n}: {e}"))?;
     }
     if oneios_common::job::jobs_given() {
-        rayon::ThreadPoolBuilder::new().num_threads(oneios_common::job::jobs()).build_global().map_err(|e| format!("--jobs: {e}"))?;
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(oneios_common::job::jobs())
+            .build_global()
+            .map_err(|e| format!("--jobs: {e}"))?;
     }
     Ok(())
 }
@@ -135,6 +227,77 @@ fn main() {
         eprintln!("oneios-tool: {text}");
         std::process::exit(2);
     }
+    if args.get(1).map(String::as_str) == Some("build") {
+        let mut mode = if args.get(2).map(String::as_str) == Some("all") && std::io::stderr().is_terminal() {
+            build_progress::Mode::Bars
+        } else {
+            build_progress::Mode::Text
+        };
+        if args.get(2).map(String::as_str) == Some("--progress") {
+            match args.get(3).map(String::as_str) {
+                Some("text") => {}
+                Some("json") => mode = build_progress::Mode::Json,
+                Some("bars") => mode = build_progress::Mode::Bars,
+                Some("off") => mode = build_progress::Mode::Off,
+                _ => {
+                    eprintln!("build: --progress needs text, json, bars or off");
+                    std::process::exit(2);
+                }
+            }
+            args.drain(2..4);
+        }
+        build_progress::install(mode);
+        match args.get(2).map(String::as_str) {
+            Some("all") => std::process::exit(match build_root() {
+                Ok(root) => build_all::run(&root, &args[3..]),
+                Err(error) => {
+                    eprintln!("build all: {error}");
+                    2
+                }
+            }),
+            Some("image") => std::process::exit(oneios_imagebuild::main(&args[3..])),
+            Some("runtime") => std::process::exit(build_runtime::run(&args[3..])),
+            Some("guest") => std::process::exit(match build_root() {
+                Ok(root) => build_guest::run(&root, &args[3..]),
+                Err(error) => {
+                    eprintln!("build guest: {error}");
+                    2
+                }
+            }),
+            Some("gunyah") if args.get(3).map(String::as_str) == Some("prepare") => {
+                std::process::exit(build_gunyah::prepare(&args[4..]))
+            }
+            Some("gunyah") => std::process::exit(match build_root() {
+                Ok(root) => build_gunyah::run(&root, &args[3..]),
+                Err(error) => {
+                    eprintln!("build gunyah: {error}");
+                    2
+                }
+            }),
+            Some("package") => std::process::exit(match build_root() {
+                Ok(root) => build_package::run(&root, &args[3..]),
+                Err(error) => {
+                    eprintln!("build package: {error}");
+                    2
+                }
+            }),
+            Some("helpers") => std::process::exit(match build_root() {
+                Ok(root) => build_helpers::run(&root, &args[3..]),
+                Err(error) => {
+                    eprintln!("build helpers: {error}");
+                    2
+                }
+            }),
+            Some("kit") => std::process::exit(match build_root() {
+                Ok(root) => build_kit::run(&root, &args[3..]),
+                Err(error) => {
+                    eprintln!("build kit: {error}");
+                    2
+                }
+            }),
+            _ => {}
+        }
+    }
     // `sym kernel` has its own command line (oneios-ksym): `sym`'s words may start with a hyphen (an address may be
     // negative, as in dsc.py), so clap would hand every option after `kernel` over as a word.
     if args.get(1).map(String::as_str) == Some("sym") && args.get(2).map(String::as_str) == Some("kernel") {
@@ -144,10 +307,53 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("tweaks") {
         std::process::exit(oneios_tweaks::run(&args[3..]));
     }
+    // `image fairplay-patch` (oneios-corefp): patch an already-built image set with the extracted
+    // Apple Music CoreFP canary, local materials only (README "corefp": the App Store/FairPlay story)
+    if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("fairplay-patch") {
+        std::process::exit(oneios_corefp::patch::main(&args[3..]));
+    }
+    // `image corefp-place` (oneios-corefp): the same FairPlay kit onto an ALREADY-STAGED set on the phone,
+    // from the installed Apple Music package (the OneOS app's root script; docs/corefp.md)
+    if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("corefp-place") {
+        std::process::exit(oneios_corefp::place::main(&args[3..]));
+    }
+    // `corefp fetch` (oneios-corefp fetch): Apple Music's APKs from APKPure into a folder, for
+    // `image corefp-place --apk` when Apple Music is not installed (the app's root script)
+    if args.get(1).map(String::as_str) == Some("corefp") && args.get(2).map(String::as_str) == Some("fetch") {
+        std::process::exit(oneios_corefp::fetch::main(&args[3..]));
+    }
+    // `image sapd-patch` (oneios-sapd): stage the opt-in storefront-signing service (sapd) and the
+    // hakios Mescal inject library into an already-built set (docs/sapd.md)
+    if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("sapd-patch") {
+        std::process::exit(oneios_sapd::main(&args[3..]));
+    }
+    if args.get(1).map(String::as_str) == Some("sapd") && args.get(2).map(String::as_str) == Some("native") {
+        std::process::exit(oneios_sapd::native::main(&args[3..]));
+    }
+    // `sapd kit-fetch` (oneios-sapd kit): the SAPD kit and Apple's four pinned SAP files into an empty directory
+    // on the phone (docs/releases.md, "The SAPD kit")
+    if args.get(1).map(String::as_str) == Some("sapd") && args.get(2).map(String::as_str) == Some("kit-fetch") {
+        std::process::exit(oneios_sapd::kit_transfer::main(&args[3..]));
+    }
     // `image a56-gpu-place` (oneios-imagebuild a56gpu): the Galaxy A56's GPU plug-ins for a staged iOS 16.5 set, for the
     // app's root script at Update the kernel (docs/a56-gpu.md 6)
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("a56-gpu-place") {
         std::process::exit(oneios_imagebuild::a56gpu::place_cmd(&args[3..]));
+    }
+    // `image patches` (oneios-imagebuild patches): whether the FairPlay / Apple ID / SAPD pieces are applied to the
+    // staged set (the app's status screen; docs/sapd.md, docs/corefp.md, docs/image-format.md)
+    if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("patches") {
+        std::process::exit(oneios_imagebuild::patches::patches_cmd(&args[3..]));
+    }
+    // `image addon-merge` (oneios-imagebuild addonmerge): the staged runtime's boot add-on merged into the staged
+    // image set's own kernel.kc.gpuaddon (or placed as the set's sidecar), for the app's root script
+    if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("addon-merge") {
+        std::process::exit(oneios_imagebuild::addonmerge::place_cmd(&args[3..]));
+    }
+    // `image sapd-place` (oneios-imagebuild sapdplace): the SAPD service add-on assembled on the phone from a kit
+    // folder, for the app's root script (docs/sapd.md)
+    if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("sapd-place") {
+        std::process::exit(oneios_imagebuild::sapdplace::place_cmd(&args[3..]));
     }
     // `image build` (oneios-imagebuild: build.sh's steps in one process) is not one of imagetool.py's commands,
     // whose command line `image` keeps as it was.
@@ -156,6 +362,37 @@ fn main() {
     }
     let status = match Top::try_parse_from(&args) {
         Ok(top) => match top.tool {
+            Tool::Build { command: BuildCommand::Fetch(args), .. } => {
+                match oneios_image::build_fetch::run(args, build_root().ok().as_deref()) {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("build fetch: {error}");
+                        1
+                    }
+                }
+            }
+            Tool::Build { command: BuildCommand::Kernel(args), .. } => match build_root() {
+                Ok(root) => build_kernel::main(args, &root),
+                Err(error) => {
+                    eprintln!("build kernel: {error}");
+                    2
+                }
+            },
+            Tool::Build { command: BuildCommand::Ikernel(args), .. } => match build_root() {
+                Ok(root) => build_ikernel::main(args, &root),
+                Err(error) => {
+                    eprintln!("build ikernel: {error}");
+                    2
+                }
+            },
+            Tool::Build { .. } => unreachable!("build commands were dispatched before parsing"),
+            Tool::Release(args) => match build_root() {
+                Ok(root) => release::main(args, &root),
+                Err(error) => {
+                    eprintln!("release: {error}");
+                    2
+                }
+            },
             Tool::Sym(cli) => oneios_sym::main(cli),
             Tool::Log { command } => oneios_log::main(command),
             Tool::Prelink { command } => oneios_prelink::main(command),
@@ -166,6 +403,7 @@ fn main() {
             Tool::App(cli) => oneios_phone::app_main(cli),
             Tool::Cycle(args) => oneios_phone::cycle::main(args),
             Tool::Remotezip { args } => oneios_image::remotezip::main(&args),
+            Tool::Fwprep { args } => oneios_phone::fwprep_main(&args),
             Tool::Rangeserve { args } => oneios_image::rangeserve::main(&args),
             Tool::Package { command } => oneios_package::main(command),
             Tool::Serve(cli) => oneios_serve::main(cli),
@@ -173,7 +411,11 @@ fn main() {
             Tool::Json { command } => oneios_json::main(command),
             Tool::Ios { command } => oneios_ios::main(command),
             Tool::Switches(cli) => oneios_conf::switches_main(cli),
+            Tool::Devices(cli) => oneios_phone::devices_main(cli),
+            Tool::Checks(cli) => oneios_phone::checks_main(cli),
             Tool::Conf { command } => oneios_conf::main(command),
+            Tool::A64 { command } => oneios_a64::main(command),
+            Tool::Corefp { command } => oneios_corefp::main(command),
         },
         Err(e) if !e.use_stderr() => {
             let _ = e.print();
@@ -208,4 +450,28 @@ fn main() {
         },
     };
     std::process::exit(status);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_wires_ikernel_build_and_phone_diff() {
+        assert!(Top::try_parse_from(["oneios-tool", "build", "ikernel", "ref"]).is_ok());
+        assert!(Top::try_parse_from(["oneios-tool", "build", "ikernel", "fwprep", "--fwprep-ref"]).is_ok());
+        assert!(Top::try_parse_from(["oneios-tool", "build", "ikernel", "guest", "--guest-parts", "audio,dns"]).is_ok());
+        assert!(Top::try_parse_from([
+            "oneios-tool",
+            "phone",
+            "ikernel",
+            "diff",
+            "--log",
+            "trap,missing",
+            "--raw",
+            "/usr/local/bin/hello",
+            "arg1",
+        ])
+        .is_ok());
+    }
 }

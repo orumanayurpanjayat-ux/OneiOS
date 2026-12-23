@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS contributors <akshaynexus@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 14:20:00 +0000
+Subject: [PATCH] Keep GENERAL until a draw actually needs the feedback layout
+
+An in-place buffer image must stay in GENERAL while it aliases the
+buffer. Unified layouts allow an ordinary sampled target to stay there
+too. Pre-moving either one cost a pair of barriers on every clear and
+bypassed the vertex-read dependency tracker. The pinned runtime can
+rebuild a compatible pass on demand (iDroid manifest entries 72 and
+73). Keep the existing early move from shader-read-only.
+
+The device tests distinguish direct texture slots from an indirect
+read declaration when checking every feedback-enable transition.
+---
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index ebf4e8e1d4a4cfa61da0ebf4c00dc4b153dd9ef1..822057427e01f851fa0adffdd8fa4860160f931c 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -5655,12 +5655,17 @@ impl RenderCommandEncoder {
+         }
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         let named = self.names_looped();
++        // Indirect draws can also sample an attachment without naming it in a
++        // pushed slot. Recompute that case from the actual resource declarations.
++        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++        let indirect = (commands || self.pipeline.as_ref().is_some_and(|p| p.inner.compiled.draws.reads_unbound))
++            && self.pass.colors.iter().flatten().any(|c| self.declared.reads(&c.texture));
+         let core = &*self.core;
+         let device = &core.device;
+         let building = (self.building.as_deref_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+         // For the device tests, on every draw they make: the enable the command buffer holds is
+-        // the colour aspect exactly where the elements the draw's push bytes name hold an
++        // the colour aspect where a directly named element or a read declaration covers an
+         // attachment in the feedback layout, a read through the loop found apart from the
+         // encoder's decision; a draw that reads through the loop with none set reads what Vulkan
+         // leaves undefined.
+@@ -5675,9 +5680,9 @@ impl RenderCommandEncoder {
+                 let bits = held.map(vk::ImageAspectFlags::as_raw);
+                 assert_eq!(
+                     held == Some(vk::ImageAspectFlags::COLOR),
+-                    named,
++                    named || indirect,
+                     "the loop's enable {bits:?} at a draw whose push bytes name an element in the \
+-                     feedback layout: {named}"
++                     feedback layout: direct {named}, indirect {indirect}"
+                 );
+             }
+         }
+@@ -8515,7 +8520,9 @@ pub(crate) fn pre_feedback_move(
+     }
+     match home {
+         vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT => true,
+-        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL | vk::ImageLayout::GENERAL => single_subresource,
++        // Keep aliasable buffer images and unified-layout targets in GENERAL.
++        // A real sampled read can still request a late feedback move.
++        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => single_subresource,
+         _ => false,
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
+index 05c6713a9a6c6bee273de58a00502a394d8b6cf5..314b306f2e93b1a0023c21d5fb9170a6ea2770da 100644
+--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+@@ -4316,7 +4316,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+         let whole = color.whole();
+         match home {
+             vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT => true,
+-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL | vk::ImageLayout::GENERAL => {
++            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => {
+                 whole.level_count == 1 && whole.layer_count == 1
+             }
+             _ => false,
+@@ -4394,7 +4394,8 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                 let color = readable(&device, PixelFormat::RGBA8Unorm, 1, index);
+                 let in_place =
+                     device.core().render_pass_inputs && case == "own pixel" && color.takes_input();
+-                let looped = feedback && !in_place;
++                let looped = feedback && !in_place && color.looped();
++                let early = starts_in_feedback(&device, &color);
+                 // The upload that moves the new target to its home layout, in a submission apart.
+                 let upload = queue.command_buffer().expect("a command buffer");
+                 (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
+@@ -4507,18 +4508,16 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                     if in_place {
+                         in_place_barriers
+                     } else {
+-                        u64::from(looped && own_pixel)
++                        u64::from(looped && own_pixel) * (1 + u64::from(early))
+                     },
+                     "{name} {case}: barriers inside the rendering"
+                 );
+-                // The rendering ended and began again inside the one pass: through the loop, around
+-                // the move (the rendering begins before it, for the clear the read sees), and
+-                // around the memory barrier's barrier where the read is not at the fragment's own
+-                // pixel; through a copy, once, around its copy, the shadow's clear going before
+-                // the rendering begins. In place, never.
++                // Each cross-pixel read interrupts rendering. An own-pixel read in
++                // the feedback layout uses an in-pass barrier. A late layout move
++                // replaces the first such barrier and interrupts rendering once.
+                 let interrupts = match (looped, in_place, own_pixel) {
+                     (_, true, _) => 0,
+-                    (true, false, true) => 1,
++                    (true, false, true) => u64::from(!early),
+                     (true, false, false) => 2,
+                     (false, false, _) => 1,
+                 };
+@@ -4688,8 +4687,8 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+             run(name, &command_buffer);
+             assert_eq!(read(&color, 4), blue, "{name}: the ordinary pass's blue");
+             // A pass whose reading draw reads the attachment, blue under it: its plain draw sets
+-            // none; its reading draw ends the rendering for its move and sets the colour aspect
+-            // in the rendering begun again; none is set before the pass's end.
++            // none. A late move ends rendering before the colour aspect is enabled.
++            // Reset it before the pass ends.
+             let reading_pass = |encoder: &mut RenderCommandEncoder| {
+                 draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                 draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+@@ -4701,7 +4700,8 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                 draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+             };
+             let in_place = device.core().render_pass_inputs && color.takes_input();
+-            let through_loop = looped && !in_place;
++            let through_loop = looped && !in_place && color.looped();
++            let early = starts_in_feedback(&device, &color);
+             let one_pass = |first: bool, extra: bool| {
+                 let mut events = Vec::new();
+                 // A later pass keeps the previous pass's final enable.
+@@ -4710,7 +4710,10 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                 }
+                 events.push(drew(false));
+                 if through_loop {
+-                    events.extend([LoopEvent::End, LoopEvent::Set(colour)]);
++                    if !early {
++                        events.push(LoopEvent::End);
++                    }
++                    events.push(LoopEvent::Set(colour));
+                 }
+                 events.push(drew(through_loop));
+                 if extra {
+diff --git a/crates/metal2vulkan-runtime/src/tests/held_loop_reads.rs b/crates/metal2vulkan-runtime/src/tests/held_loop_reads.rs
+index c488bf74539b01f8a25786557ab2195a1860d765..d583a8c87a9fe8850d72a8216196b1d49700445a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/held_loop_reads.rs
++++ b/crates/metal2vulkan-runtime/src/tests/held_loop_reads.rs
+@@ -44,7 +44,8 @@ mod on_device {
+     /// of its own. The slot reads in place where possible, otherwise through the feedback
+     /// loop or a copy. Only the feedback path sets the colour aspect and moves the image
+     /// away from its home layout on a device with unified layouts. The argument-buffer draw
+-    /// never sets the colour aspect and counts one unslotted read only away from home.
++    /// sets the colour aspect when the target is declared for reading on a feedback
++    /// device. It counts an unslotted read only away from home.
+     ///
+     /// A control draw through an entry naming a separate green texture counts no such read.
+     /// Its first pixel is green, so the triangle covers it and the fragment reads the entry's
+@@ -169,12 +170,32 @@ mod on_device {
+                 let set = |aspects| looped.then_some(LoopEvent::Set(aspects));
+                 let none = vk::ImageAspectFlags::NONE.as_raw();
+                 let colour = vk::ImageAspectFlags::COLOR.as_raw();
+-                let want: Vec<LoopEvent> = match through_slot {
+-                    true if through_loop => {
+-                        vec![set(colour), Some(drew(true)), set(none), Some(drew(false))]
+-                    }
+-                    true => vec![set(none), Some(drew(false)), Some(drew(false))],
+-                    false => vec![set(none), Some(drew(false))],
++                let indirect = looped && case != "control";
++                let held_event = Some(LoopEvent::Draw {
++                    decided: indirect,
++                    named: false,
++                });
++                let want: Vec<LoopEvent> = match (through_slot, through_loop, indirect) {
++                    // A read through a handle may reach a different pixel. End
++                    // rendering and reset the dynamic state around that barrier.
++                    (true, true, _) => vec![
++                        set(colour),
++                        Some(drew(true)),
++                        set(none),
++                        set(colour),
++                        held_event,
++                        set(none),
++                    ],
++                    (true, _, true) => vec![
++                        set(none),
++                        Some(drew(false)),
++                        set(colour),
++                        held_event,
++                        set(none),
++                    ],
++                    (false, _, true) => vec![set(colour), held_event, set(none)],
++                    (true, _, false) => vec![set(none), Some(drew(false)), held_event],
++                    (false, _, false) => vec![set(none), held_event],
+                 }
+                 .into_iter()
+                 .flatten()
+diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+index e26ec3548549647521084b0beadc8627112f2d58..ef4a027fa2aa55a5368e7f67df282adf3bfec712 100644
+--- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+@@ -2155,7 +2155,8 @@ mod on_device {
+     /// shader-read and render-target usage, through a replace, a blit copy, a mipmap chain, a pass
+     /// that clears the target and a read, counted against the moves the device's table saw
+     /// (`crate::counters::home_moves` telling them). The work reads no attachment through the
+-    /// loop: no barrier names the feedback layout. On a device with unified image layouts
++    /// loop. Only an early move to the feedback layout and back may name it.
++    /// On a device with unified image layouts
+     /// (`floor::Capabilities::unified_layouts`) none is recorded, and every layout a command names
+     /// for the four textures is the general one but a first move's undefined old layout and the
+     /// feedback layout the target's second element names, through the loop; on a device without
+@@ -2245,8 +2246,8 @@ mod on_device {
+             }
+             assert_eq!(
+                 feedback_moves(handle) - looped_before,
+-                0,
+-                "{name}: no barrier names the feedback layout"
++                2 * u64::from(crate::tests::draw::on_device::starts_in_feedback(&device, &target)),
++                "{name}: feedback moves for a clear with no sampled reads"
+             );
+             drop((a, b, chain, target, command_buffer, queue));
+         });
+diff --git a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
+index da9f91a7f08a3aa2b6ebe3cbdb66e6226ee1906e..884416eac84ca672f1a944bdd597048e2aa7ab9a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
++++ b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
+@@ -65,8 +65,7 @@ fn pre_feedback_move_starts_eligible_color_attachments_in_feedback_layout() {
+                                 && unique
+                                 && match home {
+                                     vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT => true,
+-                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+-                                    | vk::ImageLayout::GENERAL => single,
++                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => single,
+                                     _ => false,
+                                 };
+                             assert_eq!(got, expected);

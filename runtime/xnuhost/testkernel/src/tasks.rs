@@ -757,6 +757,16 @@ pub(crate) fn test_trim() {
             && got == 0x7777,
         "trim: a task's code and data pages mapped, and a load",
     );
+    // Trim skips tasks with at most 64 KiB of host page tables. Touch sparse aliases of the same
+    // backing page to cross that threshold even when QEMU uses a reserved guest address range.
+    // Separate the aliases by 1 GiB so they cannot share a leaf page table on 4/16/64 KiB hosts.
+    let aliases_ready = (1..=32).all(|index| {
+        let alias = data_va + index * (1 << 30);
+        host!(task_map(c, task, alias, 0x4000, XH_PROT_READ, data_pa)) == 0
+            && load_once(c, thread, code_va, alias, &mut trap, Some(&mut got)) == BRK
+            && got == 0x7777
+    });
+    check(aliases_ready, "trim: sparse loads put the task above the small page-table cutoff");
     // Idle for 4 s (the trim looks every second and takes a task idle 1 s or more). A spin, not cpu_idle: nothing
     // here needs an interrupt to end the wait.
     let until = now() + 4 * info().timebase_hz;

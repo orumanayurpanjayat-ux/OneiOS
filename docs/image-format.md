@@ -1,24 +1,40 @@
 # The OneiOS image set (format 1)
 
-Owner: image-build. Code: `profiles/`, `scripts/fetch/`, `scripts/image/`. Tests: `cargo test -p oneios-image -p oneios-imagebuild -p oneios-tweaks` (section 9).
+Owner: image-build. Code: `profiles/`, `scripts/image/`, `tools/oneios-tool/crates/oneios-image{,build}/`. Tests: `cargo test -p oneios-image -p oneios-imagebuild -p oneios-tweaks` (section 9).
 
 The image set is to OneiOS what `system.raw` plus its overlays are to OneOS: the guest system, built on the
 owner's machine from the vendor's firmware, pinned by size and SHA-256, staged in a folder on the phone. For
 OneOS the firmware is an Android OTA and the builder is MysticGSI. Here it is Apple's restore file (IPSW) for
-iPhone18,2, iOS 27.0.1 (24A446), and the builder is `scripts/image/build.sh`, or the same steps in one process,
-`oneios-tool image build` (`serve`'s `make-image`, which the OneOS app runs on the phone: no PC; since 2026-11-21,
-with the root tweaks and the AEA decryption in it; tools/oneios-tool/README.md "image build"). Both give the same
-set from the same inputs, file for file.
+iPhone18,2, iOS 27.0.1 (24A446), and the builder is `oneios-tool build image` (also accepted as `oneios-tool image
+build`; `serve`'s `make-image` uses the same Rust library on the phone). The former `scripts/image/build.sh`
+compatibility builder is retired: hosted tar seeds, custom roots and hooks, VM backends, kits, packing and macOS
+APFS seed orchestration all run in the Rust builder.
 
 Nothing of the set is in git or in a release: it is Apple's software. A release carries the scripts; each
 owner fetches from Apple and builds.
 
 ```sh
-scripts/fetch/fetch.sh --list 'profiles/ios-27.0.1-iPhone18,2.toml'      # compare the profile with Apple's file, about 1 MiB
-scripts/bg.sh fetch scripts/fetch/fetch.sh 'profiles/ios-27.0.1-iPhone18,2.toml'    # 10.6 GiB -> inputs/24A446/
-scripts/bg.sh image scripts/image/build.sh 'profiles/ios-27.0.1-iPhone18,2.toml'    # -> out/image/24A446/ and the .tar.zst
-scripts/image/verify.sh out/image/OneiOS_iOS27.0.1_24A446_iPhone18-2.tar.zst
+oneios-tool build fetch --list 'profiles/ios-27.2.1-iPhone18,2.toml'      # compare the profile with Apple's file, about 1 MiB
+scripts/bg.sh fetch oneios-tool build fetch 'profiles/ios-27.2.1-iPhone18,2.toml'    # 10.91 GiB -> inputs/24B156/
+scripts/bg.sh image oneios-tool build image 'profiles/ios-27.2.1-iPhone18,2.toml' --repo . --no-fetch --pack --kernel-kc out/kernel/24B156/kernel.kc  # -> out/image/24B156/ and the .tar.zst (hosted xnuhost default; 24A446's profile and paths for the other build)
+oneios-tool image verify out/image/OneiOS_iOS27.2.1_24B156_iPhone18-2.tar.zst
 ```
+
+For unlocked Android devices using the opt-in native-EL1 VM + Project Treble path (`/dev/kvm` primary, `/dev/gunyah`
+Qualcomm/Samsung workaround; [gunyah.md](gunyah.md), **host-tested only — not yet booted on a phone**), the same
+Format 1 image set can be built with `--vm-backend kvm|auto|gunyah` and a native VM kernel (`kernel/build-native-vm.sh`,
+`oneios_defconfig`, without `CONFIG_XNU_HOSTED=y`):
+
+```sh
+scripts/bg.sh image oneios-tool build image 'profiles/ios-27.0.1-iPhone18,2.toml' --repo . --no-fetch \
+  --vm-backend kvm --kernel-kc out/kernel-native-vm/24A446/kernel.kc
+```
+
+With `--vm-backend` omitted (or `xnuhost`), behavior is unchanged. For `auto`, `kvm`, or `gunyah`, the builder checks the
+sibling kernel build record (`xnu.macho.build.json` / `${kernel%.kc}.build.json`) and refuses a hosted
+`oneios_hosted_defconfig` kernel unless `--allow-hosted-kernel` is passed, and writes `vm-backend=<val>` and
+`hw-backend=auto` into `overlay/userland/xnuhost.conf` (which is excluded from `manifest.json` hashing and still
+overridden at runtime by `/data/local/tmp/oneios/config/xnuhost.conf`).
 
 ## 1. What is in a set
 
@@ -64,7 +80,7 @@ The kernel build pins the OS volume's UUID (the root is matched by it).
 Checked against Apple's files of 24A446 (fetched and decrypted on the Linux PC for the phone's set of 2026-11-11 and again
 on the Mac on 2026-11-12, the same SHA-256 both times): `os.img` 10,359,930,880 bytes (`bba6accc...`), `systemos.img`
 6,157,238,272 (`a41d72a6...`), `app.img` 16,777,216 (`37f1a44e...`, volume `AppCryptex`
-`27C33F9D-750F-4413-8E83-25E83EA25A6F`); each is raw APFS. `build.sh` stops with a clear line if an image is
+`27C33F9D-750F-4413-8E83-25E83EA25A6F`); each is raw APFS. The builder stops with a clear line if an image is
 anything else (a UDIF image has to be converted to raw first: a profile marks such a member `udif = true`, section 2).
 
 **iOS 16.5 (20F66), the Galaxy A56's set** (`profiles/ios-16.5-a56.toml`, docs/a56.md; built on the Linux PC 2026-11-23): the
@@ -129,14 +145,14 @@ iOS 27.0.1 (24A446), iPhone18,2: 13 of the IPSW's 165 members, 10.59 GiB of 11.8
 | devicetree | `Firmware/all_flash/DeviceTree.v54ap.im4p` | 68 480 |
 | buildmanifest, restore | `BuildManifest.plist`, `Restore.plist` | 816 945, 1 093 |
 
-iOS 27.2.1 (24B156), iPhone18,2 (`profiles/ios-27.2.1-iPhone18,2.toml`, beside 24A446's, 2026-11-25; the only build
-Apple signs since 2026-11-09, per api.ipsw.me): 13 of the IPSW's 165 members, 10.91 GiB of 12.25 GiB, the same roles.
+iOS 27.2.1 (24B156), iPhone18,2 (`profiles/ios-27.2.1-iPhone18,2.toml`, 2026-11-25) uses 13 of the IPSW's
+165 members, 10.91 GiB of 12.25 GiB, with the same roles.
 Pins read on 2026-11-20 from the ZIP directory and BuildManifest (`image check-ipsw`: "ok ... matches", again on
 2026-11-25); the SystemOS image's `sha256` and `plain_sha256` from a fetch and `aea-decrypt` on the build laptop
 (2026-11-25, 3 min); the OS image's are not pinned yet (not fetched: it needs about 20 GiB of room at once, the
 encrypted file beside the plain image). The decoded kernelcache is 78,512,128 bytes, SHA-256 `f6f31ac4...e9a5939`,
-`xnu-13432.42.3~28` (24A446's is `xnu-13432.2.10~2`: the same XNU branch). 24A446 stays the default profile until a
-phone boot of 24B156 passes.
+`xnu-13432.42.3~28` (24A446's is `xnu-13432.2.10~2`: the same XNU branch). Since v0.1.73 24B156 is the
+default profile; 24A446 remains as the other shipped build.
 
 | Role | Member | Bytes |
 | --- | --- | --- |
@@ -144,6 +160,30 @@ phone boot of 24B156 passes.
 | systemos | `141-10617-235.dmg.aea` | 2 415 919 104 |
 | app | `141-08824-252.dmg` | 16 777 216 |
 | kernelcache | `kernelcache.release.v54` | 23 545 189 |
+
+### iOS 27.3 firmware inputs for iPhone18,2
+
+Use the explicit [24C69 profile](../profiles/ios-27.3-iPhone18,2.toml) to select the 27.3 restore archive.
+The default remains 24B156. To check the archive without downloading the images, run
+
+```sh
+oneios-tool build fetch 'profiles/ios-27.3-iPhone18,2.toml' --list
+```
+
+On 2026-12-16, the ZIP directory and the V54AP `Customer Erase Install (IPSW)` identity matched all 13
+selected members. They account for 11.09 GiB of the 12.46 GiB archive. A host fetch verified the hashes of both property
+lists, the device tree, three trust caches and three root hashes. For the two AEA archives,
+`buildmanifest_digest` records the component digest from Apple. The archive SHA-256 pins were measured
+on the two full downloads. The device tree also has a SHA-256 pin for the extracted root check.
+The plain images are unpinned. The S24 Ultra [booted this full system](native-runtime.md#staged-native-273-upgrade)
+on 2026-12-16. The stock incremental update stopped at its installed-system check.
+
+| Role | Member | Bytes |
+| --- | --- | --- |
+| os | `141-82188-100.dmg.aea` | 9 395 240 960 |
+| systemos | `141-81272-109.dmg.aea` | 2 483 027 968 |
+| app | `141-82350-110.dmg` | 18 874 368 |
+| kernelcache | `kernelcache.release.v54` | 23 654 972 |
 
 ## 3. `manifest.json`
 
@@ -187,10 +227,19 @@ phone boot of 24B156 passes.
 
 Rules:
 
-- `files` lists every file of the set except `manifest.json`, sorted by `path`. `path`, `size` and `sha256`
-  are always there; these three and the top-level `format`, `name`, `os`, `version`, `build`, `device` are
-  what the OneOS fork's verifier reads (`oneos/interface.md`, section 2).
-- A path is relative, `/`-separated, each segment `[A-Za-z0-9_][A-Za-z0-9._+-]*`. Regular files only.
+- `files` lists every verified file of the set except `manifest.json` and image-root `xnuhost.conf`, sorted by `path`.
+  `path`, `size` and `sha256` are always there; these three and the top-level `format`, `name`, `os`, `version`,
+  `build`, `device` are what the OneOS fork's verifier reads (`oneos/interface.md`, section 2). Mutable session config
+  (`xnuhost.conf`, `overlay/userland/xnuhost.conf`) is exempt from image verification (`image verify`, archive verify,
+  and `phone image-check` all skip it so editing or removing it never breaks verification or bootability). Since
+  2026-11-30 (issue #109), `image manifest` keeps recording `overlay/userland/xnuhost.conf` in `manifest.json` when
+  present on disk so OneOS app `<= 0.5.104` (`oneios_root.sh` `manifest_refile`) can still edit switches without
+  refusing the set; `image pack` includes it when present on disk and skips it if removed after manifest creation.
+- A path is relative, `/`-separated, each segment `[A-Za-z0-9_][A-Za-z0-9._+-]*`. Regular files only. A path is at
+  most 383 bytes and a set lists at most 64 files, as xnuhost reads it (`runtime/xnuhost/src/imageset.rs`). Until
+  2026-12-04 xnuhost took at most 95 bytes: an image whose `overlay/userland/sapd/.../apple-assets-v2/` entries are 98
+  and 99 bytes long verified with `oneios-tool` and then ended the boot with `image set /data/image: manifest.json:
+  a file's path` (S24 Ultra, 07:32); the phone's own check has no such bound.
 - `role` says what the file is for: `os`, `systemos`, `app`, `trust-*`, `roothash-*`, `data-seed`, `kernel`,
   `overlay`, `hashes`. `hashes` on an entry names its chunk hash list, which is itself a listed file.
 - `kernel` is `null` in a set built with `--no-kernel`; the runtime cannot start such a set.
@@ -231,7 +280,7 @@ offset  size  field
 ```
 
 The list's own SHA-256 is in the manifest, so one hash of a few hundred KiB at start vouches for every
-chunk read later. `scripts/image/verify.sh` checks each image against its list.
+chunk read later. `oneios-tool image verify` checks each image against its list.
 
 ## 5. Data seed (`data.seed`)
 
@@ -269,20 +318,24 @@ changes it (section 6).
   So a set built with a new seed starts the phone's Data store over on its first boot; a set already staged keeps
   its own seed and manifest, and nothing re-derives them.
 
-**`apfs-raw` (`build.sh --seed apfs`, macOS only).** The same content already unpacked into an APFS volume
-image with that UUID (`scripts/image/seed-apfs-macos.sh`: `newfs_apfs -e -x`, as UniXNU-droidvm's
-`build-droidvm-data-seed.py`). The guest then only copies it into the store. It needs `sudo` (the files are
-written with their owners). Written, not run: the Mac session of 2026-11-12 had no `sudo`.
+**`apfs-raw` (`oneios-tool build image ... --seed apfs`, macOS only).** The same content already unpacked into an APFS
+volume image with that UUID. The Rust builder creates the sparse raw file, attaches it with `hdiutil`, formats it
+with `newfs_apfs -e -x -U`, restores the tar with numeric owners, detaches it and checks `NXSB` (the operations of
+the retired `scripts/image/seed-apfs-macos.sh`). `SEED_MIB` overrides its size; the default is the tar's size plus
+a half, at least 256 MiB. The guest then only copies it into the store. It needs `sudo` (the files are written
+with their owners). **Not run on macOS:** Linux tests cover the preflight refusal only; the original Mac session
+of 2026-11-12 also had no `sudo`.
 
 ## 6. The userland hook
 
-`build.sh` runs the userland hook once, after it has copied `/private/var` and before it packs the seed: by
-default (since 2026-11-21) the Rust one, `oneios-tool image tweaks hook --repo ROOT` (the port of the Python
-`userland/image-hook`, deleted on 2026-11-21 after the two gave the same seed and overlay byte for byte); `--hook
-FILE` any other executable. build.sh records the hook in the manifest's `tweaks` (`hook`, `hook_sha256` of the
-tool's binary or of the hook's file, `commit` and `dirty` from git, `info`: the hook's summary), written with
-`oneios-tool json set` (a Python block until 2026-11-21: the same keys and values). The read-only images are never changed, so every tweak to the system is a change to the
-Data seed, a file in `overlay/`, or kernel policy. Hook API 1:
+The builder runs the userland hook once, after it has copied `/private/var` and before it packs the seed: by
+default it calls the Rust `oneios_tweaks::run_hook` directly (no nested `oneios-tool` process); `--hook FILE` runs
+any other executable with Hook API 1. `--os-root`, `--systemos-root` and `--app-root` accept already-readable
+volume roots. If an external hook needs a root that was not given, Linux uses `apfs-fuse` and macOS uses `hdiutil`;
+the built-in hook continues to read raw APFS in process and mounts nothing. The builder records the hook in the
+manifest's `tweaks` (`hook`, `hook_sha256` of the tool's binary or of the hook's file, `commit` and `dirty` from git
+for a `--repo` build, and `info`: the hook's summary), all written by Rust JSON code. The read-only images are never
+changed, so every tweak to the system is a change to the Data seed, a file in `overlay/`, or kernel policy. Hook API 1:
 
 | Variable | Meaning |
 | --- | --- |
@@ -295,13 +348,13 @@ Data seed, a file in `overlay/`, or kernel policy. Hook API 1:
 | `ONEIOS_OWNERS` | file to append owner rules to: `PATH<tab>UID<tab>GID<tab>MODE` and an optional `<tab>R` for the whole tree below. `PATH` is relative to `ONEIOS_DATA`, `MODE` octal or `-` |
 | `ONEIOS_INFO` | file to write one JSON value to; it becomes `tweaks.info` in the manifest |
 | `ONEIOS_EPOCH`, `ONEIOS_DATA_UUID` | the profile's `[data]` values |
-| `ONEIOS_ALLOW_NO_METAL=1` | explicitly allow an intentionally CPU-only S24 Ultra image: `scripts/image/build.sh` skips its Metal check, and the hook places no bundle |
+| `ONEIOS_ALLOW_NO_METAL=1` | explicitly allow an intentionally CPU-only S24 Ultra image: the repository build skips its Metal check, and the hook places no bundle |
 
 For `ONEIOS_DEVICE=iPhone18,2`, the built-in hook checks a given `NativeAdrenoMetal.bundle`: its `oneios-target`
 and the adjacent `NativeAdrenoMetal.build.json` must name `<device> <build>`, or the hook stops before it replaces
 the image set (a bundle built for another image, or one with no target or record, is refused). A missing bundle is
-not refused by the hook. On a PC, `scripts/image/build.sh` refuses an S24 Ultra image with no matching bundle before
-it mounts anything; set `ONEIOS_ALLOW_NO_METAL=1` there only when CPU composition is intentional. `--no-hook` /
+not refused by the hook. On a PC, `oneios-tool build image --repo .` refuses an S24 Ultra image with no matching
+bundle before it mounts anything; set `ONEIOS_ALLOW_NO_METAL=1` there only when CPU composition is intentional. `--no-hook` /
 `--no-tweaks` still explicitly skips the hook.
 
 **The Metal plug-in of an image made on the phone (2026-11-24).** The OneOS app's Make iOS image (`serve
@@ -317,6 +370,33 @@ first, with the capture plug-in of that target. With no `xnu` or `kb` in the req
 image's build (`runtime.json` `kernels`, by the profile's `[os] build`) and `<stage>/kb-<build>/`; a build with no
 `kernels` entry (24A446, the A56's 20F66) gets `kernel` and `kb/` as before.
 
+**The FairPlay kit (`--patch-fairplay`, 2026-12-03; default on in this branch).** Use `--no-fairplay` to leave
+it out: `oneios-tool build image ... --patch-fairplay` (or, on an **already-built** set,
+`oneios-tool image fairplay-patch SET [--libs DIR|APK] [--kernel P] [--seed-tree DATA] [--overlay O]`,
+from the `scripts/image/corefp-stage.sh` wrapper) verifies that the local materials are present
+(`inputs/corefp` or `out/corefp`, both git-ignored — nothing is downloaded at patch time and the repo
+never carries Apple binaries), and hands them to the guest as
+`overlay/userland/corefp/{lib/arm64-v8a, corefp.json, STAGED.txt}` — the overlay files the runtime
+hands to the guest — while `--seed-tree` (the image build passes its work's `data/`) also puts the same files into
+the Data seed's `/private/var/oneios/corefp`. The actual FairPlay piece is the kernel-side
+**FairPlayIOKit bridge** (kernel series 0118, `oneios-tool kernel gen fairplay`, default off,
+`oneios-fairplay=1`): with `--kernel P` the patch verifies a kernel.kc built with the archive and its
+`.hashes` and stages them beside the set for the phone's kernel swap (the repo's documented
+test-boot step). Offline verification afterwards: `corefp deps --check` on the staged
+`libCoreFP.so`, the record's SHA-256, and the kernel's hashes. Honest limits, stated in the staged
+`STAGED.txt` and in [userland.md](userland.md) 4a: the .so (an ARM64 Android ELF, bionic-only) is
+the audit artifact of the selector mapping, no FairPlay DRM key operations are claimed (no Apple
+device key/SE), and the acceptance proxy after a staged boot is `oneios-tool corefp boot LOG`.
+
+**On the phone, onto an already-staged set (2026-12-10).** The same kit reaches a set that is already on the
+phone, from the **installed Apple Music package** itself, no PC or download: `oneios-tool image corefp-place
+--stage STAGE --out DIR [--apk FILE]... | [--libs DIR]` writes the .so set, the record and the set's manifest
+into an empty `DIR` only, and the app's root verb (`oneios_root.sh corefp-place APK`, the iOS 27 menu's "Put
+Apple Music's FairPlay kit into the image") checks every file line and moves it into `image/overlay/userland/corefp/`,
+rewriting `image.sha256`, `image.ids` and `manifest.json` atomically. The `@@COREFP file:` / `@@COREFP placed:`
+lines are root's interface; a package with no `libCoreFP.so` says `none` and leaves the set as it was.
+[corefp.md](corefp.md) has it, and what the boot must show.
+
 CDHashes in `overlay/userland/owner-trust.json`. The build says where its plug-in came from in one line, `Metal
 plug-in: ...`, and in its `ok` event's `metal` field:
 
@@ -331,9 +411,34 @@ plug-in: ...`, and in its `ok` event's `metal` field:
 Why a phone-made image without a bundle is still not refused (decided 2026-11-24): the phone cannot build the
 bundle, so a refusal would stop Make iOS image on every runtime without one, while the image without it boots and
 composites on the CPU, as every phone-made image did before. The line above and the `ok` event's `metal` say it.
-A runtime update with a new plug-in reaches an image made before it only by making the image again, or by the boot
-add-on (`oneios-tool phone addon`, [gpu.md](gpu.md)); the switch does not stage the runtime's plug-in as the add-on
-(gpu.md says why).
+A runtime update with a new plug-in reaches an image made before it without a new image (issue #86, 2026-11-28): the
+release packs the plug-in also as the runtime's boot addon (`kernel/gpuaddon`, `kernel/<build>/gpuaddon`), and xnuhost
+hands it to the kernel when the set has no `kernel.kc.gpuaddon` of its own and the plug-in's `oneios-target` names the
+set's build, with its CDHashes in that boot's trust cache; the set's files are not changed ([gpu.md](gpu.md), "A
+runtime update brings its plug-in"). A set's own add-on (`oneios-tool phone addon`) still wins.
+
+`kernel.kc.gpuaddon` is the set's own boot add-on and is not listed in `manifest.json` (oneios-phone `SIDECARS`):
+xnuhost reads it beside the kernel and it wins over the runtime's `kernel/gpuaddon`. A set that has one never
+receives the runtime's add-on at boot, so `oneios-tool image addon-merge --stage STAGE --out DIR` (on the phone)
+merges the runtime's add-on into it: every member the sidecar lacks is added, the sidecar's own members keep
+their order, and a member both hold differently is refused by name. The merged add-on's CDHashes go into
+`overlay/userland/owner-trust.json` (sorted, each once, every other key kept) and that file's `manifest.json`
+entry gets its new size and SHA-256.
+
+### Is it applied? (`image patches`)
+
+`oneios-tool image patches [--stage DIR]` reads a staged set and says, one line per item, whether each FairPlay /
+Apple ID / SAPD piece is `applied`, `missing` or `unknown`: the kernel image's boot-arg literals
+(`oneios-fairplay`, `oneios-service-addon`, `oneios-sapd-inject`, `oneios-appleid-compat`), the boot add-on in
+play (the set's own `kernel.kc.gpuaddon`, else the staged runtime's `kernel/<build>/gpuaddon` or
+`kernel/gpuaddon`, which xnuhost refuses without its `.cdhashes` list or when a plug-in's `oneios-target` names
+another build), the four compatibility shims and their CDHashes in `overlay/userland/owner-trust.json`, the sapd
+service files, the Mescal/store libraries, the four Apple asset files, the `overlay/userland/corefp/` entries of
+`manifest.json`, any kill-switch in `config/xnuhost.conf` (or the legacy `image/overlay/userland/xnuhost.conf`)
+and the newest session log's `oneios-fairplay:` / `oneios-service-addon:` / `OneiOS sapd-inject:` lines. It
+writes nothing and uses no network; the lines are `@@PATCH <id> <state> <detail>` and
+`@@PATCHES done: N items, A applied, M missing, U unknown` (exit 1 with `@@PATCHES error: WHY` for an unreadable
+stage, exit 3 for a wrong command line).
 
 `oneios-tool image tweaks hook` also reads `ONEIOS_OS_IMAGE`: the OS volume's raw image, read with the tool's own
 APFS reader instead of the mounted `ONEIOS_OS_ROOT` (the phone mounts nothing; the same seed). The hooks read only
@@ -375,7 +480,7 @@ The fork's steps (its side is `oneos/interface.md`):
 4. After the last member: refuse if a listed file did not come.
 5. Root writes the files under `image/` and checks each again (`image.sha256`, `image.ids`).
 
-`scripts/image/verify.sh ARCHIVE` does steps 1 to 4 on the build machine, and `verify.sh FOLDER` checks an
+`oneios-tool image verify ARCHIVE` does steps 1 to 4 on the build machine, and `oneios-tool image verify FOLDER` checks an
 unpacked set and each image against its hash list; both are tested against tampered sets.
 
 **Compressed files (since 2026-11-23).** `oneios-tool image verify FOLDER` (not `--quick`; `image build` and `make-image`
@@ -388,24 +493,25 @@ the 20F66 set too (OS 165,519, SystemOS 1,277, AppOS 608 compressed files, all r
 
 ## 8. Building: tools, and what needs macOS
 
-The same commands on Linux and on macOS; neither needs root. `build.sh` picks the way to read the images by
-`uname -s`. `oneios-tool image build` mounts nothing on any system: it reads `/private/var` with the tool's own APFS
-reader (the owners, modes, times and xattrs from the volume's records, the files' contents from its extents,
-compressed files decoded) and writes the tree and the meta file `tree-copy` writes from a mount; on 24A446 its seed
-is build.sh's (Linux, apfs-fuse) byte for byte.
+The same `oneios-tool build image` command runs on Linux and macOS; the default tar build needs no root. It mounts
+nothing: it reads `/private/var` with the tool's own APFS reader (the owners, modes, times and xattrs from the
+volume's records, the files' contents from its extents, compressed files decoded) and writes the tree and meta file
+that `tree-copy` writes from a mount. On 24A446 its seed was the former shell builder's (Linux, apfs-fuse) byte for
+byte. Custom roots skip that read; an external hook with no custom roots gets read-only `apfs-fuse` mounts on Linux
+or `hdiutil` mounts on macOS.
 
 | Step | Linux | macOS |
 | --- | --- | --- |
 | List and fetch IPSW members | `oneios-tool image check-ipsw`, `fetch` | same (run on the Mac, 2026-11-12, with the Python tool of then) |
 | AEA decryption | `oneios-tool image aea-decrypt` (since 2026-11-21; both images of 24A446 on the Linux PC, to the pinned `plain_sha256`). Before: `ipsw` 3.1.743 (installed by `scripts/fetch/get-ipsw-cli.sh`, pinned by SHA-256; the script went on 2026-11-21, when nothing needed `ipsw` any more) | the same command (not run on the Mac yet); before, the `ipsw` macOS arm64 release (run on the Mac: both images of 24A446) |
-| Read the volumes (the seed's `/private/var`, the hook's three roots) | `apfs-fuse`, no root: owners as stored | `hdiutil attach -readonly -owners off`, no root: every file shows as the user's and is readable; the owners of `/private/var` come from the OS image's own APFS records (`imagetool.py tree-copy --owners-from` then, `oneios-tool image` since), checked entry by entry against the mount |
+| Read the volumes (the seed's `/private/var`, the hook's roots) | Built-in: the Rust APFS reader, no mount. External hook without custom roots: `apfs-fuse`, no root | Built-in: the Rust APFS reader. External hook: `hdiutil attach -readonly -owners off`; owners of `/private/var` are recovered from the OS image's APFS records and checked entry by entry |
 | Seed as tar | yes | yes (xattrs read with libc's `listxattr`, which Python lacks on macOS) |
 | Seed as APFS (`--seed apfs`) | **no**: nothing on Linux writes this APFS | `newfs_apfs`, as root (`sudo`). Not run |
 | Hash lists, manifest, archive | `oneios-tool image`, `zstd`; `sha256sum` (fetch.sh's `SHA256SUMS`) | the same; `shasum -a 256`, Homebrew's `zstd` |
 | Kernel inputs | `oneios-tool image im4p` (LZFSE in Rust; `scripts/image/kernel-inputs.sh`) | same |
 
 **The owners on macOS.** A volume a user attaches with owners honoured keeps root's folders closed to that user,
-and attaching as root needs `sudo`. So `build.sh` attaches with owners ignored and reads the real owner, group and
+and attaching as root needs `sudo`. So an external-hook build attaches with owners ignored and reads the real owner, group and
 mode of every entry below `/private/var` from the image itself: `oneios-tool image` (its APFS reader; `imagetool.py`'s `ApfsTree` before 2026-11-13) walks the volume's
 file-system tree (inode, directory and xattr records; no file data). On a sealed volume that tree is hashed and its
 index entries number their children relative to the root's object id (24A446: root 1158, children 1158 + n). The
@@ -449,9 +555,9 @@ the same 20,847 entries with the same owners, modes, times, links, xattrs (none:
 two plug-in binaries, which each host builds differently (`docs/gpu.md` section 7). The OS volume's `/private/var`
 has 20,799 entries (19,988 owned by mobile 501:501, 770 by root); every one agreed between the mount and the records.
 
-`build.sh` checks its tools before anything else and stops with one line (`build: missing tools: ...`), then
-its inputs (`build: missing inputs in ...: <names>`), the kernel collection and the hook. It builds in
-`out/image/.work-<build>/` and replaces `out/image/<build>/` only after the new set verified.
+The builder checks the profile, inputs, kernel collection and host-only hook/seed options before copying the volumes.
+With `--repo .`, its default work folder is `out/image/.<build>.work/build/`; it replaces `out/image/<build>/` only
+after the new set verifies. `--pack` then writes and verifies the profile's `.tar.zst` and `.sha256` beside the set.
 
 Disk: 30 GiB for the fetch (both encrypted files next to their decrypted images; the encrypted ones are
 removed after), then about 17 GiB for the set (hard links to `inputs/` when on the same volume) and about as
@@ -465,7 +571,10 @@ the image tool's own tests on generated stand-in files (a ZIP laid out like an I
 image build in one process (`make-image`) and the root tweaks. Since 2026-11-23 also `apfs::decmpfs::tests::layout_as_ios_reads_it`
 (Apple's resource map passes, the other fork's header copy in it fails, the chunk tables) and `udif::tests` (the UDIF
 converter); the stand-in volumes of `fixtures.rs` have a root folder now, so `verify` reads them. `scripts/image/tests/run.sh` (23 tests of the
-Python `imagetool.py`, `build.sh` from stand-in inputs among them) went with that script on 2026-11-21; `build.sh`
-itself is checked by a run on the real inputs (24A446 on 2026-11-21, after its Python blocks were replaced:
+Python `imagetool.py`, `build.sh` from stand-in inputs among them) went with that script on 2026-11-21; `build.sh` itself is checked by a run on the real inputs (24A446 on 2026-11-21, after its Python blocks were replaced:
 `data.seed` `27ec4e10...`, the overlay and `manifest.json` byte for byte as with the Python record writer;
-`tools/oneios-tool/README.md` "image tweaks").
+`tools/oneios-tool/README.md` "image tweaks"). The Rust `--vm-backend` CLI validation, hosted-kernel build-record
+guard, `--allow-hosted-kernel` override, `overlay/userland/xnuhost.conf` writer, external-hook roots, integrated
+pack/verify, and `kernel/build-native-vm.sh --check` preflight are tested with generated APFS fixtures (zero Apple
+files) by `bash scripts/image/test-vm-backend.sh` (**host-tested only — not yet booted on a phone**). Linux also
+checks that `--seed apfs` is refused before work; actually creating an APFS seed remains macOS-only and untested.

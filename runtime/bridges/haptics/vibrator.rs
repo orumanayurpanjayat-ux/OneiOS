@@ -19,6 +19,12 @@ struct Vibrator {
     native_requested: bool,
     native_enabled: bool,
     continuous: bool,
+    /// upload() staged a new effect that play() is about to start: amplitude() stores the level without sending a
+    /// premature setAmplitude() to an idle motor before on() (IVibrator rejects setAmplitude while stopped).
+    pending_play: bool,
+    /// composition primitives (CAP_COMPOSE_EFFECTS and getSupportedPrimitives; 0: none) and their durations (ms)
+    primitive_mask: u32,
+    primitive_ms: [u32; 32],
 }
 
 /// A HAL call's negative errno as a positive one.
@@ -56,10 +62,12 @@ impl HapticBackend for Vibrator {
     fn upload(&mut self, _id: i32, length_ms: u32, _period_ms: u32, magnitude: u32) -> Result<i32, Errno> {
         self.length_ms = length_ms;
         self.magnitude = magnitude;
+        self.pending_play = true;
         Ok(0)
     }
 
     fn play(&mut self, _id: i32, on: bool) -> Result<(), Errno> {
+        self.pending_play = false;
         if !on {
             self.simple(hal::VIB_OFF)?;
             self.continuous = false;
@@ -83,6 +91,43 @@ impl HapticBackend for Vibrator {
     fn gain(&mut self, gain: u32) -> Result<(), Errno> {
         self.gain = gain.min(10000);
         Ok(())
+    }
+
+    fn primitives(&self) -> u32 {
+        self.primitive_mask
+    }
+
+    /// compose([{delayMs 0, primitive, scale}], null callback): one primitive that ends by itself.
+    fn compose(&mut self, primitive: i32, scale: f32) -> Result<u32, Errno> {
+        if !(0..32).contains(&primitive) || self.primitive_mask & (1 << primitive) == 0 {
+            return Err(libc::EOPNOTSUPP);
+        }
+        let mut p = hal::parcel(hal::VIBRATOR);
+        p.put_i32(1); // CompositeEffect[1]
+        p.put_parcelable(|p| {
+            p.put_i32(0); // delayMs
+            p.put_i32(primitive);
+            p.put_f32(scale.clamp(0.0, 1.0));
+        });
+        p.put_null_binder();
+        self.hal.call_void(hal::VIB_COMPOSE, &p).map_err(errno)?;
+        Ok(self.primitive_ms[primitive as usize].clamp(1, 1000))
+    }
+
+    fn has_amplitude(&self) -> bool {
+        self.caps & hal::VIB_CAP_AMPLITUDE != 0
+    }
+
+    /// setAmplitude while on(); before it, the level play() then sets.
+    fn amplitude(&mut self, magnitude: u32) -> Result<(), Errno> {
+        self.magnitude = magnitude;
+        if !self.continuous || self.pending_play || self.caps & hal::VIB_CAP_AMPLITUDE == 0 {
+            return Ok(());
+        }
+        let amplitude = (magnitude as f32 / LEVEL_MAX as f32 * self.gain as f32 / 10000.0).clamp(0.01, 1.0);
+        let mut p = hal::parcel(hal::VIBRATOR);
+        p.put_f32(amplitude);
+        self.hal.call_void(hal::VIB_SET_AMPLITUDE, &p).map_err(errno)
     }
 
     fn has_impact(&self) -> bool {
@@ -140,7 +185,37 @@ pub(crate) fn open_hal(binder: Option<&str>) -> Result<Haptic, String> {
         native_requested: super::haptic::native_impacts_wanted(),
         native_enabled: false,
         continuous: false,
+        pending_play: false,
+        primitive_mask: 0,
+        primitive_ms: [0; 32],
     };
+    // The haptic router's composed transients (router.rs): opt-in via ONEIOS_HAPTIC_COMPOSE=1. On Galaxy S26 Ultra
+    // (SM-S948B, IVibrator v3, capabilities 0x3c), compose() accepted every call with 20 ms durations yet produced no
+    // felt vibration, whereas on(ms) + setAmplitude() works physically (verified by bridgectl).
+    let compose_advertised = caps & hal::VIB_CAP_COMPOSE != 0 && super::router::mode() == super::router::Mode::Router;
+    let compose_wanted = super::router::compose_wanted();
+    if compose_advertised && compose_wanted {
+        match v.hal.call(hal::VIB_SUPPORTED_PRIMITIVES, &hal::parcel(hal::VIBRATOR), take_effects) {
+            Ok(mask) => {
+                let wanted = [
+                    super::router::PRIM_CLICK,
+                    super::router::PRIM_THUD,
+                    super::router::PRIM_LIGHT_TICK,
+                    super::router::PRIM_LOW_TICK,
+                ];
+                for prim in wanted.into_iter().filter(|&p| mask & (1 << p) != 0) {
+                    let mut p = hal::parcel(hal::VIBRATOR);
+                    p.put_i32(prim);
+                    if let Ok(ms) = v.hal.call(hal::VIB_PRIMITIVE_DURATION, &p, aidl::take_i32) {
+                        v.primitive_ms[prim as usize] = u32::try_from(ms).unwrap_or(0).max(1);
+                        v.primitive_mask |= 1 << prim;
+                    }
+                }
+            }
+            Err(rc) => crate::br_error!("haptics: router: no composition primitives: {}", hal::error_text(rc)),
+        }
+    }
+    let composed = v.primitive_mask;
     if v.native_requested {
         let required = 1 << hal::VIB_EFFECT_TICK | 1 << hal::VIB_EFFECT_CLICK | 1 << hal::VIB_EFFECT_HEAVY_CLICK;
         match v.hal.call(hal::VIB_SUPPORTED_EFFECTS, &hal::parcel(hal::VIBRATOR), take_effects) {
@@ -163,6 +238,17 @@ pub(crate) fn open_hal(binder: Option<&str>) -> Result<Haptic, String> {
         Haptic::open_named(Box::new(v), "the vibrator HAL", enabled).ok_or_else(|| "no worker thread".to_owned())?;
     if enabled {
         crate::br_info!("haptics: native impacts enabled (explicit opt-in; TICK/CLICK/HEAVY_CLICK preflight PASS)");
+    }
+    if composed != 0 {
+        let names: Vec<&str> =
+            (0..32).filter(|p| composed & (1 << p) != 0).map(super::router::primitive_name).collect();
+        crate::br_info!("haptics: router: transients as composed primitives ({})", names.join(", "));
+    } else if compose_advertised && !compose_wanted {
+        crate::br_info!(
+            "haptics: router: HAL advertises composition (0x{:x}), using on()+setAmplitude for transients \
+             (ONEIOS_HAPTIC_COMPOSE=1 to opt in)",
+            caps as u32
+        );
     }
     crate::br_info!(
         "haptics: on: the vibrator HAL {} (version {version}, capabilities 0x{:x}: {}; level {LEVEL_FLOOR}..{LEVEL_MAX} as \

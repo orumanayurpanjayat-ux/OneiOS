@@ -9,6 +9,7 @@
 //!   ONEIOS_HW_BACKEND, ONEIOS_HW_BACKEND_THERMAL=samsung|treble, ONEIOS_HW_FALLBACK (hw/): the report's sensors
 //!                              (treble: the thermal HAL, through the bridge; ONEIOS_BINDER off the phone)
 
+use onebridges::battery::Units;
 use onebridges::cpu::{CoreKind, Topology};
 use onebridges::hw::{self, Backend, Bridge, HwSettings};
 use onebridges::thermal::{self, decide, level_name, Limits, Options, Raw, Sensors, Thermal, CAP_CRITICAL};
@@ -273,6 +274,7 @@ fn watch(args: &[String]) -> ExitCode {
     let freq = |policy: &str, what: &str| {
         read_ll(&format!("{root}/sys/devices/system/cpu/cpufreq/policy{policy}/{what}"), 0) / 1000
     };
+    let mut battery_units = Units::for_current(Units::current_override());
     for _ in 0..count {
         std::thread::sleep(Duration::from_secs(interval.into()));
         let t1 = Instant::now();
@@ -325,7 +327,7 @@ fn watch(args: &[String]) -> ExitCode {
             freq("7", "scaling_max_freq"),
             kgsl("gpuclk", 0) / 1000000,
             kgsl("gpu_busy_percentage", -1),
-            battery("current_now"),
+            battery_units.current_ma(battery("current_now")),
             battery("voltage_now") / 1000
         );
         line += &if phone >= 0.0 { format!("{phone:.0} ") } else { "- ".to_owned() };

@@ -61,8 +61,10 @@ pub const IFACES: usize = 16;
 pub const WIPHYS: usize = 4;
 /// Wonder's vendor commands (Google's OUI_GOOGLE).
 pub const OUI_GOOGLE: u32 = 0x001a11;
-/// The monitor interface `wifictl wonder` makes on Wonder's radio.
-pub const WONDER_IFNAME: &str = "wondermon0";
+/// The monitor interface `wifictl wonder` and `oneios-awdl` make on Wonder's radio.
+/// Samsung's S928BXXS6EZJ1 `wonder.ko` (`wonder_start`) calls `dev_get_by_name(&init_net, "wonder0")` and panics
+/// in `wonder_netdev_event` during error unwind (`wondertap_deinit`) if the interface has any other name.
+pub const WONDER_IFNAME: &str = "wonder0";
 
 const IFTYPE_NAMES: [&str; IFTYPES as usize] = [
     "unspecified",
@@ -902,16 +904,16 @@ pub(crate) mod tests {
         assert!(text.contains("p2p: for AirDrop iOS needs AWDL: Wonder's raw 802.11 path is offered (wiphy 1)"));
         assert!(text.contains("p2p: monitor mode: yes (beside the station: no;")); // the verdicts are phy0's (wlan0's), not Wonder's
                                                                                    // Wonder in use: a monitor of ours left over, and the PASSTHRU vdev on the driver's own wiphy.
-        iface_msg(&mut r, 52, "wondermon0", 1, T_MON, 0);
+        iface_msg(&mut r, 52, "wonder0", 1, T_MON, 0);
         iface_msg(&mut r, 51, "wondertap0", 0, T_MON, 2437);
         let text = r.report(Some("wlan0"));
         assert!(
-            text.contains("interface: wondermon0 (index 52) monitor, wiphy 1, 00:00:00:00:00:00 (on Wonder's radio)\n")
+            text.contains("interface: wonder0 (index 52) monitor, wiphy 1, 00:00:00:00:00:00 (on Wonder's radio)\n")
         );
         assert!(text.contains(
             "interface: wondertap0 (index 51) monitor, wiphy 0, 00:00:00:00:00:00, 2437 MHz (the Wi-Fi driver's PASSTHRU vdev for Wonder)\n"
         ));
-        assert!(text.contains("p2p: Wonder: in use: wondermon0 (monitor): wifictl wonder's own"));
+        assert!(text.contains("p2p: Wonder: in use: wonder0 (monitor): wifictl wonder's own"));
         assert!(
             text.contains("p2p: Wonder: the PASSTHRU vdev wondertap0 (index 51, wiphy 0) is up on 2437 MHz\n")
                 && !text.contains("idle")

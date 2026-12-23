@@ -1,0 +1,17 @@
+diff --git a/package/DroidVMCpufreq.c b/package/DroidVMCpufreq.c
+index 15aca44..d95700f 100644
+--- a/package/DroidVMCpufreq.c
++++ b/package/DroidVMCpufreq.c
+@@ -99,7 +99,11 @@ static void cpufreq_csw(perfcontrol_event event, uint32_t cpu, uint64_t timestam
+                         struct perfcontrol_cpu_counters *counters, uint64_t *timeout_ticks) {
+     (void)event; (void)flags; (void)offcore; (void)counters; (void)timeout_ticks;
+     const perfcontrol_class_t class = oncore->perfctl_class;
+-    if (class == PERFCONTROL_CLASS_IDLE) return;
++    if (class == PERFCONTROL_CLASS_IDLE) {
++        if (cpu < droidvm_cpufreq_cpus && cpufreq_state[cpu].high)
++            cpufreq_set(cpu, false);
++        return;
++    }
+     const bool boosted = (droidvm_cpufreq_classes >> class) & 1;
+     volatile uint8_t *group = oncore->thread_group_data;
+     uint8_t seen = group ? *group : CPUFREQ_GROUP_INTERACTIVE;

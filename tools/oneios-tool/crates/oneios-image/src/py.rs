@@ -84,7 +84,11 @@ pub fn dirname(p: &str) -> &str {
         Some(i) => {
             let head = &p[..i + 1];
             let trimmed = head.trim_end_matches('/');
-            if trimmed.is_empty() { head } else { trimmed }
+            if trimmed.is_empty() {
+                head
+            } else {
+                trimmed
+            }
         }
     }
 }
@@ -122,7 +126,11 @@ pub fn normpath(p: &str) -> String {
     }
     let body = parts.join("/");
     let out = format!("{}{}", "/".repeat(slashes), body);
-    if out.is_empty() { ".".into() } else { out }
+    if out.is_empty() {
+        ".".into()
+    } else {
+        out
+    }
 }
 
 /// `shlex.quote(s)`.

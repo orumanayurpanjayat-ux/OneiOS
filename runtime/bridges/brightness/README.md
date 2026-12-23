@@ -47,7 +47,7 @@ form; `brightness::Options.backend` forces one (the tests). The open logs `hw: b
 
 | | samsung (the default, unchanged) | treble |
 |---|---|---|
-| Panel | `panel`, then `panel0-backlight`, then the class folder listed | the first of `panel0-backlight`, `panel1-backlight`, `backlight`, `lcd-backlight`, `panel` with a `max_brightness` (`BR_BRIGHT_TREBLE_NAMES`): named files only, no folder listed |
+| Panel | `panel`, then `panel0-backlight`, then the class folder listed | the first of `panel0-backlight`, `panel1-backlight`, `backlight`, `lcd-backlight`, `panel`, then extra standard Treble/SoC names (`mt6370_pmu_bled`, `sprd_backlight`, `qcom-wled`, `soc:qcom,dsi-display-primary`, `amdgpu_bl0`), then AOSP's `/sys/class/leds/lcd-backlight` (`docs/treble.md`): named files only, no folder listed |
 | Range | Samsung's doubled ranges (510, 51000) end at the manual maximum | `max_brightness` whole (`ONEIOS_BRIGHT_MAX` caps it) |
 | Touch IC power | `sec_touchscreen`'s `tsp*/enabled`, asleep with iOS's display | left alone: no vendor-neutral node (`brightness: touch: treble: no vendor-neutral power node ...`) |
 | Light sensor | evdev `als_rear` | not yet: the vendor-neutral one is the sensors HAL (an FMQ). One line; with `hw-backend-fallback=1` the samsung lookup |
@@ -108,8 +108,9 @@ xnuhost's evdev reader. The panel's worker writes:
 |---|---|
 | the bridge opens | (the backlight, only if One UI left 0), `2,0`, `2,1` |
 | a level of 0 (any source), the display on | the backlight's floor only: the IC stays awake |
-| iOS's display off (`Bright::display(false, _)`) | `1,0`, `1,1`, then the backlight's floor; the level is kept |
-| iOS's display on (every time, also a repeat) | the level from before the off (when nothing set another), then `2,0`, `2,1` |
+| iOS's display off (`Bright::display(false, _)` / `DisplayPower::Off`) | `1,0`, `1,1`, then the backlight's floor; the level is kept (DT2W `aot_enable,1` stays armed) |
+| iOS's Always-On Display (`Bright::display_aod` / `DisplayPower::Aod`) | OLED/LTPO panels: dim ceiling (`ONEIOS_AOD_DIM_LEVEL`, default `4096`), touch IC stays awake (or wakes from `Off`); non-OLED LCD panels fall back to `Off` |
+| iOS's display on (every time, also a repeat) | the level from before the off/AOD (when nothing set another), then `2,0`, `2,1` |
 | a power-key press (`Bright::key`) | `2,0`, `2,1`, whatever the IC is believed to be (an off that follows sleeps it again) |
 | the bridge closes (SIGTERM) | One UI's value, `2,0`, `2,1` |
 
@@ -142,9 +143,24 @@ this guest is what the next boot's `ONEIOS BACKLIGHT: display off: backboardd[N]
   return scripts do not write the node themselves.
 - `ONEIOS_TSP_OFF=0` (or `touch-sleep=0` in the image's `xnuhost.conf`, which sets it): the IC is never put to sleep
   (only the wakes are written), not even for iOS's display off.
+- `ONEIOS_BRIGHTNESS_HOLD_OFF=1` (opt-in, 2026-11-29; off by default and on the S24 Ultra): a level iOS sets while its
+  display is off is held for the display on instead of written (a 0 after it dropped). From Clysmic590/OneIOS-s25plus
+  `ddb13693`. Tests: `tests.rs` `hold_off`, `hold_off_env`; the default's behaviour stays in `touch`.
+- A failed panel write is logged, always: `brightness: panel write NODE <- VALUE: WHY`, at the first failure and every
+  64th after it (a fade writes every 16 ms); a write that works ends the run (`session.rs` `panel_write_tests`).
 - `brightctl` does not touch the IC.
 
 ## The light sensor
+
+Native sessions can feed the sensor hub's front `ambient_light` readings through
+`Bright::als_feed` instead of opening the rear evdev sensor. Sensor 6 on the panel
+link carries CIE XYZ with Y in lux. At zero lux all three components are zero, which
+previously produced 0 K for True Tone on the [Galaxy S24 Ultra](https://github.com/akshaynexus/OneiOS/issues/467).
+The iKernel HID event now supplies a D65 white point at one millilux in its colour
+fields only. Its illuminance, auto-brightness input and cached reading stay zero.
+Any nonzero colour sample passes through unchanged. Host-tested only.
+
+### Rear sensor fallback
 
 `als_rear`, an evdev device (`/dev/input/event9` on the owner's phone; found by name). It is a Sensortek STK6D2x
 on I2C, Samsung's rear flicker sensor (`drivers/optics/stk6d2x_sec.c`). Opened read-only and never grabbed.
@@ -159,7 +175,8 @@ on I2C, Samsung's rear flicker sensor (`drivers/optics/stk6d2x_sec.c`). Opened r
   divide.
 - Sent to the guest when it changes by a tenth (or 1 lux), at most 5 a second, and every 2 s.
 - **It looks out of the back of the phone.** Face up on a table it reads darkness and iOS's auto-brightness
-  would dim the screen. The front sensor is on the sensor hub (SSC, behind the sensors HAL): not bridged.
+  would dim the screen. Check for `brightness: light sensor on: the sensor hub's front ambient_light`
+  to confirm that the front sensor is in use.
 
 ## Into xnuhost
 
@@ -212,3 +229,45 @@ Turn One UI's adaptive brightness off for the `levels` test, or system_server ma
 - That the node is writable in the session's namespace and for xnuhost's SELinux context.
 - Whether the squared curve feels right against iOS's slider, and the fades look smooth at 16 ms steps.
 - That nothing else writes the node while system_server is gone (the composer, a vendor service).
+
+The native brightness socket uses `Bright::set_native` on the panel worker.
+While an AOD-capable panel is on, nonzero instantaneous linear targets share
+an 8 ms deadline from the first request. Later requests replace the target
+without extending that deadline. Zero, fades, power transitions and output
+cap changes bypass batching. Hosted callers still use `Bright::set`.
+
+IDPW and the native brightness socket can deliver the same OLED AOD entry
+in either order. The first request schedules dimming. Repeats leave the
+pending work intact. On wake the bridge compares the latest target and
+the squared AOD slider ceiling in panel units. A new linear target above
+that ceiling survives wake, even if its numeric level is below 4096.
+The separate output cap remains in force until cleared. Repeated On requests
+still wake the touch controller. This bridge controls brightness only and
+does not select a physical panel refresh rate.
+
+The OLED panel can receive the last step of a lock fade before or after
+the AOD power request. Zero and tiny positive values can both round to
+the same hardware value used for Off. On AOD entry the bridge recovers
+the last lit target under the existing dim ceiling, using that ceiling
+when there is no previous lit level. During AOD it ignores fade targets
+that would land on the off step. A dimmer level above that step still
+works. Explicit output limits and true Off still reach the floor.
+The `ONEIOS_AOD=0` override and the LCD fallback keep AOD disabled.
+While the guest is still in AOD, a rejected request keeps the panel at
+its floor. Late clock brightness messages cannot light the backlight
+or replace the saved wake level. Ordinary display Off retains the
+existing `ONEIOS_BRIGHTNESS_HOLD_OFF` behavior.
+
+On a short backlight range such as 1–127, the default 4096 slider
+ceiling itself rounds to Off. If the first distinct step is at most 1%
+of the configured range the bridge uses it for the default ceiling.
+This leaves the S23 and S24 Ultra ranges unchanged. An explicit
+`ONEIOS_AOD_DIM_LEVEL` still wins, even if it rounds to the floor.
+
+The known-model check accepts UTF-8 device names. If a prefix would
+end inside a character, the bridge skips that prefix and continues
+checking the panel. A model name outside the list still needs OLED or
+LTPO evidence such as a `vrr_lfd` node to enable AOD automatically.
+When reading panel names, `AMS` and `AMB` must identify a panel family
+(for example `AMS643YE01`). A vendor name such as `SAMSUNG` alone
+does not establish OLED support.

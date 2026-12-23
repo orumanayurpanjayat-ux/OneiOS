@@ -1,5 +1,10 @@
 # kernel/: the OneiOS XNU
 
+The optional Galaxy S25 Gunyah guest kit uses `oneios-tool build gunyah kernel-seed`. It builds the native
+24A446 kernel with the pinned storage submodules, requires a distributable kernel build record, and stages
+the matching native prelink inputs. The phone assembles the final guest collection. See the
+[Gunyah setup guide](../docs/gunyah.md#on-phone-setup-with-the-guest-kit).
+
 Owner: release-kernel. The XNU that xnuhost runs: **xnu-12377.121.6, arm64e with PAC, 4 KiB pages, iOS 27.0.1 /
 iPhone18,2 profile**, built from Apple's open source with UniXNU's and Droid-VM's patches.
 
@@ -12,8 +17,22 @@ scripts/bg.sh kernel kernel/build-linux.sh       # Linux, no Mac. Or: kernel/bui
 scripts/bg.sh -s kernel                          # state; log in logs/kernel.log
 ```
 
-This is the VM kernel. The kernel xnuhost runs is the **hosted** one (`build-hosted.sh`, the same base plus
-`patches/oneios-hosted/series`), which builds on Linux and on a Mac with the same command:
+For Android devices using the opt-in native-EL1 VM path (`/dev/kvm` primary generic path, host-tested only; or
+`/dev/gunyah` Qualcomm/Samsung path, phone-verified on Galaxy S25 `SM-S931B` via `crosvm` — see
+[docs/gunyah.md](../docs/gunyah.md) and [docs/s25.md](../docs/s25.md)),
+`kernel/build-native-vm.sh` wraps the non-hosted virtio build (`KERNEL_DEFCONFIG=oneios_defconfig`, strictly without
+`CONFIG_XNU_HOSTED=y`) into its own isolated output tree (`out/kernel-native-vm/`, never clobbering `out/kernel` or
+`out/kernel-hosted*`):
+
+```sh
+kernel/build-native-vm.sh --check                # dry-run preflight (host tools, non-hosted defconfig, Gunyah compat status)
+scripts/bg.sh kernel-native-vm kernel/build-native-vm.sh
+# -> out/kernel-native-vm/builds/<build id>/{xnu.macho, xnu.macho.build.json, series.txt}, linked as out/kernel-native-vm/current
+```
+
+This is the VM kernel. The kernel xnuhost runs (the default on the locked Galaxy S24 Ultra) is the **hosted** one
+(`build-hosted.sh`, the same base plus `patches/oneios-hosted/series`, untouched by `build-native-vm.sh`), which builds
+on Linux and on a Mac with the same command:
 
 ```sh
 scripts/bg.sh kernel-hosted env HOSTED_OUT=lead ALLOW_XCODE=1 XNU_FILESET_REFERENCE=1 kernel/build-hosted.sh
@@ -50,18 +69,20 @@ patched tree with one commit per patch, for writing patches), `kernel/tests/host
 
 1. `external/Droid-VM-UniXNU` (`62d0b11`): UniXNU's build driver, its arm64e series (68 patches) and the Darwin 26
    patches (4). Why this fork and not upstream: `profiles/iphone18-2-ios27.md` section 1.
-2. `kernel/unixnu/profiles/os/ios-27.0.1-24A446/`: the OS profile, copied into that checkout at each build.
-   `ios-27.2.1-24B156/` is iOS 27.2.1's (the same XNU, series and roots; its IPSW and kernelcache pins):
-   `ONEIOS_OS_PROFILE=ios-27.2.1-24B156 kernel/build-hosted.sh` builds the kernel for it. That is a second kernel,
-   not the same one: the board archives bind each build's original classes at their addresses
+2. `kernel/unixnu/profiles/os/ios-27.2.1-24B156/`: the OS profile of the default hosted kernel (iOS 27.2.1; since
+   2026-12-04, the build the S24 Ultra boots), copied into that checkout at each build.
+   `ONEIOS_OS_PROFILE=ios-27.0.1-24A446 kernel/build-hosted.sh` builds the kernel for iOS 27.0.1 instead. That is a
+   second kernel, not the same one: the board archives bind each build's original classes at their addresses
    (`<Class>-<build>-v54.json`, picked by the device copy's `board.toml` `os_profile`; kernel/prelink/README.md
-   "Another build").
+   "Another build"). The committed `kernel/device/board.toml` (the native VM kernel's board, `kernel/lib/stage.sh`)
+   stays at `ios-27.0.1-24A446` with its kernelgen goldens.
 3. `kernel/device/`: OneiOS as a UniXNU device repository: `board.toml`, `configs/oneios_defconfig`,
    `socs/linuxhost`, and the board series `patches/xnu-12377/series`: 18 of Droid-VM's iPadOS 27 patches, one of
    xnu-linux-toolchain, three of ours.
-4. `kernel/patches/unixnu/`: our changes to the driver itself (two: keep the submodules we checked out;
-   `0002`, stub the owner chain's `native_owner_boot_manifest_status` in the RELEASE reference, which Xcode's ld
-   does not leave undefined).
+4. `kernel/patches/unixnu/`: our changes to the driver itself: keep the submodules we checked out (`0001`); stub the
+   owner chain's `native_owner_boot_manifest_status` in the RELEASE reference, which Xcode's ld does not leave
+   undefined (`0002`); skip the source seal in original-corecrypto mode (`0003`); and call the Rust source preparer
+   and sealer instead of their Python versions (`0004`).
 5. Driver archives linked in: ArmDTPlatform, ArmCpu, libpthread's kernel part, libfirehose, and UniXNU's source
    corecrypto (see "Releases").
 6. The board's own archives, built between the two kernel passes by `oneios-tool kernel gen board` (`tools/oneios-tool`, Rust:
@@ -75,8 +96,9 @@ The driver stops before the prelink (`--skip-prelink`): no kernelcache is read.
 
 ### Linux (`build-linux.sh`)
 
-Host packages: `clang lld llvm git make cmake ninja python3 flex bison m4 autoconf automake pkg-config bubblewrap`,
-libdispatch with BlocksRuntime (Arch: `swift` or `libdispatch`; Debian: `libdispatch-dev libblocksruntime-dev`),
+Host packages: `clang lld llvm git make cmake ninja python3 flex bison m4 autoconf automake pkg-config libncurses-dev`,
+libdispatch with BlocksRuntime (Arch: `swift` or `libdispatch`; Debian: `libdispatch-dev libblocksruntime-dev`;
+Ubuntu 26.04: `swiftlang libblocksruntime-dev`, its libdispatch under `/usr/libexec/swift`),
 `libbsd`, `libuuid`, and Rust (`cargo`, for `tools/oneios-tool`). No root, no SDK, no KDK. `python3` is for other
 projects' scripts the build runs as they are (UniXNU's `./unixnu` driver and its scripts, xnu-linux-toolchain's
 `iig`, Droid-VM's `build-droidvm-gpu.py`); this repository has no Python of its own since 2026-11-21.
@@ -88,14 +110,20 @@ projects' scripts the build runs as they are (UniXNU's `./unixnu` driver and its
   (`out/toolchain/unixnu`), with the host's clang in place of the clang UniXNU builds from LLVM. Its links name the
   real path of `out/toolchain` (since 2026-11-25: a worktree whose `out/` linked to the main checkout's wrote its own
   path, and every link broke when that worktree was removed), and `build-hosted.sh` makes the layout again when its
-  `ld` link is broken.
+  `ld` link is broken or the layout is older than `unixnu-layout.sh` or `clang-wrapper`. Since 2026-11-29 (from
+  `YMGPwcca/OneiOS` `5d5ed36b`, a clean Linux checkout): `build-hosted.sh` fetches `Droid-VM-UniXNU` (the shims' source,
+  `scripts/linux/`) before the layout, the layout fetches it itself when run by hand on a checkout without it, and it
+  checks every input (UniXNU's shims, the wrapper, the toolchain's tools and libraries) before it removes the old layout:
+  a missing one stops it with the old layout kept (`UNIXNU_LAYOUT_SRC=DIR` takes the shims from another UniXNU checkout;
+  `kernel/tests/host.sh` runs it on a made-up toolchain to check that).
 - `linux/clang-wrapper` is the compiler xnu's makefiles get: the arm64e triple, the ptrauth and destructor flags
   Apple's clang has by default, ARMv8.5 for the assembler, ld64 for links, warnings off. The PAC ABI flags
   (`-fptrauth-intrinsics -fptrauth-calls -fptrauth-returns`, from the A56 fork, 2026-11-21) are explicit: clang 23
   implies them for the arm64e triple (the cc1 line is the same with or without them), an older clang [I] may not;
   `kernel/tests/host.sh` checks that they reach cc1.
-- xnu's makefiles call `/usr/bin/xcrun`, `/usr/bin/plutil`, `/usr/bin/codesign` and `/bin/csh`. The build runs inside
-  bubblewrap with a temporary overlay on `/usr/bin` that has them; nothing on disk changes.
+- The XNU series resolves host `xcrun`, `plutil`, `pax` and `codesign` on PATH and runs `doconf` with `HOST_CSH`.
+  The Linux driver checks its staged `bin/xcrun`; its PATH supplies the shims and tcsh. No root, bind mount or
+  bubblewrap is needed. Apple tool and guest signing steps are unchanged.
 
 What differs from a build with Apple's clang (recorded in the build record's `host`):
 
@@ -108,6 +136,45 @@ What differs from a build with Apple's clang (recorded in the build record's `ho
 | stock clang 23 code generation | the same instruction set (ARMv8.3 + PAC by default); not compared against an Xcode build |
 
 The Mac build is the reference for all five. Nobody has compared the two kernels yet.
+
+### Hosted build through oneios-tool
+
+`oneios-tool build kernel --profile 24B156` drives the hosted compiler and the Rust prelinker.
+It defaults to all CPUs available to the process. The global `--jobs N` flag and the legacy `JOBS`
+environment override set the worker limit for the toolchain bootstrap, compiler, header downloads and prelink.
+The tool decodes the kernelcache and device tree concurrently, checks the kernelcache's SHA-256 against the selected
+OS profile and publishes the decoded inputs with `SHA256SUMS`.
+
+`oneios-kernel::hosted_build`, not `kernel/build-hosted.sh`, owns the build orchestration in this path: source and
+submodule staging, the private device repository, original/source corecrypto selection, UniXNU invocation, hosted
+fixup, the post-link source seal, the original-corecrypto symbol audit and the final build record.
+`kernel/build-hosted.sh` remains a compatibility entry point into `oneios-tool kernel hosted-build` for existing
+`HOSTED_OUT` workflows. Original mode uses `hosted-series --append-patch`; source mode runs the same Rust sealer
+both in UniXNU's link step and after hosted fixup.
+
+`oneios-tool kernel prepare-xnu-source` replaces `prepare-xnu-source.py` at both UniXNU call sites. It restores
+DriverKit, DriverKit/crypto and TrustCache headers, uses `UNIXNU_DRIVERKIT_TAG` / `UNIXNU_TRUSTCACHE_TAG`, caches
+the GitHub contents responses, retries each transfer four times with a 60-second timeout, verifies Git blob SHA-1,
+and records SHA-256. `GITHUB_TOKEN` or `GH_TOKEN` is sent only to `api.github.com` and
+`raw.githubusercontent.com`. Downloads use at most 16 workers and report files/s and ETA through the job progress
+API as well as the preparer's text stream. Existing headers are left alone. New records retain source-list order,
+not transfer-completion order; merging an existing record keeps its first position and replaces its value.
+
+No repo-owned Python remains in this hosted path. The remaining invocations are all in the pinned upstream compiler
+build systems, which are not reimplemented here:
+
+- `python3 ./unixnu`, UniXNU's build driver. Its `scripts/unixnu/kernel.py` runs `build-corecrypto-14.py` (plain and
+  `--namespace`), `build-libpthread-kernel.py`, `build-arm-driver.py` for ArmCpu and ArmDTPlatform, and
+  `prepare-storage-headers.py` when the selected sources contain `refer/IOStorageFamily`.
+- UniXNU's `scripts/build-xnu-4k-baseline.sh` runs `scripts/linux/prepare-xnu.py source` and `libs` on Linux,
+  `build-boot-progress.py` when boot progress is enabled, and its inline generators: the two `PY` blocks (boot
+  progress and build identity), `PY_DATA_UUID`, `PY_MOBILE_DISPLAY`, `PY_LEGACY_DISPLAY`, `PY_GPU_BROKER`,
+  `PY_BINDINGS`, and the native-AES binding generator. Their feature conditions are unchanged.
+- xnu-linux-toolchain's bootstrap has a `need python3` host-tool check, and XNU's make invokes its installed
+  Python `iig`.
+
+The removed `prepare-xnu-source.py` and `seal-source-crypto-kernel.py` invocations are not in the list above: both
+now enter `oneios-kernel` through patch `0004`.
 
 ### macOS (`build-macos.sh` and `build-hosted.sh`)
 

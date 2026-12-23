@@ -132,6 +132,7 @@ fn virtio_blk() {
     g.req(T_OUT, 10);
     g.ram.fill(DATA, 0x55, 512);
     assert!(wd.send(0, &g.rw(512, false), true) == Some(1) && g.status() == 0);
+    wdev.mmio_write(0x64, 4, 1); // ack T_OUT so T_FLUSH raises a fresh level-triggered interrupt
     g.req(T_FLUSH, 0);
     g.ram.fill(STATUS, 0xff, 1);
     let raised = testing::spi_raised(41);

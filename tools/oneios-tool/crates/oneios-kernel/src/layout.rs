@@ -1,13 +1,13 @@
 //! `oneios-tool kernel layout hid|net` (was kernel/patches/oneios-hosted/hid/layout.py and net/layout.py), and
 //! what the two share with port_legacy_display: the kernelcache as the three tools read it.
 //!
-//! The record of original (Apple) classes in the iPhone18,2 24A446 kernelcache, for the bindings of
-//! build_oneios_hid and build_oneios_net:
+//! The record of original (Apple) classes in the iPhone18,2 24B156 kernelcache by default (24A446's
+//! records beside them), for the bindings of build_oneios_hid and build_oneios_net:
 //!
 //!   oneios-tool kernel layout hid|net [--kernelcache KC] [--prelink-report JSON] [--out FILE] [--repo CHECKOUT]
 //!
-//!   default inputs   out/kernel-inputs/24A446/kernelcache.macho, out/kernel/24A446/kernel.kc.prelink.json
-//!   default output   IOHIDDevice-24A446-v54.json (hid) or IONetworking-24A446-v54.json (net) in the patch folder
+//!   default inputs   out/kernel-inputs/24B156/kernelcache.macho, out/kernel/24B156/kernel.kc.prelink.json
+//!   default output   IOHIDDevice-24B156-v54.json (hid) or IONetworking-24B156-v54.json (net) in the patch folder
 //!                    (addresses, sizes and discriminators only: no Apple code, so it is committed; the build reads
 //!                    it and never the kernelcache)
 //!
@@ -44,10 +44,10 @@ pub const BRK_1: u32 = 0xd4200020;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// The decoded kernelcache (default: out/kernel-inputs/24A446/kernelcache.macho)
+    /// The decoded kernelcache (default: out/kernel-inputs/24B156/kernelcache.macho)
     #[arg(long)]
     pub kernelcache: Option<PathBuf>,
-    /// kernel.kc's prelink report (default: out/kernel/24A446/kernel.kc.prelink.json)
+    /// kernel.kc's prelink report (default: out/kernel/24B156/kernel.kc.prelink.json)
     #[arg(long = "prelink-report")]
     pub prelink_report: Option<PathBuf>,
     /// The XnuPrelink checkout classes.py reads the kernelcache with (default: external/Droid-VM-UniXNU/kits/XnuPrelink)
@@ -83,13 +83,17 @@ impl<'a> Cache<'a> {
             return Ok(None);
         }
         let kext = self.image.entry(bundle)?;
-        let segment = kext.segments.iter().find(|s| s.name == "__TEXT_EXEC" && (!on_disk || s.filesize != 0))
+        let segment = kext
+            .segments
+            .iter()
+            .find(|s| s.name == "__TEXT_EXEC" && (!on_disk || s.filesize != 0))
             .ok_or_else(|| anyhow!("{bundle} has no __TEXT_EXEC"))?;
         Ok(Some((segment.va, segment.va + if on_disk { segment.filesize } else { segment.size })))
     }
 
     pub fn read(&self, address: u64, size: u64) -> Result<&'a [u8]> {
-        let at = self.image.offset(address, size).ok_or_else(|| anyhow!("{address:#x} is not mapped in the kernelcache"))?;
+        let at =
+            self.image.offset(address, size).ok_or_else(|| anyhow!("{address:#x} is not mapped in the kernelcache"))?;
         Ok(&self.raw[at..at + size as usize])
     }
 
@@ -112,7 +116,7 @@ impl<'a> Cache<'a> {
 /// The record of `classes` (Name@bundle) as kernel/prelink/classes.py wrote it (oneios-prelink's classes.rs; the
 /// scripts ran classes.py as a program and read the temporary file it wrote).
 pub fn class_record(root: &Path, args: &Args, kernelcache: &Path, _out: &Path, classes: &[String]) -> Result<Value> {
-    let report = args.prelink_report.clone().unwrap_or_else(|| root.join("out/kernel/24A446/kernel.kc.prelink.json"));
+    let report = args.prelink_report.clone().unwrap_or_else(|| root.join("out/kernel/24B156/kernel.kc.prelink.json"));
     let raw = oneios_common::Map::open(kernelcache)?;
     oneios_prelink::classes::record(&raw, Some(&gen::s(&report)), classes)
 }

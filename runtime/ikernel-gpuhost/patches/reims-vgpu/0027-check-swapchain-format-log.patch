@@ -1,0 +1,25 @@
+From 448ba82dc9b1da9dbd270e1eebf843dadd60188e Mon Sep 17 00:00:00 2001
+From: Akshay <akshaynexus@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 12:53:46 +0300
+Subject: [PATCH] Test the Android swapchain format diagnostic
+
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+index 5dc5446..5708094 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+@@ -1584,7 +1584,7 @@ mod tests {
+         };
+         let start = format!("a window's swapchain presents with {mode}, {images} images (");
+         assert!(
+-            told.len() == 1 && told[0].starts_with(&start) && told[0].ends_with(" asked for)"),
++            told.len() == 1 && told[0].starts_with(&start) && told[0].contains(" asked for) of "),
+             "{told:?}"
+         );
+         drop(swapchain);
+-- 
+2.56.1
+

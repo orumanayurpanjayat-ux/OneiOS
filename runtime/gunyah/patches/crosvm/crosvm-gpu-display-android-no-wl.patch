@@ -1,0 +1,67 @@
+diff --git a/gpu_display/build.rs b/gpu_display/build.rs
+index 7554138..29aa9e9 100644
+--- a/gpu_display/build.rs
++++ b/gpu_display/build.rs
+@@ -110,7 +110,7 @@ fn main() {
+     }
+ 
+     match std::env::var("CARGO_CFG_TARGET_OS").as_deref().unwrap() {
+-        "linux" | "android" => {
++        "linux" => {
+             build_wayland();
+         }
+         _ => {}
+diff --git a/gpu_display/src/lib.rs b/gpu_display/src/lib.rs
+index 9b7bb38..419cf97 100644
+--- a/gpu_display/src/lib.rs
++++ b/gpu_display/src/lib.rs
+@@ -40,7 +40,7 @@ mod gpu_display_vnc;
+ pub use gpu_display_vnc::DisplayVnc;
+ #[cfg(windows)]
+ mod gpu_display_win;
+-#[cfg(any(target_os = "android", target_os = "linux"))]
++#[cfg(target_os = "linux")]
+ mod gpu_display_wl;
+ #[cfg(feature = "x")]
+ mod gpu_display_x;
+diff --git a/gpu_display/src/sys/linux.rs b/gpu_display/src/sys/linux.rs
+index cd011e7..0baead0 100644
+--- a/gpu_display/src/sys/linux.rs
++++ b/gpu_display/src/sys/linux.rs
+@@ -8,11 +8,14 @@ use base::AsRawDescriptor;
+ use base::RawDescriptor;
+ use base::WaitContext;
+ 
++#[cfg(target_os = "linux")]
+ use crate::gpu_display_wl::DisplayWl;
+ use crate::DisplayEventToken;
+ use crate::DisplayT;
+ use crate::EventDevice;
+ use crate::GpuDisplay;
++#[cfg(target_os = "android")]
++use crate::GpuDisplayError;
+ use crate::GpuDisplayExt;
+ use crate::GpuDisplayResult;
+ 
+@@ -49,6 +52,13 @@ pub trait UnixGpuDisplayExt {
+ 
+ impl UnixGpuDisplayExt for GpuDisplay {
+     fn open_wayland<P: AsRef<Path>>(wayland_path: Option<P>) -> GpuDisplayResult<GpuDisplay> {
++        #[cfg(target_os = "android")]
++        {
++            let _ = wayland_path;
++            return Err(GpuDisplayError::Unsupported);
++        }
++        #[cfg(target_os = "linux")]
++        {
+         let display = match wayland_path {
+             Some(s) => DisplayWl::new(Some(s.as_ref()))?,
+             None => DisplayWl::new(None)?,
+@@ -65,6 +75,7 @@ impl UnixGpuDisplayExt for GpuDisplay {
+             dmabuf_import_capped: false,
+             wait_ctx,
+         })
++        }
+     }
+ }
+ 

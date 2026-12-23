@@ -40,6 +40,7 @@ fn camera_proto() {
         ("OC_CMD_INFO", OC_CMD_INFO.into()),
         ("OC_CMD_START", OC_CMD_START.into()),
         ("OC_CMD_STOP", OC_CMD_STOP.into()),
+        ("OC_CMD_TORCH", OC_CMD_TORCH.into()),
         ("OC_FRAME_MAGIC", OC_FRAME_MAGIC.into()),
     ];
     let mut probe = Probe::new(&header, &[]);
@@ -147,6 +148,7 @@ fn camera_abi() {
         ("ONEIOS_CAMERA_FOCUS", ONEIOS_CAMERA_FOCUS.into()),
         ("ONEIOS_CAMERA_MODE", ONEIOS_CAMERA_MODE.into()),
         ("ONEIOS_CAMERA_FORMAT", ONEIOS_CAMERA_FORMAT.into()),
+        ("ONEIOS_CAMERA_TORCH", ONEIOS_CAMERA_TORCH.into()),
     ];
     let mut probe = Probe::new(&header, &[]);
     for (name, _) in consts {
@@ -249,6 +251,7 @@ fn camera_abi() {
 /// headers.
 #[test]
 fn ndk_numbers() {
+    use onecamera::backend_hal::quality;
     use onecamera::backend_ndk::*;
     use onecamera::meta::*;
     let consts: &[(&str, i64)] = &[
@@ -274,6 +277,17 @@ fn ndk_numbers() {
         ("ERROR_CAMERA_DEVICE", ERROR_CAMERA_DEVICE.into()),
         ("ERROR_CAMERA_SERVICE", ERROR_CAMERA_SERVICE.into()),
         ("TEMPLATE_PREVIEW", TEMPLATE_PREVIEW.into()),
+        ("TEMPLATE_STILL_CAPTURE", TEMPLATE_STILL_CAPTURE.into()),
+        ("ACAMERA_CONTROL_CAPTURE_INTENT", onecamera::backend_hal::TAG_CONTROL_CAPTURE_INTENT.into()),
+        ("ACAMERA_CONTROL_CAPTURE_INTENT_STILL_CAPTURE", onecamera::backend_hal::INTENT_STILL_CAPTURE.into()),
+        ("ACAMERA_COLOR_CORRECTION_ABERRATION_MODE", quality::ABERRATION.into()),
+        ("ACAMERA_EDGE_MODE", quality::EDGE.into()),
+        ("ACAMERA_HOT_PIXEL_MODE", quality::HOT_PIXEL.into()),
+        ("ACAMERA_NOISE_REDUCTION_MODE", quality::NOISE.into()),
+        ("ACAMERA_SHADING_MODE", quality::SHADING.into()),
+        ("ACAMERA_TONEMAP_MODE", quality::TONEMAP.into()),
+        ("ACAMERA_DISTORTION_CORRECTION_MODE", quality::DISTORTION.into()),
+        ("ACAMERA_NOISE_REDUCTION_MODE_HIGH_QUALITY", quality::HIGH_QUALITY.into()),
         ("CAPTURE_FAILURE_REASON_FLUSHED", CAPTURE_FAILURE_REASON_FLUSHED.into()),
         ("ACAMERA_SENSOR_TIMESTAMP", ACAMERA_SENSOR_TIMESTAMP.into()),
         ("ACAMERA_CONTROL_ZOOM_RATIO", ACAMERA_CONTROL_ZOOM_RATIO.into()),
@@ -281,12 +295,34 @@ fn ndk_numbers() {
         ("AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN", AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN as i64),
         // meta.rs reads the same numbers from the HAL's buffers (backend_ndk.c's _Static_assert)
         ("ACAMERA_CONTROL_AE_TARGET_FPS_RANGE", CAM_TAG_AE_TARGET_FPS_RANGE.into()),
+        ("ACAMERA_CONTROL_AE_AVAILABLE_MODES", CAM_TAG_AE_AVAILABLE_MODES.into()),
         ("ACAMERA_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES", CAM_TAG_AE_AVAILABLE_FPS_RANGES.into()),
+        ("ACAMERA_CONTROL_AE_COMPENSATION_RANGE", CAM_TAG_AE_COMPENSATION_RANGE.into()),
+        ("ACAMERA_CONTROL_AE_COMPENSATION_STEP", CAM_TAG_AE_COMPENSATION_STEP.into()),
+        ("ACAMERA_CONTROL_AF_AVAILABLE_MODES", CAM_TAG_AF_AVAILABLE_MODES.into()),
+        ("ACAMERA_CONTROL_MAX_REGIONS", CAM_TAG_CONTROL_MAX_REGIONS.into()),
+        ("ACAMERA_CONTROL_AE_LOCK_AVAILABLE", CAM_TAG_AE_LOCK_AVAILABLE.into()),
+        ("ACAMERA_CONTROL_ZOOM_RATIO_RANGE", CAM_TAG_CONTROL_ZOOM_RATIO_RANGE.into()),
+        ("ACAMERA_FLASH_MODE", CAM_TAG_FLASH_MODE.into()),
+        ("ACAMERA_FLASH_INFO_AVAILABLE", CAM_TAG_FLASH_INFO_AVAILABLE.into()),
+        ("ACAMERA_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL", CAM_TAG_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL.into()),
+        ("ACAMERA_FLASH_INFO_STRENGTH_DEFAULT_LEVEL", CAM_TAG_FLASH_INFO_STRENGTH_DEFAULT_LEVEL.into()),
+        ("ACAMERA_FLASH_MODE_OFF", FLASH_MODE_OFF.into()),
+        ("ACAMERA_FLASH_MODE_SINGLE", FLASH_MODE_SINGLE.into()),
+        ("ACAMERA_FLASH_MODE_TORCH", FLASH_MODE_TORCH.into()),
         ("ACAMERA_LENS_FACING", CAM_TAG_LENS_FACING.into()),
+        ("ACAMERA_LENS_INFO_AVAILABLE_APERTURES", CAM_TAG_LENS_APERTURES.into()),
         ("ACAMERA_LENS_INFO_AVAILABLE_FOCAL_LENGTHS", CAM_TAG_FOCAL_LENGTHS.into()),
+        ("ACAMERA_LENS_INFO_MINIMUM_FOCUS_DISTANCE", CAM_TAG_LENS_MINIMUM_FOCUS_DISTANCE.into()),
         ("ACAMERA_REQUEST_AVAILABLE_CAPABILITIES", CAM_TAG_CAPABILITIES.into()),
+        ("ACAMERA_REQUEST_AVAILABLE_REQUEST_KEYS", CAM_TAG_AVAILABLE_REQUEST_KEYS.into()),
+        ("ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR", CAPABILITY_MANUAL_SENSOR.into()),
         ("ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS", CAM_TAG_STREAM_CONFIGURATIONS.into()),
+        ("ACAMERA_SCALER_AVAILABLE_MIN_FRAME_DURATIONS", CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS.into()),
         ("ACAMERA_SENSOR_ORIENTATION", CAM_TAG_SENSOR_ORIENTATION.into()),
+        ("ACAMERA_SENSOR_INFO_ACTIVE_ARRAY_SIZE", CAM_TAG_ACTIVE_ARRAY_SIZE.into()),
+        ("ACAMERA_SENSOR_INFO_SENSITIVITY_RANGE", CAM_TAG_SENSITIVITY_RANGE.into()),
+        ("ACAMERA_SENSOR_INFO_EXPOSURE_TIME_RANGE", CAM_TAG_EXPOSURE_TIME_RANGE.into()),
         ("ACAMERA_SENSOR_INFO_PHYSICAL_SIZE", CAM_TAG_PHYSICAL_SIZE.into()),
         ("ACAMERA_SENSOR_INFO_PIXEL_ARRAY_SIZE", CAM_TAG_PIXEL_ARRAY_SIZE.into()),
         ("ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA", CAPABILITY_LOGICAL_MULTI_CAMERA.into()),
@@ -300,6 +336,26 @@ fn ndk_numbers() {
         ("ACAMERA_TYPE_RATIONAL", CAM_META_RATIONAL.into()),
         // backend_hal.rs
         ("FIRST_CALL_TRANSACTION", onecamera::backend_hal::FIRST_CALL_TRANSACTION.into()),
+        (
+            "ACAMERA_CONTROL_AE_EXPOSURE_COMPENSATION",
+            onecamera::backend_hal::TAG_CONTROL_AE_EXPOSURE_COMPENSATION.into(),
+        ),
+        ("ACAMERA_CONTROL_AE_LOCK", onecamera::backend_hal::TAG_CONTROL_AE_LOCK.into()),
+        ("ACAMERA_CONTROL_AE_MODE", onecamera::backend_hal::TAG_CONTROL_AE_MODE.into()),
+        ("ACAMERA_CONTROL_AE_REGIONS", onecamera::backend_hal::TAG_CONTROL_AE_REGIONS.into()),
+        ("ACAMERA_CONTROL_AE_PRECAPTURE_TRIGGER", onecamera::backend_hal::TAG_CONTROL_AE_PRECAPTURE_TRIGGER.into()),
+        ("ACAMERA_CONTROL_AF_MODE", onecamera::backend_hal::TAG_CONTROL_AF_MODE.into()),
+        ("ACAMERA_CONTROL_AF_REGIONS", onecamera::backend_hal::TAG_CONTROL_AF_REGIONS.into()),
+        ("ACAMERA_CONTROL_AF_TRIGGER", onecamera::backend_hal::TAG_CONTROL_AF_TRIGGER.into()),
+        ("ACAMERA_CONTROL_MODE", onecamera::backend_hal::TAG_CONTROL_MODE.into()),
+        ("ACAMERA_CONTROL_AE_STATE", onecamera::backend_hal::TAG_CONTROL_AE_STATE.into()),
+        ("ACAMERA_CONTROL_AF_STATE", onecamera::backend_hal::TAG_CONTROL_AF_STATE.into()),
+        ("ACAMERA_CONTROL_ZOOM_RATIO", onecamera::backend_hal::TAG_CONTROL_ZOOM_RATIO.into()),
+        ("ACAMERA_LENS_FOCUS_DISTANCE", onecamera::backend_hal::TAG_LENS_FOCUS_DISTANCE.into()),
+        ("ACAMERA_LENS_STATE", onecamera::backend_hal::TAG_LENS_STATE.into()),
+        ("ACAMERA_SCALER_CROP_REGION", onecamera::backend_hal::TAG_SCALER_CROP_REGION.into()),
+        ("ACAMERA_SENSOR_EXPOSURE_TIME", onecamera::backend_hal::TAG_SENSOR_EXPOSURE_TIME.into()),
+        ("ACAMERA_SENSOR_SENSITIVITY", onecamera::backend_hal::TAG_SENSOR_SENSITIVITY.into()),
     ];
     let mut probe = Probe::ndk(&[
         "camera/NdkCameraManager.h",

@@ -1,0 +1,17 @@
+{
+  "name": "OneOS Side Buttons",
+  "serial_name": "oneos-side-buttons",
+  "events": [
+    {
+      "event_type": "EV_KEY",
+      "event_type_code": 1,
+      "supported_events": {
+        "KEY_MUTE": 113,
+        "KEY_VOLUMEDOWN": 114,
+        "KEY_VOLUMEUP": 115,
+        "KEY_POWER": 116,
+        "KEY_HOMEPAGE": 172
+      }
+    }
+  ]
+}

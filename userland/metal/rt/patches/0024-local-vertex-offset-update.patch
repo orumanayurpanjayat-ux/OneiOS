@@ -1,0 +1,62 @@
+# OneiOS rt 0024: preserve the word-bound shader variant in upstream’s offset fast path.
+# The general local-offset and push-constant delta code from upstream #23 now comes from the pin.
+# Our rt 0018 adds word-bound render variants, so offset layout selection and invalidation
+# still have to follow the active variant, and the full-push regression must compare that variant.
+
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index fbcd3e4..9742641 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2632,15 +2632,16 @@ impl RenderCommandEncoder {
+         };
+         let index_buffer = index.map(|(buffer, ..)| buffer);
+         if self.dirty_offsets != [0; 2] {
++            let active = self.facts.variant.as_deref().unwrap_or(compiled);
+             let updated = self.facts.held
+                 && self.push_filled
+                 && matches!(call, Call::Direct { .. } | Call::Indexed { .. })
+                 && !self.facts.attachments
+                 && !self.facts.managed
+-                && !draws.writes_memory
++                && !active.draws.writes_memory
+                 && !self.facts.host
+                 && !index_buffer.is_some_and(|buffer| buffer.managed_overs().is_some())
+-                && draws.offsets.as_ref().is_some_and(|layout| {
++                && active.draws.offsets.as_ref().is_some_and(|layout| {
+                     !layout.writes(self.dirty_offsets)
+                         && update_offsets(
+                             layout,
+@@ -2653,6 +2654,7 @@ impl RenderCommandEncoder {
+             self.dirty_offsets = [0; 2];
+             if !updated {
+                 self.facts.held = false;
++                self.facts.variant = None;
+                 self.push_filled = false;
+             }
+         }
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_offsets.rs b/crates/metal2vulkan-runtime/src/tests/render_offsets.rs
+index 71d2a49..bd83843 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_offsets.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_offsets.rs
+@@ -79,12 +79,19 @@ mod on_device {
+             unreachable!("a drawn pipeline");
+         };
+         let mut full = Vec::new();
++        let draws = &encoder
++            .facts
++            .variant
++            .as_deref()
++            .unwrap_or(&state.inner.compiled)
++            .draws;
+         fill_push(
+             (&mut full, &mut [Vec::new(), Vec::new()]),
+             (&encoder.tables, encoder.facts.nil, 0),
+             [encoder.alpha_test, encoder.viewport_count as u32],
+             (&encoder.moved, &encoder.shadow_slots, &encoder.pass),
+-            state,
++            draws,
++            &state.inner.numbered.ids,
+         );
+         assert_eq!(encoder.push, full);
+     }

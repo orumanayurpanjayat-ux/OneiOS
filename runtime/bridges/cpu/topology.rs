@@ -63,6 +63,8 @@ pub struct HostCpu {
     pub l1i_bytes: u32,
     pub l2_bytes: u32,
     pub l3_bytes: u32,
+    /// Qualcomm `core_ctl` may isolate CPUs in this cluster (`enable == 1 && min_cpus < max_cpus`).
+    pub core_ctl_isolated: bool,
     /// set by [`Topology::read`]
     pub kind: CoreKind,
 }
@@ -169,6 +171,11 @@ fn read_cpu(dir: &str) -> Option<HostCpu> {
         c.part = (midr >> 4) as u32 & 0xfff;
         c.implementer = (midr >> 24) as u32 & 0xff;
     }
+    if number("core_ctl/enable") == Some(1) {
+        if let (Some(min_c), Some(max_c)) = (number("core_ctl/min_cpus"), number("core_ctl/max_cpus")) {
+            c.core_ctl_isolated = min_c < max_c;
+        }
+    }
     read_caches(dir, &mut c);
     Some(c)
 }
@@ -197,8 +204,11 @@ impl Topology {
         let (low, high) = ranks.fold((u32::MAX, 0), |(lo, hi), r| (lo.min(r), hi.max(r)));
         let mut t = Topology { cpu, n_p: 0, n_e: 0 };
         for c in t.cpu.iter_mut().filter(|c| c.present) {
-            // Oryon (Qualcomm, implementer 0x51) has no little cores: the slower cluster is still a P cluster.
-            c.kind = if low != high && c.rank() == low && c.implementer != 0x51 { CoreKind::E } else { CoreKind::P };
+            // Oryon (Qualcomm implementer 0x51, part < 0x800: 0x001/0x002 on SM8750/SM8850) has no little cores: the
+            // slower cluster is still a P cluster. Older Qualcomm Kryo semi-custom big.LITTLE cores (part >= 0x800,
+            // e.g. Kryo 260 Silver 0x801 capacity 572 beside Gold 0x800 capacity 1024 on SM6125) do have E cores.
+            let is_oryon = c.implementer == 0x51 && c.part < 0x800;
+            c.kind = if low != high && c.rank() == low && !is_oryon { CoreKind::E } else { CoreKind::P };
             match c.kind {
                 CoreKind::E => t.n_e += 1,
                 CoreKind::P => t.n_p += 1,
@@ -210,6 +220,26 @@ impl Topology {
     /// The mask of the present CPUs of `kind`.
     pub fn mask_of(&self, kind: CoreKind) -> u64 {
         self.cpu.iter().enumerate().filter(|(_, c)| c.present && c.kind == kind).fold(0, |m, (i, _)| m | 1 << i)
+    }
+
+    /// Mask of present CPUs in frequency domains where Qualcomm `core_ctl` can isolate idle cores (`enable == 1`
+    /// and `min_cpus < max_cpus`). Pinning a thread to a single core in such a domain lets `core_ctl` permanently
+    /// hijack its `cpus_allowed` to CPU 0 when that core idles; using the whole cluster mask avoids the fallback.
+    pub fn core_ctl_mask(&self) -> u64 {
+        let mut isolated_policies = 0u64;
+        for c in self.cpu.iter().filter(|c| c.present && c.core_ctl_isolated) {
+            if (c.policy as usize) < 64 {
+                isolated_policies |= 1u64 << c.policy;
+            }
+        }
+        if isolated_policies == 0 {
+            return 0;
+        }
+        self.cpu
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.present && (c.policy as usize) < 64 && (isolated_policies >> c.policy) & 1 != 0)
+            .fold(0, |m, (i, _)| m | (1u64 << i))
     }
 
     /// The CPUs of the frequency domain with the highest (top = true) or lowest top clock among `mask`.
@@ -364,6 +394,22 @@ impl CpuPlan {
     /// core is always kept). With pin and nvcpu == host CPUs each vCPU gets one host CPU; otherwise a vCPU may run on
     /// any core of its kind and Linux places it. None on bad arguments.
     pub fn make(t: &Topology, nvcpu: usize, pin: bool) -> Option<CpuPlan> {
+        CpuPlan::make_ordered(t, nvcpu, pin, false)
+    }
+
+    /// [`CpuPlan::make`], and with `fast_first` (cpu-pin's one core a vCPU) the P vCPUs take the P cores fastest first:
+    /// the guest's first P vCPU is the host's prime core. Why (0.1.53-s25u.22, SM8750): XNU fills its P vCPUs from
+    /// the lowest, so in CPU order vCPU 2 (host CPU 0, 3.53 GHz) carried the most UI work (31-38 % of its time) and
+    /// vCPUs 6-7 on the 4.47 GHz prime cores the least (10-17 %). Off: CPU order, as before.
+    pub fn make_ordered(t: &Topology, nvcpu: usize, pin: bool, fast_first: bool) -> Option<CpuPlan> {
+        CpuPlan::make_with(t, nvcpu, pin, fast_first, true)
+    }
+
+    /// [`CpuPlan::make_ordered`], and with `lend_e` false a host of all P cores of different speeds lends none as E: every
+    /// vCPU is P. Why (0.1.54-s25u.6, SM8750): the two lent "E" cores are Oryon cores as fast as four of the six P ones, and
+    /// XNU's AMP scheduler moved and held threads between the two kinds: woken threads waited 140-630 ms (max) for their
+    /// IPI, 20,000-28,000 preemptions per 30 s were not made for spilled threads, the UI had 6 vCPUs of 8.
+    pub fn make_with(t: &Topology, nvcpu: usize, pin: bool, fast_first: bool, lend_e: bool) -> Option<CpuPlan> {
         if nvcpu == 0 || nvcpu > MAX_VCPUS || t.ncpu() == 0 || t.n_p == 0 {
             return None;
         }
@@ -376,7 +422,7 @@ impl CpuPlan {
         // AMP scheduler and the iPhone's boot CPU want E cores too, so the slowest cores are lent as E: one in four
         // vCPUs, at least one, and one P core is always kept. A host whose cores are all alike stays all P.
         let mut lent = [false; MAX_CPUS];
-        if e_list.is_empty() && nvcpu > 1 && p_list.len() > 1 {
+        if lend_e && e_list.is_empty() && nvcpu > 1 && p_list.len() > 1 {
             let first = t.cpu[p_list[0]].capacity;
             if p_list.iter().any(|&c| t.cpu[c].capacity != first) {
                 let lend = (nvcpu / 4).max(1).min(p_list.len() - 1);
@@ -391,13 +437,13 @@ impl CpuPlan {
         let (ne, np) = (e_list.len(), p_list.len());
         // How many E vCPUs: all the host's when every core gets a vCPU; otherwise one in four, at least one (the boot
         // CPU of an iPhone is an E core and XNU's AMP scheduler wants both kinds), none when the host has no little
-        // cores or there is one vCPU.
+        // cores or there is one vCPU. Use spare E cores before oversubscribing P cores.
         let n_e = if ne == 0 || nvcpu == 1 {
             0
         } else if nvcpu >= ne + np {
             ne
         } else {
-            (nvcpu / 4).max(1).min(ne)
+            (nvcpu / 4).max(1).max(nvcpu.saturating_sub(np)).min(ne)
         };
         let n_p = nvcpu - n_e;
         let one_to_one = pin && n_e <= ne && n_p <= np;
@@ -421,7 +467,16 @@ impl CpuPlan {
             // table, capacity, caches), not as the fastest core of its kind: before (host-overhead, 2026-11-15) the
             // guest saw six X4s, and a frequency request of a vCPU on an A720 was sized against the X4's table.
             let (mut re, mut rp) = (0, 0);
-            for (c, cpu) in present() {
+            // The order the vCPUs of a kind take their cores: CPU order, or (fast_first) the P cores fastest first.
+            let order: Vec<usize> = if fast_first {
+                let mut o: Vec<usize> = present().map(|(c, _)| c).filter(|c| !p_list.contains(c)).collect();
+                o.extend(p_list.iter().copied());
+                o
+            } else {
+                present().map(|(c, _)| c).collect()
+            };
+            for c in order {
+                let cpu = &t.cpu[c];
                 // A lent core (above) is an E vCPU's core although the topology calls it P.
                 let at = if lent[c] || cpu.kind == CoreKind::E {
                     (re < n_e).then(|| {
@@ -494,6 +549,13 @@ impl CpuPlan {
         if same.len() > mask.count_ones() as usize {
             return mask;
         }
+        // While the mask still holds every core the vCPUs of this kind were described as (no thermal step took one), the
+        // vCPU runs on its own: in CPU order that is the rank-th CPU below as well; with make_ordered's fast_first it is
+        // the prime core for the first P vCPU.
+        let homes = same.iter().filter(|&&j| base.v[j].host_cpu < 64).fold(0u64, |m, &j| m | 1 << base.v[j].host_cpu);
+        if me.host_cpu < 64 && homes.count_ones() as usize == same.len() && mask & homes == homes {
+            return 1 << me.host_cpu;
+        }
         (0..64).filter(|i| mask >> i & 1 != 0).nth(rank).map_or(mask, |i| 1 << i)
     }
 
@@ -549,14 +611,24 @@ pub fn set_uclamp_min(tid: i32, util: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Sets Linux thread `tid`'s (0 = caller) affinity to the CPUs of `mask`.
-pub fn set_affinity(tid: i32, mask: u64) -> io::Result<()> {
+/// The CPUs of `mask` as a cpu_set_t: a bit scan over the set bits only (one step per CPU of the mask, not 64), after
+/// YMGPwcca/OneiOS 5b764230 (task.c's affinity set).
+pub(crate) fn cpu_set_of(mask: u64) -> libc::cpu_set_t {
     // SAFETY: an all-zero cpu_set_t is the empty set.
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    for i in (0..64).filter(|i| mask >> i & 1 != 0) {
-        // SAFETY: i < 64 < CPU_SETSIZE, inside the set.
-        unsafe { libc::CPU_SET(i, &mut set) };
+    let mut bits = mask;
+    while bits != 0 {
+        let cpu = bits.trailing_zeros() as usize;
+        // SAFETY: cpu < 64 < CPU_SETSIZE, inside the set.
+        unsafe { libc::CPU_SET(cpu, &mut set) };
+        bits &= bits - 1;
     }
+    set
+}
+
+/// Sets Linux thread `tid`'s (0 = caller) affinity to the CPUs of `mask`.
+pub fn set_affinity(tid: i32, mask: u64) -> io::Result<()> {
+    let set = cpu_set_of(mask);
     // SAFETY: a valid cpu_set_t of its size.
     if unsafe { libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &set) } != 0 {
         return Err(io::Error::last_os_error());
@@ -586,6 +658,7 @@ pub struct Cpufreq {
     apply: Option<ApplyFn>,
     select: [AtomicU32; MAX_VCPUS],
     requested: [AtomicU32; MAX_VCPUS],
+    requested_util: [AtomicU32; MAX_VCPUS],
 }
 
 impl std::fmt::Debug for Cpufreq {
@@ -597,7 +670,14 @@ impl std::fmt::Debug for Cpufreq {
 impl Cpufreq {
     /// `tid_of(vcpu)` gives the Linux thread to clamp when the guest writes (None: the calling thread).
     pub fn new(plan: &CpuPlan, tid_of: Option<TidOf>) -> Cpufreq {
-        Cpufreq { plan: plan.clone(), tid_of, apply: None, select: Default::default(), requested: Default::default() }
+        Cpufreq {
+            plan: plan.clone(),
+            tid_of,
+            apply: None,
+            select: Default::default(),
+            requested: Default::default(),
+            requested_util: Default::default(),
+        }
     }
 
     /// A device that records each request and hands it to `apply` (the VMM keeps the clamp: [`ApplyFn`]).
@@ -641,8 +721,10 @@ impl Cpufreq {
                 if self.requested[cpu].swap(khz, Ordering::AcqRel) == khz {
                     return;
                 }
+                let util = self.plan.util_for(cpu, khz);
+                self.requested_util[cpu].store(util, Ordering::Release);
                 if let Some(apply) = self.apply.as_ref() {
-                    apply(cpu, self.plan.util_for(cpu, khz));
+                    apply(cpu, util);
                     return;
                 }
                 let tid = self.tid_of.as_ref().map_or(0, |f| f(cpu));
@@ -661,6 +743,12 @@ impl Cpufreq {
         self.requested.get(vcpu).filter(|_| vcpu < self.plan.nvcpu()).map_or(0, |r| r.load(Ordering::Acquire))
     }
 
+    /// Precomputed `plan.util_for(vcpu, requested(vcpu))` (`0..=1024`), avoiding a 64-bit division on every user-space
+    /// release hot path.
+    pub fn requested_util(&self, vcpu: usize) -> u32 {
+        self.requested_util.get(vcpu).filter(|_| vcpu < self.plan.nvcpu()).map_or(0, |r| r.load(Ordering::Acquire))
+    }
+
     /// The plan the device describes (a copy of the one it was made with).
     pub fn plan(&self) -> &CpuPlan {
         &self.plan
@@ -674,5 +762,37 @@ impl xh_core::mmio::MmioDevice for Cpufreq {
     }
     fn mmio_write(&self, offset: u64, size: u32, value: u64) {
         self.write(offset, size, value)
+    }
+}
+
+#[cfg(test)]
+mod affinity_tests {
+    use super::cpu_set_of;
+
+    fn cpus(mask: u64) -> Vec<usize> {
+        let set = cpu_set_of(mask);
+        // `libc::CPU_SETSIZE` is `i32` on glibc and `usize` on Android.
+        #[allow(clippy::unnecessary_cast)]
+        let limit = libc::CPU_SETSIZE as usize;
+        // SAFETY: a valid cpu_set_t; i < CPU_SETSIZE.
+        (0..limit).filter(|&i| unsafe { libc::CPU_ISSET(i, &set) }).collect()
+    }
+
+    #[test]
+    fn cpu_set_of_bit_scan() {
+        assert_eq!(cpus(0), Vec::<usize>::new()); // the empty mask
+        assert_eq!(cpus(1), vec![0]);
+        assert_eq!(cpus(1 << 7), vec![7]); // a singleton (the X4 of an SM8650)
+        assert_eq!(cpus(0b1111_1100), vec![2, 3, 4, 5, 6, 7]);
+        assert_eq!(cpus(0x8000_0000_0000_0001), vec![0, 63]);
+        assert_eq!(cpus(1 << 63), vec![63]); // bit 63
+        assert_eq!(cpus(u64::MAX), (0..64).collect::<Vec<_>>());
+        // The same set as the old 0..64 loop, for every one- and two-bit mask.
+        for a in 0..64 {
+            for b in a..64 {
+                let m = (1u64 << a) | (1u64 << b);
+                assert_eq!(cpus(m), (0..64).filter(|i| m >> i & 1 != 0).collect::<Vec<_>>());
+            }
+        }
     }
 }

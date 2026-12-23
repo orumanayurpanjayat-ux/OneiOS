@@ -1,0 +1,99 @@
+From 0b7c12b7694cb391fa275c43b0075279d8392309 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 21 Dec 2026 12:04:49 +0300
+Subject: [PATCH] Lower kernel imageblock slices with keyed integer storage
+ types
+
+A formatless storage image still has a signed or unsigned sampled type.
+Admit this kernel variant dependency only after the translator receives
+its storage choice. Cover missing and supplied inputs at texture slot 3.
+---
+ crates/metal2vulkan/src/lower/select.rs       | 15 +++---
+ .../src/tests/engine_imageblock.rs            | 50 +++++++++++++++++++
+ 2 files changed, 58 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
+index 0df6152..c357c08 100644
+--- a/crates/metal2vulkan/src/lower/select.rs
++++ b/crates/metal2vulkan/src/lower/select.rs
+@@ -1683,14 +1683,15 @@ fn finish(
+     Ok(plan)
+ }
+
+-/// Whether fact `f` names state of a bound texture or sampler the identity domains do not source
+-/// yet: anything but a texture's presence, its format's missing alpha and its border texels,
+-/// which its resource ID holds.
++/// A kernel can specialize an integer imageblock slice on its storage choice. The numeric
++/// type is part of the function key even for a formatless declaration. Other stages have
++/// no such binding path.
+ fn identity_unsourced(f: &RuntimeFact) -> bool {
+-    matches!(
+-        f,
+-        RuntimeFact::ImageViewShape { .. } | RuntimeFact::StorageTextureNumericType { .. }
+-    )
++    match f {
++        RuntimeFact::ImageViewShape { .. } => true,
++        RuntimeFact::StorageTextureNumericType { slot } => slot.stage != Stage::Kernel,
++        _ => false,
++    }
+ }
+
+ /// Under the identity domains on profile `p`, the plans lowered so far: a kernel, a vertex or a
+diff --git a/crates/metal2vulkan/src/tests/engine_imageblock.rs b/crates/metal2vulkan/src/tests/engine_imageblock.rs
+index 15f8304..02df3dc 100644
+--- a/crates/metal2vulkan/src/tests/engine_imageblock.rs
++++ b/crates/metal2vulkan/src/tests/engine_imageblock.rs
+@@ -1146,3 +1146,53 @@ fn a_cell_holds_the_widest_access_through_its_pointer() {
+     }
+     assert!(ran > 0);
+ }
++
++/// The integer slice intrinsic carries no signedness. Slot 3 needs an input even on a
++/// formatless device, and each supplied type must survive as a variant dependency.
++#[test]
++fn integer_slice_at_slot_three_takes_the_bound_numeric_type() {
++    use crate::error::RuntimeInput;
++    use crate::pipeline::sym::SampledType;
++
++    let text = half_slice_kernel(ORIGIN_GUARD)
++        .replace("v4f16", "v4i16")
++        .replace("<4 x half>", "<4 x i16>")
++        .replace("half4", "short4")
++        .replace("texture2d<half", "texture2d<short")
++        .replace(
++            r#""air.texture", !"air.location_index", i32 0"#,
++            r#""air.texture", !"air.location_index", i32 3"#,
++        );
++    let Some(bc) = assemble_text("integer_slice", &text) else {
++        return;
++    };
++    let slot = kernel_texture(3);
++    let mut ran = 0;
++    for (stem, p) in committed_profiles().expect("profiles") {
++        if !p.fields().images.storage_write_without_format {
++            continue;
++        }
++        assert!(
++            matches!(typed_module(&bc, "half_slice", &p),
++                Err(Error::NeedsInput(RuntimeInput::StorageTextureFormat { slot: s })) if s == slot
++            ),
++            "{stem}"
++        );
++        for numeric in [SampledType::Sint, SampledType::Uint] {
++            let mut inputs = LowerInputs::new();
++            let mut choice = crate::pipeline::StorageImageChoice::new(
++                crate::vk::Format::UNDEFINED,
++                StorageImageClass::Identity,
++            );
++            choice.numeric = Some(numeric);
++            inputs.storage_images.insert(slot, choice);
++            let (plan, _) = typed_module_with(&bc, "half_slice", &p, &inputs)
++                .unwrap_or_else(|e| panic!("{stem}: {numeric:?}: {e}"));
++            assert!(plan
++                .facts
++                .contains(&RuntimeFact::StorageTextureNumericType { slot }));
++        }
++        ran += 1;
++    }
++    assert!(ran > 0);
++}

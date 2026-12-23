@@ -70,7 +70,9 @@ pub fn build(good: u64, bad: u64, note: &str) -> Vec<u8> {
     (0..count).for_each(|_| put32(&mut out, RET));
     let mut strings = vec![0u8];
     for i in 0..count {
-        for (suffix, kind, section, value) in [("", 0x0fu8, 1u8, BASE + 8 * i), (".original", 0x02, 0, target(i) + if i < good { 0 } else { 0x1000 })] {
+        for (suffix, kind, section, value) in
+            [("", 0x0fu8, 1u8, BASE + 8 * i), (".original", 0x02, 0, target(i) + if i < good { 0 } else { 0x1000 })]
+        {
             put32(&mut out, strings.len() as u32);
             out.extend_from_slice(&[kind, section, 0, 0]);
             put64(&mut out, value);

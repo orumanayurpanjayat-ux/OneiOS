@@ -1,0 +1,16 @@
+diff --git a/scripts/unixnu/kernel.py b/scripts/unixnu/kernel.py
+index 49aea5a..4087709 100644
+--- a/scripts/unixnu/kernel.py
++++ b/scripts/unixnu/kernel.py
+@@ -88,9 +88,9 @@ def linux_env(ctx):
+     toolchain = Path(os.environ.get('UNIXNU_TOOLCHAIN', '/opt/unixnu-linux'))
+     clt, xctoolchain = toolchain / 'CommandLineTools/usr', toolchain / 'XcodeDefault.xctoolchain/usr'
+     for path in (toolchain / 'llvm/bin/clang', clt / 'bin/ld', clt / 'bin/xnu-host-cc', clt / 'libexec/migcom',
+-                 xctoolchain / 'bin/iig', Path('/usr/bin/xcrun'), toolchain / 'bin/lzfse'):
++                 xctoolchain / 'bin/iig', toolchain / 'bin/xcrun', toolchain / 'bin/lzfse'):
+         if not path.exists():
+-            raise Error(f'{path} missing; run "sudo scripts/linux/setup-toolchain.py {toolchain}"')
++            raise Error(f'{path} missing; prepare the Linux UniXNU toolchain at {toolchain}')
+     fakeroot = ctx.tree / '.cache/fakeroot'
+     return {'PATH': os.pathsep.join([str(clt / 'bin'), str(toolchain / 'bin'), os.environ.get('PATH', '')]),
+             'LC_ALL': 'C', 'CLT_PREFIX': str(clt), 'XCTOOLCHAIN_PREFIX': str(xctoolchain),

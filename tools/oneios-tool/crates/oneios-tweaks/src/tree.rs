@@ -120,7 +120,11 @@ pub fn normpath(path: &str) -> String {
             p => out.push(p),
         }
     }
-    if out.is_empty() { ".".into() } else { out.join("/") }
+    if out.is_empty() {
+        ".".into()
+    } else {
+        out.join("/")
+    }
 }
 
 pub struct Tree {
@@ -149,15 +153,30 @@ impl Tree {
         if !is_dir(&real) {
             bail!(Refused(format!("{}: not a directory", top.display())));
         }
-        Ok(Tree { top: real, volume, readonly, tweak: String::new(), root_user: unsafe { libc::geteuid() } == 0, image: None })
+        Ok(Tree {
+            top: real,
+            volume,
+            readonly,
+            tweak: String::new(),
+            root_user: unsafe { libc::geteuid() } == 0,
+            image: None,
+        })
     }
 
     /// The volume of an image (raw APFS: `os.img`), read in place; `volume` a number or a name (default: the first).
     /// Always read only.
     pub fn from_image(image: &Path, volume: &'static str, which: Option<&str>) -> Result<Tree> {
         let text = image.to_string_lossy();
-        let tree = oneios_image::apfs_tools::open(&text, which, oneios_image::apfs::Pick::Block0).map_err(|e| Refused(format!("{text}: {e}")))?;
-        Ok(Tree { top: image.to_path_buf(), volume, readonly: true, tweak: String::new(), root_user: false, image: Some(tree) })
+        let tree = oneios_image::apfs_tools::open(&text, which, oneios_image::apfs::Pick::Block0)
+            .map_err(|e| Refused(format!("{text}: {e}")))?;
+        Ok(Tree {
+            top: image.to_path_buf(),
+            volume,
+            readonly: true,
+            tweak: String::new(),
+            root_user: false,
+            image: Some(tree),
+        })
     }
 
     pub fn is_image(&self) -> bool {
@@ -186,7 +205,10 @@ impl Tree {
             return Ok(match self.entry(names)? {
                 Some((id, DT_LNK)) => {
                     let raw = img.xattr(id, "com.apple.fs.symlink").map_err(fail)?.unwrap_or_default();
-                    Some(String::from_utf8_lossy(&raw[..raw.iter().position(|b| *b == 0).unwrap_or(raw.len())]).into_owned())
+                    Some(
+                        String::from_utf8_lossy(&raw[..raw.iter().position(|b| *b == 0).unwrap_or(raw.len())])
+                            .into_owned(),
+                    )
                 }
                 _ => None,
             });
@@ -235,7 +257,10 @@ impl Tree {
 
     fn no_host(&self) -> Result<()> {
         if self.image.is_some() {
-            bail!(Refused(format!("{}: a volume read from its image has no host path (the sealed layout only reads it)", self.top.display())));
+            bail!(Refused(format!(
+                "{}: a volume read from its image has no host path (the sealed layout only reads it)",
+                self.top.display()
+            )));
         }
         Ok(())
     }
@@ -333,7 +358,8 @@ impl Tree {
     fn own(&self, host: &Path, owner: Option<Owner>, mode: Option<u32>) -> Result<()> {
         if let Some(mode) = mode {
             if !is_link(host) {
-                fs::set_permissions(host, fs::Permissions::from_mode(mode)).with_context(|| host.display().to_string())?;
+                fs::set_permissions(host, fs::Permissions::from_mode(mode))
+                    .with_context(|| host.display().to_string())?;
             }
         }
         if let Some((uid, gid)) = owner {
@@ -373,7 +399,15 @@ impl Tree {
     }
 
     /// Writes a file. True when the content changed.
-    pub fn write(&self, m: &mut Manifest, path: &str, data: &[u8], owner: Owner, mode: u32, parent_owner: Option<Owner>) -> Result<bool> {
+    pub fn write(
+        &self,
+        m: &mut Manifest,
+        path: &str,
+        data: &[u8],
+        owner: Owner,
+        mode: u32,
+        parent_owner: Option<Owner>,
+    ) -> Result<bool> {
         self.writable(path)?;
         job::check()?;
         let parent = dirname(path);
@@ -396,18 +430,41 @@ impl Tree {
         }
         self.own(&host, Some(owner), Some(mode))?;
         let sha = format!("{:x}", Sha256::digest(data));
-        self.record(m, path, "file", Change { owner: Some(owner), mode: Some(mode), sha256: Some((sha, data.len())), ..Default::default() });
+        self.record(
+            m,
+            path,
+            "file",
+            Change { owner: Some(owner), mode: Some(mode), sha256: Some((sha, data.len())), ..Default::default() },
+        );
         Ok(changed)
     }
 
-    pub fn write_plist(&self, m: &mut Manifest, path: &str, value: &P, owner: Owner, mode: u32, binary: bool, parent_owner: Option<Owner>) -> Result<bool> {
+    pub fn write_plist(
+        &self,
+        m: &mut Manifest,
+        path: &str,
+        value: &P,
+        owner: Owner,
+        mode: u32,
+        binary: bool,
+        parent_owner: Option<Owner>,
+    ) -> Result<bool> {
         let data = if binary { plist::dumps_binary(value) } else { plist::dumps_xml(value) };
         let data = data.map_err(|e| anyhow::anyhow!("{}:{path}: {e}", self.volume))?;
         self.write(m, path, &data, owner, mode, parent_owner)
     }
 
     /// Sets `values` in the dictionary at `path`, keeping its other keys. The keys that changed.
-    pub fn merge_plist(&self, m: &mut Manifest, path: &str, values: &[(String, P)], owner: Owner, mode: u32, binary: bool, parent_owner: Option<Owner>) -> Result<Vec<String>> {
+    pub fn merge_plist(
+        &self,
+        m: &mut Manifest,
+        path: &str,
+        values: &[(String, P)],
+        owner: Owner,
+        mode: u32,
+        binary: bool,
+        parent_owner: Option<Owner>,
+    ) -> Result<Vec<String>> {
         let have = self.read_plist(path, Some(P::dict()))?;
         let Some(mut have) = have.filter(P::is_dict) else {
             bail!(Refused(format!("{}:{path}: not a dictionary", self.volume)));
@@ -467,7 +524,13 @@ impl Tree {
             bail!(Refused(format!("{}: not a regular file", source.display())));
         }
         let data = fs::read(source).with_context(|| source.display().to_string())?;
-        let mode = mode.unwrap_or_else(|| if fs::metadata(source).map(|m| m.mode() & 0o100 != 0).unwrap_or(false) { 0o755 } else { 0o644 });
+        let mode = mode.unwrap_or_else(|| {
+            if fs::metadata(source).map(|m| m.mode() & 0o100 != 0).unwrap_or(false) {
+                0o755
+            } else {
+                0o644
+            }
+        });
         self.write(m, path, &data, owner, mode, None)?;
         Ok(())
     }

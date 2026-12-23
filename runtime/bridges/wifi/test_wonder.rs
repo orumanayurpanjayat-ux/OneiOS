@@ -182,11 +182,103 @@ fn wonder_vendor_data() {
         set_bssid_filter(64, &AWDL_BSSID).unwrap(),
         b"\x08\x00\x01\x00\x00\x00\x00\x00\x18\x00\x02\x80\x05\x00\x01\x00\x01\x00\x00\x00\x0a\x00\x02\x00\x00\x25\x00\xff\x94\x73\x00\x00"
     );
+    // SET_FEATURES (subcmd 11): FEATURE_ID u32 0 (CH_HOPPING), FEATURE_ENABLE u8 1
+    assert_eq!(
+        set_feature(64, WONDER_FEATURE_CH_HOPPING, true).unwrap(),
+        b"\x08\x00\x01\x00\x00\x00\x00\x00\x05\x00\x02\x00\x01\x00\x00\x00"
+    );
+    assert!(set_feature(15, WONDER_FEATURE_CH_HOPPING, true).is_none());
+    // GET_CAP (subcmd 8) reply
+    let cap_raw = b"\x08\x00\x01\x00\x40\x1f\x00\x00\x05\x00\x02\x00\x01\x00\x00\x00\x05\x00\x03\x00\x00\x00\x00\x00\x05\x00\x04\x00\x01\x00\x00\x00\x05\x00\x05\x00\x01\x00\x00\x00\x05\x00\x06\x00\x02\x00\x00\x00\x05\x00\x07\x00\x00\x00\x00\x00";
+    assert_eq!(
+        caps_reply(cap_raw),
+        Some(WonderCaps {
+            max_frame: 8000,
+            amsdu: true,
+            ampdu: false,
+            ch_hopping: true,
+            hbs_support: true,
+            nss: 2,
+            rate_adaptation: false,
+        })
+    );
+    assert_eq!(caps_reply(&[]), None);
     assert!(
         set_frequency(12, 2437).is_none()
             && set_bssid_filter(31, &AWDL_BSSID).is_none()
             && set_fixed_tx_rate(39).is_none()
     );
+    // GET_MAC_TSF (subcmd 7) reply: u32 MAC_TSF + u64 SYS_TIME_BEFORE + u64 SYS_TIME_AFTER
+    let mut tsf_raw = Vec::new();
+    tsf_raw.extend_from_slice(&[8, 0, 1, 0]);
+    tsf_raw.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+    tsf_raw.extend_from_slice(&[12, 0, 2, 0]);
+    tsf_raw.extend_from_slice(&1_000_000_000u64.to_le_bytes());
+    tsf_raw.extend_from_slice(&[12, 0, 3, 0]);
+    tsf_raw.extend_from_slice(&1_000_050_000u64.to_le_bytes());
+    assert_eq!(
+        mac_tsf_reply(&tsf_raw),
+        Some(WonderMacTsf {
+            mac_tsf_us: 0x1234_5678,
+            sys_time_before_ns: 1_000_000_000,
+            sys_time_after_ns: 1_000_050_000,
+        })
+    );
+    assert_eq!(mac_tsf_reply(&[]), None);
+    // SET_CHANNEL_SCHEDULE_REQ (subcmd 6) with TSF_OFFSET and nested entry { FREQ=5745, BW=0, ROLE=0 }
+    let sched_entries = [WonderScheduleEntry::nop_20mhz(5745)];
+    let sched = set_channel_schedule(
+        128,
+        &ChannelScheduleReq {
+            next_idx: 0,
+            dwell_time_tu: 64,
+            switch_time_tsf: None,
+            tsf_offset_us: Some(0),
+            entries: &sched_entries,
+        },
+    )
+    .expect("schedule fits");
+    let top: Vec<(u16, Vec<u8>)> = nl::attrs(&sched).map(|(k, v)| (k, v.to_vec())).collect();
+    assert_eq!(top.len(), 5);
+    assert_eq!(top[0], (1, vec![1])); // LIST_LEN = 1
+    assert_eq!(top[1], (2, 0u32.to_le_bytes().to_vec())); // NEXT_IDX = 0
+    assert_eq!(top[2], (3, 64u32.to_le_bytes().to_vec())); // DWELL_TIME = 64 TU
+    assert_eq!(top[3], (6, 0u32.to_le_bytes().to_vec())); // TSF_OFFSET = 0
+    assert_eq!(top[4].0, 5); // LIST
+    let items: Vec<(u16, &[u8])> = nl::attrs(&top[4].1).collect();
+    assert_eq!(items.len(), 1);
+    let fields: Vec<(u16, Vec<u8>)> = nl::attrs(items[0].1).map(|(k, v)| (k, v.to_vec())).collect();
+    assert_eq!(
+        fields,
+        vec![
+            (1, 5745u32.to_le_bytes().to_vec()),
+            (2, WONDER_BW_20.to_le_bytes().to_vec()),
+            (3, WONDER_ROLE_NOP.to_le_bytes().to_vec()),
+        ]
+    );
+    // Missing switch_time/tsf_offset or undersized buffer returns None.
+    assert!(set_channel_schedule(
+        128,
+        &ChannelScheduleReq {
+            next_idx: 0,
+            dwell_time_tu: 64,
+            switch_time_tsf: None,
+            tsf_offset_us: None,
+            entries: &sched_entries,
+        }
+    )
+    .is_none());
+    assert!(set_channel_schedule(
+        32,
+        &ChannelScheduleReq {
+            next_idx: 0,
+            dwell_time_tu: 64,
+            switch_time_tsf: Some(10_000),
+            tsf_offset_us: None,
+            entries: &sched_entries,
+        }
+    )
+    .is_none());
     // GET_IF_MAC_ADDR's reply; after another attribute; cut; absent.
     assert_eq!(mac_reply(b"\x0a\x00\x01\x00\x02\x11\x22\x33\x44\x55\x00\x00"), Some(*b"\x02\x11\x22\x33\x44\x55"));
     assert_eq!(
@@ -251,7 +343,7 @@ impl WonderOps for FakeNl {
                 freq_mhz,
                 mac: [0; 6],
             };
-            out.ifaces.push(iface("wondermon0", 52, 1, 0));
+            out.ifaces.push(iface("wonder0", 52, 1, 0));
             if self.up_now {
                 out.ifaces.push(iface("wondertap0", 51, 0, 5745));
             }
@@ -342,6 +434,10 @@ impl WonderOps for FakeNl {
     fn close_frames(&mut self, _handle: i32) {
         self.call("close");
     }
+    fn send_frame(&mut self, _handle: i32, _frame: &[u8]) -> Result<(), i32> {
+        self.call("send");
+        Ok(())
+    }
     fn link(&mut self, ifname: &str) -> Result<Link, i32> {
         self.call("link");
         if ifname != "wlan0" {
@@ -413,7 +509,7 @@ fn wonder_session() {
     assert_eq!(rc, Ok(()));
     assert_eq!(
         f.calls(),
-        "link radios country(0) new(1,wondermon0) vendor(4) vendor(1) vendor(3) vendor(2) up vendor(5) radios open close down del(52) link"
+        "link radios country(0) new(1,wonder0) vendor(4) vendor(1) vendor(3) vendor(2) up vendor(5) radios open close down del(52) link"
     );
     assert_eq!(f.freq_data, set_frequency(64, 5745).unwrap());
     assert!(
@@ -438,29 +534,29 @@ fn wonder_session() {
         "wonder: wlan0 is on 5180 MHz, Wonder on 5745 MHz: the radio shares its time between them (MCC), on one band\n"
     ));
     assert!(
-        logged("wonder: wondermon0: a monitor interface on wiphy 1 (NL80211_CMD_NEW_INTERFACE): ok\n")
-            && logged("wonder: wondermon0 is index 52\n")
+        logged("wonder: wonder0: a monitor interface on wiphy 1 (NL80211_CMD_NEW_INTERFACE): ok\n")
+            && logged("wonder: wonder0 is index 52\n")
     );
     assert!(logged("wonder: country (vendor 00:1a:11 subcommand 4 SET_REGULATORY): ok\n"));
     assert!(logged("wonder: 5745 MHz, 20 MHz wide (vendor 00:1a:11 subcommand 1 SET_FREQUENCY): ok\n"));
     assert!(logged("subcommand 3 SET_FIXED_TX_RATE): ok\n"));
     assert!(logged("wonder: BSSID filter 00:25:00:ff:94:73 (AWDL's) (vendor 00:1a:11 subcommand 2 SET_FILTER): ok\n"));
-    assert!(logged("wonder: wondermon0 up (Wonder's start: the provider's init opens the PASSTHRU vdev): ok\n"));
+    assert!(logged("wonder: wonder0 up (Wonder's start: the provider's init opens the PASSTHRU vdev): ok\n"));
     assert!(logged("wonder: the PASSTHRU vdev's address 02:99:88:77:66:55 (GET_IF_MAC_ADDR)\n"));
     assert!(
-        logged("wonder: up: wondermon0 (index 52) monitor, wiphy 1, 0 MHz\n")
+        logged("wonder: up: wonder0 (index 52) monitor, wiphy 1, 0 MHz\n")
             && logged("wonder: up: wondertap0 (index 51) monitor, wiphy 0, 5745 MHz\n")
     );
     assert!(
-        logged("wonder: counting wondermon0's frames for 30 s\n")
+        logged("wonder: counting wonder0's frames for 30 s\n")
             && logged("wonder: frames: 4 in 30 s: 4 management (3 action)")
     );
     assert!(logged("wonder: AWDL: 3 action frames (2 PSF, 1 MIF, 0 other subtypes), 0 data frames to AWDL's BSSID, from 2 peer(s)\n"));
     assert!(logged("wonder: AWDL peer: 02:aa:00:00:00:01: 2 action, 0 data, best -40 dBm\n"));
-    assert!(logged("wonder: AF_PACKET on wondermon0 closed\n"));
-    assert!(logged("wonder: wondermon0 down (Wonder's stop: the provider's deinit closes the PASSTHRU vdev): ok\n"));
+    assert!(logged("wonder: AF_PACKET on wonder0 closed\n"));
+    assert!(logged("wonder: wonder0 down (Wonder's stop: the provider's deinit closes the PASSTHRU vdev): ok\n"));
     assert!(
-        logged("wonder: wondermon0 removed (NL80211_CMD_DEL_INTERFACE): ok\n")
+        logged("wonder: wonder0 removed (NL80211_CMD_DEL_INTERFACE): ok\n")
             && logged("wonder: wlan0: the same link as before\n")
     );
     // no error line of its own (the capture holds the lines of every thread meanwhile: another test's error too)
@@ -536,8 +632,8 @@ fn wonder_session() {
     let mut f = fake_phone();
     f.monitor = true;
     let (rc, logs) = session(&mut f, &p, &mut r);
-    assert!(rc.is_ok() && f.calls().starts_with("link radios down del(52) radios country(0) new(1,wondermon0) "));
-    assert!(logs.contains("wonder: wondermon0 (index 52) is left from a session that did not end: removed first\n"));
+    assert!(rc.is_ok() && f.calls().starts_with("link radios down del(52) radios country(0) new(1,wonder0) "));
+    assert!(logs.contains("wonder: wonder0 (index 52) is left from a session that did not end: removed first\n"));
     let mut f = fake_phone();
     f.monitor = true;
     f.del_rc = Some(-libc::EPERM);
@@ -548,15 +644,13 @@ fn wonder_session() {
     let mut f = fake_phone();
     f.new_rc = Some(-libc::EOPNOTSUPP);
     let (rc, _) = session(&mut f, &p, &mut r);
-    assert!(
-        rc == Err(-libc::EOPNOTSUPP) && f.calls() == "link radios country(0) new(1,wondermon0) link" && r.link_after
-    );
+    assert!(rc == Err(-libc::EOPNOTSUPP) && f.calls() == "link radios country(0) new(1,wonder0) link" && r.link_after);
     let mut f = fake_phone();
     f.vendor_fail = Some((1, -libc::EINVAL)); // SET_FREQUENCY refused: removed, never up
     let (rc, logs) = session(&mut f, &p, &mut r);
     assert!(
         rc == Err(-libc::EINVAL)
-            && f.calls() == "link radios country(0) new(1,wondermon0) vendor(4) vendor(1) del(52) link"
+            && f.calls() == "link radios country(0) new(1,wonder0) vendor(4) vendor(1) del(52) link"
             && !f.monitor
     );
     assert!(logs
@@ -567,10 +661,10 @@ fn wonder_session() {
     assert!(rc == Err(-libc::EBUSY));
     assert_eq!(
         f.calls(),
-        "link radios country(0) new(1,wondermon0) vendor(4) vendor(1) vendor(3) vendor(2) up del(52) link"
+        "link radios country(0) new(1,wonder0) vendor(4) vendor(1) vendor(3) vendor(2) up del(52) link"
     );
     assert!(logs.contains(
-        "E wonder: wondermon0 up (Wonder's start: the provider's init opens the PASSTHRU vdev): Device or resource busy (a connection or a roam of wlan0 in progress, or Wonder already up)\n"
+        "E wonder: wonder0 up (Wonder's start: the provider's init opens the PASSTHRU vdev): Device or resource busy (a connection or a roam of wlan0 in progress, or Wonder already up)\n"
     ));
     let mut f = fake_phone();
     f.open_rc = Some(-libc::EPERM);
@@ -578,19 +672,19 @@ fn wonder_session() {
     assert!(rc == Err(-libc::EPERM) && !r.opened);
     assert_eq!(
         f.calls(),
-        "link radios country(0) new(1,wondermon0) vendor(4) vendor(1) vendor(3) vendor(2) up vendor(5) radios open down del(52) link"
+        "link radios country(0) new(1,wonder0) vendor(4) vendor(1) vendor(3) vendor(2) up vendor(5) radios open down del(52) link"
     );
     let mut f = fake_phone();
     f.recv_rc = Some(-libc::ENETDOWN); // the interface went away under the count
     let (rc, logs) = session(&mut f, &p, &mut r);
     assert!(rc == Err(-libc::ENETDOWN) && r.count.frames == 4 && f.calls().contains("open close down del(52) link"));
-    assert!(logs.contains("E wonder: receive on wondermon0: Network is down\n"));
+    assert!(logs.contains("E wonder: receive on wonder0: Network is down\n"));
     let mut f = fake_phone();
     f.del_rc = Some(-libc::EBUSY); // removal refused: the session's error, said
     let (rc, logs) = session(&mut f, &p, &mut r);
     assert!(rc == Err(-libc::EBUSY));
     assert!(logs.contains(
-        "E wonder: wondermon0 removed (NL80211_CMD_DEL_INTERFACE): Device or resource busy (the next `wifictl wonder` removes it)\n"
+        "E wonder: wonder0 removed (NL80211_CMD_DEL_INTERFACE): Device or resource busy (the next `wifictl wonder` removes it)\n"
     ));
     // A Wonder without SET_FILTER and SET_FIXED_TX_RATE: those two are left out.
     let mut f = fake_phone();
@@ -599,6 +693,12 @@ fn wonder_session() {
     let (rc, logs) = session(&mut f, &p, &mut r);
     assert!(rc.is_ok() && f.calls().contains("vendor(4) vendor(1) up vendor(5)"));
     assert!(logs.contains("wonder: radio: wiphy 1 (wonder), no SET_FILTER, no SET_FIXED_TX_RATE\n"));
+    // Wonder 1.6+ with SET_FEATURES (subcmd 11): enables CH hopping before IFF_UP to allow STA MCC.
+    let mut f = fake_phone();
+    f.radios.wiphys[1].commands.push(super::super::p2p::VendorCmd { oui: OUI_GOOGLE, subcmd: 11 });
+    let (rc, logs) = session(&mut f, &p, &mut r);
+    assert!(rc.is_ok() && f.calls().contains("vendor(2) vendor(11) up vendor(5)"));
+    assert!(logs.contains("CH hopping feature (allows STA MCC)"));
     let _ = OUI_GOOGLE;
 
     // ---- a signal ends the count; the teardown still runs

@@ -2,6 +2,11 @@
 //! bridgectl (C: tools/bridgectl.c): tries each host bridge on the phone, without xnuhost or a guest. Run as root (su):
 //!   bridgectl host                   the host phone: the properties read, the table entry they match and why, the table
 //!                                    (read only; ONEIOS_HOST_PROPS=FILE: a getprop dump of another phone)
+//!   bridgectl gunyah [--json]        read-only hypervisor readiness probe (KVM primary, Gunyah fallback; never starts a VM)
+//!   bridgectl treble                 Project Treble / GSI capability summary: VINTF HALs, thermal zones, power_supply,
+//!                                    backlight, camera providers, GPU/DRM/udmabuf/dma_heap, Wi-Fi, power/DVFS/cooling,
+//!                                    evdev input (with never_grab side keys), and HAL readiness + host HAL verdict
+//!                                    (read only; respects ONEIOS_HOST_PROPS and ONEIOS_HOST_ROOT)
 //!   bridgectl cpu [NVCPU]            the host's cores and the vCPU plan made from them
 //!   bridgectl haptic-inspect              O_RDONLY evdev queries only: name, sine/periodic/gain bits, max effects
 //!   bridgectl haptic-hal-inspect          read-only AIDL getCapabilities/version: never on, off or amplitude
@@ -60,7 +65,14 @@ fn host_cmd() -> i32 {
             }
         };
     println!("read: {}", hw::host_describe(&f));
-    println!("host: {} ({why})", e.map_or("none", |e| e.name));
+    if let Some(row) = e {
+        println!("host: {} ({why})", row.name);
+    } else if let Some(profile) = f.automatic_profile(&var("ONEIOS_HOST_ROOT")) {
+        println!("host: automatic (untested), {}", profile.summary());
+        println!("defaults: {}", profile.safe_config_defaults().join(", "));
+    } else {
+        println!("host: none ({why})");
+    }
     for t in hw::host_table() {
         let mut line = format!(
             "{} {:<17} {}; model",
@@ -82,6 +94,65 @@ fn host_cmd() -> i32 {
         defaults.iter().for_each(|d| line += &format!(" {d}"));
         println!("{line}");
     }
+    0
+}
+
+/// `bridgectl gunyah [--json]`: read-only Gunyah / hypervisor readiness probe (never touches hardware state).
+fn gunyah_cmd(args: &[String]) -> (i32, bool) {
+    let mut json = false;
+    for a in args.iter().skip(2) {
+        if a == "--json" {
+            json = true;
+        } else {
+            eprintln!("usage: bridgectl gunyah [--json]");
+            return (2, false);
+        }
+    }
+    match hw::gunyah::probe_env() {
+        Ok(report) => {
+            if json {
+                println!("{}", report.format_json());
+            } else {
+                print!("{}", report.format_report());
+            }
+            (0, json)
+        }
+        Err(why) => {
+            eprintln!("gunyah: {why}");
+            (1, json)
+        }
+    }
+}
+
+/// `bridgectl treble`: read-only Project Treble / GSI capability report (VINTF HALs, thermal, power_supply, backlight,
+/// camera provider instances, GPU/DRM/udmabuf/dma_heap, Wi-Fi interface, and recommended `hw-backend`).
+fn treble_cmd() -> i32 {
+    let var = |n: &str| std::env::var(n).unwrap_or_default();
+    let root = var("ONEIOS_HOST_ROOT");
+    let (e, f, why) = match hw::host_choose(&var("ONEIOS_HOST_DEVICE"), &var("ONEIOS_HOST_PROPS"), &root) {
+        Ok(chosen) => chosen,
+        Err(why) => {
+            println!("treble: {why}");
+            return 1;
+        }
+    };
+    println!("read: {}", hw::host_describe(&f));
+    if let Some(row) = e {
+        println!("host: {} ({why})", row.name);
+    } else if let Some(profile) = f.automatic_profile(&root) {
+        println!("host: automatic (untested), {}", profile.summary());
+    } else {
+        println!("host: none ({why})");
+    }
+    let profile = hw::treble::TrebleProfile::probe(&root, &f, e);
+    print!("{}", profile.format_report());
+    let root_path = if root.is_empty() { std::path::Path::new("/") } else { std::path::Path::new(&root) };
+    let power = hw::treble_power::PowerProfile::probe_in(root_path, &profile.vintf);
+    let input = hw::treble_input::InputInventory::probe_in(root_path);
+    let hal_matrix = hw::treble_hal::HalReadinessMatrix::probe_in(root_path, &profile.vintf, &input);
+    print!("{}", power.format_report());
+    print!("{}", input.format_report());
+    print!("{}", hal_matrix.format_report());
     0
 }
 
@@ -761,11 +832,58 @@ fn audio_loop(args: &[String]) -> i32 {
     i32::from(heard.len() * 2 < clicks)
 }
 
+/// Internal Android runtime entry point used by oneios-tool phone sim profiles.
+#[cfg(target_os = "android")]
+fn euicc_profiles(args: &[String]) -> i32 {
+    let [slot] = args else {
+        eprintln!("euicc: specify one modem slot (1 or 2)");
+        return 2;
+    };
+    let Ok(slot @ (1 | 2)) = slot.parse::<u8>() else {
+        eprintln!("euicc: invalid modem slot; choose 1 or 2");
+        return 2;
+    };
+    let eligible = hw::host_read("", "").is_ok_and(|h| {
+        (h.model == "SM-S928B" && h.device == "e3q" && h.soc_model.eq_ignore_ascii_case("SM8650"))
+            || (h.model.starts_with("SM-S938") && h.device == "pa3q" && h.soc_model.eq_ignore_ascii_case("SM8750"))
+    });
+    let exclusive = std::process::Command::new("/system/bin/pidof")
+        .arg("system_server")
+        .status()
+        .is_ok_and(|status| status.code() == Some(1));
+    if !eligible || !exclusive {
+        eprintln!("euicc: requires a matched S24/S25 Ultra in exclusive Takeover");
+        return 1;
+    }
+    match onebridges::baseband::euicc::probe_profiles(slot) {
+        Ok(counts) => {
+            println!(
+                "euicc slot {slot}: {} enabled, {} disabled, {} unknown",
+                counts.enabled, counts.disabled, counts.unknown
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("euicc slot {slot}: profile enumeration failed ({e})");
+            1
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn euicc_profiles(_: &[String]) -> i32 {
+    eprintln!("euicc: runs only on a supported Android device in Takeover");
+    2
+}
+
 fn main() {
     // As the C tool: output into a closed pipe (`bridgectl cpu | head`) ends it quietly, not with a panic.
     // SAFETY: setting a signal's disposition to its default, before any thread starts.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "euicc-profiles") {
+        std::process::exit(euicc_profiles(&args[2..]));
+    }
     // The bridges' own lines (why a HAL was not found, the HAL's state), as xnuhost logs them.
     onebridges::log::set_sink(onebridges::log::Sink::Custom(Arc::new(|level, line: &str| {
         println!("  {}{line}", if level == onebridges::log::Level::Error { "error: " } else { "" });
@@ -774,6 +892,22 @@ fn main() {
     if let Err(bad) = settings.env() {
         eprintln!("bridgectl: bad {bad} (samsung or treble; ONEIOS_HW_FALLBACK 0 or 1)");
         std::process::exit(2);
+    }
+    if args.len() >= 2 && args[1] == "gunyah" {
+        let (rc, json) = gunyah_cmd(&args);
+        if !json {
+            println!(
+                "{}",
+                if rc == 0 {
+                    "ok"
+                } else if rc == 2 {
+                    "unknown command"
+                } else {
+                    "failed"
+                }
+            );
+        }
+        std::process::exit(rc);
     }
     // The host phone: its environment defaults (ONEIOS_BRIGHT_MAX on the S26 Ultra) and hw-backend defaults under the
     // environment's own, as xnuhost takes them; ONEIOS_HOST_DEVICE=none: today's defaults.
@@ -787,14 +921,15 @@ fn main() {
     hw::hw_configure(&settings);
     if args.len() < 2 {
         eprintln!(
-            "usage: bridgectl host|cpu|haptic-inspect|haptic-hal-inspect|haptic-hal-primitives|haptic-native-inspect|\
-             haptic-hal-click|haptic-hal-heavy-click|haptic|haptic-pattern|bt|net|audio|audio-loop ... (see \
-             tools/bridgectl.rs)"
+            "usage: bridgectl host|gunyah|treble|cpu|haptic-inspect|haptic-hal-inspect|haptic-hal-primitives|\
+             haptic-native-inspect|haptic-hal-click|haptic-hal-heavy-click|haptic|haptic-pattern|bt|net|audio|\
+             audio-loop ... (see tools/bridgectl.rs)"
         );
         std::process::exit(2);
     }
     let rc = match (args[1].as_str(), args.len() > 2) {
         ("host", _) => host_cmd(),
+        ("treble", _) => treble_cmd(),
         ("cpu", _) => cpu(&args),
         ("haptic-inspect", _) => haptic_inspect(),
         ("haptic-hal-inspect", _) => haptic_hal_inspect(),

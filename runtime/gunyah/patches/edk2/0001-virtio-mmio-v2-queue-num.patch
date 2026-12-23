@@ -1,0 +1,12 @@
+--- a/OvmfPkg/Library/VirtioMmioDeviceLib/VirtioMmioDeviceFunctions.c
++++ b/OvmfPkg/Library/VirtioMmioDeviceLib/VirtioMmioDeviceFunctions.c
+@@ -215,6 +215,9 @@ VirtioMmioSetQueueAddress (
+       (UINT32)((UINTN)Ring->Base >> EFI_PAGE_SHIFT)
+       );
+   } else {
++    if (Device->QueueNum == 0) {
++      Device->QueueNum = VIRTIO_CFG_READ (Device, VIRTIO_MMIO_OFFSET_QUEUE_NUM_MAX) & 0xFFFF;
++    }
+     VIRTIO_CFG_WRITE (Device, VIRTIO_MMIO_OFFSET_QUEUE_NUM, Device->QueueNum);
+ 
+     Address = (UINTN)Ring->Base;

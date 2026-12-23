@@ -1,0 +1,566 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 15 Dec 2026 21:10:00 +0530
+Subject: [PATCH] Back large render blobs with device addresses
+
+Share immutable vertex and fragment data through one stage address.
+Use the existing contained word loads and exact byte length for the
+device path. Keep small blobs inline and preserve the compute limit.
+
+Carry table bytes through function and stage artifacts, count them
+in pipeline footprint and content digests, and invalidate prior keys
+and cache encodings. Device addresses never enter the cache.
+
+Rebased onto iDroid 225b97ce: upstream took format 637 for bfloat, so this one is format 638.
+Rebased onto iDroid b39c8ec7: its BGR10_XR_sRGB linear-light patch took
+semantics 2509, so this one is semantics 2510.
+
+---
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index a0f1bae948d863f817e1339b9fce25e0d8beb254..3ece67489f562c917bde63cc1073d9a07fba808b 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -895,6 +895,7 @@ codec_enum! {
+         FetchedPlane { color },
+         TextureRows(f0),
+         RowsTable,
++        RenderConstantAddress(f0),
+     }
+     Symbol { Binding(f0), DescriptorSet(f0), Location(f0), Component(f0), SpecId(f0) }
+ }
+@@ -1261,7 +1262,7 @@ codec_struct! {
+     RelocatableModule { words, relocs, requirements }
+     FunctionArtifact {
+         key, module, interface, facts, subgroup, reconvergence, precision, strategies,
+-        requirements, variant_bits, profile, kernel, reflection, slot_writes, stats,
++        requirements, variant_bits, profile, kernel, reflection, slot_writes, stats, constant_blob,
+     }
+     StageReflection { bindings, attributes }
+     SlotWrite { name, parameter, binding_type, index, count, used, access, writes }
+@@ -1299,7 +1300,7 @@ codec_struct! {
+     StageModule {
+         stage, entry_point, spirv, specialization, required_subgroup_size, stage_flags,
+         reconvergence, precision_notes, strategies, rounded_colors, own_pixel_textures,
+-        private_bytes, stats, in_place_colors, in_place_textures,
++        private_bytes, stats, in_place_colors, in_place_textures, constant_blob,
+     }
+     SpecializationLayout { constants }
+     SpecConstant { id, key, size, default }
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index c3034eb9923113b6b89fbc69ebb58a6f81dd4f86..779c213139402b800101233e16181dc12e8e7779 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2509;
++pub const SEMANTICS_VERSION: u32 = 2510;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2509;
+ /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
+ /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
+ /// bumps it says what changed; this comment keeps no history.
+-pub const ARTIFACT_FORMAT_VERSION: u32 = 641;
++pub const ARTIFACT_FORMAT_VERSION: u32 = 642;
+ 
+ /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
+ /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
+diff --git a/crates/metal2vulkan/src/cache/tests.rs b/crates/metal2vulkan/src/cache/tests.rs
+index cf96ea017dc14cdffac0b41b38a01fe36a0c43df..2f0076ff75e3a5b5f287ff90ff1ecd284784a9eb 100644
+--- a/crates/metal2vulkan/src/cache/tests.rs
++++ b/crates/metal2vulkan/src/cache/tests.rs
+@@ -674,6 +674,14 @@ fn the_version_633_member_round_trips() {
+     assert_ne!(encode(&half), encode(&bfloat));
+ }
+ 
++/// Format 631 retains which stage's immutable table an address supplies.
++#[test]
++fn the_version_631_member_round_trips() {
++    use crate::pipeline::sym::PushField;
++    let field = PushField::RenderConstantAddress(1);
++    assert_eq!(decode::<PushField>(&encode(&field)), Ok(field));
++}
++
+ /// The precision notes format versions 153, 155 and 161 joined from every side encode and decode
+ /// together in one render pipeline: `PrecisionNote::CubeGradientFootprint`,
+ /// `HalfTexelConversion` and `SrgbTexelDecode`, each beside the others rather than only on its own
+@@ -993,6 +1001,24 @@ fn a_content_digest_is_the_content_not_the_key() {
+     let mut edited = render.clone();
+     edited.graphics.alpha_to_one = !edited.graphics.alpha_to_one;
+     assert_ne!(edited.content_digest(), digest);
++
++    // Identical SPIR-V can read different tables through the same stage address.
++    let mut edited = render.clone();
++    let before = edited.footprint();
++    let mut table = vec![0u8; 16_385];
++    edited.stages[0].constant_blob = Some(table.clone().into());
++    assert_eq!(edited.footprint(), before + table.len() as u64);
++    let first = edited.content_digest();
++    assert_ne!(first, digest);
++    let decoded = RenderPipeline::from_bytes(&edited.to_bytes(), &dev).expect("decode table");
++    assert_eq!(
++        decoded.stages[0].constant_blob.as_deref(),
++        Some(table.as_slice())
++    );
++    assert_eq!(decoded.content_digest(), first);
++    *table.last_mut().expect("last byte") = 1;
++    edited.stages[0].constant_blob = Some(table.into());
++    assert_ne!(edited.content_digest(), first);
+ }
+ 
+ /// A render descriptor's linked-use answers and reflection decode as they were encoded, under
+diff --git a/crates/metal2vulkan/src/library/compiled.rs b/crates/metal2vulkan/src/library/compiled.rs
+index f0d49045b7a2abff70d0675f6c4cea6f8a54ecef..48ae026488a1042a47c8cadf278b23aecdb7b44c 100644
+--- a/crates/metal2vulkan/src/library/compiled.rs
++++ b/crates/metal2vulkan/src/library/compiled.rs
+@@ -301,6 +301,8 @@ pub struct FunctionArtifact {
+     pub key: FunctionCompileKey,
+     /// SPIR-V words with their link-assigned literals still symbolic.
+     pub module: RelocatableModule,
++    /// Immutable render constants read through a device address, shared with linked stages.
++    pub constant_blob: Option<Arc<[u8]>>,
+     /// The function's slots, push placement, and declared link symbols.
+     pub interface: StageInterface,
+     /// Runtime facts the function depends on.
+diff --git a/crates/metal2vulkan/src/lower/access/blob.rs b/crates/metal2vulkan/src/lower/access/blob.rs
+index 02a2a0a55adebc7bcc436c3b09b3220fedb9424c..47bdac3eefe158b28ea18a1a0301b05dd744f624 100644
+--- a/crates/metal2vulkan/src/lower/access/blob.rs
++++ b/crates/metal2vulkan/src/lower/access/blob.rs
+@@ -6,13 +6,11 @@
+ //! offsets with the buffer family's index rule (`access::gep_offset`), and `bitcast`,
+ //! `addrspacecast`, `freeze`, and `select` copy or select the offset. Several blob globals in one
+ //! root set share the representation, since their offsets are all blob offsets. A load is a
+-//! word-composed leaf from the blob's words (`memory::blob`): a bound blob's storage view, under
+-//! the normative check against the bound size, or under the identity domains the module's
+-//! `Private` words, checked against their length on every load.
++//! word-composed leaf from the blob's words (`memory::blob`). Check the offset against the
++//! module's words or the device table's byte length on every load.
+ //!
+-//! The blob is constant: a store through a blob pointer is refused, as is a root set that mixes
+-//! the blob with a parameter slot or null (not implemented: it needs the blob's root in the
+-//! switch-at-use of `access`), and a phi with a constant pointer operand.
++//! Stores through a blob pointer are refused. A load that mixes a blob with parameter slots
++//! reads the table in the blob arm of the switch in `access::emit`.
+ 
+ use std::sync::Arc;
+ 
+@@ -20,11 +18,12 @@ use crate::air::ir::{CastOp, Const, Inst, InstId, InstKind, Value, ValueId};
+ use crate::error::{AccessCause, DiagName, Error, IdentityCause, Unsupported};
+ use crate::lower::emit::EmitCx;
+ use crate::lower::select::SelectCx;
+-use crate::memory::blob::{BlobUse, ModuleWords, MODULE_BYTES};
++use crate::memory::blob::{render_buffer, BlobDecl, BlobUse, ModuleWords, MODULE_BYTES};
+ use crate::memory::contain;
+ use crate::memory::leaf::{self, k32, Leaf, WordMem};
+ use crate::memory::plan::{ConstGlobalForm, MemoryPlan};
+ use crate::memory::provenance::{OffsetRange, Repr, RootSetId};
++use crate::pipeline::sym::PushField;
+ use crate::spirv::builder::FunctionBuilder;
+ use crate::spirv::error::BResult;
+ use crate::spirv::ids::{DemoteTy, Value as SValue};
+@@ -32,6 +31,7 @@ use crate::spirv::ir::BinOp;
+ 
+ use super::emit::index_u32;
+ use super::local::LocalPtr;
++use super::psb::PsbMem;
+ use super::root_sets::SetFacts;
+ use super::{is_ptr_ty, operand, refuse, GepTerms};
+ 
+@@ -143,10 +143,7 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>,
+     Ok(Some(DemoteTy::ArenaOffset))
+ }
+ 
+-/// Record that the function reads the blob, its bytes shared with the memory plan's: the module's
+-/// words, with no descriptor. A blob past [`MODULE_BYTES`] is refused here, at the first read
+-/// through memory, naming its size (`Unsupported{IdentityDomains}`, not implemented: the module
+-/// holds no such blob's words).
++/// Bind a device address only when a stage actually reads a large render table.
+ pub fn use_blob(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+     if cx.families.access.blob.is_some() {
+         return Ok(());
+@@ -156,13 +153,17 @@ pub fn use_blob(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+         None => return Err(cx.invariant("a blob pointer without a blob")),
+     };
+     let len = bytes.len() as u64;
+-    if len > MODULE_BYTES {
++    let device = render_buffer(cx.stage, bytes.len());
++    if device {
++        cx.push
++            .insert(PushField::RenderConstantAddress(bytes.len() as u32));
++    } else if len > MODULE_BYTES {
+         let form = format!("constant data of {len} bytes read through memory");
+         return Err(Unsupported::identity(IdentityCause::ConstantBlob)
+             .naming(DiagName::new(form))
+             .into());
+     }
+-    cx.families.access.blob = Some(BlobUse { bytes });
++    cx.families.access.blob = Some(BlobUse { bytes, device });
+     Ok(())
+ }
+ 
+@@ -311,19 +312,47 @@ pub fn load_at(
+     let Some(decl) = cx.decl.families.access.blob else {
+         return Err(cx.fail("the constant blob is not declared"));
+     };
+-    load_decl(fb, decl, leaf, off)
++    let source = prepare(cx, fb, decl)?;
++    load_decl(fb, source, leaf, off)
+ }
+ 
+-/// Load `leaf` at byte offset `off` of the declared blob `words`, contained.
++pub enum Source {
++    Module(ModuleWords),
++    Device { base: SValue, bytes: u32 },
++}
++
++/// Fetch the stage address in a block dominating all arms of a mixed-root load.
++pub fn prepare(
++    cx: &mut EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    decl: BlobDecl,
++) -> BResult<Source> {
++    Ok(match decl {
++        BlobDecl::Module(words) => Source::Module(words),
++        BlobDecl::Device(bytes) => Source::Device {
++            base: cx.push_field(fb, PushField::RenderConstantAddress(bytes))?,
++            bytes,
++        },
++    })
++}
++
++/// Load `leaf` at byte offset `off` of the declared blob, contained.
+ pub fn load_decl(
+     fb: &mut FunctionBuilder<'_>,
+-    mut words: ModuleWords,
++    source: Source,
+     leaf: &Leaf,
+     off: SValue,
+ ) -> BResult<SValue> {
+-    // The blob is read-only: its words are the same on every load, which stay plain.
+-    let size = k32(fb, words.words.saturating_mul(4))?;
+-    contained(fb, &mut words, leaf, off, size)
++    match source {
++        Source::Module(mut words) => {
++            let size = k32(fb, words.words.saturating_mul(4))?;
++            contained(fb, &mut words, leaf, off, size)
++        }
++        Source::Device { base, bytes } => {
++            let size = k32(fb, bytes)?;
++            contained(fb, &mut PsbMem::at(base).read_only(true), leaf, off, size)
++        }
++    }
+ }
+ 
+ /// Load `leaf` at byte offset `off` of `mem`, whose bytes number `size`: the leaf, or zero where
+diff --git a/crates/metal2vulkan/src/lower/access/emit.rs b/crates/metal2vulkan/src/lower/access/emit.rs
+index e99b4154d33f24ec416214a025ba08aa30269cb8..c51e76e62ef229367965bfed6a7a5c3d0e92de8f 100644
+--- a/crates/metal2vulkan/src/lower/access/emit.rs
++++ b/crates/metal2vulkan/src/lower/access/emit.rs
+@@ -582,6 +582,7 @@ pub(super) fn access_at(
+             return Err(cx.fail("a store through a pointer into the constant blob"));
+         }
+         let root = fat_part(fb, p, 0)?;
++        let source = super::blob::prepare(cx, fb, decl)?;
+         let mut cases: Vec<(Vec<u32>, ArmFn<'_, ()>)> = Vec::with_capacity(prepared.len() + 1);
+         for (r, _, prep) in prepared.iter().copied() {
+             let arm: ArmFn<'_, ()> = Box::new(move |fb, _| {
+@@ -591,7 +592,7 @@ pub(super) fn access_at(
+             cases.push((vec![r], arm));
+         }
+         let arm: ArmFn<'_, ()> = Box::new(move |fb, _| {
+-            let v = super::blob::load_decl(fb, decl, &leaf, m)?;
++            let v = super::blob::load_decl(fb, source, &leaf, m)?;
+             Ok(ArmEnd::FallThrough(leaf::carried(fb, &leaf, Some(v))?))
+         });
+         cases.push((vec![BLOB_ROOT], arm));
+diff --git a/crates/metal2vulkan/src/lower/access/mod.rs b/crates/metal2vulkan/src/lower/access/mod.rs
+index 319d687dac51509dbbf7c2f8a7ec94ca99619c80..0c6542b468591fd9f84da357e89047015f2b7db0 100644
+--- a/crates/metal2vulkan/src/lower/access/mod.rs
++++ b/crates/metal2vulkan/src/lower/access/mod.rs
+@@ -904,8 +904,8 @@ pub struct Declared {
+     pub views: Vec<Option<View>>,
+     /// The arenas.
+     pub local: local::LocalDecl,
+-    /// The constant blob's words, when the function reads the blob.
+-    pub blob: Option<crate::memory::blob::ModuleWords>,
++    /// The constant blob's storage, when the function reads the blob.
++    pub blob: Option<crate::memory::blob::BlobDecl>,
+     /// The unit views of each accessed slot, by memory-plan slot index.
+     pub units: Vec<views::UnitViews>,
+     /// A tile function's attachment images and render area ([`tile`]).
+diff --git a/crates/metal2vulkan/src/lower/push.rs b/crates/metal2vulkan/src/lower/push.rs
+index 2360550c3d81cb14077508df4b334cd119536bff..a1ae0d8c340cd6302092bd3021f5a3420aec5fc1 100644
+--- a/crates/metal2vulkan/src/lower/push.rs
++++ b/crates/metal2vulkan/src/lower/push.rs
+@@ -175,6 +175,7 @@ pub const fn shape(f: PushField) -> FieldShape {
+         | PushField::TessellationFactorAddress
+         | PushField::PatchIndexAddress
+         | PushField::ControlPointIndexAddress
++        | PushField::RenderConstantAddress(_)
+         | PushField::PrivateArenaAddress => FieldShape::U64,
+         // A Metal address, low word first: the same eight bytes as a `u64`, readable without
+         // `shaderInt64`.
+diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
+index ef2ce0fe7feb0202bde6cd08b4d72f02828cc9ba..bd0f0c10f727bae9f47ec923b58c875a72d0a868 100644
+--- a/crates/metal2vulkan/src/lower/select.rs
++++ b/crates/metal2vulkan/src/lower/select.rs
+@@ -1773,6 +1773,7 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
+         | PushField::StencilBit
+         | PushField::RenderTargetArrayLength
+         | PushField::PrivateArenaAddress
++        | PushField::RenderConstantAddress(_)
+         | PushField::ViewportCount
+         | PushField::DepthRangeFold
+         | PushField::IndirectRange
+diff --git a/crates/metal2vulkan/src/memory/blob.rs b/crates/metal2vulkan/src/memory/blob.rs
+index a5bf618d8fab25a85584c521c78ae5ffc394e70d..0a37c6dd97c457b360b5eaee95be51aa0572db91 100644
+--- a/crates/metal2vulkan/src/memory/blob.rs
++++ b/crates/metal2vulkan/src/memory/blob.rs
+@@ -5,9 +5,9 @@
+ //! **constant blob**: the initializers' little-endian bytes under the AIR datalayout, each at its
+ //! alignment (`memory::plan`).
+ //!
+-//! The blob is the **module's**: a `Private` array of `u32` words whose initializer is the bytes,
+-//! zero-padded to 16 bytes ([`module_bytes`]); a function binds no descriptor for it, and the
+-//! artifact carries none. A blob past [`MODULE_BYTES`] is refused, naming the constant data.
++//! Small blobs live in the module as a `Private` array of `u32` words. Large render tables
++//! travel with the stage artifact and share a read-only device allocation across invocations.
++//! Both storage forms pad the final word and check each access in the shader.
+ //!
+ //! A pointer into the blob is its `u32` byte offset from the blob's start: a constant global's
+ //! address is its blob offset, and GEPs, casts, and `select` are integer operations (the arena
+@@ -17,15 +17,26 @@
+ use std::sync::Arc;
+ 
+ use crate::memory::leaf::WordMem;
++use crate::pipeline::sym::Stage;
+ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
+ use crate::spirv::error::{BResult, BuildError, Dangling};
+ use crate::spirv::ids::{GlobalId, Value};
+ use crate::spirv::ir::{ConstBits, Constant, MemAccess, StorageClass, Type};
+ 
+-/// The blob a function reads: its bytes, which the module holds.
++/// The blob a function reads and which storage the memory planner chose.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct BlobUse {
+     pub bytes: Arc<[u8]>,
++    pub device: bool,
++}
++
++/// Keep small constants inline. Bound the bytes carried by each cached render stage.
++pub const RENDER_CONSTANT_MIN: usize = crate::device::function_storage::FLOOR as usize + 1;
++pub const RENDER_CONSTANT_MAX: usize = 1024 * 1024;
++
++pub fn render_buffer(stage: Stage, bytes: usize) -> bool {
++    matches!(stage, Stage::Vertex | Stage::Fragment)
++        && (RENDER_CONSTANT_MIN..=RENDER_CONSTANT_MAX).contains(&bytes)
+ }
+ 
+ /// The most bytes a blob the module holds may have:
+@@ -46,9 +57,20 @@ pub struct ModuleWords {
+     pub words: u32,
+ }
+ 
+-/// Declare blob `blob`: the module's words.
+-pub fn declare(mb: &mut ModuleBuilder, blob: &BlobUse) -> BResult<ModuleWords> {
+-    declare_module(mb, &blob.bytes)
++/// The device allocation includes padding. Its bound is the original byte length.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum BlobDecl {
++    Module(ModuleWords),
++    Device(u32),
++}
++
++pub fn declare(mb: &mut ModuleBuilder, blob: &BlobUse) -> BResult<BlobDecl> {
++    if blob.device {
++        let bytes = u32::try_from(blob.bytes.len()).map_err(|_| BuildError::IdSpaceExhausted)?;
++        Ok(BlobDecl::Device(bytes))
++    } else {
++        declare_module(mb, &blob.bytes).map(BlobDecl::Module)
++    }
+ }
+ 
+ /// The module's words of `bytes`: a `Private` `u32` array initialized with the bytes'
+diff --git a/crates/metal2vulkan/src/memory/plan.rs b/crates/metal2vulkan/src/memory/plan.rs
+index 534e5f5ee116dfc96888b9721eee2a9e4836de80..359db751a199789f49e66018e16fd61bdc742e67 100644
+--- a/crates/metal2vulkan/src/memory/plan.rs
++++ b/crates/metal2vulkan/src/memory/plan.rs
+@@ -363,8 +363,8 @@ pub struct MemoryPlan {
+     /// merge, escape, or reinterpret its bytes) unless it lives in device memory
+     /// ([`ArenaLayout::device`]), and each typed alloca (a recursion's call stacks
+     /// among them) and each constant held as a `Private` variable that some access indexes at run
+-    /// time, each at its allocation size, and under the identity domains the constant blob, the
+-    /// module's `Private` words (`memory::blob`), where some access reaches it at an offset only
++    /// time, each at its allocation size, and the constant blob when the module holds its
++    /// `Private` words (`memory::blob`), where some access reaches it at an offset only
+     /// the run knows, at their size. An object reached only at constant offsets counts
+     /// nothing: a driver holds its parts in registers. Nothing is shared between objects whose
+     /// lives do not overlap, so the sum is conservative.
+@@ -862,9 +862,9 @@ impl Planner<'_> {
+     /// The bytes of private memory a thread holds where a driver backs it with scratch memory
+     /// ([`MemoryPlan::private_bytes`]): the private arena's size where it is not in device memory,
+     /// and the allocation size of each
+-    /// typed alloca and each `Private` constant some access indexes at run time, the blob among
+-    /// them, which is the module's `Private` words
+-    /// (`memory::blob`), at their size. An alloca that holds simdgroup matrices as fragments
++    /// typed alloca and each `Private` constant some access indexes at run time, including the
++    /// module's `Private` blob words (`memory::blob`) where present. Device-backed tables are
++    /// shared. An alloca that holds simdgroup matrices as fragments
+     /// holds each as its two elements ([`super::fragment::bytes`]).
+     fn private_bytes(
+         &self,
+@@ -908,7 +908,9 @@ impl Planner<'_> {
+         };
+         let in_blob = |c: &&ConstGlobalPlan| matches!(c.form, ConstGlobalForm::Blob { .. });
+         if let Some(blob) = blob {
+-            if consts.iter().filter(in_blob).any(run_time) {
++            if !super::blob::render_buffer(super::static_root::stage_of(self.e), blob.bytes.len())
++                && consts.iter().filter(in_blob).any(run_time)
++            {
+                 let size = super::blob::module_bytes(blob.bytes.len() as u64);
+                 bytes = bytes.saturating_add(size);
+             }
+diff --git a/crates/metal2vulkan/src/pipeline/api_tests.rs b/crates/metal2vulkan/src/pipeline/api_tests.rs
+index fa7b73bc740413aeeb526dd2ec4d4e55fa3a696d..217499d14a4375f199ec0552398e7a7c88b3ebf7 100644
+--- a/crates/metal2vulkan/src/pipeline/api_tests.rs
++++ b/crates/metal2vulkan/src/pipeline/api_tests.rs
+@@ -26,6 +26,7 @@ fn stage_module_bytes_are_little_endian_words() {
+         stage: vk::ShaderStage::COMPUTE,
+         entry_point: "main".into(),
+         spirv: Arc::from(vec![0x0723_0203u32, 0x0001_0500]),
++        constant_blob: None,
+         specialization: SpecializationLayout::default(),
+         required_subgroup_size: None,
+         stage_flags: vk::PipelineShaderStageCreateFlags::empty(),
+diff --git a/crates/metal2vulkan/src/pipeline/artifact.rs b/crates/metal2vulkan/src/pipeline/artifact.rs
+index 99baf0e16408f3389a16db827b51f3fb38e9ba35..da6f151303b166741c838986c9f26fe3f54f446b 100644
+--- a/crates/metal2vulkan/src/pipeline/artifact.rs
++++ b/crates/metal2vulkan/src/pipeline/artifact.rs
+@@ -75,6 +75,10 @@ fn vector_bytes<T>(capacity: usize) -> u64 {
+ fn stage_footprint(stage: &StageModule) -> u64 {
+     stage.entry_point.capacity() as u64
+         + vector_bytes::<u32>(stage.spirv.len())
++        + stage
++            .constant_blob
++            .as_ref()
++            .map_or(0, |bytes| bytes.len() as u64)
+         + vector_bytes::<SpecConstant>(stage.specialization.constants.capacity())
+         + vector_bytes::<PrecisionNote>(stage.precision_notes.capacity())
+         + vector_bytes::<u32>(
+@@ -124,6 +128,9 @@ pub struct StageModule {
+     pub entry_point: String,
+     /// SPIR-V 1.5 words, relocated for this pipeline.
+     pub spirv: Arc<[u32]>,
++    /// Immutable bytes to upload for this stage's `PushField::RenderConstantAddress`.
++    /// Absent when the module contains all its constants.
++    pub constant_blob: Option<Arc<[u8]>>,
+     /// The specialization constants with their defaults. A kernel's defaults are placeholders (a
+     /// local size of 1): create each compute `VkPipeline` with the values its dispatch gives
+     /// the constants' keys, never from this stage's defaults.
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index 0b4856fd7a2a3f64e70cc439435f937a39d64a41..6d66daf1c5d8c73b45f76096115acd5b5c685845 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -3543,6 +3543,13 @@ fn lower_bounded<K>(
+     let artifact = Arc::new(FunctionArtifact {
+         key,
+         module,
++        constant_blob: plan
++            .families
++            .access
++            .blob
++            .as_ref()
++            .filter(|b| b.device)
++            .map(|b| Arc::clone(&b.bytes)),
+         interface,
+         facts: plan.facts.clone(),
+         subgroup: plan.subgroup,
+diff --git a/crates/metal2vulkan/src/pipeline/compile/api.rs b/crates/metal2vulkan/src/pipeline/compile/api.rs
+index 89c682ff29d9cde5ebc456ef9f1c641d2b9a05f6..c92f433bf932843b71e772bf805e6c38d10779cc 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/api.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/api.rs
+@@ -1669,6 +1669,7 @@ fn stage_module(c: &CompiledFunction, linked: &Linked, i: usize) -> Result<Stage
+         stage: a.interface.vk_stage(),
+         entry_point: ENTRY_NAME.to_owned(),
+         spirv: words,
++        constant_blob: a.constant_blob.clone(),
+         specialization,
+         required_subgroup_size: a.subgroup.size,
+         stage_flags,
+diff --git a/crates/metal2vulkan/src/pipeline/link/band.rs b/crates/metal2vulkan/src/pipeline/link/band.rs
+index 67f172d8357c4771b0de659611b68808a3627945..ae73354673f872cc6f8f0bc9499bf490f86293b7 100644
+--- a/crates/metal2vulkan/src/pipeline/link/band.rs
++++ b/crates/metal2vulkan/src/pipeline/link/band.rs
+@@ -374,6 +374,7 @@ impl LineBand {
+                     stage,
+                     entry_point: ENTRY_NAME.to_owned(),
+                     spirv: words.into(),
++                    constant_blob: None,
+                     specialization: SpecializationLayout::default(),
+                     required_subgroup_size: None,
+                     stage_flags: vk::PipelineShaderStageCreateFlags::empty(),
+diff --git a/crates/metal2vulkan/src/pipeline/link/mesh.rs b/crates/metal2vulkan/src/pipeline/link/mesh.rs
+index da59125ae73da5743e66523838e3608aa22e0f0b..080760b2dc9f5da0d4c20d2471e3b254c3e3a60d 100644
+--- a/crates/metal2vulkan/src/pipeline/link/mesh.rs
++++ b/crates/metal2vulkan/src/pipeline/link/mesh.rs
+@@ -142,6 +142,7 @@ impl Launcher {
+                 stage: vk::ShaderStage::TASK_EXT,
+                 entry_point: ENTRY_NAME.to_owned(),
+                 spirv: words.into(),
++                constant_blob: None,
+                 specialization: SpecializationLayout::default(),
+                 required_subgroup_size: None,
+                 stage_flags: vk::PipelineShaderStageCreateFlags::empty(),
+diff --git a/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs b/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
+index efde7a50d25f837d78a7418f9ab183b634bc28f6..03a0869ab0cc6366270296bcbf9114e0a6128ffa 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
+@@ -403,6 +403,7 @@ pub fn synthesized_stages(
+                 stage,
+                 entry_point: ENTRY_NAME.to_owned(),
+                 spirv: words.into(),
++                constant_blob: None,
+                 specialization: SpecializationLayout::default(),
+                 required_subgroup_size: None,
+                 stage_flags: vk::PipelineShaderStageCreateFlags::empty(),
+diff --git a/crates/metal2vulkan/src/pipeline/link/tests.rs b/crates/metal2vulkan/src/pipeline/link/tests.rs
+index e7e52bd53b3c9e4759461c1f0cb1edc67d0cd12d..445e669ef651f95f7aab0ba26d04369cf5fc9175 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tests.rs
+@@ -176,6 +176,7 @@ pub(super) fn artifact(
+     FunctionArtifact {
+         key: FunctionCompileKey::new([0; 32]),
+         module,
++        constant_blob: None,
+         interface,
+         facts: Vec::new(),
+         subgroup: SubgroupRequirement::NONE,
+diff --git a/crates/metal2vulkan/src/pipeline/mod.rs b/crates/metal2vulkan/src/pipeline/mod.rs
+index d81f194174d5ead94595f87c477c72a54be94499..b680cf9f4fd642808ed30556d56938571dc9d10b 100644
+--- a/crates/metal2vulkan/src/pipeline/mod.rs
++++ b/crates/metal2vulkan/src/pipeline/mod.rs
+@@ -105,6 +105,7 @@ pub(crate) mod table;
+ pub(crate) mod testing;
+ pub(crate) mod vertex;
+ 
++pub use crate::memory::blob::{RENDER_CONSTANT_MAX, RENDER_CONSTANT_MIN};
+ pub use artifact::{
+     ComputePipeline, ComputePipelineMetalInfo, ModuleStats, PrecisionNote, Reconvergence,
+     RenderPipeline, RuntimeDependency, SpecConstant, SpecializationLayout, StageModule,
+diff --git a/crates/metal2vulkan/src/pipeline/sym.rs b/crates/metal2vulkan/src/pipeline/sym.rs
+index 7251e7aadd2ad3853238db080b43aa29bbdc849b..33587eb29e3e392cdb102f62269117559a1e053e 100644
+--- a/crates/metal2vulkan/src/pipeline/sym.rs
++++ b/crates/metal2vulkan/src/pipeline/sym.rs
+@@ -716,6 +716,9 @@ pub enum PushField {
+     /// dispatch that may run beside it reaches those slots. Nothing is zeroed: the arena's bytes
+     /// are undefined until the thread writes them, as Metal's private memory is.
+     PrivateArenaAddress,
++    /// Device address (`u64`, 16-byte aligned) of this render stage's immutable constants.
++    /// The payload is the byte length before padding. Match it to the stage before binding.
++    RenderConstantAddress(u32),
+     // The check's fields come last in the order: what every access reads is placed ahead of what
+     // only a checked access reads, so where a function's fields spill into its parameter block
+     // they are the first to go.

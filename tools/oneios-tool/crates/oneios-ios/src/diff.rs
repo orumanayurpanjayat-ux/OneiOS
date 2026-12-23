@@ -14,7 +14,9 @@ fn files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
         let p = e.path();
         match e.file_type() {
             Ok(t) if t.is_dir() => files(root, &p, out),
-            Ok(_) if p.extension().is_some_and(|x| x == "tbd") => out.push(p.strip_prefix(root).unwrap_or(&p).to_path_buf()),
+            Ok(_) if p.extension().is_some_and(|x| x == "tbd") => {
+                out.push(p.strip_prefix(root).unwrap_or(&p).to_path_buf())
+            }
             _ => {}
         }
     }
@@ -25,7 +27,10 @@ fn files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
 fn read(path: &Path, target: &str, listed: bool) -> Result<Vec<(String, Vec<String>, BTreeSet<String>)>> {
     let text = std::fs::read_to_string(path).with_context(|| path.display().to_string())?;
     if !listed {
-        return Ok(tbd::exports(&text, target)?.into_iter().map(|d| (d.install_name, d.reexports, d.symbols)).collect());
+        return Ok(tbd::exports(&text, target)?
+            .into_iter()
+            .map(|d| (d.install_name, d.reexports, d.symbols))
+            .collect());
     }
     let mut out = Vec::new();
     for (d, e) in tbd::parse(&text)?.into_iter().zip(tbd::exports(&text, target)?) {
@@ -81,7 +86,14 @@ pub fn run(a: &Path, b: &Path, a_listed: bool, show: usize) -> Result<i32> {
             names_a += oa.len();
             names_b += ob.len();
             if !oa.is_empty() || !ob.is_empty() {
-                why.push(format!("{}: {} names only in A (first {:?}), {} only in B (first {:?})", x.0, oa.len(), oa.first(), ob.len(), ob.first()));
+                why.push(format!(
+                    "{}: {} names only in A (first {:?}), {} only in B (first {:?})",
+                    x.0,
+                    oa.len(),
+                    oa.first(),
+                    ob.len(),
+                    ob.first()
+                ));
             }
         }
         if why.is_empty() {

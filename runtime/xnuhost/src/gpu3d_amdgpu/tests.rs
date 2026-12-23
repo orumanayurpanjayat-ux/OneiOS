@@ -56,12 +56,31 @@ struct Rig {
     gpu: Amdgpu,
     ram: *mut u8,
     _fd: OwnedFd,
+    /// the other chunk fds of a chunked test (distinct files: one dma-buf imported twice is one handle)
+    _chunks: Vec<OwnedFd>,
     retired: Arc<Retired>,
 }
 
 impl Rig {
     fn new(chunks: Chunks) -> Rig {
-        let stand = Stand::new("amdgpu", chunks);
+        Self::with_heap(chunks, false)
+    }
+
+    fn with_heap(chunks: Chunks, heap: bool) -> Rig {
+        Self::open(Stand::new("amdgpu", chunks), heap)
+    }
+
+    fn with_stand(stand: Arc<Stand>) -> Rig {
+        Self::open(stand, false)
+    }
+
+    fn open(stand: Arc<Stand>, heap: bool) -> Rig {
+        Self::open_chunks(stand, heap, 0, 1)
+    }
+
+    /// A rig whose RAM is `chunks` dma-bufs of `1 << shift` bytes (the stand-in imports its memfd as any of them; a test
+    /// for the chunk boundary). `shift` 0: the one file.
+    fn open_chunks(stand: Arc<Stand>, heap: bool, shift: u32, chunks: usize) -> Rig {
         let fd = xh_core::fd::sealed_memfd(c"test-ram", 0, RAM_BYTES).unwrap();
         // SAFETY: a shared map of our memfd, kept for the test's life.
         let ram = unsafe {
@@ -77,15 +96,25 @@ impl Rig {
         let pool = RAM_BYTES - POOL_BYTES;
         // SAFETY: inside the map.
         let host = unsafe { ram.add(pool as usize) };
+        // A test's RAM is the one memfd; as a dma-buf for heap, under the chunk fds it names (the stand-in only
+        // imports them, and one file imported twice is one handle: each chunk is a file of its own). 0: one file.
+        let mut extra: Vec<OwnedFd> = Vec::new();
+        for _ in 1..chunks {
+            extra.push(xh_core::fd::sealed_memfd(c"test-ram-chunk", 0, RAM_BYTES).unwrap());
+        }
+        let fds: Vec<RawFd> = std::iter::once(fd.as_raw_fd()).chain(extra.iter().map(AsRawFd::as_raw_fd)).collect();
         let gpu = Amdgpu::open(
             stand.clone(),
             NODE,
             fd.as_raw_fd(),
             RAM_PHYS,
             RAM_BYTES,
+            &fds,
+            shift,
             host,
             RAM_PHYS + pool,
             POOL_BYTES,
+            heap,
             log_line,
         )
         .unwrap();
@@ -95,7 +124,7 @@ impl Rig {
             r.got.lock().unwrap().push((c, ring, f));
             r.cond.notify_all();
         }));
-        Rig { stand, gpu, ram, _fd: fd, retired }
+        Rig { stand, gpu, ram, _fd: fd, _chunks: extra, retired }
     }
 
     /// A context with its shmem (resource 100 + ctx); a Guest over it.
@@ -215,9 +244,12 @@ fn only_an_amdgpu_node_is_taken() {
         fd.as_raw_fd(),
         RAM_PHYS,
         RAM_BYTES,
+        &[fd.as_raw_fd()],
+        0,
         pool.as_mut_ptr(),
         RAM_PHYS + RAM_BYTES - POOL_BYTES,
         POOL_BYTES,
+        false,
         log_line,
     );
     assert!(r.err().unwrap().contains("is the i915 driver"));
@@ -458,6 +490,61 @@ fn a_display_surface_is_imported_where_it_is_attached() {
     assert_eq!(rig.stand.handles(fb), 0);
     g.unref(7);
     assert_eq!(rig.stand.handles(fa), 0);
+}
+
+#[test]
+fn heap_mode_imports_the_ram_dma_buf_once_per_context() {
+    let rig = Rig::with_heap(Chunks::PerSegment, true);
+    let g = &rig.gpu;
+    let mut guest = rig.ctx(1, "xnu:heap");
+    let _b = rig.ctx(2, "xnu:backboardd");
+    let actx = amd_ctx(&mut guest);
+    let va = 0x40_0000_0000;
+    nop_bo(&rig, &mut guest, 5, 1, va);
+    rig.bo(&mut guest, 6, 2, 2, 1, 500);
+    let fa = rig.file(1);
+    assert_eq!(rig.stand.handles(fa), 1, "both BOs are runs of the context's one RAM import");
+    let mut fence = vec![0u8; 8];
+    le::put_u32(&mut fence, 0, 6);
+    le::put_u32(&mut fence, 4, (PAGE + 16) as u32);
+    let chunks = [
+        (AMDGPU_CHUNK_ID_BO_HANDLES, body::bo_list(&[(5, 3), (6, 1)])),
+        (AMDGPU_CHUNK_ID_FENCE, fence),
+        (AMDGPU_CHUNK_ID_IB, body::ib(va + 2 * PAGE, 32, AMDGPU_HW_IP_GFX, 0)),
+    ];
+    assert_eq!(cs(&mut guest, actx, 1, &chunks), Ok(0));
+    let s = rig.stand.st().submissions[0].clone();
+    assert_eq!(s.bo_list.len(), 1, "one handle, named once");
+    assert_eq!(s.bo_list[0].bo_priority, 3);
+    let f = s.fence.unwrap();
+    assert_eq!(f.handle, s.bo_list[0].bo_handle);
+    assert_eq!(f.offset, (502 * PAGE + 16) as u32, "the second run's offset in the RAM dma-buf");
+    // A surface in two contexts: each imports the RAM once, and unref keeps the shared handle for the context.
+    let e = [Entry::new(RAM_PHYS + 400 * PAGE, PAGE as u32)];
+    g.create_blob(0, 7, gpu3d::BLOB_GUEST, gpu3d::BLOB_FLAG_GUEST_HANDLE, 0, PAGE, &e).unwrap();
+    g.attach(2, 7, true).unwrap();
+    assert_eq!(rig.stand.handles(rig.file(2)), 1);
+    g.attach(2, 7, false).unwrap();
+    assert_eq!(rig.stand.handles(rig.file(2)), 1, "the context's import stays");
+    assert!(said("guest pages in the RAM's one dma-buf, imported once per context"));
+}
+
+#[test]
+fn heap_chunks_are_imported_once_each_per_context() {
+    // 64 KiB chunks (shift 16); this rig's memfd stands in for each of the two (the stand-in imports any fd)
+    let rig = Rig::open_chunks(Stand::new("amdgpu", Chunks::PerSegment), true, 16, 2);
+    let g = &rig.gpu;
+    let _a = rig.ctx(1, "xnu:chunks");
+    // 4 KiB on each side of the first chunk's end: two runs, one in each chunk
+    let e = [Entry::new(RAM_PHYS + 0xf000, PAGE as u32), Entry::new(RAM_PHYS + 0x1_0000, PAGE as u32)];
+    g.create_blob(0, 21, gpu3d::BLOB_GUEST, gpu3d::BLOB_FLAG_GUEST_HANDLE, 0, 2 * PAGE, &e).unwrap();
+    let f = rig.file(1);
+    g.attach(1, 21, true).unwrap();
+    assert_eq!(rig.stand.handles(f), 2, "one import for each chunk the blob crosses");
+    // another blob in the same chunks: the context imports neither again
+    g.create_blob(0, 22, gpu3d::BLOB_GUEST, gpu3d::BLOB_FLAG_GUEST_HANDLE, 0, 2 * PAGE, &e).unwrap();
+    g.attach(1, 22, true).unwrap();
+    assert_eq!(rig.stand.handles(f), 2, "each chunk once per context");
 }
 
 // ---- VA maps across chunks ------------------------------------------------------------------------------------
@@ -747,7 +834,7 @@ fn fences_retire_in_order_when_their_work_is_done() {
 fn the_self_test_passes_on_a_working_gpu() {
     let stand = Stand::new("amdgpu", Chunks::PerSegment);
     stand.st().instant = true;
-    selftest::run(stand.clone(), NODE, log_line).unwrap();
+    selftest::run(stand.clone(), NODE, false, log_line).unwrap();
     for line in [
         "gpu: self-test: PASS raw: guest memory (a udmabuf of a sealed memfd) imported into /stand-in/dri/renderD128 and mapped at GPU address 0x",
         "gpu: self-test: PASS raw: an IB of 8 GFX NOPs submitted",
@@ -768,14 +855,14 @@ fn the_self_test_passes_on_a_working_gpu() {
 #[test]
 fn the_self_test_fails_on_a_gpu_that_never_finishes() {
     let stand = Stand::new("amdgpu", Chunks::PerSegment);
-    let e = selftest::run(stand.clone(), NODE, log_line).unwrap_err();
+    let e = selftest::run(stand.clone(), NODE, false, log_line).unwrap_err();
     assert_eq!(e, "gpu: self-test: FAIL at WAIT_CS: the GPU did not finish it in 1 s");
     let stand = Stand::new("amdgpu", Chunks::PerSegment);
     stand.st().fail.insert(DRM_IOCTL_PRIME_FD_TO_HANDLE, libc::EINVAL);
-    assert!(selftest::run(stand, NODE, log_line)
+    assert!(selftest::run(stand, NODE, false, log_line)
         .unwrap_err()
         .starts_with("gpu: self-test: FAIL at PRIME_FD_TO_HANDLE"));
-    assert!(selftest::run(Stand::new("amdgpu", Chunks::PerSegment), "/dev/none", log_line).is_err());
+    assert!(selftest::run(Stand::new("amdgpu", Chunks::PerSegment), "/dev/none", false, log_line).is_err());
 }
 
 // ---- the plug-in and the choice ---------------------------------------------------------------------------------
@@ -951,6 +1038,8 @@ fn the_layout_is_the_headers() {
             size_of::<InfoDevice>(),
             size_of::<InfoHwIp>(),
             size_of::<InfoVramGtt>(),
+            size_of::<HeapInfo>(),
+            size_of::<MemoryInfo>(),
             // offsets
             offset_of!(DrmVersion, name_len),
             offset_of!(DrmVersion, desc),
@@ -1046,6 +1135,7 @@ fn the_layout_is_the_headers() {
             AMDGPU_INFO_READ_MMR_REG as u64,
             AMDGPU_INFO_DEV_INFO as u64,
             AMDGPU_INFO_VIS_VRAM_USAGE as u64,
+            AMDGPU_INFO_MEMORY as u64,
             AMDGPU_FAMILY_AI as u64,
             AMDGPU_FAMILY_CI as u64,
             AMDGPU_TIMEOUT_INFINITE,
@@ -1245,4 +1335,47 @@ fn opengl_es_needs_a_kernel_that_reads_its_switch() {
     kc.extend_from_slice(b"oneios-gpu-amd-gl\0");
     assert!(kernel_knows_gl(&kc));
     assert!(!kernel_knows_gl(b"oneios-gpu-amd-g"));
+}
+
+#[test]
+fn galaxy_a56_xclipse_540_probe_capset_memory_fallback_and_selftest() {
+    let stand = Stand::new_a56(Chunks::PerSegment);
+    let rig = Rig::with_stand(stand.clone());
+    let g = &rig.gpu;
+    let mut c = [0u8; cap::SIZE];
+    assert_eq!(g.capset(gpu3d::CAPSET_DRM, 0, &mut c), cap::SIZE);
+    let w = |at: usize| le::u32(&c, at);
+    assert_eq!((w(cap::VERSION_MAJOR), w(cap::VERSION_MINOR), w(cap::VERSION_PATCHLEVEL)), (3, 49, 0));
+    assert_eq!(w(cap::CONTEXT_TYPE), cap::CONTEXT_AMDGPU);
+    assert_eq!(w(cap::FLAGS), 0, "has_vm_always_valid = 0");
+    assert_eq!(w(cap::ADDRESS32_HI), 0xffff_8000);
+    let i = |at: usize| le::u32(&c, cap::GPU_INFO + at);
+    assert_eq!(i(cap::info::ASIC_ID), 0x73a0);
+    assert_eq!(i(cap::info::FAMILY_ID), AMDGPU_FAMILY_XCLIPSE);
+    assert_eq!(i(cap::info::CHIP_EXTERNAL_REV), 0);
+    assert_eq!(i(cap::info::GB_ADDR_CFG), standin::A56_GB_ADDR_CONFIG);
+    let name = xh_core::text::nul_text(&c[cap::MARKETING_NAME..cap::MARKETING_NAME + cap::MARKETING_NAME_LEN]);
+    assert_eq!(name, "Samsung Xclipse 540 (73a0)");
+    // Exact A56 rings: GFXx4, COMPUTEx3, 0 SDMA rings -> 7 virtio rings.
+    assert_eq!(g.probe().rings, vec![(0, 4), (1, 3)]);
+    assert_eq!(g.probe().timelines, 7);
+    assert_eq!(gfx_ring(g.probe()), Some(1));
+    assert!(said("device 0x73a0 rev 0x00 ext_rev 0x00 family 147 gfx 11.0"));
+
+    // AMDGPU_INFO_MEMORY is not handled by the stand-in (as on older sgpu/amdgpu): renderer synthesizes it from VRAM_GTT.
+    let mut guest = rig.ctx(1, "xnu:a56");
+    let mem_sz = std::mem::size_of::<MemoryInfo>();
+    let r = guest
+        .one(ccmd::QUERY_INFO, &body::query_info(AMDGPU_INFO_MEMORY, mem_sz as u32, [0; 4]), RSP + mem_sz)
+        .unwrap();
+    assert_eq!(ret(&r), 0);
+    assert_eq!(le::u64(&r, RSP), 512 << 20, "vram.total_heap_size");
+    assert_eq!(le::u64(&r, RSP + 32), 512 << 20, "cpu_accessible_vram.total_heap_size");
+    assert_eq!(le::u64(&r, RSP + 64), 4 << 30, "gtt.total_heap_size");
+
+    // Self-test passes on the exact A56 Xclipse 540 profile.
+    let st = Stand::new_a56(Chunks::PerSegment);
+    st.st().instant = true;
+    selftest::run(st, NODE, false, log_line).unwrap();
+    assert!(said("device 0x73a0"));
 }

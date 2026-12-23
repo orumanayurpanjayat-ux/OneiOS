@@ -42,9 +42,22 @@ const MPIDR_EL1: Register = (3, 0, 0, 0, 5);
 const TPIDR_EL0_FIELD: u32 = 0x1bd040;
 /// Readable or writable at EL0 under Linux: not counted.
 const EL0: [Register; 16] = [
-    (3, 3, 13, 0, 2), (3, 3, 13, 0, 3), (3, 3, 4, 2, 0), (3, 3, 4, 4, 0), (3, 3, 4, 4, 1),
-    (3, 3, 0, 0, 1), (3, 3, 0, 0, 7), (3, 3, 14, 0, 0), (3, 3, 14, 0, 1), (3, 3, 14, 0, 2), (3, 3, 2, 4, 0),
-    (3, 3, 2, 4, 1), (3, 3, 4, 2, 5), (3, 3, 4, 2, 6), (3, 3, 13, 0, 5), (3, 3, 13, 0, 7),
+    (3, 3, 13, 0, 2),
+    (3, 3, 13, 0, 3),
+    (3, 3, 4, 2, 0),
+    (3, 3, 4, 4, 0),
+    (3, 3, 4, 4, 1),
+    (3, 3, 0, 0, 1),
+    (3, 3, 0, 0, 7),
+    (3, 3, 14, 0, 0),
+    (3, 3, 14, 0, 1),
+    (3, 3, 14, 0, 2),
+    (3, 3, 2, 4, 0),
+    (3, 3, 2, 4, 1),
+    (3, 3, 4, 2, 5),
+    (3, 3, 4, 2, 6),
+    (3, 3, 13, 0, 5),
+    (3, 3, 13, 0, 7),
 ];
 
 #[derive(clap::Args, Debug)]
@@ -216,7 +229,13 @@ struct Found {
 
 /// One executable segment of a kext, word by word: the rewrites (listed, not written: `read` is not changed) and
 /// the privileged instructions.
-fn scan_segment(read: &[u8], name: &str, in_scope: bool, (segment, va, fileoff, filesize): &(String, u64, usize, usize), found: &mut Found) {
+fn scan_segment(
+    read: &[u8],
+    name: &str,
+    in_scope: bool,
+    (segment, va, fileoff, filesize): &(String, u64, usize, usize),
+    found: &mut Found,
+) {
     found.scanned += filesize;
     let mut offset = *fileoff;
     // range(fileoff, fileoff + filesize - 3, 4)
@@ -229,7 +248,10 @@ fn scan_segment(read: &[u8], name: &str, in_scope: bool, (segment, va, fileoff, 
                 found.counts.add(if word & 0x20 != 0 { "msr DAIFClr" } else { "msr DAIFSet" }, 1);
             } else if word & 0xfff80000 == 0xd5080000 && (word >> 16 & 7) != 3 {
                 // sys (tlbi, at, dc at EL1)
-                found.counts.add(&format!("sys #{}, C{}, C{}, #{}", word >> 16 & 7, word >> 12 & 15, word >> 8 & 15, word >> 5 & 7), 1);
+                found.counts.add(
+                    &format!("sys #{}, C{}, C{}, #{}", word >> 16 & 7, word >> 12 & 15, word >> 8 & 15, word >> 5 & 7),
+                    1,
+                );
             }
         }
         if word & 0xfffffc00 == 0xb2501c00 {
@@ -237,7 +259,14 @@ fn scan_segment(read: &[u8], name: &str, in_scope: bool, (segment, va, fileoff, 
             let new = 0x9248dc00 | (word & 0x3ff);
             found.patches.push((offset, new));
             let (d, n) = (word & 31, word >> 5 & 31);
-            found.pointers.push(rewrite(name, segment, address, word, new, format!("orr x{d}, x{n}, #0xff000000000000 -> and x{d}, x{n}, #0xff00ffffffffffff")));
+            found.pointers.push(rewrite(
+                name,
+                segment,
+                address,
+                word,
+                new,
+                format!("orr x{d}, x{n}, #0xff000000000000 -> and x{d}, x{n}, #0xff00ffffffffffff"),
+            ));
             offset += 4;
             continue;
         }
@@ -250,12 +279,26 @@ fn scan_segment(read: &[u8], name: &str, in_scope: bool, (segment, va, fileoff, 
         if key == TPIDR_EL1 {
             let new = (word & 0xffe0001f) | TPIDR_EL0_FIELD;
             found.patches.push((offset, new));
-            found.rewrites.push(rewrite(name, segment, address, word, new, format!("{} x{}, TPIDR_EL1 -> TPIDR_EL0", if read_op { "mrs" } else { "msr" }, word & 31)));
+            found.rewrites.push(rewrite(
+                name,
+                segment,
+                address,
+                word,
+                new,
+                format!("{} x{}, TPIDR_EL1 -> TPIDR_EL0", if read_op { "mrs" } else { "msr" }, word & 31),
+            ));
         } else if key == MPIDR_EL1 && read_op {
             // ldr wN, [x18]: the vCPU index (kernel/hosted-fixup.py)
             let new = 0xb9400240 | (word & 31);
             found.patches.push((offset, new));
-            found.mpidr.push(rewrite(name, segment, address, word, new, format!("mrs x{}, MPIDR_EL1 -> ldr w{}, [x18]", word & 31, word & 31)));
+            found.mpidr.push(rewrite(
+                name,
+                segment,
+                address,
+                word,
+                new,
+                format!("mrs x{}, MPIDR_EL1 -> ldr w{}, [x18]", word & 31, word & 31),
+            ));
         } else if !EL0.contains(&key) && in_scope {
             found.counts.add(&format!("{}{}", if read_op { "mrs " } else { "msr " }, name_of(key)), 1);
         }
@@ -309,7 +352,11 @@ pub fn run(args: Args) -> Result<()> {
     // the other, as long as no two kexts share code and no rewrite falls on a load command (both are checked; the
     // loop runs instead when one fails, and for --x18, which reads each kext's rewritten code).
     let mut in_threads = !args.x18 && {
-        let mut ranges: Vec<(usize, usize)> = kexts.iter().flat_map(|(_, at, _)| exec_segments(&source, *at)).map(|(_, _, fileoff, filesize)| (fileoff, fileoff + filesize)).collect();
+        let mut ranges: Vec<(usize, usize)> = kexts
+            .iter()
+            .flat_map(|(_, at, _)| exec_segments(&source, *at))
+            .map(|(_, _, fileoff, filesize)| (fileoff, fileoff + filesize))
+            .collect();
         ranges.sort_unstable();
         ranges.windows(2).all(|w| w[0].1 <= w[1].0)
     };
@@ -372,7 +419,9 @@ pub fn run(args: Args) -> Result<()> {
     total_items.sort_by_key(|(_, n)| std::cmp::Reverse(*n)); // stable, as Python's sorted
     let mut by_kext: Vec<&(String, Counter)> = privileged.iter().collect();
     by_kext.sort_by(|a, b| a.0.cmp(&b.0));
-    let counts_value = |items: Vec<(&str, u64)>| Value::Dict(items.into_iter().map(|(k, n)| (k.to_string(), Value::from(n))).collect());
+    let counts_value = |items: Vec<(&str, u64)>| {
+        Value::Dict(items.into_iter().map(|(k, n)| (k.to_string(), Value::from(n))).collect())
+    };
 
     let mut report = Value::dict();
     report.set("kernelcache_sha256", oneios_common::sha256_hex(&source));

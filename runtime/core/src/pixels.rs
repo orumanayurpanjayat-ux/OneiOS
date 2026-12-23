@@ -188,9 +188,9 @@ pub fn half_to_srgb8() -> &'static [u8; 65536] {
 /// both slices hold.
 pub fn bgrx8_to_rgba16f(to: &mut [u8], from: &[u8]) {
     let t = srgb8_to_half();
-    for (out, px) in to.chunks_exact_mut(8).zip(from.chunks_exact(4)) {
+    for (out, px) in to.as_chunks_mut::<8>().0.iter_mut().zip(from.as_chunks::<4>().0) {
         let halves = [t[usize::from(px[2])], t[usize::from(px[1])], t[usize::from(px[0])], 0x3c00];
-        for (o, h) in out.chunks_exact_mut(2).zip(halves) {
+        for (o, h) in out.as_chunks_mut::<2>().0.iter_mut().zip(halves) {
             o.copy_from_slice(&h.to_le_bytes());
         }
     }
@@ -200,7 +200,7 @@ pub fn bgrx8_to_rgba16f(to: &mut [u8], from: &[u8]) {
 /// R,G,B,X (X written 0xff); as many pixels as both slices hold.
 pub fn rgba16f_to_8(to: &mut [u8], from: &[u8], rgb: bool) {
     let t = half_to_srgb8();
-    for (out, px) in to.chunks_exact_mut(4).zip(from.chunks_exact(8)) {
+    for (out, px) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<8>().0) {
         let c = |i: usize| t[usize::from(u16::from_le_bytes([px[2 * i], px[2 * i + 1]]))];
         let (r, g, b) = (c(0), c(1), c(2));
         out.copy_from_slice(&if rgb { [r, g, b, 0xff] } else { [b, g, r, 0xff] });

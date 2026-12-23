@@ -76,7 +76,11 @@ impl Capture {
             let read = unsafe { OwnedFd::from_raw_fd(ends[0]) };
             let (state, out) = (state.clone(), out.clone());
             let stream = if index == 0 { "out" } else { "err" };
-            threads.push(std::thread::Builder::new().name(format!("serve-{stream}")).spawn(move || reader(File::from(read), index, stream, &state, &out))?);
+            threads.push(
+                std::thread::Builder::new()
+                    .name(format!("serve-{stream}"))
+                    .spawn(move || reader(File::from(read), index, stream, &state, &out))?,
+            );
         }
         Ok(Capture { state, saved, threads, marks: 0 })
     }

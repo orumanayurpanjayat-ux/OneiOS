@@ -33,7 +33,8 @@ pub(crate) fn run(from: From, boot: &str, examples: usize) -> Result<()> {
     let boot = pick_boot(&source, boot)?;
     // one pass over the message for all checks
     let any = regex::RegexSet::new(CHECKS.iter().map(|(_, _, p)| *p))?;
-    let mut hits: Vec<Hit> = CHECKS.iter().map(|_| Hit { count: 0, first: f64::MAX, last: f64::MIN, examples: Vec::new() }).collect();
+    let mut hits: Vec<Hit> =
+        CHECKS.iter().map(|_| Hit { count: 0, first: f64::MAX, last: f64::MIN, examples: Vec::new() }).collect();
     let (mut seen, mut first, mut last) = (0u64, f64::MAX, f64::MIN);
     crate::visit(&source, false, |entry| {
         if boot.is_some_and(|b| b != entry.boot_uuid) {

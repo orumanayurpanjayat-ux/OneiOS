@@ -31,7 +31,10 @@ fn normal_token(token: &str, out: &mut String) {
             }
             out.push_str("0xN");
         } else if b.is_ascii_digit() {
-            while i < bytes.len() && (bytes[i].is_ascii_digit() || (bytes[i] == b'.' && bytes.get(i + 1).is_some_and(|c| c.is_ascii_digit()))) {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit()
+                    || (bytes[i] == b'.' && bytes.get(i + 1).is_some_and(|c| c.is_ascii_digit())))
+            {
                 i += 1;
             }
             out.push('N');
@@ -52,10 +55,15 @@ pub fn kind(src: Src, text: &str, words: usize) -> String {
         Src::Raw => "raw ".to_string(),
     };
     // Report lines whose words after the tag are a list that differs from line to line: the tag is the kind.
-    let words = [("oneios-cpu: ", 3), ("oneios-gpu-clients: ", 1), ("oneios-gpu-askers: ", 1), ("oneios-display-report: d+", 2)]
-        .iter()
-        .find(|(tag, _)| text.starts_with(tag))
-        .map_or(words, |(_, n)| (*n).min(words));
+    let words = [
+        ("oneios-cpu: ", 3),
+        ("oneios-gpu-clients: ", 1),
+        ("oneios-gpu-askers: ", 1),
+        ("oneios-display-report: d+", 2),
+    ]
+    .iter()
+    .find(|(tag, _)| text.starts_with(tag))
+    .map_or(words, |(_, n)| (*n).min(words));
     let mut last = String::new();
     let mut count = 0;
     for token in text.split_whitespace() {
@@ -91,7 +99,10 @@ fn kinds(log: &Log, words: usize) -> BTreeMap<String, (usize, usize)> {
 /// The kernel's boot arguments of the first boot: name -> value (`placed: ... boot-args "..."`).
 fn boot_args(log: &Log) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    let line = log.recs.iter().find(|r| matches!(r.src, Src::Host(_)) && r.text.starts_with("placed: ") && r.text.contains("boot-args \""));
+    let line = log
+        .recs
+        .iter()
+        .find(|r| matches!(r.src, Src::Host(_)) && r.text.starts_with("placed: ") && r.text.contains("boot-args \""));
     if let Some(r) = line {
         let args = r.text.split_once("boot-args \"").map_or("", |x| x.1);
         for arg in args.trim_end_matches('"').split_whitespace() {
@@ -108,7 +119,8 @@ pub fn report(a: &Log, b: &Log, words: usize, all: bool) -> String {
     let kb = kinds(b, words);
     let _ = writeln!(out, "A: {} ({} lines, {} records, {} kinds)", a.path, a.lines, a.recs.len(), ka.len());
     let _ = writeln!(out, "B: {} ({} lines, {} records, {} kinds)", b.path, b.lines, b.recs.len(), kb.len());
-    let _ = writeln!(out, "a kind: the source and the first {words} words of a record, numbers and addresses taken out");
+    let _ =
+        writeln!(out, "a kind: the source and the first {words} words of a record, numbers and addresses taken out");
 
     let (args_a, args_b) = (boot_args(a), boot_args(b));
     let _ = writeln!(out, "\n== boot arguments");
@@ -136,7 +148,10 @@ pub fn report(a: &Log, b: &Log, words: usize, all: bool) -> String {
         let _ = writeln!(out, "  the same ({} arguments)", args_a.len());
     }
 
-    let only = |out: &mut String, title: &str, mine: &BTreeMap<String, (usize, usize)>, other: &BTreeMap<String, (usize, usize)>| {
+    let only = |out: &mut String,
+                title: &str,
+                mine: &BTreeMap<String, (usize, usize)>,
+                other: &BTreeMap<String, (usize, usize)>| {
         let mut rows: Vec<(&String, &(usize, usize))> = mine.iter().filter(|(k, _)| !other.contains_key(*k)).collect();
         rows.sort_by_key(|(k, v)| (v.1, k.as_str()));
         let _ = writeln!(out, "\n== only in {title} ({} kinds)", rows.len());
@@ -158,7 +173,8 @@ pub fn report(a: &Log, b: &Log, words: usize, all: bool) -> String {
         .filter(|(_, va, vb)| va.0 != vb.0 && (all || va.0 >= 2 * vb.0 || vb.0 >= 2 * va.0))
         .collect();
     rows.sort_by_key(|(k, va, _)| (va.1, k.as_str()));
-    let rule = if all { "the counts differ" } else { "one count is twice the other or more; --all shows every difference" };
+    let rule =
+        if all { "the counts differ" } else { "one count is twice the other or more; --all shows every difference" };
     let _ = writeln!(out, "\n== in both ({rule}): {} kinds", rows.len());
     if !rows.is_empty() {
         let _ = writeln!(out, "  {:>6}  {:>6}  {:>6}  {:>6}  kind", "A", "B", "lineA", "lineB");

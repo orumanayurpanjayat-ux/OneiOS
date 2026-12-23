@@ -81,6 +81,8 @@ pub struct Packet {
 /// A QRTR datagram socket with its own port.
 pub struct Socket {
     fd: OwnedFd,
+    #[cfg(test)]
+    connected: bool,
     /// The local node (getsockname), where the control port is.
     pub node: u32,
     pub port: u32,
@@ -101,11 +103,27 @@ impl Socket {
         if unsafe { libc::getsockname(fd.as_raw_fd(), (&mut a as *mut SockaddrQrtr).cast(), &mut len) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Socket { fd, node: a.node, port: a.port })
+        Ok(Socket {
+            fd,
+            node: a.node,
+            port: a.port,
+            #[cfg(test)]
+            connected: false,
+        })
+    }
+
+    /// A connected datagram pair exercises the worker and QMI framing without a phone.
+    #[cfg(test)]
+    pub(super) fn test_pair() -> io::Result<(Self, std::os::unix::net::UnixDatagram)> {
+        let (fd, peer) = std::os::unix::net::UnixDatagram::pair()?;
+        Ok((Self { fd: fd.into(), node: 0, port: 0, connected: true }, peer))
     }
 
     pub fn send(&self, node: u32, port: u32, data: &[u8]) -> io::Result<()> {
         let a = SockaddrQrtr { family: AF_QIPCRTR as u16, node, port };
+        let len = std::mem::size_of::<SockaddrQrtr>() as libc::socklen_t;
+        #[cfg(test)]
+        let len = if self.connected { 0 } else { len };
         // SAFETY: data and a outlive the call.
         let n = unsafe {
             libc::sendto(
@@ -114,7 +132,7 @@ impl Socket {
                 data.len(),
                 0,
                 (&a as *const SockaddrQrtr).cast(),
-                std::mem::size_of::<SockaddrQrtr>() as libc::socklen_t,
+                len,
             )
         };
         if n < 0 {

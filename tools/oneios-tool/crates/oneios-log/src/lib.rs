@@ -1,12 +1,18 @@
 //! oneios-tool log: read an xnuhost session log (`/data/local/tmp/oneios/session/xnuhost.log`, the formats of
 //! `runtime/core/src/log.rs` (xh-core) and of the hosted kernel's report lines).
 
+pub mod app_summary;
+pub mod attest;
+pub mod bundle;
 pub mod diff;
+pub mod mem;
 pub mod parse;
+pub mod redact;
 pub mod reports;
 pub mod stacks;
 pub mod summary;
 pub mod table;
+pub mod telemetry;
 pub mod timeline;
 
 use anyhow::{anyhow, bail, Result};
@@ -26,7 +32,11 @@ usage: oneios-tool log stacks LOG [--proc NAME] [--thread 0xT] [--slide HEX] [--
        oneios-tool log cpu LOG [--json | --csv]
        oneios-tool log display LOG [--json | --csv]
        oneios-tool log perf LOG [--json | --csv]
+       oneios-tool log thermal LOG [--json | --csv]
        oneios-tool log pen LOG [--json | --csv]
+       oneios-tool log mem LOG [--json | --csv]
+       oneios-tool log redact IN... [--out DIR] [--check]
+       oneios-tool log bundle [--stage DIR] [--include ID] [--report FILE] [--no-redact] [--max-bytes B] [--out FILE]
 
 LOG is an xnuhost session log (xnuhost.log). A line cut by another writer is split into its records; a cut
 record gives the fields it still has.
@@ -47,8 +57,33 @@ record gives the fields it still has.
             boot's last S seconds. The stages are always the whole boot's
   diff      the kinds of lines one log has and the other does not, with counts and first lines
   gpu, cpu, display, perf   tables over time from the periodic report lines (--json, --csv for machines)
+  thermal   the thermal bridge's tables: the level changes (level, was, by rule, the readings), the host's cap steps
+            (step, level, the vCPUs' mask), the load line (host CPU/sys/user/irq, swap, xnuhost, battery and case,
+            charging current), the clocks line per policy, and a summary of the levels' spans with the bounce count
+            (A -> B -> A under 150 s: a level riding its threshold, a cap toggle each at the case's SLEEPING edge)
   pen       the S Pen's path stage by stage (host device, guest device, transport, HID service, backboardd, events),
-            the lines that end it early, each time in range and the guest's pen counts (docs/hardware.md 7f)";
+            the lines that end it early, each time in range and the guest's pen counts (docs/hardware.md 7f)
+  mem       the guest's RAM over time: oneios-mem (free, active, inactive, speculative, wired, the compressor and
+            what it holds, file-backed, anonymous, purgeable, memorystatus available), oneios-wired (GPU own and
+            imported, IOKIT, IOSurface, MLOCK, PTE, ZONE, the kernel's fixed part, other) and each Metal process's
+            GPU memory (oneios-gpu-clients own+imported with its GM/GH rows: pools, converted images, heaps,
+            textures, shared buffers); the notes name the sample with the least memorystatus available and what
+            held the RAM then
+  redact    rewrite one or more logs or whole pulled bundles for a public issue: every known identifier (IMEI,
+            ICCID, MAC, UDID, ECID, serial, MLB, MEID, IMSI, email, public IPv4, E.164 phone number, and any value
+            a known identity key such as SerialNumber introduces) becomes a stable placeholder ([imei:1]; the same
+            original always the same token, so a redacted bundle stays cross-referenceable). .log, .txt and
+            extensionless files are redacted, anything else is copied verbatim and named in the folder's
+            redaction-manifest.txt (counts only, never values). --check rescans the output and exits non-zero with
+            file:line for anything that survived. Redaction is pattern- and context-based: it is not a
+            cryptographic guarantee
+  bundle    collect a stage's logs (default: the session's log, the five newest earlier sessions', the update
+            logs, ioslog, switch, return, display, the watchdog feeder, usb), redact them with one engine (the
+            same original is the same token across the whole bundle), run the redact --check over every member
+            before it is packed, and write one zip: one file per log under its usual name, report.md when
+            --report gave a draft (cut at 32 KiB), redaction-manifest.txt and summary.txt (the per-log bytes and
+            the session log's log summary). --max-bytes (default 64 MiB) refuses instead of truncating. This is
+            also serve's log-bundle request, which the OneOS app calls";
 
 /// `oneios-tool log`'s subcommands (clap). Every subcommand takes the same options, as before clap: one that a
 /// subcommand has no use for is read and ignored.
@@ -72,8 +107,16 @@ pub enum Command {
     Display(Opts),
     /// The performance report lines as tables over time
     Perf(Opts),
+    /// The thermal bridge's level changes, cap steps and load lines as tables over time
+    Thermal(Opts),
     /// The S Pen's path stage by stage, its times in range and the guest's counts
     Pen(Opts),
+    /// The guest's RAM over time: memory, wired owners, GPU memory by process, and what held the RAM at the least available
+    Mem(Opts),
+    /// A log bundle rewritten for a public issue: identifiers become stable placeholders (--check rescans)
+    Redact(RedactArgs),
+    /// A stage's logs collected, redacted and packed into one zip for a report
+    Bundle(bundle::Args),
 }
 
 #[derive(clap::Args, Debug)]
@@ -126,6 +169,19 @@ pub struct Opts {
     /// The tables as CSV
     #[arg(long, overrides_with = "json")]
     csv: bool,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct RedactArgs {
+    /// The logs or bundle folders to redact (walked recursively)
+    #[arg(value_name = "IN")]
+    inputs: Vec<PathBuf>,
+    /// The folder the redacted tree and its manifest are written to
+    #[arg(long, value_name = "DIR", default_value = "redacted")]
+    out: PathBuf,
+    /// Rescan the output and exit non-zero with file:line when a known identifier survived
+    #[arg(long)]
+    check: bool,
 }
 
 #[derive(clap::Parser)]
@@ -191,7 +247,9 @@ struct Args {
 /// `--since` and `--last` as a window.
 fn window(since: Option<&str>, last: Option<f64>) -> Result<summary::Window> {
     let mut w = match since {
-        Some(text) => summary::Window::parse_since(text).ok_or_else(|| anyhow!("--since takes seconds (4900) or seconds after the boot's start (+120): {text:?}"))?,
+        Some(text) => summary::Window::parse_since(text).ok_or_else(|| {
+            anyhow!("--since takes seconds (4900) or seconds after the boot's start (+120): {text:?}")
+        })?,
         None => summary::Window::default(),
     };
     if let Some(s) = last {
@@ -205,7 +263,8 @@ fn window(since: Option<&str>, last: Option<f64>) -> Result<summary::Window> {
 
 fn options(o: Opts, loc: &mut Locate) -> Result<Args> {
     let hex = |text: &str| {
-        u64::from_str_radix(text.trim_start_matches("0x").trim_start_matches("0X"), 16).map_err(|_| anyhow!("not a hex number: {text:?}"))
+        u64::from_str_radix(text.trim_start_matches("0x").trim_start_matches("0X"), 16)
+            .map_err(|_| anyhow!("not a hex number: {text:?}"))
     };
     if o.dsc.is_some() {
         loc.dsc = o.dsc;
@@ -231,14 +290,21 @@ fn options(o: Opts, loc: &mut Locate) -> Result<Args> {
         words: o.words,
         all: o.all,
         window: window(o.since.as_deref(), o.last)?,
-        format: if o.csv { Format::Csv } else if o.json { Format::Json } else { Format::Text },
+        format: if o.csv {
+            Format::Csv
+        } else if o.json {
+            Format::Json
+        } else {
+            Format::Text
+        },
     })
 }
 
 /// The command's whole output for a command line (the tests call this).
 pub fn run_inner(args: &[String], loc: Locate, err: &mut dyn Write) -> Result<String> {
-    let parsed = <Standalone as clap::Parser>::try_parse_from(std::iter::once("log".to_string()).chain(args.iter().cloned()))
-        .map_err(|e| anyhow!("{}", e.to_string().trim_end()))?;
+    let parsed =
+        <Standalone as clap::Parser>::try_parse_from(std::iter::once("log".to_string()).chain(args.iter().cloned()))
+            .map_err(|e| anyhow!("{}", e.to_string().trim_end()))?;
     run_command(parsed.command, loc, err)
 }
 
@@ -252,6 +318,8 @@ fn kernel_panics(path: &Path, loc: &oneios_ksym::Locate, err: &mut dyn Write) ->
 /// The command's whole output.
 fn run_command(command: Command, mut loc: Locate, err: &mut dyn Write) -> Result<String> {
     let (command, opts) = match command {
+        Command::Redact(a) => return redact::run(&a.inputs, &a.out, a.check, err),
+        Command::Bundle(a) => return bundle::cli(&a),
         Command::Stacks(o) => ("stacks", o),
         Command::Panic(o) => ("panic", o),
         Command::Timeline(o) => ("timeline", o),
@@ -261,7 +329,9 @@ fn run_command(command: Command, mut loc: Locate, err: &mut dyn Write) -> Result
         Command::Cpu(o) => ("cpu", o),
         Command::Display(o) => ("display", o),
         Command::Perf(o) => ("perf", o),
+        Command::Thermal(o) => ("thermal", o),
         Command::Pen(o) => ("pen", o),
+        Command::Mem(o) => ("mem", o),
     };
     let a = options(opts, &mut loc)?;
     let wanted = if command == "diff" { 2 } else { 1 };
@@ -283,7 +353,8 @@ fn run_command(command: Command, mut loc: Locate, err: &mut dyn Write) -> Result
                     }
                 }
             };
-            let o = stacks::Options { proc_name: a.proc_name, thread: a.thread, slide: a.slide, summary_only: a.summary };
+            let o =
+                stacks::Options { proc_name: a.proc_name, thread: a.thread, slide: a.slide, summary_only: a.summary };
             let mut text = stacks::report(&log, index.as_ref(), &o);
             if !a.no_sym {
                 if let Some(panics) = kernel_panics(&a.paths[0], &a.kernel, err)? {
@@ -298,18 +369,30 @@ fn run_command(command: Command, mut loc: Locate, err: &mut dyn Write) -> Result
             None => Ok(format!("{}: no kernel panic (no `panic(cpu N caller 0x...)` line)\n", a.paths[0].display())),
         },
         "timeline" => Ok(timeline::report(&load(&a.paths[0])?)),
-        "summary" => Ok(summary::report(&load(&a.paths[0])?, a.window, a.all)),
+        "summary" => match a.format {
+            Format::Json => {
+                let bytes = std::fs::read(&a.paths[0]).map_err(|e| anyhow!("{}: {e}", a.paths[0].display()))?;
+                let text = String::from_utf8_lossy(&bytes);
+                let s = app_summary::summarize(text.lines(), true);
+                let mut out = serde_json::to_string_pretty(&s.to_json())?;
+                out.push('\n');
+                Ok(out)
+            }
+            _ => Ok(summary::report(&load(&a.paths[0])?, a.window, a.all)),
+        },
         "diff" => {
             let (first, second) = rayon::join(|| load(&a.paths[0]), || load(&a.paths[1]));
             Ok(diff::report(&first?, &second?, a.words, a.all))
         }
-        "gpu" | "cpu" | "display" | "perf" | "pen" => {
+        "gpu" | "cpu" | "display" | "perf" | "thermal" | "pen" | "mem" => {
             let log = load(&a.paths[0])?;
             let (tables, notes) = match command {
                 "gpu" => reports::gpu(&log),
                 "cpu" => reports::cpu(&log),
                 "display" => reports::display(&log),
                 "pen" => reports::pen(&log),
+                "thermal" => reports::thermal(&log),
+                "mem" => mem::mem(&log),
                 _ => reports::perf(&log),
             };
             Ok(table::render(&tables, &notes, a.format))

@@ -4,14 +4,14 @@
 # The task stub and the test kernel are bare-metal programs (aarch64-unknown-none): their own workspaces, excluded here.
 [workspace]
 resolver = "2"
-members = ["core", "abi", "loader", "bridges", "bridges/camera", "bridges/encoder", "display", "switches", "xnuhost", "xnuhost/drm2kgsl", "package"]
+members = ["core", "abi", "loader", "bridges", "bridges/camera", "bridges/cell", "bridges/cell/parse", "bridges/encoder", "bridges/hal", "display", "gunyah", "native/bridge", "switches", "xnuhost", "xnuhost/drm2kgsl", "package"]
 exclude = ["xnuhost/stub", "xnuhost/testkernel"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 libc = "0.2"
@@ -20,6 +20,8 @@ xnuhost-abi = { path = "abi" }
 xnuloader = { path = "loader" }
 onebridges = { path = "bridges" }
 onecamera = { path = "bridges/camera" }
+onehal = { path = "bridges/hal" }
+onecell = { path = "bridges/cell" }
 oneencoder = { path = "bridges/encoder" }
 oneios-display = { path = "display" }
 drm2kgsl-sys = { path = "xnuhost/drm2kgsl" }

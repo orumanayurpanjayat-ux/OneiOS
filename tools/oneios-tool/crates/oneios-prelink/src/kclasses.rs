@@ -63,7 +63,9 @@ pub fn name_counts(native: &Image) -> Result<HashMap<String, u32>> {
 
 fn identifier(name: &str) -> bool {
     let b = name.as_bytes();
-    !b.is_empty() && (b[0].is_ascii_alphabetic() || b[0] == b'_') && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    !b.is_empty()
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -80,7 +82,8 @@ pub fn run(args: Args) -> Result<()> {
     known.extend(records::pairs(&reviewed, "data")?);
     let word = |address: u64| -> Result<u32> { Ok(u32_at(&raw, cache.offset_of(address, 4)?)) };
     // metaclass object -> (name, parent metaclass object); function -> the metaclass object it returns
-    let (mut classes, mut getters): (BTreeMap<u64, (String, Option<u64>)>, HashMap<u64, u64>) = (BTreeMap::new(), HashMap::new());
+    let (mut classes, mut getters): (BTreeMap<u64, (String, Option<u64>)>, HashMap<u64, u64>) =
+        (BTreeMap::new(), HashMap::new());
     for segment in &kernel.segments {
         if segment.name != "__TEXT_EXEC" || segment.filesize == 0 {
             continue;
@@ -133,7 +136,8 @@ pub fn run(args: Args) -> Result<()> {
             }
         }
     }
-    let data_const: Vec<(u64, u64)> = kernel.segments.iter().filter(|s| s.name == "__DATA_CONST").map(|s| (s.va, s.va + s.size)).collect();
+    let data_const: Vec<(u64, u64)> =
+        kernel.segments.iter().filter(|s| s.name == "__DATA_CONST").map(|s| (s.va, s.va + s.size)).collect();
     let inside = |a: u64| data_const.iter().any(|(b, e)| *b <= a && a < *e);
     let (mut pointing, mut slot7): (HashMap<u64, Vec<u64>>, HashMap<u64, Vec<u64>>) = (HashMap::new(), HashMap::new());
     for (site, fix) in &fixups {
@@ -174,22 +178,42 @@ pub fn run(args: Args) -> Result<()> {
     };
     for (meta, (name, parent)) in &classes {
         let prefix = format!("__ZN{}{name}", name.len());
-        add(*meta, format!("{prefix}10gMetaClassE"), format!("the static initializer registers this object as \"{name}\""));
+        add(
+            *meta,
+            format!("{prefix}10gMetaClassE"),
+            format!("the static initializer registers this object as \"{name}\""),
+        );
         let sites = pointing.get(meta).map_or(&[][..], Vec::as_slice);
         for site in sites {
             if let (Some(parent), Some(after)) = (parent, fixups.get(&(site + 8))) {
                 if after.target == *parent {
-                    add(*site, format!("{prefix}9metaClassE"), format!("points at {name}'s metaclass object, followed by a pointer to its parent's"));
-                    add(site + 8, format!("{prefix}10superClassE"), format!("the pointer after {name}::metaClass, at its parent's metaclass object"));
+                    add(
+                        *site,
+                        format!("{prefix}9metaClassE"),
+                        format!("points at {name}'s metaclass object, followed by a pointer to its parent's"),
+                    );
+                    add(
+                        site + 8,
+                        format!("{prefix}10superClassE"),
+                        format!("the pointer after {name}::metaClass, at its parent's metaclass object"),
+                    );
                 }
             }
         }
         for site in sites {
             // Any other constant pointer to the object has the value of X::metaClass: right for every read.
-            add(*site, format!("{prefix}9metaClassE"), format!("a constant pointer to {name}'s metaclass object: the value of {name}::metaClass"));
+            add(
+                *site,
+                format!("{prefix}9metaClassE"),
+                format!("a constant pointer to {name}'s metaclass object: the value of {name}::metaClass"),
+            );
         }
         if let Some(tables) = slot7.get(meta).filter(|t| t.len() == 1) {
-            add(tables[0], format!("__ZTV{}", &prefix[4..]), format!("slot 7 is the function that returns {name}'s metaclass object"));
+            add(
+                tables[0],
+                format!("__ZTV{}", &prefix[4..]),
+                format!("slot 7 is the function that returns {name}'s metaclass object"),
+            );
         }
     }
     let mut kinds: IndexMap<String, i128> = IndexMap::new();

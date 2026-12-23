@@ -62,7 +62,9 @@ impl Known {
     fn read(lead: &Lead) -> Result<Known> {
         let mut known = Known::default();
         for (kind, prefix) in [("functions", ""), ("data", "data:")] {
-            for (address, pair) in lead.map.get(kind).and_then(Value::as_dict).with_context(|| format!("match.map.json: no {kind}"))? {
+            for (address, pair) in
+                lead.map.get(kind).and_then(Value::as_dict).with_context(|| format!("match.map.json: no {kind}"))?
+            {
                 let address = crate::image::unhex(address)?;
                 match pair.get("name").and_then(Value::as_str) {
                     Some(name) => known.set(address, name, format!("{prefix}{}", text(pair, "how")?)),
@@ -99,7 +101,8 @@ struct Native {
 
 impl Native {
     fn read(lead: &Lead) -> Result<Native> {
-        let keep = |rows: Vec<(u64, String, String)>| rows.into_iter().filter(|(_, _, name)| !name.ends_with(".original"));
+        let keep =
+            |rows: Vec<(u64, String, String)>| rows.into_iter().filter(|(_, _, name)| !name.ends_with(".original"));
         let exported: BTreeSet<String> = keep(lead.nm(&["-g", "--defined-only"])?).map(|(_, _, name)| name).collect();
         let (mut at, mut by_addr) = (HashMap::new(), HashMap::<u64, Vec<String>>::new());
         for (address, _, name) in keep(lead.nm(&["-n"])?) {
@@ -121,7 +124,14 @@ impl Native {
 }
 
 /// One kext's import slots of one section: each slot's target in the kernel, or None.
-fn slots(raw: &[u8], kext: &Image, base: u64, kernel_ranges: &[(u64, u64)], va: u64, size: u64) -> Result<Vec<Option<u64>>> {
+fn slots(
+    raw: &[u8],
+    kext: &Image,
+    base: u64,
+    kernel_ranges: &[(u64, u64)],
+    va: u64,
+    size: u64,
+) -> Result<Vec<Option<u64>>> {
     (0..size / 8)
         .map(|i| {
             let target = base + (u64_at(raw, kext.offset_of(va + 8 * i, 8)?) & 0x3fff_ffff);
@@ -149,7 +159,14 @@ struct Walk {
 }
 
 impl Walk {
-    fn section(&mut self, known: &Known, native: &Native, ident: &str, section: &str, slots: &[Option<u64>]) -> Result<()> {
+    fn section(
+        &mut self,
+        known: &Known,
+        native: &Native,
+        ident: &str,
+        section: &str,
+        slots: &[Option<u64>],
+    ) -> Result<()> {
         // (the script compared such a pair's missing name with a name, and stopped with a TypeError)
         if let Some(target) = slots.iter().flatten().find(|t| known.unnamed.contains(t)) {
             anyhow::bail!("{ident} {section}: the import slot's target {target:#x} is paired without a name");
@@ -162,14 +179,27 @@ impl Walk {
             let in_order = native.aliases(a).iter().any(|x| native.aliases(b).iter().any(|y| x < y));
             if !in_order && slots[i] != slots[j] {
                 let how = |k: usize| slots[k].and_then(|t| known.how_of.get(&t).cloned());
-                self.violations.push((ident.to_string(), section.to_string(), a.clone(), b.clone(), how(i), how(j), slots[i].unwrap(), slots[j].unwrap()));
+                self.violations.push((
+                    ident.to_string(),
+                    section.to_string(),
+                    a.clone(),
+                    b.clone(),
+                    how(i),
+                    how(j),
+                    slots[i].unwrap(),
+                    slots[j].unwrap(),
+                ));
             }
         }
         for (i, target) in slots.iter().enumerate() {
             let Some(target) = target.filter(|t| !known.name_of.contains_key(t)) else { continue };
             let lower = (0..i).rev().find_map(name_at).map_or("", String::as_str);
             let upper = (i + 1..slots.len()).find_map(name_at).map_or(TOP, String::as_str);
-            let entry = self.bounds.entry(target).or_insert_with(|| Bounds { lower: String::new(), upper: TOP.to_string(), kexts: Vec::new() });
+            let entry = self.bounds.entry(target).or_insert_with(|| Bounds {
+                lower: String::new(),
+                upper: TOP.to_string(),
+                kexts: Vec::new(),
+            });
             if lower > entry.lower.as_str() {
                 entry.lower = lower.to_string();
             }
@@ -223,11 +253,17 @@ pub fn run(args: Args) -> Result<()> {
     let mut starts = kernel.function_starts()?;
     starts.sort_unstable();
     let start_set: HashSet<u64> = starts.iter().copied().collect();
-    let kernel_ranges: Vec<(u64, u64)> = kernel.segments.iter().filter(|s| s.size != 0).map(|s| (s.va, s.va + s.size)).collect();
+    let kernel_ranges: Vec<(u64, u64)> =
+        kernel.segments.iter().filter(|s| s.size != 0).map(|s| (s.va, s.va + s.size)).collect();
     let known = Known::read(&lead)?;
     let mut taken: HashSet<String> = known.name_of.values().cloned().collect();
     let native = Native::read(&lead)?;
-    let mut paired_starts: Vec<u64> = known.name_of.iter().filter(|(a, name)| start_set.contains(a) && native.at.contains_key(*name)).map(|(a, _)| *a).collect();
+    let mut paired_starts: Vec<u64> = known
+        .name_of
+        .iter()
+        .filter(|(a, name)| start_set.contains(a) && native.at.contains_key(*name))
+        .map(|(a, _)| *a)
+        .collect();
     paired_starts.sort_unstable();
     let window = Window { known: &known, native: &native, starts: &starts, paired_starts };
 
@@ -240,14 +276,24 @@ pub fn run(args: Args) -> Result<()> {
         }
         let kext = Image::new(&raw, fileoff as usize)?;
         for sect in kext.sections.iter().filter(|s| (s.name == "__auth_got" || s.name == "__got") && s.size != 0) {
-            walk.section(&known, &native, ident, &sect.name, &slots(&raw, &kext, cache.base, &kernel_ranges, sect.va, sect.size)?)?;
+            walk.section(
+                &known,
+                &native,
+                ident,
+                &sect.name,
+                &slots(&raw, &kext, cache.base, &kernel_ranges, sect.va, sect.size)?,
+            )?;
         }
     }
 
     println!("order of known names: {} adjacent pairs checked, {} out of order", walk.checked, walk.violations.len());
     let or_none = |how: &Option<String>| how.clone().unwrap_or_else(|| "None".to_string());
     for (ident, section, a, b, how_a, how_b, at_a, at_b) in &walk.violations {
-        println!("  SUSPECT in {ident} {section}: {a} ({}, {at_a:#x}) before {b} ({}, {at_b:#x})", or_none(how_a), or_none(how_b));
+        println!(
+            "  SUSPECT in {ident} {section}: {a} ({}, {at_a:#x}) before {b} ({}, {at_b:#x})",
+            or_none(how_a),
+            or_none(how_b)
+        );
     }
     let (mut unique, mut added) = (0, 0);
     for (&t, Bounds { lower, upper, kexts }) in &walk.bounds {
@@ -256,7 +302,9 @@ pub fn run(args: Args) -> Result<()> {
         let mut candidates: Vec<&String> = native.exported[lo..hi].iter().filter(|n| !taken.contains(*n)).collect();
         let is_function = start_set.contains(&t);
         let near = if is_function { window.around(t) } else { None };
-        let narrowed: Vec<&String> = near.map_or(Vec::new(), |(a, b, ..)| candidates.iter().copied().filter(|n| native.at.get(*n).is_some_and(|at| a < *at && *at < b)).collect());
+        let narrowed: Vec<&String> = near.map_or(Vec::new(), |(a, b, ..)| {
+            candidates.iter().copied().filter(|n| native.at.get(*n).is_some_and(|at| a < *at && *at < b)).collect()
+        });
         let mut how = String::new();
         if candidates.len() != 1 && narrowed.len() == 1 {
             candidates = narrowed;
@@ -266,13 +314,19 @@ pub fn run(args: Args) -> Result<()> {
         unique += (candidates.len() == 1) as u64;
         if !args.add || candidates.len() <= 6 {
             let names: Vec<&str> = candidates.iter().map(|n| n.as_str()).collect();
-            let shown = if candidates.len() <= 6 { names.join(", ") } else { format!("{} candidates", candidates.len()) };
-            println!("{t:#x} {} {:3} kexts  ({lower} .. {upper}): {shown}", if is_function { "fn  " } else { "data" }, kexts.len());
+            let shown =
+                if candidates.len() <= 6 { names.join(", ") } else { format!("{} candidates", candidates.len()) };
+            println!(
+                "{t:#x} {} {:3} kexts  ({lower} .. {upper}): {shown}",
+                if is_function { "fn  " } else { "data" },
+                kexts.len()
+            );
         }
         if args.add && candidates.len() == 1 && is_function && !lower.is_empty() && upper != TOP {
             let candidate = candidates[0].clone();
             let size = starts[starts.partition_point(|s| *s < t) + 1] - t;
-            let importers: Vec<&str> = kexts.iter().map(String::as_str).collect::<BTreeSet<_>>().into_iter().take(6).collect();
+            let importers: Vec<&str> =
+                kexts.iter().map(String::as_str).collect::<BTreeSet<_>>().into_iter().take(6).collect();
             let evidence = format!(
                 "By the order of the kexts' import tables (__auth_got is in the alphabetical order of the imported symbols): in the {} kext(s) that import this function ({}) its slot lies between the slots of {lower} and {upper}, and {candidate} is the only exported kernel function between those names that no other original function is paired with.{how}",
                 kexts.len(),

@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 13 Dec 2026 19:44:17 +0530
+Subject: [PATCH] OneiOS: set rasterization-order blend flag on dynamic
+ [[color(n)]] pipelines (rt 0030)
+
+Keep the upstream own-input subpass contract. Also enable raster order on
+devices with dynamic feedback and apply it to dynamic color fetch pipelines.
+
+Rebased onto iDroid 225b97ce: on Mali every pipeline of an ordered subpass takes the flag.
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 482628563af98947c78298b6a50b0afc56a3c09a..9bb9be65b51c3dedbcb50318dd930da8e81acf11 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -256,13 +256,13 @@ const _: () = {
+ /// `[[color(n)]]` read (Metal's programmable blending) in place through an input attachment sees
+ /// the colour writes of earlier primitives of its own draw at its pixel, as Metal orders it.
+ /// Device creation enables it, with its colour feature (`rasterizationOrderColorAttachmentAccess`)
+-/// and never its depth and stencil ones, where the device lacks the attachment feedback loop
+-/// (`Capabilities::feedback_loop`), lists it and reports that feature, and not otherwise
+-/// (`Capabilities::raster_order`): the own inputs subpass of a render pass object, which reads a
+-/// pass's colours as its input attachments, takes its colour flag, and so do that subpass's
+-/// pipelines that read input attachments, and no other pipeline. A device without it orders such
+-/// a read after earlier draws alone (`PrecisionNote::UnorderedFetchWithinDraw`, on every such
+-/// read).
++/// and never its depth and stencil ones, where the device lacks coherent tile-image reads, lists it
++/// and reports that feature, and not otherwise (`Capabilities::raster_order`): the own inputs
++/// subpass of a render pass object, which reads a pass's colours as its input attachments, takes
++/// its colour flag, and so do that subpass's pipelines that read input attachments and dynamic
++/// rendering pipelines that fetch a colour attachment, and no other pipeline. A device without it
++/// orders such a read after earlier draws alone (`PrecisionNote::UnorderedFetchWithinDraw`, on
++/// every such read).
+ pub const RASTER_ORDER_EXTENSIONS: &[&CStr] =
+     &[ash::ext::rasterization_order_attachment_access::NAME];
+ 
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 9c0c7d8b74f9ecc714a2155a6b944a25eec6c17b..cddded91202e6af78c02a2f0daa3de4ab003e80b 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3913,29 +3913,18 @@ impl RenderCompiled {
+         // Against the render pass object of its formats where the device renders through them, else
+         // for dynamic rendering of its formats.
+         let (pass, reads_inputs) = self.form(inputs);
++        // Only a pipeline reading inputs takes an ordered subpass's flag, except on Mali, where
++        // every one does (`Core::raster_order_all`) and the encoder records no in-pass barrier.
++        // Dynamic framebuffer fetch needs the same ordering on a color target.
++        blend = blend.flags(color_blend_flags(
++            core.raster_order,
++            (reads_inputs || core.raster_order_all) && pass.is_some_and(|p| p.ordered),
++            pass.is_none(),
++            !self.draws.fetched.is_empty(),
++            fixed.colors.iter().any(|&f| f != vk::Format::UNDEFINED),
++        ));
+         info = match pass {
+-            Some(pass) => {
+-                // A pipeline that reads input attachments, in a subpass that orders their reads
+-                // within a draw (`render_pass::Object::ordered`), takes the blend flag that orders
+-                // its reads after the colour writes of every earlier fragment at its pixel, its own
+-                // draw's included. Any other takes none, in an ordered subpass too: the flag needs
+-                // the subpass's flag (`VUID-VkGraphicsPipelineCreateInfo-renderPass-09527`), the
+-                // feature
+-                // (`VUID-VkPipelineColorBlendStateCreateInfo-rasterizationOrderColorAttachmentAccess-06465`)
+-                // and a render pass object (`VUID-VkGraphicsPipelineCreateInfo-flags-06482`), but
+-                // the subpass's flag needs no pipeline's (the subpass "supports pipelines created
+-                // with" it); and the second scope of the flag's dependency is the input attachment
+-                // reads of its own pipeline's fragments, so a pipeline that reads none gains
+-                // nothing by it. Where the device asks for it on every pipeline of an ordered
+-                // subpass (`Core::raster_order_all`, Mali), the encoder records no in-pass barrier
+-                // after a draw that reads nothing.
+-                if pass.ordered && (reads_inputs || self.core.raster_order_all) {
+-                    blend = blend.flags(
+-                        vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
+-                    );
+-                }
+-                info.render_pass(pass.handle()).subpass(pass.subpass())
+-            }
++            Some(pass) => info.render_pass(pass.handle()).subpass(pass.subpass()),
+             None => info.push_next(&mut rendering),
+         };
+         let mut info = info
+@@ -4843,6 +4832,62 @@ impl crate::kept::Handle for RenderPipelineState {
+         Arc::as_ptr(&object.inner) as *const () as usize
+     }
+ }
++/// The `VkPipelineColorBlendStateCreateFlags` of a render pipeline:
++/// `RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT` when the device enabled
++/// `VK_EXT_rasterization_order_attachment_access` (`raster_order`) and either the pipeline targets
++/// a pipeline reading an ordered subpass (`inputs_pass`) or dynamic rendering (`dynamic_rendering`) with a
++/// fragment function that fetches `[[color(n)]]` (`fetches_color`) and at least one color
++/// attachment (`has_color_attachments`); empty otherwise.
++pub(crate) fn color_blend_flags(
++    raster_order: bool,
++    inputs_pass: bool,
++    dynamic_rendering: bool,
++    fetches_color: bool,
++    has_color_attachments: bool,
++) -> vk::PipelineColorBlendStateCreateFlags {
++    match raster_order
++        && (inputs_pass || (dynamic_rendering && fetches_color && has_color_attachments))
++    {
++        true => vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
++        false => vk::PipelineColorBlendStateCreateFlags::empty(),
++    }
++}
++
++#[cfg(test)]
++mod blend_flag_tests {
++    use super::color_blend_flags;
++    use ash::vk;
++
++    #[test]
++    fn rasterization_order_color_blend_flag_applies_to_inputs_and_dynamic_color_fetch() {
++        for raster_order in [false, true] {
++            for inputs_pass in [false, true] {
++                for dynamic_rendering in [false, true] {
++                    for fetches_color in [false, true] {
++                        for has_color in [false, true] {
++                            let got = color_blend_flags(
++                                raster_order,
++                                inputs_pass,
++                                dynamic_rendering,
++                                fetches_color,
++                                has_color,
++                            );
++                            let expected = if raster_order
++                                && (inputs_pass
++                                    || (dynamic_rendering && fetches_color && has_color))
++                            {
++                                vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT
++                            } else {
++                                vk::PipelineColorBlendStateCreateFlags::empty()
++                            };
++                            assert_eq!(got.as_raw(), expected.as_raw());
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
+
+ /// Returns whether the vertex stage uses none of the pass's encode-time slot overrides (`words`,
+ /// storage `aliases`, or `chroma` 4:2:2 / two-plane lowering), allowing a `bare` fallback to

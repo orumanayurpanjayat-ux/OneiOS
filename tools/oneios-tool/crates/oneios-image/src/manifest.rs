@@ -16,6 +16,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const SET_NAME: &str = "oneios-image";
 
+/// Mutable session configuration paths that are exempt from image verification (`verify_dir`, `verify_archive`,
+/// `phone image-check`): editing or omitting them must never make an image set fail verification or become unbootable.
+/// `make_manifest` still records `overlay/userland/xnuhost.conf` when present on disk so OneOS app `<= 0.5.104`
+/// (`oneios_root.sh` `manifest_refile`) can edit switches without failing (issue #109), while image-root
+/// `xnuhost.conf` stays excluded from `manifest.json`.
+pub fn is_session_config(rel: &str) -> bool {
+    matches!(rel, "xnuhost.conf" | "overlay/userland/xnuhost.conf")
+}
+
 /// `set_files(setdir)`: every file below the folder except manifest.json, sorted. As `os.walk` sees them: a link
 /// to a folder is neither listed nor followed, a folder that cannot be read is skipped.
 pub fn set_files(setdir: &str) -> Result<Vec<String>, Fail> {
@@ -26,8 +35,9 @@ pub fn set_files(setdir: &str) -> Result<Vec<String>, Fail> {
         for e in entries {
             let Ok(e) = e else { break };
             let name = e.file_name();
-            let name = String::from_utf8(name.as_bytes().to_vec())
-                .map_err(|e| crash!("{setdir}: the file name {} is not UTF-8", py::repr_str(&String::from_utf8_lossy(e.as_bytes()))))?;
+            let name = String::from_utf8(name.as_bytes().to_vec()).map_err(|e| {
+                crash!("{setdir}: the file name {} is not UTF-8", py::repr_str(&String::from_utf8_lossy(e.as_bytes())))
+            })?;
             let rel = py::join(&rel_dir, &name);
             let is_link = e.file_type().map(|t| t.is_symlink()).unwrap_or(false);
             if fs::metadata(e.path()).map(|m| m.is_dir()).unwrap_or(false) {
@@ -82,7 +92,12 @@ pub fn make_manifest(
             return Err(err!("{rel}: a link; the set holds regular files only"));
         }
     }
-    let listed: Vec<&String> = present.iter().filter(|rel| !rel.ends_with(".hashes")).collect();
+    // Keep `overlay/userland/xnuhost.conf` listed in manifest.json when present on disk so OneOS app <= 0.5.104
+    // (`oneios_root.sh` `conf_lists` / `manifest_refile`) does not block Switches/Edit file (issue #109); verify_dir,
+    // verify_archive, and phone image-check still skip `is_session_config` so editing or deleting it never breaks
+    // verification. Image-root `xnuhost.conf` is not under `overlay/` and remains omitted.
+    let listed: Vec<&String> =
+        present.iter().filter(|rel| !rel.ends_with(".hashes") && rel.as_str() != "xnuhost.conf").collect();
     let role_of = |rel: &str| by_name.get(rel).copied();
     let is_volume = |rel: &str| role_of(rel).and_then(profile::role).is_some_and(|r| r.3 == "volume");
     // The first file that is no part of the set stops Python before it reads the files after it.
@@ -99,7 +114,8 @@ pub fn make_manifest(
                 Ok(Facts { size, sha256, apfs })
             } else {
                 let size = hashes::file_size(&full)?;
-                let apfs = (*rel == seed && seed_format(&seed_info) == Some("apfs-raw")).then(|| apfs::apfs_info(&full));
+                let apfs =
+                    (*rel == seed && seed_format(&seed_info) == Some("apfs-raw")).then(|| apfs::apfs_info(&full));
                 Ok(Facts { size, sha256: hashes::sha256_file(&full)?, apfs })
             }
         })
@@ -140,14 +156,25 @@ pub fn make_manifest(
                 entry.set("read_only", true);
                 entry.set("hashes", format!("{rel}.hashes"));
                 entry.set("apfs", facts.apfs.expect("a volume's APFS facts")?.to_value());
-                let rec = inputs.as_ref().filter(|i| py::truthy(Some(i))).and_then(|i| i.get("members")).and_then(|m| m.get(role));
+                let rec = inputs
+                    .as_ref()
+                    .filter(|i| py::truthy(Some(i)))
+                    .and_then(|i| i.get("members"))
+                    .and_then(|m| m.get(role));
                 let want = rec.and_then(|r| r.get(if plain { "plain_sha256" } else { "sha256" }));
                 if py::truthy(want) && want.and_then(Value::as_str) != Some(facts.sha256.as_str()) {
-                    return Err(err!("{rel}: differs from the input the fetch recorded ({})", py::str_value(want.unwrap())));
+                    return Err(err!(
+                        "{rel}: differs from the input the fetch recorded ({})",
+                        py::str_value(want.unwrap())
+                    ));
                 }
                 let pin = m.get(if plain { "plain_sha256" } else { "sha256" });
                 if py::truthy(pin) && pin.and_then(Value::as_str) != Some(facts.sha256.as_str()) {
-                    return Err(err!("{rel}: SHA-256 {}, the profile pins {}", facts.sha256, py::str_value(pin.unwrap())));
+                    return Err(err!(
+                        "{rel}: SHA-256 {}, the profile pins {}",
+                        facts.sha256,
+                        py::str_value(pin.unwrap())
+                    ));
                 }
             } else {
                 entry.set("format", if role.starts_with("trust-") { "img4-payload" } else { "root-hash" });
@@ -185,7 +212,9 @@ pub fn make_manifest(
         } else if rel.starts_with("overlay/") {
             entry.set("role", "overlay");
         } else {
-            return Err(err!("{rel}: not a file of this profile's set (names: [image.files], [image] seed, kernel, overlay/)"));
+            return Err(err!(
+                "{rel}: not a file of this profile's set (names: [image.files], [image] seed, kernel, overlay/)"
+            ));
         }
         files.push(entry);
     }
@@ -206,7 +235,8 @@ pub fn make_manifest(
     }
     files.sort_by(|a, b| a.get("path").and_then(Value::as_str).cmp(&b.get("path").and_then(Value::as_str)));
     let have: HashSet<&str> = files.iter().filter_map(|f| f.get("path").and_then(Value::as_str)).collect();
-    let mut missing: Vec<String> = names.iter().map(|(_, v)| py::str_value(v)).filter(|n| !have.contains(n.as_str())).collect();
+    let mut missing: Vec<String> =
+        names.iter().map(|(_, v)| py::str_value(v)).filter(|n| !have.contains(n.as_str())).collect();
     if !have.contains(seed) {
         missing.push(seed.to_string());
     }
@@ -222,7 +252,14 @@ pub fn make_manifest(
     m.set("name", SET_NAME);
     m.set("id", get(image, "id"));
     let device = profile.text("os", "device");
-    m.set("os", if device.starts_with("iPhone") { Value::str("iOS") } else { o.get("family").cloned().unwrap_or(Value::str("iOS")) });
+    m.set(
+        "os",
+        if device.starts_with("iPhone") {
+            Value::str("iOS")
+        } else {
+            o.get("family").cloned().unwrap_or(Value::str("iOS"))
+        },
+    );
     for key in ["version", "build", "device", "board", "arch", "chip_id", "board_id"] {
         m.set(key, get(o, key));
     }
@@ -272,7 +309,10 @@ pub fn load_manifest(path: &str) -> Result<Value, Fail> {
         return Err(err!("{path}: no format number"));
     }
     if format.unwrap() > FORMAT {
-        return Err(err!("{path}: format {} is newer than this tool reads ({FORMAT})", py::str_value(m.get("format").unwrap())));
+        return Err(err!(
+            "{path}: format {} is newer than this tool reads ({FORMAT})",
+            py::str_value(m.get("format").unwrap())
+        ));
     }
     for key in ["version", "build", "device"] {
         if !matches!(m.get(key), Some(Value::Str(_))) {
@@ -286,7 +326,11 @@ pub fn load_manifest(path: &str) -> Result<Value, Fail> {
     let mut seen: HashSet<&str> = HashSet::new();
     for f in files {
         let rel = match (f, f.get("path"), f.get("size").and_then(py::as_int), f.get("sha256")) {
-            (Value::Dict(_), Some(Value::Str(rel)), Some(size), Some(Value::Str(sha))) if size >= 0 && py::is_hex64(sha) => rel.as_str(),
+            (Value::Dict(_), Some(Value::Str(rel)), Some(size), Some(Value::Str(sha)))
+                if size >= 0 && py::is_hex64(sha) =>
+            {
+                rel.as_str()
+            }
             _ => return Err(err!("{path}: a file entry without path, size or sha256")),
         };
         check_set_path(rel, path)?;
@@ -315,10 +359,18 @@ pub fn load_manifest(path: &str) -> Result<Value, Fail> {
 /// Returns the manifest.
 pub fn verify_dir(setdir: &str, quick: bool) -> Result<Value, Fail> {
     let m = load_manifest(&py::join(setdir, "manifest.json"))?;
-    let mut listed: Vec<(&str, &Value)> =
-        m.get("files").and_then(Value::as_list).unwrap().iter().map(|f| (f.get("path").and_then(Value::as_str).unwrap(), f)).collect();
+    let mut listed: Vec<(&str, &Value)> = m
+        .get("files")
+        .and_then(Value::as_list)
+        .unwrap()
+        .iter()
+        .map(|f| (f.get("path").and_then(Value::as_str).unwrap(), f))
+        // Legacy manifests still list `overlay/userland/xnuhost.conf` (or `xnuhost.conf`): skip session config so
+        // editing or removing it in place never breaks verification of an existing image.
+        .filter(|(rel, _)| !is_session_config(rel))
+        .collect();
     listed.sort_by_key(|(rel, _)| *rel);
-    let present = set_files(setdir)?;
+    let present: Vec<String> = set_files(setdir)?.into_iter().filter(|rel| !is_session_config(rel)).collect();
     {
         let present: HashSet<&str> = present.iter().map(String::as_str).collect();
         let names: HashSet<&str> = listed.iter().map(|(rel, _)| *rel).collect();
@@ -439,7 +491,11 @@ fn compressed_files_readable(setdir: &str, listed: &[(&str, &Value)]) -> Result<
         // the first volume as apfs-owners reads it (the hashes above pinned the bytes); any other one, checked
         let others = apfs::apfs_info(&full)?.volumes.len().saturating_sub(1);
         for volume in 0..=others {
-            let tree = if volume == 0 { apfs::ApfsTree::open(&full)? } else { apfs::ApfsTree::open_volume(&full, volume, false)? };
+            let tree = if volume == 0 {
+                apfs::ApfsTree::open(&full)?
+            } else {
+                apfs::ApfsTree::open_volume(&full, volume, false)?
+            };
             let found = crate::apfs_tools::check_tree(&tree, &full, "", false)?;
             if !found.bad.is_empty() {
                 return Err(err!("{}", found.line(&format!("{rel} (volume {volume})"), 5)));
@@ -454,7 +510,11 @@ pub fn ok_line(m: &Value) -> String {
     let files = m.get("files").and_then(Value::as_list).unwrap_or(&[]);
     let bytes: i128 = files.iter().map(|f| f.get("size").and_then(py::as_int).unwrap_or(0)).sum();
     let id = m.get("id").or_else(|| m.get("build")).map_or(String::new(), py::str_value);
-    format!("ok: {id} format {}, {} files, {bytes} bytes", m.get("format").map_or(String::new(), py::str_value), files.len())
+    format!(
+        "ok: {id} format {}, {} files, {bytes} bytes",
+        m.get("format").map_or(String::new(), py::str_value),
+        files.len()
+    )
 }
 
 #[cfg(test)]
@@ -486,7 +546,10 @@ mod tests {
         let keys: Vec<&str> = m.as_dict().unwrap().iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
             keys,
-            ["format", "name", "id", "os", "version", "build", "device", "board", "arch", "chip_id", "board_id", "profile", "source", "stage", "chunk", "data", "kernel", "tweaks", "files"]
+            [
+                "format", "name", "id", "os", "version", "build", "device", "board", "arch", "chip_id", "board_id",
+                "profile", "source", "stage", "chunk", "data", "kernel", "tweaks", "files"
+            ]
         );
         let files = m.get("files").unwrap().as_list().unwrap();
         let paths: Vec<&str> = files.iter().map(|f| f.get("path").unwrap().as_str().unwrap()).collect();
@@ -495,7 +558,10 @@ mod tests {
         for f in files {
             let full = format!("{set}/{}", f.get("path").unwrap().as_str().unwrap());
             assert_eq!(f.get("size").unwrap().as_u64().unwrap(), fs::metadata(&full).unwrap().len());
-            assert_eq!(f.get("sha256").unwrap().as_str().unwrap(), oneios_common::sha256_hex(&fs::read(&full).unwrap()));
+            assert_eq!(
+                f.get("sha256").unwrap().as_str().unwrap(),
+                oneios_common::sha256_hex(&fs::read(&full).unwrap())
+            );
         }
         let by = |path: &str| files.iter().find(|f| f.get("path").unwrap().as_str() == Some(path)).unwrap();
         let os = json::dumps(by("os.img"), None, false);
@@ -509,8 +575,11 @@ mod tests {
         );
         assert!(json::dumps(by("trust/static.trustcache"), None, false).ends_with("\"format\":\"img4-payload\"}"));
         assert!(json::dumps(by("trust/os.root_hash"), None, false).ends_with("\"format\":\"root-hash\"}"));
-        assert!(json::dumps(by("data.seed"), None, false).ends_with("\"role\":\"data-seed\",\"format\":\"tar\",\"root\":\"/private/var\",\"entries\":1}"));
-        assert!(json::dumps(by("kernel.kc"), None, false).ends_with("\"role\":\"kernel\",\"format\":\"kernel-collection\",\"read_only\":true,\"hashes\":\"kernel.kc.hashes\"}"));
+        assert!(json::dumps(by("data.seed"), None, false)
+            .ends_with("\"role\":\"data-seed\",\"format\":\"tar\",\"root\":\"/private/var\",\"entries\":1}"));
+        assert!(json::dumps(by("kernel.kc"), None, false).ends_with(
+            "\"role\":\"kernel\",\"format\":\"kernel-collection\",\"read_only\":true,\"hashes\":\"kernel.kc.hashes\"}"
+        ));
         assert!(json::dumps(by("overlay/trust/owner.bin"), None, false).ends_with("\"role\":\"overlay\"}"));
         assert_eq!(m.get("kernel").unwrap().as_str(), Some("kernel.kc"));
         assert_eq!(json::dumps(m.get("tweaks").unwrap(), None, false), "{\"hook\":\"userland/image-hook\"}");
@@ -546,7 +615,14 @@ mod tests {
         make_manifest(&profile, &set, None, None, None).unwrap();
         let m = load(&format!("{set}/manifest.json"));
         assert!(m.get("kernel").unwrap().is_null() && m.get("tweaks").unwrap().is_null());
-        let seed = m.get("files").unwrap().as_list().unwrap().iter().find(|f| f.get("path").unwrap().as_str() == Some("data.seed")).unwrap();
+        let seed = m
+            .get("files")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .find(|f| f.get("path").unwrap().as_str() == Some("data.seed"))
+            .unwrap();
         assert!(json::dumps(seed, None, false).ends_with("\"role\":\"data-seed\",\"format\":\"tar\"}"));
         fs::remove_file(format!("{set}/trust/app.root_hash")).unwrap();
         assert_eq!(error(make_manifest(&profile, &set, None, None, None)), "the set is missing trust/app.root_hash");
@@ -559,7 +635,10 @@ mod tests {
         );
         fs::remove_file(format!("{set}/stray.bin")).unwrap();
         fs::write(format!("{set}/lost.hashes"), b"x").unwrap();
-        assert_eq!(error(make_manifest(&profile, &set, None, None, None)), "lost.hashes: a hash list without its image");
+        assert_eq!(
+            error(make_manifest(&profile, &set, None, None, None)),
+            "lost.hashes: a hash list without its image"
+        );
         fs::remove_file(format!("{set}/lost.hashes")).unwrap();
         fs::write(format!("{set}/.hidden"), b"x").unwrap();
         assert_eq!(
@@ -568,22 +647,34 @@ mod tests {
         );
         fs::remove_file(format!("{set}/.hidden")).unwrap();
         std::os::unix::fs::symlink("os.img", format!("{set}/overlay/link")).unwrap();
-        assert_eq!(error(make_manifest(&profile, &set, None, None, None)), "overlay/link: a link; the set holds regular files only");
+        assert_eq!(
+            error(make_manifest(&profile, &set, None, None, None)),
+            "overlay/link: a link; the set holds regular files only"
+        );
         fs::remove_file(format!("{set}/overlay/link")).unwrap();
         fs::write(format!("{set}/app.img"), vec![0u8; 8192]).unwrap();
-        assert_eq!(error(make_manifest(&profile, &set, None, None, None)), format!("{set}/app.img: no APFS container found: not APFS"));
+        assert_eq!(
+            error(make_manifest(&profile, &set, None, None, None)),
+            format!("{set}/app.img: no APFS container found: not APFS")
+        );
 
         // an image that is not the one the fetch recorded, and one the profile does not pin
         let set = fake_set(&tmp, true, true);
-        let inputs = json::parse(&format!("{{\"members\": {{\"os\": {{\"plain_sha256\": \"{}\"}}}}}}", "0".repeat(64))).unwrap();
+        let inputs =
+            json::parse(&format!("{{\"members\": {{\"os\": {{\"plain_sha256\": \"{}\"}}}}}}", "0".repeat(64))).unwrap();
         assert_eq!(
             error(make_manifest(&profile, &set, Some(inputs), None, None)),
             format!("os.img: differs from the input the fetch recorded ({})", "0".repeat(64))
         );
-        let pinned = fs::read_to_string(tmp.path("test.toml")).unwrap().replace("crc32 = \"00000003\"", &format!("crc32 = \"00000003\"\nsha256 = \"{}\"", "1".repeat(64)));
+        let pinned = fs::read_to_string(tmp.path("test.toml"))
+            .unwrap()
+            .replace("crc32 = \"00000003\"", &format!("crc32 = \"00000003\"\nsha256 = \"{}\"", "1".repeat(64)));
         let pinned = profile::load_profile(&tmp.write("pinned.toml", pinned.as_bytes())).unwrap();
         let sha = oneios_common::sha256_hex(&fs::read(format!("{set}/app.img")).unwrap());
-        assert_eq!(error(make_manifest(&pinned, &set, None, None, None)), format!("app.img: SHA-256 {sha}, the profile pins {}", "1".repeat(64)));
+        assert_eq!(
+            error(make_manifest(&pinned, &set, None, None, None)),
+            format!("app.img: SHA-256 {sha}, the profile pins {}", "1".repeat(64))
+        );
     }
 
     #[test]
@@ -620,11 +711,20 @@ mod tests {
             &mut files[0]
         }
         assert_eq!(broken(&flip("os.img", 20000), false), "os.img: SHA-256 differs from the manifest");
-        assert_eq!(broken(&flip("trust/static.trustcache", 3), false), "trust/static.trustcache: SHA-256 differs from the manifest");
+        assert_eq!(
+            broken(&flip("trust/static.trustcache", 3), false),
+            "trust/static.trustcache: SHA-256 differs from the manifest"
+        );
         assert_eq!(broken(&flip("os.img.hashes", 40), false), "os.img.hashes: SHA-256 differs from the manifest");
         assert_eq!(broken(&flip("os.img", 20000), true), "passed");
-        assert_eq!(broken(&|d| fs::remove_file(format!("{d}/systemos.img")).unwrap(), false), format!("{copy}: missing systemos.img"));
-        assert_eq!(broken(&|d| fs::write(format!("{d}/extra"), b"").unwrap(), false), format!("{copy}: not in the manifest: extra"));
+        assert_eq!(
+            broken(&|d| fs::remove_file(format!("{d}/systemos.img")).unwrap(), false),
+            format!("{copy}: missing systemos.img")
+        );
+        assert_eq!(
+            broken(&|d| fs::write(format!("{d}/extra"), b"").unwrap(), false),
+            format!("{copy}: not in the manifest: extra")
+        );
         let grow = |d: &str| {
             let mut data = fs::read(format!("{d}/app.img")).unwrap();
             data.push(b'x');
@@ -649,9 +749,18 @@ mod tests {
             std::os::unix::fs::symlink(format!("{d}.k"), format!("{d}/kernel.kc")).unwrap();
         };
         assert_eq!(broken(&link, true), "kernel.kc: not a regular file");
-        assert_eq!(broken(&edit(|m: &mut Value|m.set("format", 2)), false), format!("{copy}/manifest.json: format 2 is newer than this tool reads (1)"));
-        assert_eq!(broken(&edit(|m: &mut Value|m.set("format", "1")), false), format!("{copy}/manifest.json: no format number"));
-        assert_eq!(broken(&edit(|m: &mut Value|m.set("name", "other")), false), format!("{copy}/manifest.json: not a OneiOS image manifest"));
+        assert_eq!(
+            broken(&edit(|m: &mut Value| m.set("format", 2)), false),
+            format!("{copy}/manifest.json: format 2 is newer than this tool reads (1)")
+        );
+        assert_eq!(
+            broken(&edit(|m: &mut Value| m.set("format", "1")), false),
+            format!("{copy}/manifest.json: no format number")
+        );
+        assert_eq!(
+            broken(&edit(|m: &mut Value| m.set("name", "other")), false),
+            format!("{copy}/manifest.json: not a OneiOS image manifest")
+        );
         assert_eq!(
             broken(&edit(|m: &mut Value|first(m).set("path", "../escape")), false),
             format!("{copy}/manifest.json: '../escape' is not a set path (segments of letters, digits and ._+-, no leading dot)")
@@ -661,16 +770,31 @@ mod tests {
             m.get_mut("files").unwrap().push(copy);
         };
         assert_eq!(broken(&edit(twice), false), format!("{copy}/manifest.json: app.img listed twice or not allowed"));
-        assert_eq!(broken(&edit(|m: &mut Value|first(m).set("sha256", "xyz")), false), format!("{copy}/manifest.json: a file entry without path, size or sha256"));
-        assert_eq!(broken(&edit(|m: &mut Value|first(m).set("size", -1)), false), format!("{copy}/manifest.json: a file entry without path, size or sha256"));
-        assert_eq!(broken(&edit(|m: &mut Value|first(m).set("hashes", "nothing")), false), format!("{copy}/manifest.json: app.img names the hash list nothing, which is not listed"));
+        assert_eq!(
+            broken(&edit(|m: &mut Value| first(m).set("sha256", "xyz")), false),
+            format!("{copy}/manifest.json: a file entry without path, size or sha256")
+        );
+        assert_eq!(
+            broken(&edit(|m: &mut Value| first(m).set("size", -1)), false),
+            format!("{copy}/manifest.json: a file entry without path, size or sha256")
+        );
+        assert_eq!(
+            broken(&edit(|m: &mut Value| first(m).set("hashes", "nothing")), false),
+            format!("{copy}/manifest.json: app.img names the hash list nothing, which is not listed")
+        );
         let no_build = |m: &mut Value| {
             let Value::Dict(items) = m else { panic!() };
             items.retain(|(k, _)| k != "build");
         };
         assert_eq!(broken(&edit(no_build), false), format!("{copy}/manifest.json: build is missing"));
-        assert_eq!(broken(&edit(|m: &mut Value|m.set("files", Value::list())), false), format!("{copy}/manifest.json: no files"));
-        assert_eq!(broken(&edit(|m: &mut Value|m.set("chunk", 8192)), true), "app.img.hashes: is for 32768 bytes in 4096-byte chunks, not for app.img");
+        assert_eq!(
+            broken(&edit(|m: &mut Value| m.set("files", Value::list())), false),
+            format!("{copy}/manifest.json: no files")
+        );
+        assert_eq!(
+            broken(&edit(|m: &mut Value| m.set("chunk", 8192)), true),
+            "app.img.hashes: is for 32768 bytes in 4096-byte chunks, not for app.img"
+        );
         assert_eq!(
             broken(&|d| fs::remove_file(format!("{d}/manifest.json")).unwrap(), false),
             format!("{copy}/manifest.json: [Errno 2] No such file or directory: '{copy}/manifest.json'")
@@ -685,7 +809,11 @@ mod tests {
             let path = format!("{d}/manifest.json");
             let mut m = json::load(&path).unwrap();
             let Some(Value::List(files)) = m.get_mut("files") else { panic!() };
-            files.iter_mut().find(|f| f.get("path").unwrap().as_str() == Some("os.img.hashes")).unwrap().set("sha256", sha);
+            files
+                .iter_mut()
+                .find(|f| f.get("path").unwrap().as_str() == Some("os.img.hashes"))
+                .unwrap()
+                .set("sha256", sha);
             fs::write(&path, json::dumps(&m, None, false)).unwrap();
         };
         assert_eq!(broken(&swap, false), format!("{copy}/os.img: chunk 0 (offset 0) differs from its hash list"));
@@ -703,12 +831,70 @@ mod tests {
             f.set("size", data.len());
             fs::write(&path, json::dumps(&m, None, false)).unwrap();
         };
-        assert_eq!(broken(&other_size, false), "app.img.hashes: is for 5000 bytes in 4096-byte chunks, not for app.img");
+        assert_eq!(
+            broken(&other_size, false),
+            "app.img.hashes: is for 5000 bytes in 4096-byte chunks, not for app.img"
+        );
         // unknown keys are ignored: a later writer may add them without a new format number
         let path = format!("{set}/manifest.json");
         let mut m = json::load(&path).unwrap();
         m.set("future_key", json::parse("{\"a\": 1}").unwrap());
         fs::write(&path, json::dumps(&m, None, false)).unwrap();
+        verify_dir(&set, false).unwrap();
+    }
+
+    #[test]
+    fn session_config_listed_for_app_compat_and_exempt_from_verification() {
+        let tmp = Tmp::new("manifest-conf");
+        let set = fake_set(&tmp, true, true);
+        // Place both image-root and overlay/userland xnuhost.conf before building the manifest.
+        fs::create_dir_all(format!("{set}/overlay/userland")).unwrap();
+        fs::write(format!("{set}/overlay/userland/xnuhost.conf"), b"scale=3\npen=auto\n").unwrap();
+        fs::write(format!("{set}/xnuhost.conf"), b"encoder=auto\n").unwrap();
+
+        let (count, _) = manifest(&tmp, &set).unwrap();
+        assert_eq!(
+            count, 17,
+            "overlay/userland/xnuhost.conf is listed for OneOS app compat; root xnuhost.conf is omitted"
+        );
+        let m = load(&format!("{set}/manifest.json"));
+        let paths: Vec<&str> = m
+            .get("files")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .map(|f| f.get("path").unwrap().as_str().unwrap())
+            .collect();
+        assert!(
+            paths.contains(&"overlay/userland/xnuhost.conf"),
+            "overlay xnuhost.conf must be listed for app <= 0.5.104: {paths:?}"
+        );
+        assert!(!paths.contains(&"xnuhost.conf"), "root xnuhost.conf must be omitted: {paths:?}");
+
+        // Verification passes with xnuhost.conf present, edited (different size/hash), or deleted.
+        verify_dir(&set, false).unwrap();
+        verify_dir(&set, true).unwrap();
+        fs::write(format!("{set}/overlay/userland/xnuhost.conf"), b"scale=3\npen=off\nboot-args-add=-v\n").unwrap();
+        fs::write(format!("{set}/xnuhost.conf"), b"gpu-down=bottom\n").unwrap();
+        verify_dir(&set, false).unwrap();
+        verify_dir(&set, true).unwrap();
+        fs::remove_file(format!("{set}/overlay/userland/xnuhost.conf")).unwrap();
+        fs::remove_file(format!("{set}/xnuhost.conf")).unwrap();
+        verify_dir(&set, false).unwrap();
+        verify_dir(&set, true).unwrap();
+
+        // Manifest that omits overlay/userland/xnuhost.conf (e.g. built by v0.1.54): present, edited, or deleted still verifies.
+        let mut omitted = load(&format!("{set}/manifest.json"));
+        if let Some(Value::List(files)) = omitted.get_mut("files") {
+            files.retain(|f| f.get("path").and_then(Value::as_str) != Some("overlay/userland/xnuhost.conf"));
+        }
+        fs::write(format!("{set}/manifest.json"), json::dumps(&omitted, Some(2), false) + "\n").unwrap();
+        verify_dir(&set, false).unwrap();
+        fs::write(format!("{set}/overlay/userland/xnuhost.conf"), b"scale=3\n").unwrap();
+        verify_dir(&set, false).unwrap();
+        verify_dir(&set, true).unwrap();
+        fs::remove_file(format!("{set}/overlay/userland/xnuhost.conf")).unwrap();
         verify_dir(&set, false).unwrap();
     }
 }

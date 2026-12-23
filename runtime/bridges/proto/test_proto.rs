@@ -40,8 +40,48 @@ fn bridge_proto_matches_the_c_header() {
         ("OB_THERMAL_QUERY", OB_THERMAL_QUERY.into()), ("OB_THERMAL_STATE", OB_THERMAL_STATE.into()),
         ("OB_THERMAL_UNKNOWN", OB_THERMAL_UNKNOWN.into()), ("OB_THERMAL_BY_CASE", OB_THERMAL_BY_CASE.into()),
         ("OB_THERMAL_BY_SOC", OB_THERMAL_BY_SOC.into()), ("OB_THERMAL_BY_BATTERY", OB_THERMAL_BY_BATTERY.into()),
+        ("OB_CH_KEYSTORE", OB_CH_KEYSTORE.into()),
+        ("OB_CH_OSLOG", OB_CH_OSLOG.into()),
+        ("OB_CH_BASEBAND", OB_CH_BASEBAND.into()),
+        ("OB_BB_OPEN", OB_BB_OPEN.into()),
+        ("OB_BB_CLOSE", OB_BB_CLOSE.into()),
+        ("OB_BB_DATA", OB_BB_DATA.into()),
+        ("OB_BB_STATE", OB_BB_STATE.into()),
+        ("OB_BB_QUERY", OB_BB_QUERY.into()),
+        ("OB_BB_PACKET", OB_BB_PACKET.into()),
+        ("OB_BB_IF_QMUX1", OB_BB_IF_QMUX1.into()),
+        ("OB_BB_IF_QMUX2", OB_BB_IF_QMUX2.into()),
+        ("OB_BB_DATA_UNITS", OB_BB_DATA_UNITS.into()),
+        ("OB_BB_LINK_DOWN", OB_BB_LINK_DOWN.into()),
+        ("OB_BB_LINK_UP", OB_BB_LINK_UP.into()),
+        ("OB_BB_STAGE_DOWN", OB_BB_STAGE_DOWN.into()),
+        ("OB_BB_STAGE_AMSS", OB_BB_STAGE_AMSS.into()),
+        ("OB_BB_IF_PBL", OB_BB_IF_PBL.into()),
+        ("OB_BB_IF_SAHARA", OB_BB_IF_SAHARA.into()),
+        ("OB_BB_IF_DIAG", OB_BB_IF_DIAG.into()),
+        ("OB_BB_IF_REFS", OB_BB_IF_REFS.into()),
+        ("OB_BB_IF_ROM", OB_BB_IF_ROM.into()),
+        ("OB_BB_IF_BOOT", OB_BB_IF_BOOT.into()),
+        ("OB_BB_IF_ARI", OB_BB_IF_ARI.into()),
+        ("OB_BB_IF_TRACE", OB_BB_IF_TRACE.into()),
+        ("OB_BB_IF_AT", OB_BB_IF_AT.into()),
+        ("OB_BB_IF_DPL", OB_BB_IF_DPL.into()),
+        ("OB_BB_IF_MEDIACTL", OB_BB_IF_MEDIACTL.into()),
+        ("OB_BB_IF_VCOM", OB_BB_IF_VCOM.into()),
+        ("OB_BB_IF_GNSS", OB_BB_IF_GNSS.into()),
+        ("OB_BB_IF_QDSS", OB_BB_IF_QDSS.into()),
+        ("OB_BB_IF_TIMESYNC", OB_BB_IF_TIMESYNC.into()),
+        ("OB_BB_IF_BOOT_LOGGER", OB_BB_IF_BOOT_LOGGER.into()),
+        ("OB_OSLOG_DATA", OB_OSLOG_DATA.into()), ("OB_OSLOG_MAX_CHUNK", OB_OSLOG_MAX_CHUNK as i64),
+        ("OB_KEYSTORE_REQUEST", OB_KEYSTORE_REQUEST.into()), ("OB_KEYSTORE_REPLY", OB_KEYSTORE_REPLY.into()),
+        ("OB_KS_WRAP", KEYSTORE_WRAP.into()), ("OB_KS_UNWRAP", KEYSTORE_UNWRAP.into()),
+        ("OB_KS_OK", KEYSTORE_OK.into()), ("OB_KS_INVALID", KEYSTORE_INVALID.into()), ("OB_KS_FAILED", KEYSTORE_FAILED.into()),
+        ("OB_KS_OVERHEAD", KEYSTORE_OVERHEAD as i64), ("OB_KS_MAX_PAYLOAD", KEYSTORE_MAX_BODY as i64),
     ];
     check_values(&h, &["OB_"], values);
+    check_struct::<ObBbIf>(&h, "ob_bb_if", &["iface"]);
+    check_struct::<ObBbPacket>(&h, "ob_bb_packet", &["unit"]);
+    check_struct::<ObBbState>(&h, "ob_bb_state", &["link", "stage"]);
     check_struct::<ObHeader>(&h, "ob_header", &["channel", "type", "length"]);
     check_struct::<ObCtlHello>(&h, "ob_ctl_hello", &["version", "channels"]);
     check_struct::<ObCtlHelloExt>(&h, "ob_ctl_hello_ext", &["version", "channels", "features"]);

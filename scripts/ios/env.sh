@@ -16,7 +16,7 @@
 #   IOS_MIN      the deployment target. Default 27.0.
 #   IOS_TARGET   the clang target. Default arm64e-apple-ios$IOS_MIN.
 #   IOS_CLANG    the clang to run (clang++ is "${IOS_CLANG}++"). Default on macOS: Xcode's (xcrun --find clang).
-#                On Linux: clang.
+#                On Linux: a compatible /usr/bin/clang, then a compatible clang on PATH.
 # Also: IOS_SDK_VERSION, IOS_LD_VERSION (ld64's version; Xcode's ld-prime has none: empty), IOS_CCTOOLS (the folder
 # of the linker's sibling tools: strip, codesign_allocate), IOS_DIR (this folder), IOS_REPO, IOS_HOST (Darwin|Linux).
 IOS_DIR=${IOS_DIR:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE:-$0}")")" && pwd)}
@@ -59,5 +59,9 @@ IOS_LD_VERSION=${IOS_LD_VERSION:-$("$IOS_LD" -v 2>&1 | sed -n 's/.*PROJECT:ld64-
 IOS_TBD=${IOS_TBD:-$IOS_REPO/out/ios27-tbd}
 IOS_MIN=${IOS_MIN:-27.0}
 IOS_TARGET=${IOS_TARGET:-arm64e-apple-ios$IOS_MIN}
+if [ -z "${IOS_CLANG:-}" ] && [ "$IOS_HOST" = Linux ]; then
+  . "$IOS_DIR/clang-linux.sh"
+  IOS_CLANG=$(ios_default_linux_clang) || { return 1 2>/dev/null || exit 1; }
+fi
 IOS_CLANG=${IOS_CLANG:-clang}
 export IOS_HOST IOS_DIR IOS_REPO IOS_SDK IOS_SDK_VERSION IOS_LD IOS_LD_VERSION IOS_CCTOOLS IOS_TBD IOS_MIN IOS_TARGET IOS_CLANG

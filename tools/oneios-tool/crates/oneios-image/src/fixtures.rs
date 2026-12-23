@@ -19,7 +19,12 @@ impl Tmp {
     pub fn new(name: &str) -> Tmp {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let base = std::env::temp_dir().canonicalize().unwrap();
-        let dir = format!("{}/oneios-image-test-{}-{}-{name}", base.display(), std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let dir = format!(
+            "{}/oneios-image-test-{}-{}-{name}",
+            base.display(),
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Tmp { dir }
@@ -61,7 +66,10 @@ pub fn copy_tree(from: &str, to: &str) {
     fs::create_dir_all(to).unwrap();
     for e in fs::read_dir(from).unwrap() {
         let e = e.unwrap();
-        let (a, b) = (format!("{from}/{}", e.file_name().to_str().unwrap()), format!("{to}/{}", e.file_name().to_str().unwrap()));
+        let (a, b) = (
+            format!("{from}/{}", e.file_name().to_str().unwrap()),
+            format!("{to}/{}", e.file_name().to_str().unwrap()),
+        );
         if e.file_type().unwrap().is_dir() {
             copy_tree(&a, &b);
         } else {
@@ -90,7 +98,14 @@ fn uuid_of(name: &str) -> [u8; 16] {
 
 fn uuid_text(b: &[u8; 16]) -> String {
     let h: Vec<String> = b.iter().map(|x| format!("{x:02X}")).collect();
-    format!("{}-{}-{}-{}-{}", h[0..4].concat(), h[4..6].concat(), h[6..8].concat(), h[8..10].concat(), h[10..16].concat())
+    format!(
+        "{}-{}-{}-{}-{}",
+        h[0..4].concat(),
+        h[4..6].concat(),
+        h[6..8].concat(),
+        h[8..10].concat(),
+        h[10..16].concat()
+    )
 }
 
 /// An object map leaf with fixed-size entries: (object id, block).
@@ -125,7 +140,7 @@ pub fn fake_apfs(path: &str, name: &str, role: u16, blocks: usize, fill: &[u8]) 
     put64(&mut image, 160, 1); // object map: block 1
     put32(&mut image, 180, 1); // one volume
     put64(&mut image, 184, 1026); // its object id
-    // block 1: object map, tree root in block 2
+                                  // block 1: object map, tree root in block 2
     put64(&mut image, BLOCK + 48, 2);
     // block 2: a root leaf with fixed-size entries and one mapping 1026 -> block 3
     let node = 2 * BLOCK;
@@ -278,7 +293,13 @@ pub fn fake_apfs_tree(path: &str, entries: &[(&str, u16, u32, u32, Vec<&str>)], 
     var_node(7, 0, &leaf, 2 | if hashed { 8 } else { 0 }, None);
     let mut value = child.to_le_bytes().to_vec();
     value.extend_from_slice(&vec![0u8; if hashed { 32 } else { 0 }]);
-    var_node(6, 1, &[(full_key(&records[0]), value)], 1 | if hashed { 8 } else { 0 }, Some(if hashed { 0x80 } else { 0 }));
+    var_node(
+        6,
+        1,
+        &[(full_key(&records[0]), value)],
+        1 | if hashed { 8 } else { 0 },
+        Some(if hashed { 0x80 } else { 0 }),
+    );
     fs::write(path, image).unwrap();
 }
 
@@ -304,7 +325,10 @@ pub fn profile_text() -> String {
     let members: Vec<String> = MEMBERS
         .iter()
         .map(|(role, path, aea, size, crc)| {
-            format!("[[member]]\nrole = \"{role}\"\npath = \"{path}\"\nsize = {size}\ncrc32 = \"{crc}\"{}", if *aea { "\naea = true" } else { "" })
+            format!(
+                "[[member]]\nrole = \"{role}\"\npath = \"{path}\"\nsize = {size}\ncrc32 = \"{crc}\"{}",
+                if *aea { "\naea = true" } else { "" }
+            )
         })
         .collect();
     format!(
@@ -369,7 +393,8 @@ pub fn fake_set(tmp: &Tmp, kernel: bool, overlay: bool) -> String {
     }
     fs::write(format!("{set}/data.seed"), vec![0u8; 10240]).unwrap();
     if kernel {
-        fs::write(format!("{set}/kernel.kc"), [b"\xcf\xfa\xed\xfe".to_vec(), b"stand-in kernel".repeat(1000)].concat()).unwrap();
+        fs::write(format!("{set}/kernel.kc"), [b"\xcf\xfa\xed\xfe".to_vec(), b"stand-in kernel".repeat(1000)].concat())
+            .unwrap();
     }
     if overlay {
         fs::create_dir_all(format!("{set}/overlay/trust")).unwrap();

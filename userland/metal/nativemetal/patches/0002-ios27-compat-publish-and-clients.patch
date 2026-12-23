@@ -1,0 +1,142 @@
+From 5309b1eade811110849bde7f3936f15e3c28d976 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 20 Dec 2026 11:25:18 +0300
+Subject: [PATCH] iOS 27 SDK compatibility, flat bundle publish check, and
+ NativeAdrenoMetal.clients allowlist
+
+---
+ .../NativeAdrenoMetalV2.mm                    | 85 ++++++++++++++++---
+ 1 file changed, 71 insertions(+), 14 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index e35fd91..bc051e3 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1689,24 +1689,76 @@ static NSError *nm_make_error(NSInteger code, NSString *msg) {
+                            userInfo:@{NSLocalizedDescriptionKey: msg ?: @"NativeAdrenoMetalV2 error"}];
+ }
+ 
+-// Check sibling `NativeAdrenoMetal.publish` marker beside the bundle (Link Contract §1.2).
+-static BOOL nm_check_publish_marker(void) {
++// Check sibling `NativeAdrenoMetal.publish` marker and optional `NativeAdrenoMetal.clients`
++// allowlist beside the bundle (Link Contract §1.2 + OneiOS hosted 0039).
++// Handles both macOS (`.../NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal`) and
++// iOS flat (`.../NativeAdrenoMetal.bundle/NativeAdrenoMetal`) bundle layouts.
++static NSString *nm_bundle_parent_dir(void) {
+     Dl_info info{};
+-    if (!dladdr((const void *)&nm_check_publish_marker, &info) || !info.dli_fname) {
+-        return YES;
++    if (!dladdr((const void *)&nm_bundle_parent_dir, &info) || !info.dli_fname) {
++        return nil;
+     }
+     NSString *exePath = [NSString stringWithUTF8String:info.dli_fname];
+-    // .../GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
++    NSString *dir = [exePath stringByDeletingLastPathComponent];
++    while (dir.length > 1 && ![dir.lastPathComponent hasSuffix:@".bundle"]) {
++        NSString *parent = [dir stringByDeletingLastPathComponent];
++        if ([parent isEqualToString:dir]) break;
++        dir = parent;
++    }
++    if ([dir.lastPathComponent hasSuffix:@".bundle"]) {
++        return [dir stringByDeletingLastPathComponent];
++    }
++    // Fallback to macOS 3-level layout when invoked from a non-.bundle test binary.
+     NSString *bundleDir = [[[exePath stringByDeletingLastPathComponent]
+         stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+-    NSString *gpuBundlesDir = [bundleDir stringByDeletingLastPathComponent];
+-    NSString *marker = [gpuBundlesDir stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
+-    if (access(marker.fileSystemRepresentation, F_OK) == 0) {
++    return [bundleDir stringByDeletingLastPathComponent];
++}
++
++static BOOL nm_check_client_allowlist(NSString *parentDir) {
++    if (!parentDir) return YES;
++    NSString *clientsPath = [parentDir stringByAppendingPathComponent:@"NativeAdrenoMetal.clients"];
++    NSString *text = [NSString stringWithContentsOfFile:clientsPath encoding:NSUTF8StringEncoding error:nil];
++    if (!text) {
++        return YES; // No allowlist file -> all clients permitted.
++    }
++    const char *prog = getprogname();
++    NSString *selfName = prog ? [NSString stringWithUTF8String:prog] : @"";
++    if ([selfName isEqualToString:@"backboardd"] || [selfName isEqualToString:@"WindowServer"]) {
+         return YES;
+     }
+-    // Also honor explicit env override for standalone CLI harness testing on macOS.
++    NSCharacterSet *seps = [NSCharacterSet characterSetWithCharactersInString:@",\r\n\t "];
++    NSArray<NSString *> *parts = [text componentsSeparatedByCharactersInSet:seps];
++    BOOL anyPositive = NO;
++    BOOL matched = NO;
++    for (NSString *raw in parts) {
++        if (raw.length == 0) continue;
++        if ([raw hasPrefix:@"!"]) {
++            NSString *denied = [raw substringFromIndex:1];
++            if ([denied isEqualToString:selfName] || [denied isEqualToString:@"*"]) {
++                return NO;
++            }
++            continue;
++        }
++        anyPositive = YES;
++        if ([raw isEqualToString:@"*"] || [raw isEqualToString:selfName]) {
++            matched = YES;
++        }
++    }
++    return anyPositive ? matched : YES;
++}
++
++static BOOL nm_check_publish_marker(void) {
++    NSString *gpuBundlesDir = nm_bundle_parent_dir();
++    if (!gpuBundlesDir) {
++        return YES;
++    }
++    NSString *marker = [gpuBundlesDir stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
+     const char *env = getenv("NATIVE_ADRENO_METAL_FORCE_PUBLISH");
+-    return (env && env[0] == '1') ? YES : NO;
++    const BOOL forced = (env && env[0] == '1');
++    if (!forced && access(marker.fileSystemRepresentation, F_OK) != 0) {
++        return NO;
++    }
++    return nm_check_client_allowlist(gpuBundlesDir);
+ }
+ 
+ // Strict Phase 5 `import ro` allowlist: ONLY map imported IOSurface textures GPU read-only
+@@ -34786,12 +34838,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+             }
+         }
+     }
+-    [self memoryBarrierWithScope:(allColorAttachments ? MTLBarrierScopeRenderTargets : MTLBarrierScopeBuffers)
++    static constexpr MTLBarrierScope kNmv2BarrierScopeRenderTargets = (MTLBarrierScope)(1ULL << 2);
++    [self memoryBarrierWithScope:(allColorAttachments ? kNmv2BarrierScopeRenderTargets : MTLBarrierScopeBuffers)
+                      afterStages:after
+                     beforeStages:before];
+ }
+ - (void)textureBarrier {
+-    [self memoryBarrierWithScope:MTLBarrierScopeRenderTargets
++    static constexpr MTLBarrierScope kNmv2BarrierScopeRenderTargets = (MTLBarrierScope)(1ULL << 2);
++    [self memoryBarrierWithScope:kNmv2BarrierScopeRenderTargets
+                      afterStages:MTLRenderStageFragment
+                     beforeStages:MTLRenderStageFragment];
+ }
+@@ -38291,7 +38345,9 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+     [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
+ }
+ - (void)textureBarrier {
+-    [self _push:^(NMV2RenderCommandEncoder *e) { [e textureBarrier]; }];
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        ((void (*)(id, SEL))objc_msgSend)(e, @selector(textureBarrier));
++    }];
+ }
+ - (void)endEncoding {
+     _ended = YES;
+@@ -39305,7 +39361,8 @@ static inline Class nm_v2_device_superclass(void) {
+         return nil;
+     }
+     const BOOL wantRo = ((options & (1UL << 24)) != 0);
+-    const BOOL isManaged = ((options & MTLResourceStorageModeMask) == MTLResourceStorageModeManaged);
++    static constexpr MTLResourceOptions kNmv2ResourceStorageModeManaged = (MTLResourceOptions)(1ULL << 4);
++    const BOOL isManaged = ((options & MTLResourceStorageModeMask) == kNmv2ResourceStorageModeManaged);
+     int32_t rootRc = NM_V2_OK;
+     NMV2NoCopyImportRoot *root = [st _acquireNoCopyRootForDevice:(id<MTLDevice>)self
+                                                         pageBase:pageBase
+-- 
+2.56.1
+

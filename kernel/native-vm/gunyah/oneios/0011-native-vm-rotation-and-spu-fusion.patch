@@ -1,0 +1,70 @@
+# OneOS Gunyah:
+# 1. Seed BKForceMirroredOrientation = "portrait" in com.apple.backboardd for clean image builds
+#    (matches oneos-gunyah-rotation-pref.patch for existing Data stores).
+# 2. Register exact IOHIDEventDriver personalities for Apple AOP SPU 9-axis DeviceMotion
+#    {0xff0c, 0x04}, 6-axis DeviceMotion {0xff0c, 0x05}, and AOP Compass {0xff0c, 0x08}
+#    (explicitly keeping {0xff0c, 0x03} Wake Gesture excluded) and publish kinds 4..6 when
+#    oneios-motion enables the compass (bit 3).
+diff --git a/kernel/patches/oneios-hosted/hid/OneiOSHidInput.cpp b/kernel/patches/oneios-hosted/hid/OneiOSHidInput.cpp
+index a8396d9..8e3ea94 100644
+--- a/kernel/patches/oneios-hosted/hid/OneiOSHidInput.cpp
++++ b/kernel/patches/oneios-hosted/hid/OneiOSHidInput.cpp
+@@ -751,13 +751,16 @@ oneios_hid_personalities(void)
+ 		{"SPU", 0xff00, 0x09},   // the gyroscope
+ 		{"SPU", 0x0020, 0x008a}, // the device orientation
+ 		{"SPU", 0xff00, 0x0a},   // the compass
++		{"SPU", 0xff0c, 0x04},   // AOP SPU 9-axis DeviceMotion (CLSensorFusionService9AxisSPU)
++		{"SPU", 0xff0c, 0x05},   // AOP SPU 6-axis DeviceMotion (CLSensorFusionService6AxisSPU)
++		{"SPU", 0xff0c, 0x08},   // AOP SPU compass (CLCompass7)
+ 		{"SPU", 0xff00, 0x04},   // the SPU light sensor (oneios-als-spu=1)
+ 		{"SPU", 0xff00, 0x08},   // the SPU proximity sensor (oneios-prox=1)
+ 		{"SPU", 0x0020, 0x0031}, // the SPU barometer (oneios-baro=1)
+ 	};
+ 	uint32_t driverkit = 0;
+ 	PE_parse_boot_argn("oneios-hid-driverkit", &driverkit, sizeof(driverkit));
+-	OSArray *drivers = driverkit ? nullptr : OSArray::withCapacity(9);
++	OSArray *drivers = driverkit ? nullptr : OSArray::withCapacity(12);
+ 	if (!drivers) {
+ 		IOLog("oneios-hid: no personalities added: the collection's own order (DriverKit first) decides the event driver\n");
+ 		return;
+@@ -892,11 +895,16 @@ oneios_motion_publish(IOService *resource)
+ 		    : oneios_motion_registered == 4 ? "com.apple.driver.AppleSPU is in the collection" : "the class did not register");
+ 		return;
+ 	}
+-	static const char *const names[] = {"accelerometer", "gyroscope", "orientation", "compass"};
+-	char text[96] = "";
++	static const char *const names[] = {
++		"accelerometer", "gyroscope", "orientation", "compass",
++		"spu-9axis", "spu-6axis", "spu-compass"
++	};
++	char text[160] = "";
+ 	size_t used = 0;
+-	for (unsigned kind = 0; kind < 4; ++kind) {
+-		if ((oneios_motion & (1u << kind)) && publish(droidvm_motion_hid_allocate(kind), resource, names[kind]) && used < sizeof(text)) {
++	for (unsigned kind = 0; kind < 7; ++kind) {
++		const bool want = kind < 4 ? ((oneios_motion & (1u << kind)) != 0)
++		    : ((oneios_motion & 0x8u) != 0); // publish AOP SPU fusion & compass whenever compass bit is set
++		if (want && publish(droidvm_motion_hid_allocate(kind), resource, names[kind]) && used < sizeof(text)) {
+ 			used += snprintf(text + used, sizeof(text) - used, "%s%s", used ? ", " : "", names[kind]);
+ 		}
+ 	}
+diff --git a/userland/config/prefs.toml b/userland/config/prefs.toml
+index 23db0d1..1ae7a69 100644
+--- a/userland/config/prefs.toml
++++ b/userland/config/prefs.toml
+@@ -116,6 +116,7 @@ source = "UniXNU scripts/make-data-seed.py: the three keys in root's and mobile'
+ CAEnableDeepFramebuffer = false
+ CAEnableFramebufferCompression = false
+ CAEnableIOSurfaceCompression = false
++BKForceMirroredOrientation = "portrait"
+ 
+ [[pref]]
+ group = "coreanimation"
+@@ -136,6 +137,7 @@ source = "UniXNU scripts/make-data-seed.py"
+ CAEnableDeepFramebuffer = false
+ CAEnableFramebufferCompression = false
+ CAEnableIOSurfaceCompression = false
++BKForceMirroredOrientation = "portrait"
+ 
+ [[pref]]
+ group = "coreanimation"

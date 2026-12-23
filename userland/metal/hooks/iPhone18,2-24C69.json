@@ -1,0 +1,37 @@
+{
+  "target": "iPhone18,2 24C69",
+  "cache_uuid": "5ECB9505-32B9-32AF-BB5B-EEE0FF200944",
+  "source": "external/NativeMetal b0d6a07 NativeAdrenoMetalPlugin.mm, whose constants are the iPad17,3 24A446 cache's",
+  "how": "iOS 27.3's SystemOS cryptex (the IPSW of profiles/ios-27.3-iPhone18,2.toml), the cache's main file, .01, .25.dylddata, .26.dyldreadonly, .symbols and .86.dyldlinkedit copied out with `oneios-tool image apfs-copy`: `oneios-tool sym find` (code) and `sym find --no-index` (data symbols) for QuartzCore's symbols, `sym dis` of the functions for the addresses they read; the option and value numbers from init_debug's two name tables (0x1e05bef88, 300 options; 0x1e05bf8e8, debug_values), 2026-12-19",
+  "anchor": {"symbol": "_CARenderServerStart", "upstream": "0x1846dce88", "value": "0x18460b350"},
+  "branch": {"address": "0x1843883f0", "word": "0x37000608", "what": "tbnz w8, #0 in CA::WindowServer::IOMFBDisplay::framebuffer_pixel_format (0x184388300), after ldrb of is_virtualized"},
+  "replace": [
+    {"upstream": "0x1e7021014", "value": "0x1edf6abbc", "what": "debug_values[21], CA_DISPLAY_EDR_HEADROOM (float); debug_values is 0x1edf6ab68; read by Display::edr_headroom at 0x18434689c"},
+    {"upstream": "0x1e7021104", "value": "0x1edf6acb4", "what": "debug_values[83], CA_FP16_MIN_HEADROOM (float; 81 in 24A446 and 24B156); read by framebuffer_pixel_format at 0x184388350"},
+    {"upstream": "0x1e702116c", "value": "0x1edf6ad14", "what": "_ca_debug_options; +129 CA_FORCE_FP16_FRAMEBUFFER (read at 0x18438838c), +159 CA_ALLOW_EDR_MIRRORING (read at 0x184388398): the options' numbers below"},
+    {"upstream": "0x1e701bdd9", "value": "0x1edf658f1", "what": "CADeviceIsVirtualized::is_virtualized (byte); stored by the block at 0x184469594, read at 0x1843883ec"},
+    {"upstream": "0x1e7020780", "value": "0x1edf670b8", "what": "CADeviceIsVirtualized::once (dispatch_once token); read at 0x1843883dc"},
+    {"upstream": "0x1e9021680", "value": "0x1e2240740", "what": "the constant CFString the block at 0x184469594 passes to MobileGestalt, IsVirtualDevice (a diagnostic note reads its text)"},
+    {"upstream": "0x184461838", "value": "0x184388300", "what": "framebuffer_pixel_format (named in comments)"},
+    {"upstream": "0x184461928", "value": "0x1843883f0", "what": "framebuffer_pixel_format's branch (only patched with the boot argument sheng-fb-bgra=1); the same word, 0xc0 bytes before its target as in 24A446"}
+  ],
+  "options": {"base": "0x1e702116c", "what": "QuartzCore's bool debug options: init_debug stores option N at _ca_debug_options + N (the plug-in writes and reads two of them, DisplayWide.inc one); this build has 300, and the two have 24B156's numbers", "bool": [
+    {"name": "CA_FORCE_FP16_FRAMEBUFFER", "upstream": 128, "value": 129, "what": "read by framebuffer_pixel_format at 0x18438838c"},
+    {"name": "CA_ALLOW_EDR_MIRRORING", "upstream": 156, "value": 159, "what": "read by framebuffer_pixel_format at 0x184388398"}
+  ]},
+  "scaler": {
+    "what": "CA::ScalerUtil::get_io_service() dispatch_once token, io_service_t, and the three QuartzCore adrp+ldr/str pairs checked by ScreenRecord.inc before opening the scaler gate (oneios-screenrec=1); resolved from out/ios273-cache",
+    "token": "0x1edf66640",
+    "value": "0x1edf66648",
+    "checks": [
+      {"address": "0x184470030", "word": "0xd034d7b4"},
+      {"address": "0x184470034", "word": "0xb9064a80"},
+      {"address": "0x1844f0ce4", "word": "0xd034d3a8"},
+      {"address": "0x1844f0ce8", "word": "0xb9464908"},
+      {"address": "0x1846e647c", "word": "0x9034c408"},
+      {"address": "0x1846e6480", "word": "0xb9464908"}
+    ]
+  },
+  "same": [],
+  "no_address": "RenderBox, WebGPU and ANGLE are told a GPU family by the caller's image path (dladdr), no address. The CADeviceIsVirtualized block (0x184469594 here, 0x184541f10 in 24A446) is named in comments only, as sub_184541f10. The frontend's quartzCoreCallers diagnostic holds offsets of the iOS 17 (21H461) QuartzCore; it only reads, inside QuartzCore's image, and is left as upstream has it. /System/Library/PrivateFrameworks/RenderBox.framework/RenderBox, .../WebGPU.framework/WebGPU and .../WebCore.framework/Frameworks/libANGLE-shared.dylib are in this cache's image list under those paths, as in 24A446's."
+}

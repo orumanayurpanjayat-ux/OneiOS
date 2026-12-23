@@ -40,4 +40,6 @@ static bool oneiosOffer(void *display, IOMemoryDescriptor *memory, uint64_t stri
 // (before anchor 8)
         pending = {service, memory, stride, width, height, droidvm_virtgpu_submitted(), droidvm_virtgpu_holds(), pid,
                    format == 2 ? OneiOSHalf : 0};
+// (before anchor 9)
+        if (!pending.memory && !bootDirty && !inFlight) {
 // (the end)

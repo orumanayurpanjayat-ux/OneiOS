@@ -184,7 +184,7 @@ pub fn floats(f: &Field, out: &mut Vec<f32>, max: usize) {
             out.push(f.f32());
         }
     } else if f.wire == LEN {
-        for c in f.data.chunks_exact(4) {
+        for c in f.data.as_chunks::<4>().0 {
             if out.len() >= max {
                 break;
             }

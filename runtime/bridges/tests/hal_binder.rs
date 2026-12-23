@@ -9,6 +9,7 @@
 
 use onebridges::battery::{self, Battery};
 use onebridges::hal::binderfs;
+use onebridges::hal::power::{PowerHal, MAX_THREADS, POWER_INSTANCE};
 use onebridges::haptics::{self, Haptic, Impact};
 use onebridges::hw::{hw_configure, Backend, HwSettings};
 use onebridges::log::Capture;
@@ -214,6 +215,28 @@ fn test_thermal(v: &Values, log: &Capture) {
         t.close();
     }
     drop(fake);
+    // A HAL that leaves SKIN out (Samsung's may): the case comes from the files, and the open line says which
+    // answered (2026-11-25: the S25's lrp read about 10 C under the back glass).
+    v.put("thermal", "0 cpu-0-0 48.5\n1 gpu 55.0\n2 battery 30.4\n");
+    v.put("files-root/sys/class/power_supply/battery/lrp", "470\n");
+    v.put("files-root/sys/class/power_supply/battery/temp", "455\n");
+    let fake2 = Fake::start(&v.0);
+    let o2 = thermal::Options {
+        backend: Backend::Treble,
+        root: Some(v.0.join("files-root").display().to_string()),
+        poll_ms: 50,
+        load_ms: 3_600_000,
+        ..thermal::Options::default()
+    };
+    log.clear();
+    let t = Thermal::open(&o2);
+    check!(t.is_some());
+    check!(log.has("(version 2), 3 temperatures; case 47.0 C (lrp)"));
+    if let Some(t) = t {
+        check!(t.get().raw.skin == 470);
+        t.close();
+    }
+    drop(fake2);
     v.remove("thermal");
     let _fake = Fake::start(&v.0);
     log.clear();
@@ -284,6 +307,72 @@ fn test_haptics(v: &Values, log: &Capture) {
         drop(h);
         check!(v.vib_log().is_empty()); // no unconditional off() after an impact
     }
+    // Default Treble router on a HAL advertising CAP_COMPOSE_EFFECTS (0x3c, like Galaxy S26 Ultra): compose() is
+    // opt-in (ONEIOS_HAPTIC_COMPOSE=1), so transients use on(ms)+setAmplitude(), and a following sustain never sends a
+    // premature setAmplitude() before on().
+    haptics::set_native_impacts(None);
+    haptics::set_compose(None);
+    v.put("vibrator", "60\n"); // 0x3c: amplitude + external + external_amplitude + compose
+    log.clear();
+    let h = open();
+    check!(log.has("using on()+setAmplitude for transients (ONEIOS_HAPTIC_COMPOSE=1 to opt in)"));
+    if let Some(h) = h {
+        h.transient(0.3, 0.9);
+        h.flush();
+        let sharp = v.vib_log();
+        check!(sharp.starts_with("on ") && sharp.contains("\namplitude ") && !sharp.contains("compose"));
+        h.transient(0.9, 0.1);
+        h.flush();
+        let soft = v.vib_log();
+        check!(soft.starts_with("on ") && soft.contains("\namplitude ") && !soft.contains("compose"));
+        // Sustain after a transient must send on(3000) then amplitude, never a stray amplitude before on().
+        h.sustain(0.5, 0.5, 3000);
+        h.flush();
+        check!(v.vib_log() == "on 3000\namplitude 0.69\n");
+        h.level(1.0, 0.5);
+        h.flush();
+        check!(v.vib_log() == "amplitude 1.00\n");
+        h.stop();
+        h.flush();
+        check!(v.vib_log() == "off\n");
+        let st = h.stats();
+        check!(st.played == 3 && st.levels == 1 && st.failed == 0);
+        drop(h);
+        v.vib_log();
+    }
+    // Explicit opt-in to composed primitives (ONEIOS_HAPTIC_COMPOSE=1 / set_compose(Some(true))): a sharp light tap is
+    // LIGHT_TICK, a soft heavy one falls back to CLICK; a continuous event starts once and is re-levelled with
+    // setAmplitude only.
+    v.put("vibrator", "36\n"); // amplitude + compose
+    haptics::set_compose(Some(true));
+    log.clear();
+    let h = open();
+    check!(log.has("haptics: router: transients as composed primitives (CLICK, LIGHT_TICK)"));
+    if let Some(h) = h {
+        h.transient(0.3, 0.9);
+        h.flush();
+        check!(v.vib_log() == "compose 7 0.38\n");
+        ms(30); // LIGHT_TICK's 9 ms ran out
+        h.transient(0.9, 0.1);
+        h.flush();
+        check!(v.vib_log() == "compose 1 0.92\n");
+        ms(40);
+        h.sustain(0.5, 0.5, 3000);
+        h.flush();
+        check!(v.vib_log() == "on 3000\namplitude 0.69\n");
+        h.level(1.0, 0.5);
+        h.flush();
+        check!(v.vib_log() == "amplitude 1.00\n"); // no second on(): the motor keeps running
+        h.stop();
+        h.flush();
+        check!(v.vib_log() == "off\n");
+        let st = h.stats();
+        check!(st.played == 3 && st.levels == 1 && st.failed == 0);
+        drop(h);
+        v.vib_log();
+    }
+    haptics::set_compose(None);
+    haptics::set_native_impacts(Some(true));
     v.put("vibrator_effects_no_heavy_click", "1\n");
     let h = open();
     check!(h.as_ref().is_some_and(|h| !h.impacts_available()));
@@ -307,7 +396,115 @@ fn test_haptics(v: &Values, log: &Capture) {
     fallback(false);
 }
 
+/// What the fake power HAL's sessions were asked since the last look, once it is `lines` long (one-way calls land later).
+fn power_log(v: &Values, lines: usize) -> Vec<String> {
+    let mut all = Vec::new();
+    for _ in 0..100 {
+        all = fs::read_to_string(v.0.join("power.log")).unwrap_or_default().lines().map(str::to_owned).collect();
+        if all.len() >= lines {
+            break;
+        }
+        ms(20);
+    }
+    v.remove("power.log");
+    all
+}
+
+fn test_power(v: &Values) {
+    let me = std::process::id() as i32;
+    v.put("power", "version=5\n");
+    let mut fake = Some(Fake::start(&v.0));
+    let hal = PowerHal::open(None);
+    check!(hal.is_ok());
+    let Ok(hal) = hal else { return };
+    check!(hal.version() == 5 && hal.has_set_threads() && hal.preferred_rate_ns() == 16_000_000);
+    let s = hal.create_session(&[me], 6_250_000).unwrap();
+    check!(hal.update_target(&s, 12_500_000).is_ok() && hal.report(&s, &[(1000, 2000)]).is_ok());
+    check!(hal.set_threads(&s, &[me]).is_ok());
+    // What must never reach a HAL: too many, none, one twice, one that is not there.
+    let many: Vec<i32> = (1..=MAX_THREADS as i32 + 1).collect();
+    for bad in [&many[..], &[], &[me, me], &[i32::MAX]] {
+        check!(hal.set_threads(&s, bad).is_err() && hal.create_session(bad, 1).is_err());
+    }
+    hal.close(s);
+    let mut log = power_log(v, 6);
+    // A call that is waited for overtakes the one-way calls before it.
+    if let Some(at) = log.iter().position(|l| l.starts_with("0 threads")) {
+        let threads = log.remove(at);
+        log.insert(3, threads);
+    }
+    if log.len() != 6 {
+        println!("{log:?}");
+    }
+    check!(
+        log == [
+            format!("0 create {me} [{me}] 6250000"),
+            "0 target 12500000".into(),
+            "0 report [1000, 2000, 0, 2000, 0]".into(),
+            format!("0 threads [{me}]"),
+            "0 close".into(),
+            "0 released".into(),
+        ]
+    );
+    // A session's process that is killed: the driver drops its reference, and the HAL's object goes.
+    let mut holder = Command::new(std::env::current_exe().unwrap())
+        .env("ONEHAL_POWER_HOLD", "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let _ = BufReader::new(holder.stdout.take().unwrap()).read_line(&mut line);
+    check!(line == "held\n" && power_log(v, 1).len() == 1);
+    let _ = holder.kill();
+    let _ = holder.wait();
+    check!(power_log(v, 1) == ["1 released"]);
+    // The HAL's process dies: every call after says so at once.
+    let s = hal.create_session(&[me], 6_250_000).unwrap();
+    drop(fake.take());
+    for _ in 0..100 {
+        if hal.is_dead() {
+            break;
+        }
+        ms(20);
+    }
+    check!(hal.is_dead() && hal.report(&s, &[(1, 2)]) == Err(-libc::EPIPE));
+    drop(hal);
+    power_log(v, 1);
+    // Version 3: no setThreads, and a report of two fields.
+    v.put("power", "version=3\n");
+    let fake = Fake::start(&v.0);
+    if let Ok(hal) = PowerHal::open(None) {
+        let s = hal.create_session(&[me], 1).unwrap();
+        check!(hal.set_threads(&s, &[me]) == Err(-libc::ENOSYS) && hal.report(&s, &[(5, 6), (7, 8)]).is_ok());
+        check!(power_log(v, 2) == [format!("0 create {me} [{me}] 1"), "0 report [5, 6] [7, 8]".into()]);
+        hal.close(s);
+    } else {
+        check!(false);
+    }
+    // No sessions: a HAL that says so, one too old, one that refuses, none.
+    let why = |v: &Values, text: &str| {
+        v.put("power", text);
+        PowerHal::open(None).err().unwrap_or_default()
+    };
+    check!(why(v, "rate=-1\n").contains("has no hint sessions (preferred rate -1)"));
+    check!(why(v, "version=1\n").contains("is version 1"));
+    v.put("power", "most=0\n");
+    check!(PowerHal::open(None).is_ok_and(|hal| hal.create_session(&[me], 1) == Err(-libc::EREMOTEIO)));
+    v.remove("power");
+    check!(PowerHal::open(None).is_err_and(|e| e.starts_with(POWER_INSTANCE) && e.contains("no service")));
+    v.remove("power.log");
+    drop(fake);
+}
+
 fn main() {
+    if std::env::var_os("ONEHAL_POWER_HOLD").is_some() {
+        let hal = PowerHal::open(None).unwrap();
+        let _session = hal.create_session(&[std::process::id() as i32], 1).unwrap();
+        println!("held");
+        loop {
+            std::thread::park();
+        }
+    }
     let device = match binderfs::enter("ONEIOS_BINDER", "binder") {
         binderfs::Entered::Device(path) => path,
         binderfs::Entered::Skipped(why) => {
@@ -324,6 +521,7 @@ fn main() {
     test_battery(&values, &log);
     test_thermal(&values, &log);
     test_haptics(&values, &log);
+    test_power(&values);
     let (checks, failures) = (CHECKS.load(Ordering::Relaxed), FAILURES.load(Ordering::Relaxed));
     if failures != 0 {
         for (level, line) in log.lines() {

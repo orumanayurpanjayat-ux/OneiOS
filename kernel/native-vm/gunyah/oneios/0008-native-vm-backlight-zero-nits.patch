@@ -1,0 +1,27 @@
+--- a/drivers/brightness/OneiOSBacklight.cpp
++++ b/drivers/brightness/OneiOSBacklight.cpp
+@@ -556,6 +556,15 @@
+ 		int32_t signed16 = (int32_t)nits->unsigned32BitValue();
+ 		int32_t lit = obl_nits_level(signed16, fCap16, fNits);
+ 		if (lit < 0) {
++			if (signed16 <= 0 && fNits > 0) {
++				obl_nits_came(&fSources);
++				set.level = 0;
++				set.flags = OB_BRIGHT_LINEAR;
++				logRequest(d, 0, set.fade_ms, true);
++				sendSet(&set);
++				publish(0, 0);
++				return kIOReturnSuccess;
++			}
+ 			logRequest(d, OBL_FULL + 1, 0, false);
+ 			IOLog("ONEIOS BACKLIGHT: brightness-nits 0x%x (0 or less) is no level: the panel keeps its own; the display is "
+ 			    "off only when its framebuffer asks\n", (uint32_t)signed16);
+@@ -567,7 +576,7 @@
+ 		}
+ 		obl_nits_came(&fSources);
+ 		uint64_t n16 = (uint64_t)lit * ((uint64_t)fNits << 16) / OBL_FRACTION_FULL;
+-		set.level = (uint32_t)lit * OBL_FULL / OBL_FRACTION_FULL;
++		set.level = lit > 0 ? (uint32_t)lit * OBL_FULL / OBL_FRACTION_FULL : 1;
+ 		set.flags = OB_BRIGHT_LINEAR;
+ 		logRequest(d, set.level, set.fade_ms, true);
+ 		sendSet(&set);

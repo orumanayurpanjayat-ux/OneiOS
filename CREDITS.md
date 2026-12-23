@@ -17,6 +17,38 @@ booted on a phone at the time of the port.
 | `d157b43` "Shader-Fixes" (leusernamealadeen) | Applied the Adreno shader fixes `userland/metal/patches/metal2vulkan` 0101 and 0102 in the Metal bridge in every build | Applied behind a switch, on by default since the merge into main (2026-11-25): `0110-shader-fix-switch.patch`, `userland/metal/ShaderFix.inc`, boot argument `oneios-m2v-shader-fix=0` turns it off (docs/switches.md) |
 | `79cf4fb`, `d5018d0` (leusernamealadeen) | `.github/workflows/release.yml` downloads the pinned kernel from akshaynexus/OneiOS, so a fork's CI finds it | As a fallback: this repository's release of the tag first, akshaynexus/OneiOS when a fork has none (docs/releases.md) |
 | `076c1a3`, `56e1430` (leusernamealadeen, orumanayurpanjayat-ux) | A Metal build job in CI, then removed again; `METAL_LICENSES_DIR` in `runtime/package.sh` | Not ported: the job is gone in the fork too, and nothing here would set `METAL_LICENSES_DIR` |
+| `be130197`, `23d30821`, `29600c17`, `10849627`, `8bcb43df`, `ded595d0`, `2d3dc620`, `62a87e78` (leusernamealadeen; ported 2026-11-27, not booted) | `kernel/build-hosted.sh` header fix (also fixed independently by `MRDinar/OneiOS-A56x` `12032ee9`), Bash 3.2 empty-array fix & SDK stub fallback & `.gpuaddon.cdhashes` in `userland/metal/build.sh` / `metal.rs` / `metal-plugin.yml`, runtime boot-addon fallback (`addon.rs`, `imageset.rs`, `session/board.rs`, `runtime/package.sh`), and `sheng-vsync-fixed=1` in `staged/display.rs` | Ported onto `main` (`port/fork-survey-2026-11-27`) |
+
+## burugou05-wq/OneiOS
+
+Author: **burugou05-wq**. Ported 2026-11-27 (`port/fork-survey-2026-11-27`), host-tested, not booted on a phone here.
+
+| Fork commit | What it did | Here |
+|---|---|---|
+| `e85405f1` "feat(s26): support Galaxy S26 base models, KernelSU --ro-bind, and README" | Galaxy S26 base models (`galaxy-s26` SM8850 `m1q` / `SC-51G` and `galaxy-s26-exynos` `m1s` / `s5e9965`), shared-model disambiguation, host profiles, `verify-host.sh`, SC-51G Oryon CPU test, `docs/s26.md`, and `xnuhost --ro-bind` direct `mount(2)` remount helper for KernelSU BusyBox 1.36 | `runtime/xnuhost/src/session.rs`, `runtime/bridges/hw/host_device.rs`, `tools/oneios-tool/crates/oneios-phone/src/host.rs`, `profiles/host-galaxy-s26-*.toml`, `scripts/port/verify-host.sh`, `docs/s26.md` |
+
+## NoNameBuilder/OneiOS
+
+Author: **NoNameBuilder**. Ported 2026-11-27 (`port/fork-survey-2026-11-27`), host-tested, not booted on a phone here.
+
+| Fork commit | What it did | Here |
+|---|---|---|
+| `08c64e13`, `3c4f5976` | Reopen speaker as a legacy mixer track when an MMAP stream stalls (takes no frames during probe or playback) | `runtime/bridges/audio/aaudio_helper.rs`, `test_audio_helper.rs`, `runtime/xnuhost/src/session/bridges.rs` |
+| `5abb28ff`, `0d0ba1f4`, `2c7ca0ef` | Read `ISupplicant.getInterfaceVersion` (v3 on S25), start/restore `IWifi/default` when One UI Wi-Fi was off (`wifi/chip.rs`), opt-in `wifi=cell` over tap + selector-safe `oneios-net.sh` (`test-oneios-net.sh`) | `runtime/bridges/wifi/`, `runtime/bridges/net/`, `runtime/xnuhost/src/config.rs`, `runtime/host-tests.sh` |
+| `120df342`, `2a021be7`, `23b9b85f`, `9bed1282`, `9da51441`, `23cb7469`, `d1406034` | `/product display-corner-radius`, panel-derived `artwork-device-subtype` (2340 on 1080x2340), `galaxy-s25` built-in side keys & treble thermal SKIN row, thermal open-line `case_from`, opt-in `thermal-cap=0` (default kept `1` on `main`) | `runtime/loader/src/machine.rs`, `runtime/bridges/thermal/session.rs`, `runtime/bridges/hw/host_device.rs`, `runtime/xnuhost/src/config.rs`, `tools/oneios-tool/crates/oneios-phone/src/host.rs` |
+| `3f0443fc`, `bc753278`, `7fd9bd72`, `47d370ad`, `6c945aa5` | `roottweak` writes `pen=auto` for non-20F66 images; `kb.rs` scans both XnuPrelink fixture folders; `virtio_gpu` `lanes` test posts all chains before one kick; Metal build Bash 3.2 & SDK stub fixes | `tools/oneios-tool/crates/oneios-tweaks/`, `oneios-phone/src/kb.rs`, `runtime/xnuhost/src/virtio_gpu/tests.rs`, `userland/metal/build.sh` |
+
+## YMGPwcca/OneiOS
+
+Author: **Nguyễn Tuấn Nghĩa (YMGPwcca)**. Ported 2026-11-27 (`port/fork-survey-2026-11-27`), rewritten into the Rust runtime, host-tested, not booted on a phone here.
+
+| Fork commit | What it did | Here |
+|---|---|---|
+| `9e5a9933` "fix(xnuhost): publish deferred map ACK on the actual futex word" | Publish `XS_HOST_OPS_ACK` on `XsTrapPage.to_host` and pass observed `event` to `FUTEX_WAIT`, fixing a lost-wakeup race that could stall a vCPU up to 200 ms holding the task lock | `runtime/abi/src/stub.rs`, `runtime/xnuhost/stub/src/main.rs`, `runtime/xnuhost/src/task.rs` |
+| `bb950679` "perf(xnuhost): skip acknowledged empty service flushes" | Return early in `order_as()` when `first == 0 && ops.is_empty()` instead of waking the service thread for a 0-op flush | `runtime/xnuhost/src/task.rs` |
+| `257f7ee7` "perf(xnuhost): avoid redundant host timer disarms" | Skip redundant `timer_settime(0)` when `timer_host_at == 0` (host timer already disarmed) | `runtime/xnuhost/src/cpu.rs` |
+| `7a239ff7`, `e6457490`, `5b764230` (ported 2026-11-29, PRs #101 & #103, not booted) | Scalar ARM64 `ldp`/`stp` trap register copy + guard-page tests, prompt `XS_HOST_OPS_ACK` refresh, symmetric `self ⊆ op` map dedup, deferred `tp->tid` Acquire load, `u32` `epoch`, `cpu.rs` same-thread `SIG_TIMER` exclusion, bit-scan `set_affinity`, and contiguous multi-row `rows_into` GPU flush | `runtime/abi/src/stub.rs`, `runtime/xnuhost/stub/src/main.rs`, `runtime/xnuhost/src/{task,cpu,virtio_gpu}.rs`, `runtime/bridges/cpu/topology.rs` |
+| `5d5ed36b`, `a00b7af7`, `9d0aa6ed`, `3b2406bf`, `81617086`, `43676bb5`, `964c36af` (ported 2026-11-29, PR #102, not booted) | Clean-checkout Linux UniXNU bootstrap order & input validation, opt-in `0080` sparse protect runs (`oneios-protect-runs=0` + 20k-case C test), `0101` defensive hardening, and opt-in gate-first `oneios-errno-summary=0` (`0034`) & `oneios-cpu-diag=0` (`0114`) | `kernel/build-hosted.sh`, `kernel/linux/unixnu-layout.sh`, `kernel/patches/oneios-hosted/{0034,0080,0101,0114}-*.patch`, `kernel/tests/{host.sh,protect-ranges.c}` |
 
 ## Other ports (not forks of this repository)
 
@@ -25,6 +57,7 @@ and in the file that carries them.
 
 | Source | What it did | Licence | Here |
 |---|---|---|---|
+| [brunostjohn/ios-on-switch-lmao](https://github.com/brunostjohn/ios-on-switch-lmao) through `e3f17fb2a9` (ported 2026-11-29, PR #99, not booted) | NECP `SIGNING_IDENTIFIER` retry outside `APP_ID` (`0113`), AWDL `OW_AWDL_TX_DONE = 24`, 1600 B jumbo `0x88b5` frames / 1484 MTU, BT coex LE scan shaping & `0x0c03` reset, lifecycle/self-echo hardening | MIT | `kernel/patches/oneios-hosted/0113-necp-signing-identifier-retry.patch`, `drivers/net/`, `drivers/bt/oneios_bt_coex.h`, `runtime/bridges/wifi/{awdl,wonder}.rs` |
 | [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) `c8f92b2` `hal/ShengAudioPlugIn.c` (`kMinDb`, `toDb`, lines 204-210; Xiaomi Pad 6S Pro, iPadOS 27.0.1 24A446) | Fixed the same quiet speaker on the same build by mapping the volume s to -36 x (1 - s)^2 dB | BSD-2-Clause-Patent | The speaker's volume curve of the staged `DroidVMAudio.cpp` (BSD-2-Clause-Patent), generated by `tools/oneios-tool/crates/oneios-kernel/src/staged/audio.rs` block "fix-audio-curve", behind `oneios-audio-curve` (default 1), 2026-11-25 (branch `fix/audio-volume-rt`); not booted at the time of the port. `docs/hardware.md` section 6, "The volume curve" |
 ## Droid-VM/UniXNU-droidvm (upstream, not a fork)
 
@@ -45,8 +78,16 @@ The Galaxy S25 Ultra fork (branch `s25-ultra-sm8750`). Author: **YumikoHayamato*
 | Fork commit | What it did | Here |
 |---|---|---|
 | `cdb297bbf` "native path, step 6" (the display part) | With `ONEIOS_DISPLAY_PRESENT=ahb` the display helper posts its frames in three write-only AHardwareBuffers (`CPU_WRITE_RARELY`) on a child of its layer with ASurfaceTransaction, each filled with the damage since it was last filled, at most two in flight, refilled after its release fence; the window path kept when anything is missing. Measured on the S25: 85% of the helper's time had been the CPU caches' maintenance of the window's whole buffer at each lock and post; 60 frames a second at 49.5% of a core became 114 at 17.1% | Rewritten in Rust on the run loop's `Layer` (`runtime/display/src/xhd/present.rs`, the NDK half in `src/jni.rs`), behind xnuhost's `display-present=ahb` (default) through the `options` message (docs/switches.md); the child made from the layer's window rather than by the Java half; host tests `test_present_*`. Their copy-loop floor (`ONEIOS_DISPLAY_UCLAMP_MIN`), the frame-time line, `displayctl pool` and the PL030 kernel patch of the same commit are not ported (a VM's path) |
+| `b4619f8b` "buttons: the power key reaches iOS at once (LockKeyDelay 0)" (ported 2026-11-27, not booted) | Publishes `LockKeyDelay = 0` in the buttons event service's `HIDEventServiceProperties` so backboardd's `IOHIDKeyboardFilter` does not hold power key-down for 150 ms (`oneios-hid-lock-key-delay=N` overrides) | `kernel/patches/oneios-hosted/hid/OneiOSHidInput.cpp`, `kernel/patches/oneios-hosted/hid/README.md` |
+| `6b1b1976`, `0432e7df` (ported 2026-11-29, PRs #101 & #102, not booted) | Opt-in `ONEIOS_HAPTIC_MIN_INTENSITY` / `haptic-min-intensity` floor (default `0`, off) and lasting 10 s `oneios-disk:` telemetry line from the storage/GPU report thread | `runtime/bridges/haptics/haptic.rs`, `runtime/xnuhost/src/{config.rs,session/bridges.rs}`, `kernel/patches/oneios-hosted/{storage,gpu}/` |
 
 ## Other ports' code taken file by file
+
+### The Apple ID sign-in and App Store hooks (port/redfin-appleid-store, 2026-12-09; host-tested, not booted)
+
+| Source | Authors, licence | What was taken | Here |
+|---|---|---|---|
+| [DenialOfGravity/ios-redfin](https://github.com/DenialOfGravity/ios-redfin) `main` `phone/store/sapd/libmescal.m` (1617 lines) | dipa-studio (Copyright (c) 2026), MIT | the SSV FairPlay SAP signing answered by a local sapd, one consistent iTunes 12.6.5 User-Agent across MZAuth/pd.itunes/entitlements/buyProduct, the storefront `,32`→`,29` normalization on ACAccount and `*.itunes.apple.com` response headers, the APSR reverse-push disable, and the STDRDL/STDQ `volumeStoreDownloadProduct` download path (5002 retry, one-tap STDQ auto-download, the HTTP-Range+zlib `MinimumOSVersion` probe and the bounded exponential+binary `softwareVersionExternalIdentifiers` search) | `tools/sapd/compat/OneiOSAppleID.mm` (signing, User-Agent, storefront and reverse-push on by default for the store role; the download path behind `ONEIOS_STORE_DOWNLOAD=1` until phone-proven), the pure-C decisions in `OneiOSCompatLogic.h`, tests in `tools/sapd/compat/tests/test_compat_logic.c` |
 
 ### The sensors and auto-brightness (fix/sensors-als, 2026-11-25; host-tested and built, not booted)
 
@@ -57,3 +98,64 @@ The Galaxy S25 Ultra fork (branch `s25-ultra-sm8750`). Author: **YumikoHayamato*
 | [Droid-VM/UniXNU-droidvm](https://github.com/Droid-VM/UniXNU-droidvm) f9121cd `package/DroidVMMotionHid.inc`, `DroidVMSensorProcessor.cpp`, `DroidVMMotion.c` | Droid-VM, BSD-2-Clause-Patent | the motion sensors as an iPad's SPU HID devices and their command channel, proven on iPadOS 27 24A446 | staged into the HID archive (`kernel/patches/oneios-hosted/hid`, `oneios-tool kernel gen hid`) |
 | [UniXNU/ShengHidInput](https://github.com/UniXNU/ShengHidInput) 24f1f3f `NativeHidInput.cpp` | UniXNU, BSD-2-Clause-Patent | the event driver's vtable copy (dispatch wrapped, every slot's discriminator checked) | `kernel/patches/oneios-hosted/hid/OneiOSALSEvents.cpp` |
 | [jesvi-eulah/Jesvi-iOS](https://github.com/jesvi-eulah/Jesvi-iOS) a13e406 `userland/src/inject_sensors.c` | Jesvi-iOS (HakiOS), MIT (`userland/`) | what CoreBrightness checks on an ALS service: Built-In, VendorID 0x5ac, `ALSCurveInfo`, the illuminance field 0xC000B | `drivers/brightness/OneiOSALSDevice.cpp` |
+
+### Experimental native cellular
+
+The rooted S25 Ultra's native-cellular transport and Messages migration work were adapted from [ASoftware's asoft-hosted](https://github.com/alpersamur3/asoft-hosted/tree/f3af69576aff59c8b54058586c95236e7c290244). The original credits also name [libqmi](https://gitlab.freedesktop.org/mobile-broadband/libqmi) as the source of QMI message and TLV descriptions. The copied MIT sources keep both projects' notices.
+
+## iDroid: display handoff and Metal compatibility
+
+The [iDroid project by tiann and contributors](https://github.com/tiann/iDroid) inspired OneiOS's
+[idle display-worker wake coalescing](https://github.com/tiann/iDroid/blob/e9d1ed20b7f54574c7f93b26e57e27ce1be28477/gpu/patches/reims-vgpu.patch#L35-L52)
+and the follow-on work to avoid copying stale or unchanged pixels. Their
+[Core Animation blur comparison](https://github.com/tiann/iDroid/blob/main/scripts/boot-gpu.sh#L33-L47)
+also motivated the optional render-pass blur test. The OneiOS changes are independent
+implementations. Separately, [suiyuan (FollowVocal)’s compressed texture fix in iDroid #374](https://github.com/tiann/iDroid/pull/374)
+informed the Metal RT patch that accepts a harmless render-target hint for sampled compressed textures
+without allowing them to become actual color attachments.
+
+## The Galaxy S25 Gunyah runtime, by Cris
+
+[Cris (crisazas)](https://github.com/crisazas) booted iOS 27 in native EL1 on Qualcomm's Gunyah on a locked-bootloader
+Galaxy S25 (SM-S931B). The work is on the `ios` branch of [crisazas/OneOS](https://github.com/crisazas/OneOS/tree/ios)
+(commit `f7d1d9a7`, build scripts at `732c97e`), in its `ios/` folder, under the Apache License 2.0
+(`runtime/gunyah/LICENSE.Apache-2.0`). OneiOS carries it as its Gunyah runtime, in the places where the other runtimes
+keep the same kind of code ([docs/gunyah.md](docs/gunyah.md) section 9):
+
+| Cris's code | Here | Changes |
+|---|---|---|
+| the patches to OneiOS, ArmCpu and UniXNU-droidvm | `kernel/native-vm/gunyah/` | none (byte for byte) |
+| `drivers/GunyahDataBlock.cpp`, `efi/unixnu.toml` | `kernel/native-vm/gunyah/storage/`, `kernel/native-vm/gunyah/efi/` | none |
+| `build-droidvm-storage-linux.py` | `oneios-tool kernel gen gunyah-storage` | ported to Rust |
+| the launcher `oneos-ios-kms.sh` | `runtime/scripts/oneios_gunyah.sh`, beside `oneios_switch.sh` | runtime package paths, S25 Ultra panel |
+| the crosvm command line of `boot-s25-gunyah.sh` | `runtime/gunyah/src/s25.rs` (`oneios-gunyah`) | ported to Rust |
+| `display/oneos-ios-drm.c` (KMS sentinel) | `runtime/gunyah/src/kms_sentinel.rs` | ported to Rust |
+| `net/` (Wi-Fi TAP bridge), `hw/` (hardware bridge) | `runtime/gunyah/src/wifi_bridge.rs`, `hw_bridge.rs`, `runtime/bridges/` | merged into the runtime's bridges |
+| `ksu-module/oneos-ios-boot` | `runtime/gunyah/ksu/oneios-gunyah-boot` | module id, runtime package paths |
+| crosvm, virglrenderer, v4l2r, minijail, edk2, DarwinBoot and host-module patches | `runtime/gunyah/patches/<project>/` | none |
+| the C shims in `crosvm/build.sh` | `runtime/gunyah/shim/` | none (taken out of the script) |
+| `crosvm/build.sh`, `build-edk2-gunyah.sh`, `build-uefi-loaders.sh`, `build-host-mods.sh`, `build-gh-hugepage.sh`, `build-efi-disk.sh`, `stage-images.sh`, the ADT and trust-cache part of `build-oneios.sh`, `VERSIONS.env` | `oneios-tool build gunyah` (`tools/oneios-tool/crates/oneios-tool/src/build_gunyah/`) | ported to Rust; the pins are Rust constants |
+| `build-root-policies.py` and VerifiedRoot's `manifest.py` | `oneios-tool build gunyah policies` | ported to Rust (VerifiedRoot's format: BSD-2-Clause-Patent, VerifiedRoot contributors) |
+| the photos in `assets/` | `docs/images/gunyah/` | none |
+
+The build runs two pinned upstream Python generators in their own trees, as the kernel build runs others: UniXNU-droidvm's
+`make-droidvm-adt.py` and virglrenderer's `u_format_table.py` (`python3 -I`). OneiOS tracks no Python of its own.
+
+Cris builds on these projects, which keep their own licences: OneiOS (with S25 and S26 work from NoNameBuilder,
+YumikoHayamato, DriftCore647, orumanayurpanjayat-ux and vphone-cli), [UniXNU](https://github.com/UniXNU/UniXNU) and
+Droid-VM's [UniXNU](https://github.com/Droid-VM/UniXNU) and [UniXNU-droidvm](https://github.com/Droid-VM/UniXNU-droidvm)
+(APSL-2.0, BSD-2-Clause-Patent), Droid-VM's [NativeMobileDisplay](https://github.com/Droid-VM/NativeMobileDisplay),
+[NativeAdreno](https://github.com/Droid-VM/NativeAdreno) and [NativeMetal](https://github.com/Droid-VM/NativeMetal)
+(MIT, BSD-2-Clause-Patent), Droid-VM's [crosvm](https://github.com/Droid-VM/crosvm),
+[virglrenderer](https://github.com/Droid-VM/virglrenderer) and [virtio-media](https://github.com/Droid-VM/virtio-media)
+(BSD-3-Clause, GPL-2.0-or-later, MIT), [edk2-gunyah](https://github.com/Droid-VM/edk2-gunyah) and
+[mu_basecore](https://github.com/microsoft/mu_basecore) (BSD-2-Clause-Patent),
+[gh-hugepage-reserve](https://github.com/Droid-VM/gh-hugepage-reserve) and
+[gunyah_host_mod](https://github.com/Droid-VM/gunyah_host_mod) (GPL-2.0),
+[xnu-linux-toolchain](https://github.com/Allenwdk/xnu-linux-toolchain), cctools-port and apple-libtapi,
+[metal2vulkan](https://github.com/steelbrain/metal2vulkan) and Mesa Turnip (MIT), [iOS-SDKs](https://github.com/xybp888/iOS-SDKs),
+[OneOS](https://github.com/fahadalijaved/OneOS) (Fahad Ali Javed), [OneLineage](https://github.com/WeWaffles/OneLineage)
+(WeWaffles) and Diabl0w (KernelSU temp-root). No Apple file is in this repository: the build reads the owner's IPSW
+under `out/`.
+
+The OneOS app only offers the engine and calls this repository's switch with `engine=gunyah`.

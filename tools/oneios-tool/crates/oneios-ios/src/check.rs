@@ -9,7 +9,9 @@
 //!    from the guest's own shared cache); --sdk checks against the SDK of scripts/ios/env.sh instead. A library
 //!    that travels with the file (the plug-in's Turnip) is named with --local and its symbol table read.
 //! 3. Every undefined symbol is bound to one of those libraries (two-level namespace) and that library, or one it
-//!    re-exports, exports it for arm64e-ios. A strong symbol with no library (-undefined dynamic_lookup) fails:
+//!    re-exports, exports it for the file's ABI (`arm64-ios` or `arm64e-ios`; a stub that lists the library
+//!    only under the sibling ABI, as Apple's SDK stubs do, is read as the same library). A strong symbol with
+//!    no library (-undefined dynamic_lookup) fails:
 //!    dyld refuses the file at load. Weak ones are counted (NULL when absent).
 //! 4. It is signed, with 4 KiB signature pages (`ios sign`).
 
@@ -44,7 +46,21 @@ pub fn stub_for(root: &str, install_name: &str) -> Option<String> {
 fn local_exports(path: &str) -> Result<BTreeSet<String>> {
     let data = std::fs::read(path).with_context(|| path.to_string())?;
     let m = MachO::parse(&data).with_context(|| path.to_string())?;
-    Ok(m.symbols()?.into_iter().filter(|s| !s.is_stab() && s.is_external() && !s.is_undefined()).map(|s| s.name).collect())
+    Ok(m.symbols()?
+        .into_iter()
+        .filter(|s| !s.is_stab() && s.is_external() && !s.is_undefined())
+        .map(|s| s.name)
+        .collect())
+}
+
+/// The other pointer-auth ABI of the same target (`arm64-ios` <-> `arm64e-ios`): a stub may list a
+/// library's exports under only one of them.
+fn sibling(target: &str) -> Option<&'static str> {
+    match target {
+        "arm64-ios" => Some("arm64e-ios"),
+        "arm64e-ios" => Some("arm64-ios"),
+        _ => None,
+    }
 }
 
 struct Libraries<'a> {
@@ -68,8 +84,22 @@ impl Libraries<'_> {
         }
         if let Some(stub) = stub_for(self.root, name) {
             let text = std::fs::read_to_string(&stub).with_context(|| stub.clone())?;
-            for d in tbd::exports(&text, self.target).with_context(|| stub.clone())? {
-                self.exports.insert(d.install_name, (d.symbols, d.reexports));
+            let native = tbd::exports(&text, self.target).with_context(|| stub.clone())?;
+            let present =
+                native.iter().filter(|d| d.has_target_entries).map(|d| d.install_name.clone()).collect::<BTreeSet<_>>();
+            let other = sibling(self.target)
+                .map(|target| tbd::exports(&text, target))
+                .transpose()
+                .with_context(|| stub.clone())?
+                .unwrap_or_default();
+            // The sibling ABI is a fallback only for install names not listed for the requested ABI.
+            for d in native
+                .into_iter()
+                .chain(other.into_iter().filter(|d| d.has_target_entries && !present.contains(&d.install_name)))
+            {
+                let e = self.exports.entry(d.install_name).or_default();
+                e.0.extend(d.symbols);
+                e.1.extend(d.reexports);
             }
         }
         Ok(())
@@ -108,7 +138,14 @@ fn ver(v: u32) -> String {
 }
 
 /// Check one file; the report goes to `out`.
-pub fn check(out: &mut dyn Write, path: &str, root: &str, target: &str, arch: &str, local: &HashMap<String, String>) -> Result<bool> {
+pub fn check(
+    out: &mut dyn Write,
+    path: &str,
+    root: &str,
+    target: &str,
+    arch: &str,
+    local: &HashMap<String, String>,
+) -> Result<bool> {
     let mut ok = true;
     writeln!(out, "file: {path}")?;
     let data = std::fs::read(path).with_context(|| path.to_string())?;
@@ -129,7 +166,13 @@ pub fn check(out: &mut dyn Write, path: &str, root: &str, target: &str, arch: &s
         Some((p, mi, s)) => (Some(p), ver(mi), ver(s)),
         None => (None, "None".into(), "None".into()),
     };
-    writeln!(out, "  Mach-O {file_arch} {}, {} bytes, platform {} minos {minos} sdk {sdk}", filetype(m.filetype).unwrap_or("?"), data.len(), platform_text(platform))?;
+    writeln!(
+        out,
+        "  Mach-O {file_arch} {}, {} bytes, platform {} minos {minos} sdk {sdk}",
+        filetype(m.filetype).unwrap_or("?"),
+        data.len(),
+        platform_text(platform)
+    )?;
     if file_arch != arch {
         writeln!(out, "FAIL {file_arch}, not {arch}")?;
         ok = false;
@@ -138,7 +181,10 @@ pub fn check(out: &mut dyn Write, path: &str, root: &str, target: &str, arch: &s
         writeln!(out, "FAIL not built for iOS (LC_BUILD_VERSION platform 2)")?;
         ok = false;
     }
-    let cd = m.signature().and_then(|(o, l)| data.get(o as usize..(o as usize).checked_add(l as usize)?)).and_then(code_directory);
+    let cd = m
+        .signature()
+        .and_then(|(o, l)| data.get(o as usize..(o as usize).checked_add(l as usize)?))
+        .and_then(code_directory);
     match cd {
         None => {
             writeln!(out, "FAIL not signed (oneios-tool ios sign)")?;
@@ -195,7 +241,10 @@ pub fn check(out: &mut dyn Write, path: &str, root: &str, target: &str, arch: &s
                 } else if weak {
                     weakflat += 1;
                 } else {
-                    let short = Path::new(&l).file_name().map(|f| f.to_string_lossy().split('.').next().unwrap_or("").to_string()).unwrap_or_default();
+                    let short = Path::new(&l)
+                        .file_name()
+                        .map(|f| f.to_string_lossy().split('.').next().unwrap_or("").to_string())
+                        .unwrap_or_default();
                     bad.push(format!("{} (from {short}) is not exported by its stub", s.name));
                 }
             }
@@ -225,7 +274,13 @@ pub struct Options {
 /// The SDK's folder as scripts/ios/env.sh finds it.
 fn sdk_root(repo: &Path) -> Result<String> {
     let env = repo.join("scripts/ios/env.sh");
-    let out = std::process::Command::new("sh").arg("-c").arg(". \"$1\" && printf %s \"$IOS_SDK\"").arg("sh").arg(&env).output().with_context(|| env.display().to_string())?;
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(". \"$1\" && printf %s \"$IOS_SDK\"")
+        .arg("sh")
+        .arg(&env)
+        .output()
+        .with_context(|| env.display().to_string())?;
     if !out.status.success() {
         bail!("{}: {}", env.display(), String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -236,7 +291,10 @@ pub fn run(repo: &Path, o: &Options) -> Result<i32> {
     let root = if o.sdk {
         sdk_root(repo)?
     } else {
-        o.tbd.clone().or_else(|| std::env::var("IOS_TBD").ok().filter(|v| !v.is_empty())).unwrap_or_else(|| repo.join("out/ios27-tbd").display().to_string())
+        o.tbd
+            .clone()
+            .or_else(|| std::env::var("IOS_TBD").ok().filter(|v| !v.is_empty()))
+            .unwrap_or_else(|| repo.join("out/ios27-tbd").display().to_string())
     };
     if !Path::new(&root).join("usr/lib/libSystem.B.tbd").exists() {
         bail!("no stubs in {root} (oneios-tool ios tbds makes the iOS 27 ones; --sdk uses the SDK's)");
@@ -246,7 +304,10 @@ pub fn run(repo: &Path, o: &Options) -> Result<i32> {
     let mut local = HashMap::new();
     for f in &o.local {
         let data = std::fs::read(f).with_context(|| f.clone())?;
-        let own = MachO::parse(&data).ok().and_then(|m| m.install_name()).ok_or_else(|| anyhow!("--local {f}: not a dylib"))?;
+        let own = MachO::parse(&data)
+            .ok()
+            .and_then(|m| m.install_name())
+            .ok_or_else(|| anyhow!("--local {f}: not a dylib"))?;
         local.insert(own, f.clone());
     }
     let target = format!("{}-ios", o.arch);

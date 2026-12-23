@@ -41,7 +41,11 @@ fn files_of_a_made_image() {
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(other.join("x"), b"x").unwrap();
     let image = dir.join("t.img");
-    let volumes = [("First".to_string(), other.display().to_string()), ("Empty".to_string(), String::new()), ("Data".to_string(), src.display().to_string())];
+    let volumes = [
+        ("First".to_string(), other.display().to_string()),
+        ("Empty".to_string(), String::new()),
+        ("Data".to_string(), src.display().to_string()),
+    ];
     mkapfs::make(&image, &volumes, true).unwrap();
     let image = image.to_str().unwrap();
 
@@ -57,7 +61,12 @@ fn files_of_a_made_image() {
     names.sort();
     assert_eq!(
         names,
-        [("big".to_string(), DT_REG), ("diagnostics".to_string(), DT_DIR), ("link".to_string(), DT_LNK), ("none".to_string(), DT_REG)]
+        [
+            ("big".to_string(), DT_REG),
+            ("diagnostics".to_string(), DT_DIR),
+            ("link".to_string(), DT_LNK),
+            ("none".to_string(), DT_REG)
+        ]
     );
 
     let read = |path: &str| tree.read_file(tree.find(path).unwrap().unwrap()).unwrap();

@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 13 Dec 2026 09:34:29 +0530
+Subject: [PATCH 4/4] OneiOS: bound each GPU time placement below by its
+ command buffer's commit
+
+On the ikernel runtime (Galaxy S24 Ultra, Adreno 750, Turnip on KGSL; Boot #5) every gpu-host
+delivery line read 'max 182695681 ms': command buffer ends placed a fixed 182,695.68 s before
+their completion, the same to the millisecond over 100 s and through every recalibration
+(one each CALIBRATION_PERIOD), in cameracaptured, backboardd and iconservicesagent alike. A
+fixed offset that survives recalibration means the calibration's device tick is not of the
+clock the timestamp queries count: Turnip takes the DEVICE domain from the kernel
+(IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS) and a query from CP_ALWAYS_ON_COUNTER. (Not a
+BOOTTIME/MONOTONIC mix: that phone's BOOTTIME-MONOTONIC was 206,180 s, not 182,695 s.)
+
+The e57bd01c base bounds each calibration by kernel start and completion.
+Keep the KGSL regression and ignore an inverted lower bound, so a
+clock discontinuity cannot place a timestamp after completion.
+---
+diff --git a/crates/metal2vulkan-runtime/src/tests/times.rs b/crates/metal2vulkan-runtime/src/tests/times.rs
+index 6f3931e135d8773030baab056fe435a93fe65d68..98bb3b6060f9a35d23503acea01a81dfea5a8193 100644
+--- a/crates/metal2vulkan-runtime/src/tests/times.rs
++++ b/crates/metal2vulkan-runtime/src/tests/times.rs
+@@ -169,3 +169,44 @@ fn the_host_time_rises() {
+     let second = crate::host_time();
+     assert!(first > 0 && second >= first, "{first} then {second}");
+ }
++
++/// A calibration whose device tick is 182,695.68 s ahead of the clock the timestamp queries count
++/// (Turnip on KGSL on the Adreno 750, Boot #5 of the ikernel runtime: every delivery line read
++/// 182695681 ms) would place the times that far before the completion: they are placed from the
++/// commit instead, the start at it and the end their exact span after, and a sound pair placed
++/// after it by the moved calibration keeps its own span and order.
++#[test]
++fn a_calibration_182695_s_behind_places_times_from_the_commit() {
++    let ticks = Ticks::new(1.0, 64);
++    let behind = 182_695_681_000_000;
++    // The host clock is about 231,216 s, as Boot #5's.
++    let base = 231_216_000_000_000;
++    // The calibration read tick `base` at `base`, but the queries count `behind` fewer.
++    let mut off = calibration(base, base);
++    // Committed at base + 1_000, ran 2_000 ns from base + 3_000, seen complete at base + 9_000.
++    let (committed, start, end, seen) = (base + 1_000, base + 3_000, base + 5_000, base + 9_000);
++    assert_eq!(
++        off.place(&ticks, (start - behind, end - behind), (committed, seen)),
++        (committed, committed + 2_000)
++    );
++    // The next one, committed at base + 6_000 and run 500 ns from base + 7_000, is placed by the
++    // moved calibration within its own bounds, its span kept.
++    let (committed, start, end, seen) = (base + 6_000, base + 7_000, base + 7_500, base + 12_000);
++    let (placed_start, placed_end) =
++        off.place(&ticks, (start - behind, end - behind), (committed, seen));
++    assert_eq!(placed_end - placed_start, 500);
++    assert!(
++        placed_start >= committed && placed_end <= seen,
++        "{placed_start}..{placed_end}"
++    );
++    // A commit later than the completion leaves the end at the completion: never past it.
++    let mut off = calibration(base, base);
++    let placed = off.place(&ticks, (start - behind, end - behind), (seen + 5_000, seen));
++    assert_eq!(placed, (seen - 500, seen));
++    // A sound calibration is not moved by a commit before its placement.
++    let mut sound = calibration(base, base);
++    assert_eq!(
++        sound.place(&ticks, (start, end), (committed, seen)),
++        (start, end)
++    );
++}
+diff --git a/crates/metal2vulkan-runtime/src/times.rs b/crates/metal2vulkan-runtime/src/times.rs
+index 8e3ebca0eafe1fd2e272d85210c268587afa9271..2f847b8290b2f8ab3d705a716f1a4b44a660fd07 100644
+--- a/crates/metal2vulkan-runtime/src/times.rs
++++ b/crates/metal2vulkan-runtime/src/times.rs
+@@ -326,6 +326,9 @@ impl Calibration {
+     ) -> (u64, u64) {
+         let span = ticks.span(start, end);
+         let placed = self.at(ticks, start);
++        // An inverted host window cannot supply a lower bound. Anchor the
++        // interval at completion and retain its duration where possible.
++        let from = if from > seen { seen.saturating_sub(span) } else { from };
+         let start = placed.min(seen.saturating_sub(span)).max(from);
+         self.host = (self.host + start).saturating_sub(placed);
+         (start, (start + span).min(seen.max(start)))

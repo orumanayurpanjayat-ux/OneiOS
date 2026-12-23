@@ -116,13 +116,31 @@ pub fn archive(entries: &[Entry], gnu: bool) -> Result<Vec<u8>> {
             name.push('/');
         }
         let size = if e.kind == b'0' { e.data.len() as u64 } else { 0 };
-        let main = |magic| Header { name: name.as_bytes(), mode: e.mode, uid: e.uid, gid: e.gid, size, kind: e.kind, linkname: e.target.as_bytes(), magic };
+        let main = |magic| Header {
+            name: name.as_bytes(),
+            mode: e.mode,
+            uid: e.uid,
+            gid: e.gid,
+            size,
+            kind: e.kind,
+            linkname: e.target.as_bytes(),
+            magic,
+        };
         if gnu {
             for (long, kind) in [(e.target.as_bytes(), b'K'), (name.as_bytes(), b'L')] {
                 if long.len() > 100 {
                     let mut text = long.to_vec();
                     text.push(0);
-                    out.extend(header(&Header { name: b"././@LongLink", mode: 0, uid: 0, gid: 0, size: text.len() as u64, kind, linkname: b"", magic: GNU_MAGIC })?);
+                    out.extend(header(&Header {
+                        name: b"././@LongLink",
+                        mode: 0,
+                        uid: 0,
+                        gid: 0,
+                        size: text.len() as u64,
+                        kind,
+                        linkname: b"",
+                        magic: GNU_MAGIC,
+                    })?);
                     payload(&mut out, &text);
                 }
             }
@@ -136,7 +154,16 @@ pub fn archive(entries: &[Entry], gnu: bool) -> Result<Vec<u8>> {
             }
             if !pax.is_empty() {
                 let records: Vec<u8> = pax.iter().flat_map(|(k, v)| pax_record(k.as_bytes(), v.as_bytes())).collect();
-                out.extend(header(&Header { name: b"././@PaxHeader", mode: 0, uid: 0, gid: 0, size: records.len() as u64, kind: b'x', linkname: b"", magic: POSIX_MAGIC })?);
+                out.extend(header(&Header {
+                    name: b"././@PaxHeader",
+                    mode: 0,
+                    uid: 0,
+                    gid: 0,
+                    size: records.len() as u64,
+                    kind: b'x',
+                    linkname: b"",
+                    magic: POSIX_MAGIC,
+                })?);
                 payload(&mut out, &records);
             }
             out.extend(header(&main(POSIX_MAGIC))?);
@@ -165,10 +192,20 @@ pub fn parse(spec: &str) -> Result<Vec<Entry>> {
             other => bail!("mktar: line {}: {other} is not file, dir, symlink or hard", n + 1),
         };
         let Some(name) = words.get(1) else { bail!("mktar: line {}: no name", n + 1) };
-        let mut e = Entry { kind, name: name.to_string(), mode: 0o644, uid: 0, gid: 0, target: String::new(), data: Vec::new(), pax: Vec::new() };
+        let mut e = Entry {
+            kind,
+            name: name.to_string(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            target: String::new(),
+            data: Vec::new(),
+            pax: Vec::new(),
+        };
         for w in &words[2..] {
             let Some((key, value)) = w.split_once('=') else { bail!("mktar: line {}: {w} is not KEY=VALUE", n + 1) };
-            let num = |v: &str, radix| u64::from_str_radix(v, radix).with_context(|| format!("mktar: line {}: {w}", n + 1));
+            let num =
+                |v: &str, radix| u64::from_str_radix(v, radix).with_context(|| format!("mktar: line {}: {w}", n + 1));
             match key {
                 "mode" => e.mode = num(value, 8)? as u32,
                 "uid" => e.uid = num(value, 10)?,
@@ -176,7 +213,9 @@ pub fn parse(spec: &str) -> Result<Vec<Entry>> {
                 "target" => e.target = value.to_string(),
                 "data" => e.data = std::fs::read(value).with_context(|| format!("mktar: line {}: {value}", n + 1))?,
                 "pax" => {
-                    let Some((k, v)) = value.split_once('=') else { bail!("mktar: line {}: pax={value} is not pax=KEY=VALUE", n + 1) };
+                    let Some((k, v)) = value.split_once('=') else {
+                        bail!("mktar: line {}: pax={value} is not pax=KEY=VALUE", n + 1)
+                    };
                     e.pax.push((k.to_string(), v.to_string()));
                 }
                 _ => bail!("mktar: line {}: unknown field {key}", n + 1),

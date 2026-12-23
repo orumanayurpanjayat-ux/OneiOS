@@ -87,13 +87,17 @@ host() {
 }
 
 # The iOS 16.5 toolchain (K4): scripts/ios/env.sh with the 20F66 stubs, behind wrappers so that meson and ninja
-# (which keep no environment of ours) get the same compiler every time.
+# (which keep no environment of ours) get the same compiler every time. The stubs and the linker: this checkout's,
+# else the main checkout's (a worktree), else none and env.sh's own default (Xcode's ld on a Mac: IOS_LD given in the
+# environment wins). A hardcoded main checkout here made every other machine fail with "no ld64 at /home/akshay/...".
 ios_env() {
   local main=/home/akshay/Documents/GitHub/OneiOS
-  [ -d "$ROOT/out/ios16-tbd" ] && : "${IOS_TBD:=$ROOT/out/ios16-tbd}" || : "${IOS_TBD:=$main/out/ios16-tbd}"
-  [ -x "$ROOT/out/ios-toolchain/cctools/bin/ld" ] && : "${IOS_LD:=$ROOT/out/ios-toolchain/cctools/bin/ld}" ||
-    : "${IOS_LD:=$main/out/ios-toolchain/cctools/bin/ld}"
-  export IOS_TBD IOS_LD IOS_MIN=16.5 IOS_TARGET=arm64-apple-ios16.5
+  [ -z "${IOS_TBD:-}" ] && [ -d "$ROOT/out/ios16-tbd" ] && IOS_TBD=$ROOT/out/ios16-tbd
+  [ -z "${IOS_TBD:-}" ] && [ -d "$main/out/ios16-tbd" ] && IOS_TBD=$main/out/ios16-tbd
+  [ -z "${IOS_LD:-}" ] && [ -x "$ROOT/out/ios-toolchain/cctools/bin/ld" ] && IOS_LD=$ROOT/out/ios-toolchain/cctools/bin/ld
+  [ -z "${IOS_LD:-}" ] && [ -x "$main/out/ios-toolchain/cctools/bin/ld" ] && IOS_LD=$main/out/ios-toolchain/cctools/bin/ld
+  export IOS_TBD IOS_MIN=16.5 IOS_TARGET=arm64-apple-ios16.5
+  [ -z "${IOS_LD:-}" ] || export IOS_LD
   [ -f "$IOS_TBD/usr/lib/libSystem.B.tbd" ] || { echo "metal-amd: no 20F66 stubs at $IOS_TBD (oneios-tool ios tbds; docs/building.md)" >&2; exit 1; }
   . "$ROOT/scripts/ios/env.sh"
   BIN=$OUT/ios16-bin

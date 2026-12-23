@@ -2,11 +2,14 @@
 //!
 //!   kernel gen NAME          one board archive of the kernel build: what UniXNU's driver runs between the two kernel
 //!                            passes (board.toml [kernel] archives), in the build tree, with UNIXNU_DEVICE set.
-//!                            NAME: board, storage, aes, keystore, net, hid, audio, codec, gpu, display
+//!                            NAME: board, storage, aes, keystore, fairplay, net, hid, audio, codec, gpu, display
 //!   kernel build-record      the record of a finished VM kernel build (build-linux.sh, build-macos.sh)
 //!   kernel drivers           drivers/ of the repository into liboneiosdrivers.a (--check: compile only)
 //!   kernel compile-command   the compile command the archives are built with, for a record
-//!   kernel hosted-fixup      the post-link text fixes of the hosted kernel (kernel/build-hosted.sh)
+//!   kernel hosted-build      the hosted build's Rust orchestration (build kernel; build-hosted.sh's compatibility path)
+//!   kernel hosted-fixup      the post-link text fixes of the hosted kernel
+//!   kernel prepare-xnu-source  restore DriverKit, crypto and TrustCache headers with Git blob verification
+//!   kernel seal-source-crypto  fill the source corecrypto POST HMAC after the final text changes
 //!   kernel kdk-headers       a headers-only KDKROOT from a Kernel Debug Kit (kernel/build-macos.sh, KDK_HEADERS=1)
 //!   kernel iig-fix           the fixes of the Linux toolchain's iig (kernel/linux/unixnu-layout.sh)
 //!   kernel series-check      the checks of the series and the profiles that need no sources (kernel/tests/host.sh)
@@ -22,11 +25,14 @@
 //! and writes the same files (tools/oneios-tool/README.md "kernel"). A failure ends as the scripts' did: the
 //! message on stderr and status 1.
 
+pub mod build_gunyah_storage;
 pub mod build_oneios_aes;
 pub mod build_oneios_audio;
+pub mod build_oneios_baseband;
 pub mod build_oneios_board;
 pub mod build_oneios_codec;
 pub mod build_oneios_display;
+pub mod build_oneios_fairplay;
 pub mod build_oneios_gpu;
 pub mod build_oneios_hid;
 pub mod build_oneios_hosted_storage;
@@ -39,8 +45,9 @@ pub mod drivers_build;
 pub mod gen;
 pub mod hid_layout;
 pub mod host_cc;
-pub mod hosted_fixup;
+pub mod hosted_build;
 pub mod hosted_device;
+pub mod hosted_fixup;
 pub mod iig_fix;
 pub mod kdk_headers;
 pub mod layout;
@@ -48,6 +55,8 @@ pub mod macho_object;
 pub mod net_layout;
 pub mod port_legacy_display;
 pub mod series_check;
+pub mod source_crypto;
+pub mod source_prepare;
 pub mod staged;
 
 use clap::{Subcommand, ValueEnum};
@@ -63,6 +72,8 @@ pub enum Archive {
     Aes,
     /// The key store (liboneioskeystore.a)
     Keystore,
+    /// The FairPlayIOKit bridge (liboneiosfairplay.a)
+    Fairplay,
     /// The Wi-Fi, en0 (liboneiosnet.a)
     Net,
     /// Touch, buttons and the light sensor (liboneioshid.a)
@@ -71,17 +82,21 @@ pub enum Archive {
     Audio,
     /// The video encoder and decoder: VideoToolbox's paravirtualization driver (liboneioscodec.a)
     Codec,
+    /// The guest cellular transport and IOKit services.
+    Baseband,
     /// virtio-gpu 3D and Metal's kernel side (liboneiosgpu.a)
     Gpu,
     /// The display (libNativeLegacyDisplay.late.a)
     Display,
+    /// The native-VM (Gunyah) kernel's disks and verified root (libDroidVMSourceStorage.a)
+    GunyahStorage,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Family {
-    /// IOHIDDevice (IOHIDDevice-24A446-v54.json)
+    /// IOHIDDevice (IOHIDDevice-<build>-v54.json: 24B156's by default, 24A446's beside it)
     Hid,
-    /// IOEthernetController and IOEthernetInterface (IONetworking-24A446-v54.json)
+    /// IOEthernetController and IOEthernetInterface (IONetworking-<build>-v54.json)
     Net,
 }
 
@@ -105,14 +120,35 @@ pub enum Command {
     PortLegacyDisplay(port_legacy_display::Args),
     /// drivers/ of the repository into one archive for the kernel link (was drivers/build.py)
     Drivers(drivers_build::Args),
+    /// Compile and finish a hosted XNU (the Rust body of kernel/build-hosted.sh)
+    HostedBuild(hosted_build::Args),
     /// Post-link fixes of the hosted kernel's text, in place: mrs xN, MPIDR_EL1 -> ldr wN, [x18]
     HostedFixup { kernel: PathBuf },
+    /// Restore omitted DriverKit, crypto and TrustCache headers in TREE's .cache/xnu-work (default: cwd)
+    PrepareXnuSource {
+        /// The pinned UniXNU checkout (its .cache is the XNU build's)
+        #[arg(default_value = ".")]
+        tree: PathBuf,
+    },
+    /// Fill a source-built kernel's corecrypto POST HMAC and prepatch its static_if test sites
+    SealSourceCrypto {
+        kernel: PathBuf,
+        /// Boot arguments whose static_if changes must be represented by the seal
+        #[arg(long, default_value = "")]
+        kernel_args: String,
+    },
     /// A headers-only KDKROOT for xnu-12377 from a Kernel Debug Kit
     KdkHeaders(kdk_headers::Args),
     /// Fix a copy of xnu-linux-toolchain's iig for xnu-12377's .iig files, in place
     IigFix { path: PathBuf },
     /// build-hosted.sh's device copy: SERIES as the last entry of board.toml's [kernel] patch_series, in place
-    HostedSeries { board: PathBuf, series: String },
+    HostedSeries {
+        board: PathBuf,
+        series: String,
+        /// Append a patch to a private copy of the series, with absolute patch paths.
+        #[arg(long)]
+        append_patch: Option<PathBuf>,
+    },
     /// build-hosted.sh's device copy: the ENTRYs in the board's archive entry's place, and the hosted defconfig's
     /// force-loads and legacy display, in place
     HostedArchives {
@@ -168,24 +204,37 @@ pub fn main(command: Command) -> i32 {
             Archive::Storage => build_oneios_hosted_storage::main(),
             Archive::Aes => build_oneios_aes::main(),
             Archive::Keystore => build_oneios_keystore::main(),
+            Archive::Fairplay => build_oneios_fairplay::main(),
             Archive::Net => build_oneios_net::main(),
             Archive::Hid => build_oneios_hid::main(),
             Archive::Audio => build_oneios_audio::main(),
             Archive::Codec => build_oneios_codec::main(),
+            Archive::Baseband => build_oneios_baseband::main(),
             Archive::Gpu => build_oneios_gpu::main(),
             Archive::Display => build_oneios_display::main(),
-        }.map(|()| 0),
+            Archive::GunyahStorage => build_gunyah_storage::main(),
+        }
+        .map(|()| 0),
         Command::BuildRecord(args) => build_record::main(args),
         Command::Layout { which: Family::Hid, args } => hid_layout::main(args).map(|()| 0),
         Command::Layout { which: Family::Net, args } => net_layout::main(args).map(|()| 0),
         Command::PortLegacyDisplay(args) => port_legacy_display::main(args).map(|()| 0),
-        Command::CompileCommand { record, source, object, repo } => compile_command(record, source, object, repo).map(|()| 0),
+        Command::CompileCommand { record, source, object, repo } => {
+            compile_command(record, source, object, repo).map(|()| 0)
+        }
         Command::Drivers(args) => drivers_build::main(args).map(|()| 0),
+        Command::HostedBuild(args) => hosted_build::main(&args),
         Command::HostedFixup { kernel } => hosted_fixup::main(&kernel).map(|()| 0),
+        Command::PrepareXnuSource { tree } => source_prepare::main(&tree),
+        Command::SealSourceCrypto { kernel, kernel_args } => source_crypto::main(&kernel, &kernel_args),
         Command::KdkHeaders(args) => kdk_headers::main(args).map(|()| 0),
         Command::IigFix { path } => iig_fix::main(&path).map(|()| 0),
-        Command::HostedSeries { board, series } => hosted_device::series_main(&board, &series).map(|()| 0),
-        Command::HostedArchives { board, defconfig, entries } => hosted_device::archives_main(&board, &defconfig, &entries).map(|()| 0),
+        Command::HostedSeries { board, series, append_patch } => {
+            hosted_device::series_main(&board, &series, append_patch.as_deref()).map(|()| 0)
+        }
+        Command::HostedArchives { board, defconfig, entries } => {
+            hosted_device::archives_main(&board, &defconfig, &entries).map(|()| 0)
+        }
         Command::HostCc { setup_toolchain, clt, clang } => host_cc::main(&setup_toolchain, &clt, &clang).map(|()| 0),
         Command::DisplayCapture(args) => display_capture::main(args).map(|()| 0),
         Command::SeriesCheck { repo } => series_check::main(repo.as_deref()),

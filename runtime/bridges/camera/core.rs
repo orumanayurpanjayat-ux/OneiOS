@@ -3,10 +3,17 @@
 //! Also the test back end (a moving picture without a camera).
 use crate::cam_log;
 use crate::convert::{yuv_to_nv12, Yuv};
-use crate::meta::{assign_roles, CamInfo, CAM_MAX_LIST};
-use crate::proto::{OcFrame, Role, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_NV12, OC_FRAME_BYTES_MAX, OC_FRAME_MAGIC};
-use crate::proto::{OC_MAX_HEIGHT, OC_MAX_WIDTH};
-use crate::ring::{RingWriter, CAM_RING_SLOTS};
+use crate::meta::{assign_roles, CamInfo, CAM_MAX_LIST, CAM_STILL_MAX_HEIGHT, CAM_STILL_MAX_WIDTH};
+use crate::msg::{CameraControl, ControlState};
+#[cfg(test)]
+use crate::proto::OC_FRAME_BYTES_MAX;
+use crate::proto::{OcFrame, Role, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_NV12, OC_FRAME_MAGIC};
+use crate::proto::{
+    CAM_HELPER_PREVIEW_BYTES_MAX, CAM_HELPER_PREVIEW_MAX_HEIGHT, CAM_HELPER_PREVIEW_MAX_WIDTH, OC_MAX_HEIGHT,
+    OC_MAX_WIDTH,
+};
+use crate::proto::{OC_FMT_RAW16, OC_RAW_HEADER_BYTES, OC_RAW_STILL_BYTES_MAX};
+use crate::ring::{RingWriter, CAM_RING_SLOTS, CAM_RING_STILL_SLOTS};
 use crate::util::{monotonic_ns, sleep_until, strerror};
 use std::io;
 use std::os::fd::OwnedFd;
@@ -18,6 +25,25 @@ use std::thread::JoinHandle;
 pub trait FrameSink: Send + Sync {
     /// One picture of the stream and the sensor's time for it (a back end's thread).
     fn frame(&self, picture: &Yuv<'_>, timestamp_ns: u64);
+    fn frame_with_feedback(&self, picture: &Yuv<'_>, timestamp_ns: u64, _feedback: u32) {
+        self.frame(picture, timestamp_ns);
+    }
+    /// One full-resolution still capture picture from the dedicated still output stream, tagged with `tag`.
+    fn still(&self, _picture: &Yuv<'_>, _timestamp_ns: u64, _bias_milli: i32, _tag: u32) {}
+    /// A calibrated native Bayer still, separate from the processed preview.
+    #[allow(clippy::too_many_arguments)]
+    fn raw_still(
+        &self,
+        _samples: &[u8],
+        _stride_bytes: usize,
+        _width: usize,
+        _height: usize,
+        _metadata: &[u8],
+        _timestamp_ns: u64,
+        _bias_milli: i32,
+        _tag: u32,
+    ) {
+    }
     /// The stream ended by itself, with this errno. Called on a back end's thread: it must not call stop().
     fn error(&self, errno: i32);
 }
@@ -27,7 +53,17 @@ pub trait Backend: Send {
     fn name(&self) -> &'static str;
     /// The cameras, at most `max` (an errno on failure).
     fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32>;
+    /// Select a backend-local camera before negotiating sizes and controls. Only a fallback
+    /// backend may choose a second route after an open failed.
+    fn select_for_start(&mut self, listed: &CamInfo, previous_error: Option<i32>) -> Result<CamInfo, i32> {
+        match previous_error {
+            None => Ok(listed.clone()),
+            Some(err) => Err(err),
+        }
+    }
     /// Opens `camera` and streams `width` x `height` at `fps_lo`-`fps_hi` into `sink`.
+    /// A failed start must leave no active capture. EOPNOTSUPP means the stream
+    /// configuration was refused and one smaller, same-lens mode can be tried.
     fn start(
         &mut self,
         camera: &CamInfo,
@@ -39,6 +75,25 @@ pub trait Backend: Send {
     ) -> Result<(), i32>;
     /// Closes the camera; returns when no frame callback runs any more.
     fn stop(&mut self);
+    /// Requests an optional second YUV still output stream (`None` = preview-only) for the next `start`.
+    fn set_still(&mut self, _size: Option<(i32, i32)>) {}
+    fn set_raw_still(&mut self, _enabled: bool) {}
+    /// Negotiated still output stream dimensions for the active stream (`None` when preview-only).
+    fn still_size(&self) -> Option<(i32, i32)> {
+        None
+    }
+    /// Triggers a still capture on the active stream's dedicated still output (`ENOSYS` when unsupported).
+    fn request_still(&mut self, _bias_milli: i32, _tag: u32) -> Result<(), i32> {
+        Err(libc::ENOSYS)
+    }
+    /// Sets the camera's torch / flashlight level (`0` = off, `1..=1000` = brightness in milli-units).
+    fn set_torch(&mut self, _camera: &CamInfo, _level_milli: u32) -> Result<(), i32> {
+        Err(libc::ENOSYS)
+    }
+    /// Applies a live capture control override (AF, AE, exposure bias, ISO, duration, zoom, flash).
+    fn set_control(&mut self, _control: CameraControl) -> Result<(), i32> {
+        Err(libc::ENOSYS)
+    }
 }
 
 /// The back end of a name (`cam_core_init`): "auto" or none (the NDK while system_server runs, else the provider
@@ -55,14 +110,238 @@ pub fn backend_by_name(name: Option<&str>) -> Option<Box<dyn Backend>> {
     }
 }
 
+/// Tries a primary backend first and falls back transparently to a secondary backend whenever the primary cannot
+/// enumerate cameras (e.g. HIDL-only Android device with no AIDL `ICameraProvider`, or `cameraserver` stopped) or
+/// refuses access (`EACCES`/`EPERM`/`ENOENT`/`ENOSYS`/`ENODEV`). Preserves exact primary behavior on devices where
+/// the primary succeeds (e.g. S24 Ultra takeover -> AIDL HAL `internal/0`).
+pub struct FallbackBackend {
+    primary: Box<dyn Backend>,
+    secondary: Box<dyn Backend>,
+    allow_secondary: Box<dyn Fn() -> bool + Send>,
+    use_secondary: bool,
+    secondary_opened: bool,
+    secondary_cameras: Vec<CamInfo>,
+}
+
+impl FallbackBackend {
+    pub fn new(primary: Box<dyn Backend>, secondary: Box<dyn Backend>) -> Self {
+        Self::with_gate(primary, secondary, Box::new(|| true))
+    }
+
+    pub fn with_gate(
+        primary: Box<dyn Backend>,
+        secondary: Box<dyn Backend>,
+        allow_secondary: Box<dyn Fn() -> bool + Send>,
+    ) -> Self {
+        Self {
+            primary,
+            secondary,
+            allow_secondary,
+            use_secondary: false,
+            secondary_opened: false,
+            secondary_cameras: Vec::new(),
+        }
+    }
+
+    fn should_fallback_on_start(errno: i32) -> bool {
+        matches!(errno, libc::EACCES | libc::EPERM | libc::ENOENT | libc::ENOSYS | libc::ENODEV)
+    }
+
+    fn match_secondary(&self, camera: &CamInfo) -> Option<CamInfo> {
+        self.secondary_cameras
+            .iter()
+            .find(|c| {
+                c.facing == camera.facing
+                    && c.role == camera.role
+                    && (!matches!(camera.role, Role::None | Role::Other)
+                        || (c.id == camera.id && c.parent == camera.parent))
+            })
+            .cloned()
+    }
+}
+
+impl Backend for FallbackBackend {
+    fn name(&self) -> &'static str {
+        if self.use_secondary {
+            self.secondary.name()
+        } else {
+            self.primary.name()
+        }
+    }
+
+    fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+        self.secondary_cameras.clear();
+        self.secondary_opened = false;
+        match self.primary.list(max) {
+            Ok(cams) if !cams.is_empty() => {
+                self.use_secondary = false;
+                Ok(cams)
+            }
+            primary_res => {
+                let reason = match &primary_res {
+                    Ok(_) => "0 cameras".to_owned(),
+                    Err(e) => strerror(*e),
+                };
+                if !(self.allow_secondary)() {
+                    cam_log!(
+                        "{}: unavailable ({reason}); skipping {} fallback (secondary service not running)",
+                        self.primary.name(),
+                        self.secondary.name()
+                    );
+                    self.use_secondary = false;
+                    return primary_res;
+                }
+                cam_log!("{}: unavailable ({reason}); trying {} fallback", self.primary.name(), self.secondary.name());
+                match self.secondary.list(max) {
+                    Ok(cams) if !cams.is_empty() => {
+                        self.use_secondary = true;
+                        Ok(cams)
+                    }
+                    Ok(empty) => {
+                        self.use_secondary = false;
+                        primary_res.or(Ok(empty))
+                    }
+                    Err(sec_err) => {
+                        cam_log!("{}: fallback failed: {}", self.secondary.name(), strerror(sec_err));
+                        self.use_secondary = false;
+                        primary_res
+                    }
+                }
+            }
+        }
+    }
+
+    fn select_for_start(&mut self, listed: &CamInfo, previous_error: Option<i32>) -> Result<CamInfo, i32> {
+        if let Some(err) = previous_error {
+            if self.use_secondary || !Self::should_fallback_on_start(err) || !(self.allow_secondary)() {
+                return Err(err);
+            }
+            if self.secondary_cameras.is_empty() {
+                self.secondary_cameras = enumerate(&mut *self.secondary).map_err(|_| err)?;
+            }
+            let target = self.match_secondary(listed).ok_or(err)?;
+            cam_log!(
+                "{}: start failed ({}); trying {} fallback for {}",
+                self.primary.name(),
+                strerror(err),
+                self.secondary.name(),
+                target.role.name()
+            );
+            self.use_secondary = true;
+            self.secondary_opened = false;
+            return Ok(target);
+        }
+        // If enumeration itself failed over, `listed` is already a secondary ID. After an
+        // open-time failover the guest still selects roles from the original list.
+        if self.use_secondary && !self.secondary_cameras.is_empty() {
+            if self.secondary_opened && (self.allow_secondary)() {
+                if let Some(target) = self.match_secondary(listed) {
+                    return Ok(target);
+                }
+            }
+            // The fallback failed, became unavailable, or lacks this lens. Try the primary.
+            self.use_secondary = false;
+        }
+        Ok(listed.clone())
+    }
+
+    fn start(
+        &mut self,
+        camera: &CamInfo,
+        width: i32,
+        height: i32,
+        fps_lo: i32,
+        fps_hi: i32,
+        sink: Arc<dyn FrameSink>,
+    ) -> Result<(), i32> {
+        if self.use_secondary {
+            let result = self.secondary.start(camera, width, height, fps_lo, fps_hi, sink);
+            self.secondary_opened = result.is_ok();
+            result
+        } else {
+            self.primary.start(camera, width, height, fps_lo, fps_hi, sink)
+        }
+    }
+
+    fn stop(&mut self) {
+        if self.use_secondary {
+            self.secondary.stop();
+        } else {
+            self.primary.stop();
+        }
+    }
+
+    fn set_still(&mut self, size: Option<(i32, i32)>) {
+        self.primary.set_still(size);
+        self.secondary.set_still(size);
+    }
+
+    fn set_raw_still(&mut self, enabled: bool) {
+        self.primary.set_raw_still(enabled);
+        self.secondary.set_raw_still(enabled);
+    }
+
+    fn still_size(&self) -> Option<(i32, i32)> {
+        if self.use_secondary {
+            self.secondary.still_size()
+        } else {
+            self.primary.still_size()
+        }
+    }
+
+    fn request_still(&mut self, bias_milli: i32, tag: u32) -> Result<(), i32> {
+        if self.use_secondary {
+            self.secondary.request_still(bias_milli, tag)
+        } else {
+            self.primary.request_still(bias_milli, tag)
+        }
+    }
+
+    fn set_torch(&mut self, camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
+        if self.use_secondary {
+            // A torch can use another rear flash even when it cannot supply the requested lens.
+            let target = self
+                .match_secondary(camera)
+                .or_else(|| {
+                    self.secondary_cameras.iter().find(|c| c.facing == camera.facing && c.flash_available).cloned()
+                })
+                .unwrap_or_else(|| camera.clone());
+            self.secondary.set_torch(&target, level_milli)
+        } else {
+            self.primary.set_torch(camera, level_milli)
+        }
+    }
+
+    fn set_control(&mut self, control: CameraControl) -> Result<(), i32> {
+        if self.use_secondary {
+            self.secondary.set_control(control)
+        } else {
+            self.primary.set_control(control)
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 fn auto_backend() -> Box<dyn Backend> {
-    // With One UI's framework running, cameraserver's own way (it keeps its book of who has the camera). In a
-    // session cameraserver refuses every client (no permission service): the HAL.
+    auto_with_hal(Box::new(crate::backend_hal::HalBackend::default()))
+}
+
+#[cfg(target_os = "android")]
+fn auto_with_hal(hal: Box<dyn Backend>) -> Box<dyn Backend> {
+    // With Android's framework running, prefer Camera2 NDK (cameraserver tracks clients and works on both AIDL
+    // and HIDL devices) and fall back to direct AIDL ICameraProvider HAL if cameraserver denies access.
+    // In a takeover session (system_server stopped), prefer direct AIDL HAL and fall back to NDK if the device
+    // exposes only a HIDL camera provider while cameraserver is still up.
     if system_server_running() {
-        Box::new(crate::backend_ndk::NdkBackend::default())
+        Box::new(FallbackBackend::new(Box::new(crate::backend_ndk::NdkBackend::default()), hal))
     } else {
-        Box::new(crate::backend_hal::HalBackend::default())
+        // In takeover mode, only fall back from AIDL HAL to Camera2 NDK if cameraserver is actually running
+        // (e.g. a HIDL-only device where cameraserver stayed up); never stall on a stopped cameraserver.
+        Box::new(FallbackBackend::with_gate(
+            hal,
+            Box::new(crate::backend_ndk::NdkBackend::default()),
+            Box::new(cameraserver_running),
+        ))
     }
 }
 
@@ -71,8 +350,37 @@ fn auto_backend() -> Box<dyn Backend> {
     Box::new(TestBackend::default())
 }
 
-/// Whether One UI's framework runs: a process whose first argument is "system_server" (`cam_system_server_running`).
-pub fn system_server_running() -> bool {
+fn enumerate(backend: &mut dyn Backend) -> Result<Vec<CamInfo>, i32> {
+    let mut cameras = backend.list(CAM_MAX_LIST)?;
+    cameras.truncate(CAM_MAX_LIST);
+    assign_roles(&mut cameras);
+    Ok(cameras)
+}
+
+/// Enumerate without attaching a streaming core, allocating a ring, claiming provider
+/// callbacks, changing Android service state or owning a torch.
+pub(crate) fn inventory(name: &str) -> Result<Vec<CamInfo>, i32> {
+    let mut backend: Box<dyn Backend> = match name {
+        #[cfg(target_os = "android")]
+        "auto" => auto_with_hal(Box::new(crate::backend_hal::HalBackend::default().for_inventory())),
+        #[cfg(target_os = "android")]
+        "hal" => Box::new(crate::backend_hal::HalBackend::default().for_inventory()),
+        // A host's default backend is synthetic. Require explicit opt-in for test records.
+        "test" | "ndk" => backend_by_name(Some(name)).ok_or(libc::ENODEV)?,
+        _ => return Err(libc::ENODEV),
+    };
+    enumerate(&mut *backend)
+}
+
+pub(crate) fn process_cmdline_matches(cmdline: &[u8], expected: &[u8]) -> bool {
+    let first = &cmdline[..cmdline.len().min(256)];
+    let Some(arg0) = first.split(|&b| b == 0 || b == b'\n').next() else {
+        return false;
+    };
+    arg0 == expected || arg0.rsplit(|&b| b == b'/').next() == Some(expected)
+}
+
+fn process_running(expected: &[u8]) -> bool {
     let Ok(proc) = std::fs::read_dir("/proc") else { return false };
     proc.flatten().any(|e| {
         let name = e.file_name();
@@ -81,15 +389,25 @@ pub fn system_server_running() -> bool {
             return false;
         }
         let Ok(cmdline) = std::fs::read(e.path().join("cmdline")) else { return false };
-        // C read it with fgets into 32 bytes and compared up to the first NUL.
-        let first = &cmdline[..cmdline.len().min(31)];
-        first.split(|&b| b == 0 || b == b'\n').next() == Some(b"system_server".as_slice())
+        process_cmdline_matches(&cmdline, expected)
     })
 }
 
+/// Whether One UI's framework runs: a process whose first argument is "system_server" (`cam_system_server_running`).
+pub fn system_server_running() -> bool {
+    process_running(b"system_server")
+}
+
+/// Whether Android's `cameraserver` daemon is running (stopped in takeover mode on S24 Ultra).
+pub fn cameraserver_running() -> bool {
+    process_running(b"cameraserver")
+}
+
 // ---- the stream --------------------------------------------------------------------------------------------------
-/// What the core tells its owner: a frame was committed (its sequence), the stream ended (an errno).
+/// What the core tells its owner: a frame was committed (its sequence), a still was committed (`sequence, tag`),
+/// or the stream ended (an errno).
 pub type FrameNote = Box<dyn Fn(u64) + Send + Sync>;
+pub type StillNote = Box<dyn Fn(u64, u32) + Send + Sync>;
 pub type ErrorNote = Box<dyn Fn(i32) + Send + Sync>;
 
 struct StreamState {
@@ -100,6 +418,8 @@ struct StreamState {
     fps: u32,
     /// of the newest frame; goes on over a stop and start
     sequence: u64,
+    /// of the newest still frame; goes on over a stop and start
+    still_sequence: u64,
     /// since the start
     frames: u64,
     /// sensor time of the first and the newest frame
@@ -111,6 +431,7 @@ struct Stream {
     backend: &'static str,
     state: Mutex<StreamState>,
     on_frame: Option<FrameNote>,
+    on_still: Mutex<Option<StillNote>>,
     on_error: Option<ErrorNote>,
 }
 
@@ -122,7 +443,11 @@ impl Stream {
 
 impl FrameSink for Stream {
     fn frame(&self, picture: &Yuv<'_>, timestamp_ns: u64) {
-        let sequence = {
+        self.frame_with_feedback(picture, timestamp_ns, 0);
+    }
+
+    fn frame_with_feedback(&self, picture: &Yuv<'_>, timestamp_ns: u64, feedback: u32) {
+        let (sequence, first, w, h) = {
             let mut s = self.lock();
             let (w, h) = (picture.width, picture.height);
             if !s.running || w == 0 || h == 0 || w & 1 != 0 || h & 1 != 0 {
@@ -147,19 +472,69 @@ impl FrameSink for Stream {
                 role: s.role as u32,
                 orientation: s.orientation,
                 fps: s.fps,
+                reserved: [0, feedback],
                 ..Default::default()
             };
             s.ring.commit(slot, &frame);
             s.frames += 1;
-            if s.frames == 1 {
+            let first = s.frames == 1;
+            if first {
                 s.first_ns = timestamp_ns;
             }
             s.last_ns = timestamp_ns;
-            s.sequence
+            (s.sequence, first, w, h)
         };
+        if first && self.backend != "test" {
+            cam_log!("{}: first frame {w}x{h} (seq {sequence}, ts={timestamp_ns})", self.backend);
+            let _ = io::Write::flush(&mut io::stderr());
+        }
         if let Some(note) = &self.on_frame {
             note(sequence);
         }
+    }
+
+    fn still(&self, picture: &Yuv<'_>, timestamp_ns: u64, bias_milli: i32, tag: u32) {
+        self.publish_still((picture.width, picture.height), timestamp_ns, bias_milli, tag, OC_FMT_NV12, |dst| {
+            yuv_to_nv12(picture, dst, picture.width)
+        });
+    }
+
+    fn raw_still(
+        &self,
+        samples: &[u8],
+        stride_bytes: usize,
+        width: usize,
+        height: usize,
+        metadata: &[u8],
+        timestamp_ns: u64,
+        bias_milli: i32,
+        tag: u32,
+    ) {
+        if metadata.len() != OC_RAW_HEADER_BYTES
+            || !metadata.starts_with(b"RAW1")
+            || width > CAM_STILL_MAX_WIDTH as usize
+            || height > CAM_STILL_MAX_HEIGHT as usize
+            || stride_bytes < width * 2
+            || stride_bytes.saturating_mul(height.saturating_sub(1)).saturating_add(width * 2) > samples.len()
+        {
+            return;
+        }
+        self.publish_still((width, height), timestamp_ns, bias_milli, tag, OC_FMT_RAW16, |dst| {
+            let (header, raw) = dst.split_at_mut(OC_RAW_HEADER_BYTES);
+            header.copy_from_slice(metadata);
+            let row = width * 2;
+            let rows = height.div_ceil(4);
+            std::thread::scope(|scope| {
+                for (i, strip) in raw.chunks_mut(rows * row).enumerate() {
+                    scope.spawn(move || {
+                        for (j, line) in strip.chunks_exact_mut(row).enumerate() {
+                            let start = (i * rows + j) * stride_bytes;
+                            line.copy_from_slice(&samples[start..start + row]);
+                        }
+                    });
+                }
+            });
+        });
     }
 
     fn error(&self, errno: i32) {
@@ -170,16 +545,84 @@ impl FrameSink for Stream {
     }
 }
 
+impl Stream {
+    fn publish_still(
+        &self,
+        (w, h): (usize, usize),
+        timestamp_ns: u64,
+        bias_milli: i32,
+        tag: u32,
+        format: u32,
+        write: impl FnOnce(&mut [u8]),
+    ) {
+        let (sequence, w, h) = {
+            let mut s = self.lock();
+            if !s.running
+                || w == 0
+                || h == 0
+                || w & 1 != 0
+                || h & 1 != 0
+                || w > CAM_STILL_MAX_WIDTH as usize
+                || h > CAM_STILL_MAX_HEIGHT as usize
+            {
+                return;
+            }
+            let raw = format == OC_FMT_RAW16;
+            let bytes = if raw { OC_RAW_HEADER_BYTES + w * h * 2 } else { w * h * 3 / 2 };
+            if bytes > s.ring.still_slot_bytes() as usize {
+                return;
+            }
+            let Some(slot) = s.ring.begin_still() else {
+                return;
+            };
+            write(&mut s.ring.picture(slot)[..bytes]);
+            s.still_sequence += 1;
+            let mut frame = OcFrame {
+                magic: OC_FRAME_MAGIC,
+                sequence: s.still_sequence,
+                timestamp_ns,
+                width: w as u32,
+                height: h as u32,
+                stride: if raw { w as u32 * 2 } else { w as u32 },
+                format,
+                bytes: bytes as u32,
+                role: s.role as u32,
+                orientation: s.orientation,
+                fps: s.fps,
+                ..Default::default()
+            };
+            frame.set_still_tag(tag);
+            frame.set_exposure_bias_milli(bias_milli);
+            s.ring.commit_still(slot, &frame);
+            (s.still_sequence, w, h)
+        };
+        if self.backend != "test" {
+            cam_log!(
+                "{}: still {w}x{h} (seq {sequence}, tag={tag}, bias={bias_milli}mEV, format={format})",
+                self.backend
+            );
+            let _ = io::Write::flush(&mut io::stderr());
+        }
+        let guard = self.on_still.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(note) = guard.as_ref() {
+            note(sequence, tag);
+        }
+    }
+}
+
 /// A back end writing into a ring (`cam_core`).
 pub struct Core {
     backend: Box<dyn Backend>,
     stream: Arc<Stream>,
     cameras: Vec<CamInfo>,
     running: bool,
-    camera: Option<usize>,
+    camera: Option<CamInfo>,
     width: i32,
     height: i32,
     fps: i32,
+    torch_level: u32,
+    torch_camera: Option<usize>,
+    controls: ControlState,
 }
 
 /// What a stream has done since its start.
@@ -206,7 +649,13 @@ impl Core {
         on_frame: Option<FrameNote>,
         on_error: Option<ErrorNote>,
     ) -> Result<Core, i32> {
-        let ring = RingWriter::create(CAM_RING_SLOTS, OC_FRAME_BYTES_MAX).map_err(|e| errno_of(&e))?;
+        let ring = RingWriter::create_with_still_bytes(
+            CAM_RING_SLOTS,
+            CAM_RING_STILL_SLOTS,
+            CAM_HELPER_PREVIEW_BYTES_MAX,
+            OC_RAW_STILL_BYTES_MAX as u32,
+        )
+        .map_err(|e| errno_of(&e))?;
         let state = StreamState {
             ring,
             running: false,
@@ -214,20 +663,41 @@ impl Core {
             orientation: 0,
             fps: 0,
             sequence: 0,
+            still_sequence: 0,
             frames: 0,
             first_ns: 0,
             last_ns: 0,
         };
-        let stream = Arc::new(Stream { backend: backend.name(), state: Mutex::new(state), on_frame, on_error });
-        Ok(Core { backend, stream, cameras: Vec::new(), running: false, camera: None, width: 0, height: 0, fps: 0 })
+        let stream = Arc::new(Stream {
+            backend: backend.name(),
+            state: Mutex::new(state),
+            on_frame,
+            on_still: Mutex::new(None),
+            on_error,
+        });
+        Ok(Core {
+            backend,
+            stream,
+            cameras: Vec::new(),
+            running: false,
+            camera: None,
+            width: 0,
+            height: 0,
+            fps: 0,
+            torch_level: 0,
+            torch_camera: None,
+            controls: ControlState::default(),
+        })
+    }
+
+    /// Registers a notification callback invoked when a still capture frame is committed to the ring's still lane.
+    pub fn set_on_still(&self, note: Option<StillNote>) {
+        *self.stream.on_still.lock().unwrap_or_else(PoisonError::into_inner) = note;
     }
 
     /// Lists the cameras and gives them their roles. The count, or the back end's errno.
     pub fn list(&mut self) -> Result<usize, i32> {
-        let mut cameras = self.backend.list(CAM_MAX_LIST)?;
-        cameras.truncate(CAM_MAX_LIST);
-        assign_roles(&mut cameras);
-        self.cameras = cameras;
+        self.cameras = enumerate(&mut *self.backend)?;
         Ok(self.cameras.len())
     }
 
@@ -264,17 +734,95 @@ impl Core {
 
     /// Starts camera `index` at the size and rate nearest what is asked (`cam_core_start`); fps 0 is 30.
     pub fn start(&mut self, index: usize, width: i32, height: i32, fps: i32) -> Result<(), i32> {
+        self.start_with_still(index, width, height, fps, None)
+    }
+
+    /// Starts camera `index` with an optional dedicated still capture output stream (`still`: target `(w, h)`).
+    /// When the backend accepts a still stream, [`Core::still_size`] reports its negotiated dimensions; if the HAL
+    /// refuses the second stream, the backend falls back cleanly to preview-only (`still_size() == None`).
+    pub fn start_with_still(
+        &mut self,
+        index: usize,
+        width: i32,
+        height: i32,
+        fps: i32,
+        still: Option<(i32, i32)>,
+    ) -> Result<(), i32> {
+        self.start_with_raw_still(index, width, height, fps, still, false)
+    }
+
+    pub fn start_with_raw_still(
+        &mut self,
+        index: usize,
+        width: i32,
+        height: i32,
+        fps: i32,
+        still: Option<(i32, i32)>,
+        raw: bool,
+    ) -> Result<(), i32> {
+        self.start_with_raw_still_and_fps(index, width, height, fps, still, raw, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_raw_still_and_fps(
+        &mut self,
+        index: usize,
+        width: i32,
+        height: i32,
+        fps: i32,
+        still: Option<(i32, i32)>,
+        raw: bool,
+        require_fixed_fps: bool,
+    ) -> Result<(), i32> {
         if self.running {
             self.stop();
         }
+        self.backend.set_raw_still(raw && still.is_some());
         let fps = if fps == 0 { 30 } else { fps };
-        let camera = self.cameras[index].clone();
-        let Some((w, h)) = camera.pick_size(width, height) else {
-            cam_log!("camera {} has no picture size within {}x{}", camera.id, OC_MAX_WIDTH, OC_MAX_HEIGHT);
-            return Err(libc::ENOENT);
+        let camera = self.backend.select_for_start(self.cameras.get(index).ok_or(libc::ENODEV)?, None)?;
+        if let Err(err) = self.open_camera(camera, width, height, fps, still, require_fixed_fps) {
+            let alternate = self.backend.select_for_start(&self.cameras[index], Some(err))?;
+            return self.open_camera(alternate, width, height, fps, still, require_fixed_fps);
+        }
+        Ok(())
+    }
+
+    fn open_camera(
+        &mut self,
+        camera: CamInfo,
+        width: i32,
+        height: i32,
+        fps: i32,
+        still: Option<(i32, i32)>,
+        require_fixed_fps: bool,
+    ) -> Result<(), i32> {
+        (self.camera, self.width, self.height, self.fps) = (None, 0, 0, 0);
+        let (max_width, max_height) = if width > OC_MAX_WIDTH as i32 || height > OC_MAX_HEIGHT as i32 {
+            (CAM_HELPER_PREVIEW_MAX_WIDTH, CAM_HELPER_PREVIEW_MAX_HEIGHT)
+        } else {
+            (OC_MAX_WIDTH, OC_MAX_HEIGHT)
         };
-        let (lo, hi) = camera.pick_fps(fps).unwrap_or((fps, fps));
-        (self.camera, self.width, self.height, self.fps) = (Some(index), w, h, hi);
+        let mode = (width, height);
+        let exact_high_resolution = width > OC_MAX_WIDTH as i32;
+        let picked = if exact_high_resolution {
+            camera.sizes.contains(&mode).then_some(mode)
+        } else {
+            camera.pick_size_within(width, height, max_width as i32, max_height as i32)
+        };
+        let Some((w, h)) = picked else {
+            cam_log!("camera {} does not advertise requested picture size {}x{}", camera.id, width, height);
+            return Err(libc::ENOTSUP);
+        };
+        let still_picked = still.and_then(|(sw, sh)| camera.pick_still_size(sw, sh));
+        self.backend.set_still(still_picked);
+        let (lo, hi) = if require_fixed_fps {
+            let Some(range) = camera.pick_fixed_fps(fps) else {
+                return Err(libc::ENOTSUP);
+            };
+            range
+        } else {
+            camera.pick_fps(fps).unwrap_or((fps, fps))
+        };
         {
             let mut s = self.stream.lock();
             (s.role, s.orientation, s.fps) = (camera.role, camera.orientation as u32, hi as u32);
@@ -283,14 +831,52 @@ impl Core {
         }
         self.running = true;
         let sink: Arc<dyn FrameSink> = self.stream.clone();
-        if let Err(e) = self.backend.start(&camera, w, h, lo, hi, sink) {
+        let name = self.backend.name();
+        let attempt = self.backend.start(&camera, w, h, lo, hi, Arc::clone(&sink));
+        let (attempt, w, h) = match (
+            attempt,
+            if attempt == Err(libc::EOPNOTSUPP) && !exact_high_resolution { camera.fallback_size(w, h) } else { None },
+        ) {
+            (Err(libc::EOPNOTSUPP), Some((smaller_w, smaller_h))) => {
+                cam_log!(
+                    "{name}: camera {} refused {w}x{h}; retrying {smaller_w}x{smaller_h} on the same lens",
+                    camera.id
+                );
+                (self.backend.start(&camera, smaller_w, smaller_h, lo, hi, sink), smaller_w, smaller_h)
+            }
+            (result, _) => (result, w, h),
+        };
+        if let Err(e) = attempt {
             self.stream.lock().running = false;
             self.running = false;
             return Err(e);
         }
-        let name = self.backend.name();
-        cam_log!("{name}: camera {} ({}) {w}x{h} at {lo}-{hi} fps", camera.id, camera.role.name());
+        (self.width, self.height, self.fps) = (w, h, hi);
+        if let Some((sw, sh)) = self.backend.still_size() {
+            cam_log!(
+                "{name}: camera {} ({}) {w}x{h} at {lo}-{hi} fps (still {sw}x{sh})",
+                camera.id,
+                camera.role.name()
+            );
+        } else {
+            cam_log!("{name}: camera {} ({}) {w}x{h} at {lo}-{hi} fps", camera.id, camera.role.name());
+        }
+        self.camera = Some(camera);
+        let _ = io::Write::flush(&mut io::stderr());
         Ok(())
+    }
+
+    /// Negotiated still output stream dimensions for the active stream (`None` when preview-only).
+    pub fn still_size(&self) -> Option<(i32, i32)> {
+        self.running.then(|| self.backend.still_size()).flatten()
+    }
+
+    /// Requests a still capture on the active stream's dedicated still output (`tag` identifies completion).
+    pub fn request_still(&mut self, bias_milli: i32, tag: u32) -> Result<(), i32> {
+        if !self.running {
+            return Err(libc::EAGAIN);
+        }
+        self.backend.request_still(bias_milli, tag)
     }
 
     /// Closes the camera (`cam_core_stop`); harmless when none runs.
@@ -301,6 +887,58 @@ impl Core {
         self.backend.stop(); // returns when no frame callback runs any more
         self.stream.lock().running = false;
         self.running = false;
+        self.controls = ControlState::default();
+    }
+
+    /// End capture before clearing the torch: an OFF via capture metadata only queues a change
+    /// for the next request, which cannot reach the HAL when we stop capture immediately afterwards.
+    pub fn shutdown(&mut self) -> Result<(), i32> {
+        self.stop();
+        self.set_torch(0, 0)
+    }
+
+    /// Sets the rear camera torch / flashlight level (`0` = off, `1..=1000` = brightness in milli-units).
+    /// `role == 0` selects the default rear camera with flash (wide first, else any back camera).
+    pub fn set_torch(&mut self, role: u32, level_milli: u32) -> Result<(), i32> {
+        let level = level_milli.min(1000);
+        let idx = if level == 0 {
+            self.torch_camera
+                .or_else(|| (role != 0).then(|| self.by_role(role)).flatten())
+                .or_else(|| self.default_torch_camera())
+        } else {
+            (role != 0).then(|| self.by_role(role)).flatten().or_else(|| self.default_torch_camera())
+        };
+        let Some(index) = idx else {
+            return if level == 0 { Ok(()) } else { Err(libc::ENODEV) };
+        };
+        let camera = self.cameras[index].clone();
+        self.backend.set_torch(&camera, level)?;
+        self.torch_level = level;
+        self.torch_camera = if level > 0 { Some(index) } else { None };
+        Ok(())
+    }
+
+    pub(crate) fn default_torch_camera(&self) -> Option<usize> {
+        self.cameras
+            .iter()
+            .position(|c| c.role == Role::Wide && c.flash_available)
+            .or_else(|| self.cameras.iter().position(|c| c.role == Role::Wide))
+            .or_else(|| self.cameras.iter().position(|c| c.facing == OC_FACING_BACK && c.flash_available))
+            .or_else(|| self.cameras.iter().position(|c| c.facing == OC_FACING_BACK))
+    }
+
+    pub fn torch_level(&self) -> u32 {
+        self.torch_level
+    }
+
+    /// Applies a live capture control override (AF, AE, exposure bias, ISO, duration, zoom, flash).
+    pub fn set_control(&mut self, control: CameraControl) -> Result<(), i32> {
+        self.controls.apply(control);
+        self.backend.set_control(control)
+    }
+
+    pub fn controls(&self) -> ControlState {
+        self.controls
     }
 
     pub fn running(&self) -> bool {
@@ -309,7 +947,7 @@ impl Core {
 
     /// The running (or last) stream's camera.
     pub fn camera(&self) -> Option<&CamInfo> {
-        self.camera.map(|i| &self.cameras[i])
+        self.camera.as_ref()
     }
 
     pub fn width(&self) -> i32 {
@@ -333,6 +971,9 @@ impl Core {
 impl Drop for Core {
     fn drop(&mut self) {
         self.stop();
+        if self.torch_level > 0 {
+            let _ = self.set_torch(0, 0);
+        }
     }
 }
 
@@ -378,6 +1019,11 @@ pub fn test_picture(y: &mut [u8], cb: &mut [u8], cr: &mut [u8], width: usize, he
 pub struct TestBackend {
     run: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    torch_level: u32,
+    controls: ControlState,
+    still_wanted: Option<(i32, i32)>,
+    still_active: Option<(i32, i32)>,
+    pending_stills: Arc<Mutex<std::collections::VecDeque<(i32, u32)>>>,
 }
 
 impl Backend for TestBackend {
@@ -394,7 +1040,16 @@ impl Backend for TestBackend {
             ("3", OC_FACING_BACK, 7.9, 4.1, 3.1, 90),
             ("4", OC_FACING_BACK, 18.6, 5.8, 4.35, 90),
         ];
-        let sizes = vec![(4000, 3000), (1920, 1080), (1440, 1080), (1280, 720), (640, 480), (320, 240)];
+        let sizes = vec![
+            (4000, 3000),
+            (3840, 2160),
+            (1920, 1440),
+            (1920, 1080),
+            (1440, 1080),
+            (1280, 720),
+            (640, 480),
+            (320, 240),
+        ];
         Ok(LENSES
             .iter()
             .take(max)
@@ -402,11 +1057,26 @@ impl Backend for TestBackend {
                 let mut c = CamInfo {
                     facing,
                     orientation,
+                    orientation_known: true,
+                    flash_available: facing == OC_FACING_BACK,
+                    flash_max_level: if facing == OC_FACING_BACK { 5 } else { 0 },
+                    flash_default_level: if facing == OC_FACING_BACK { 3 } else { 0 },
                     focal_mm,
                     physical_w,
                     physical_h,
                     pixel_w: 4000,
                     pixel_h: 3000,
+                    active_array: [0, 0, 4000, 3000],
+                    ae_comp_range: [-20, 20],
+                    ae_comp_step: (1, 10),
+                    ae_lock_available: true,
+                    max_ae_regions: 1,
+                    max_af_regions: 1,
+                    af_modes: vec![0, 1, 2, 3, 4],
+                    min_focus_distance: Some(10.0),
+                    zoom_range: Some((0.6, 100.0)),
+                    iso_range: Some((50, 3200)),
+                    exposure_time_range: Some((100_000, 30_000_000_000)),
                     sizes: sizes.clone(),
                     fps: vec![(15, 30), (30, 30), (60, 60)],
                     ..CamInfo::named(id, "")
@@ -428,11 +1098,16 @@ impl Backend for TestBackend {
     ) -> Result<(), i32> {
         let (width, height) = (width as usize, height as usize);
         let fps = if fps_hi > 0 { fps_hi as u64 } else { 30 };
+        let still_dims = self.still_wanted.map(|(w, h)| (w as usize, h as usize));
+        self.still_active = self.still_wanted;
+        self.pending_stills.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.run.store(true, Ordering::Release);
         let run = Arc::clone(&self.run);
+        let pending_stills = Arc::clone(&self.pending_stills);
         let thread = std::thread::Builder::new().name("camera-test".into()).spawn(move || {
             let luma = width * height;
             let mut planes = vec![0u8; luma * 3 / 2];
+            let mut still_planes = still_dims.map(|(sw, sh)| vec![0u8; sw * sh * 3 / 2]);
             let mut next = monotonic_ns();
             let mut n = 0u64;
             while run.load(Ordering::Acquire) {
@@ -450,6 +1125,26 @@ impl Backend for TestBackend {
                     height,
                 };
                 sink.frame(&picture, next);
+                if let (Some((sw, sh)), Some(sbuf)) = (still_dims, still_planes.as_mut()) {
+                    let req = pending_stills.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
+                    if let Some((bias_milli, tag)) = req {
+                        let sluma = sw * sh;
+                        let (sy, schroma) = sbuf.split_at_mut(sluma);
+                        let (scb, scr) = schroma.split_at_mut(sluma / 4);
+                        test_picture(sy, scb, scr, sw, sh, n.wrapping_add(u64::from(tag)));
+                        let spicture = Yuv {
+                            y: &sbuf[..sluma],
+                            cb: &sbuf[sluma..sluma + sluma / 4],
+                            cr: &sbuf[sluma + sluma / 4..],
+                            y_stride: sw,
+                            c_stride: sw / 2,
+                            c_step: 1,
+                            width: sw,
+                            height: sh,
+                        };
+                        sink.still(&spicture, next, bias_milli, tag);
+                    }
+                }
                 next += 1_000_000_000 / fps;
                 sleep_until(next);
                 n += 1;
@@ -461,6 +1156,7 @@ impl Backend for TestBackend {
                 Ok(())
             }
             Err(_) => {
+                self.still_active = None;
                 self.run.store(false, Ordering::Release);
                 Err(libc::EAGAIN)
             }
@@ -472,6 +1168,34 @@ impl Backend for TestBackend {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        self.still_active = None;
+        self.pending_stills.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
+    fn set_still(&mut self, size: Option<(i32, i32)>) {
+        self.still_wanted = size;
+    }
+
+    fn still_size(&self) -> Option<(i32, i32)> {
+        self.still_active
+    }
+
+    fn request_still(&mut self, bias_milli: i32, tag: u32) -> Result<(), i32> {
+        if self.still_active.is_none() {
+            return Err(libc::ENOSYS);
+        }
+        self.pending_stills.lock().unwrap_or_else(PoisonError::into_inner).push_back((bias_milli, tag));
+        Ok(())
+    }
+
+    fn set_torch(&mut self, _camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
+        self.torch_level = level_milli.min(1000);
+        Ok(())
+    }
+
+    fn set_control(&mut self, control: CameraControl) -> Result<(), i32> {
+        self.controls.apply(control);
+        Ok(())
     }
 }
 
@@ -502,6 +1226,131 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_closes_capture_before_turning_the_torch_off() {
+        struct CaptureTorch {
+            running: bool,
+        }
+        impl Backend for CaptureTorch {
+            fn name(&self) -> &'static str {
+                "capture-torch"
+            }
+            fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+                TestBackend::default().list(max)
+            }
+            fn start(&mut self, _: &CamInfo, _: i32, _: i32, _: i32, _: i32, _: Arc<dyn FrameSink>) -> Result<(), i32> {
+                self.running = true;
+                Ok(())
+            }
+            fn stop(&mut self) {
+                self.running = false;
+            }
+            fn set_torch(&mut self, _: &CamInfo, level: u32) -> Result<(), i32> {
+                if self.running && level == 0 {
+                    // The capture request path cannot guarantee an OFF before shutdown.
+                    return Err(libc::EBUSY);
+                }
+                Ok(())
+            }
+        }
+
+        let mut core = Core::with_backend(Box::new(CaptureTorch { running: false }), None, None).unwrap();
+        core.list().unwrap();
+        core.start(core.find("wide").unwrap(), 640, 480, 30).unwrap();
+        core.set_torch(0, 1000).unwrap();
+        assert_eq!(core.set_torch(0, 0), Err(libc::EBUSY));
+        assert_eq!(core.shutdown(), Ok(()));
+        assert_eq!(core.torch_level, 0);
+    }
+
+    #[test]
+    fn unsupported_preview_mode_retries_one_smaller_same_lens_mode() {
+        type Attempt = (String, i32, i32, i32, i32);
+        struct Refusing {
+            attempts: Arc<Mutex<Vec<Attempt>>>,
+            first: i32,
+            second: Result<(), i32>,
+        }
+        impl Backend for Refusing {
+            fn name(&self) -> &'static str {
+                "refusing"
+            }
+            fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+                TestBackend::default().list(max)
+            }
+            fn start(
+                &mut self,
+                c: &CamInfo,
+                w: i32,
+                h: i32,
+                lo: i32,
+                hi: i32,
+                _: Arc<dyn FrameSink>,
+            ) -> Result<(), i32> {
+                let mut attempts = self.attempts.lock().unwrap();
+                attempts.push((c.id.clone(), w, h, lo, hi));
+                if attempts.len() == 1 {
+                    Err(self.first)
+                } else {
+                    self.second
+                }
+            }
+            fn stop(&mut self) {}
+        }
+
+        for (first, second, second_attempt, expected) in [
+            (libc::EOPNOTSUPP, Ok(()), true, Ok(())),
+            (libc::EOPNOTSUPP, Err(libc::EIO), true, Err(libc::EIO)),
+            (libc::EACCES, Ok(()), false, Err(libc::EACCES)),
+            (libc::EBUSY, Ok(()), false, Err(libc::EBUSY)),
+        ] {
+            let attempts = Arc::new(Mutex::new(Vec::new()));
+            let backend = Refusing { attempts: Arc::clone(&attempts), first, second };
+            let mut core = Core::with_backend(Box::new(backend), None, None).unwrap();
+            core.list().unwrap();
+            assert_eq!(core.start(core.find("front").unwrap(), 1920, 1080, 30), expected);
+            let original = ("1".into(), 1920, 1080, 30, 30);
+            let fallback = ("1".into(), 1280, 720, 30, 30);
+            assert_eq!(
+                *attempts.lock().unwrap(),
+                if second_attempt { vec![original, fallback] } else { vec![original] }
+            );
+            assert_eq!(core.running(), expected.is_ok());
+            assert_eq!((core.width(), core.height()), if expected.is_ok() { (1280, 720) } else { (0, 0) });
+        }
+    }
+
+    #[test]
+    fn raw_still_keeps_calibration_and_bayer_rows_out_of_preview() {
+        let core = Core::new(Some("test"), None, None).unwrap();
+        let reader = crate::ring::RingReader::attach(core.ring_fd().unwrap()).unwrap();
+        let stream = &core.stream;
+        stream.lock().running = true;
+        let (width, height, stride) = (512, 258, 1088);
+        let mut header = [0_u8; OC_RAW_HEADER_BYTES];
+        header[..4].copy_from_slice(b"RAW1");
+        header[8] = 255;
+        let samples: Vec<_> = (0..height * stride).map(|i| (i % 251) as u8).collect();
+        // Short buffer and truncated metadata must not publish a tag.
+        stream.raw_still(&samples[..stride], stride, width, height, &header, 77, -100, 9);
+        stream.raw_still(&samples, stride, width, height, &header[..64], 77, -100, 9);
+        assert_eq!(reader.newest_still(), 0);
+        stream.raw_still(&samples, stride, width, height, &header, 77, -100, 9);
+        assert_eq!(reader.newest(), 0);
+        let mut frame = OcFrame::default();
+        let mut last = 0;
+        assert_eq!(reader.read_still(&mut last, &mut frame, &mut []), Err(crate::ring::ReadError::TooBig));
+        assert_eq!(last, 0);
+        assert_eq!((frame.format, frame.timestamp_ns, frame.still_tag()), (OC_FMT_RAW16, 77, 9));
+        assert_eq!(frame.bytes as usize, OC_RAW_HEADER_BYTES + width * height * 2);
+        let mut output = vec![0; frame.bytes as usize];
+        reader.read_still(&mut last, &mut frame, &mut output).unwrap();
+        assert_eq!(&output[..OC_RAW_HEADER_BYTES], &header);
+        for (row, data) in output[OC_RAW_HEADER_BYTES..].chunks_exact(width * 2).enumerate() {
+            assert_eq!(data, &samples[row * stride..][..width * 2]);
+        }
+    }
+
+    #[test]
     fn core_with_the_test_backend() {
         let notes = Arc::new(AtomicU64::new(0));
         let n = Arc::clone(&notes);
@@ -514,6 +1363,14 @@ mod tests {
         assert_eq!(core.find("tele3"), Some(3));
         assert_eq!(core.find("tele5"), Some(4));
         assert_eq!(core.find("id:2"), Some(2));
+        assert!(core.start(core.find("wide").unwrap(), 3840, 2160, 30).is_ok());
+        assert_eq!((core.width(), core.height()), (3840, 2160));
+        core.stop();
+        let wide = core.find("wide").unwrap();
+        assert_eq!(core.start(wide, 4096, 2160, 30), Err(libc::ENOTSUP));
+        assert!(core.start(wide, 1280, 720, 24).is_ok()); // legacy variable ranges remain usable
+        core.stop();
+        assert_eq!(core.start_with_raw_still_and_fps(wide, 1280, 720, 24, None, false, true), Err(libc::ENOTSUP));
         assert_eq!(core.find("3"), Some(3));
         assert!(core.find("9").is_none() && core.find("id:x").is_none() && core.find("").is_none());
         let reader = RingReader::attach(core.ring_fd().unwrap()).unwrap();
@@ -574,5 +1431,255 @@ mod tests {
         assert!(f.role == Role::Front as u32 && f.orientation == 270 && is_test_picture(&f, &picture));
         core.stop();
         core.stop(); // twice is harmless
+        assert_eq!(core.torch_level(), 0);
+        assert_eq!(core.set_torch(0, 750), Ok(()));
+        assert_eq!(core.torch_level(), 750);
+        assert_eq!(core.set_torch(Role::Wide as u32, 1500), Ok(()));
+        assert_eq!(core.torch_level(), 1000);
+        assert_eq!(core.set_torch(0, 0), Ok(()));
+        assert_eq!(core.torch_level(), 0);
+    }
+
+    #[test]
+    fn fallback_uses_its_own_physical_id_geometry_and_still_size_after_switch() {
+        #[derive(Default)]
+        struct Inventory {
+            secondary: bool,
+            opened: Arc<Mutex<Vec<(String, String)>>>,
+            still: Option<(i32, i32)>,
+        }
+        impl Backend for Inventory {
+            fn name(&self) -> &'static str {
+                if self.secondary {
+                    "secondary"
+                } else {
+                    "primary"
+                }
+            }
+            fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+                let mut cameras = TestBackend::default().list(max)?;
+                if self.secondary {
+                    cameras.retain(|c| c.id != "4");
+                    let tele = cameras.iter_mut().find(|c| c.id == "3").unwrap();
+                    tele.id = "6".into();
+                    tele.parent = "0".into();
+                    tele.sizes = vec![(4080, 3060), (1440, 1080), (1280, 720)];
+                    tele.fps = vec![(24, 24), (30, 30)];
+                    tele.orientation = 270;
+                }
+                Ok(cameras)
+            }
+            fn start(&mut self, c: &CamInfo, _: i32, _: i32, _: i32, _: i32, _: Arc<dyn FrameSink>) -> Result<(), i32> {
+                if !self.secondary {
+                    return Err(libc::EACCES);
+                }
+                self.opened.lock().unwrap().push((c.id.clone(), c.parent.clone()));
+                Ok(())
+            }
+            fn stop(&mut self) {}
+            fn set_still(&mut self, size: Option<(i32, i32)>) {
+                self.still = size;
+            }
+            fn still_size(&self) -> Option<(i32, i32)> {
+                self.still
+            }
+        }
+        let secondary = Inventory { secondary: true, ..Inventory::default() };
+        let opened = Arc::clone(&secondary.opened);
+        let fb = FallbackBackend::new(Box::new(Inventory::default()), Box::new(secondary));
+        let mut core = Core::with_backend(Box::new(fb), None, None).unwrap();
+        core.list().unwrap();
+        let (wide, tele3, tele5) =
+            (core.find("wide").unwrap(), core.find("tele3").unwrap(), core.find("tele5").unwrap());
+        core.start(wide, 1920, 1080, 30).unwrap();
+        core.start_with_still(tele3, 1920, 1080, 30, Some((4096, 3072))).unwrap();
+        assert_eq!(opened.lock().unwrap().as_slice(), &[("0".into(), "".into()), ("6".into(), "0".into())]);
+        assert_eq!(core.camera().unwrap().id, "6");
+        assert_eq!((core.width(), core.height(), core.fps()), (1280, 720, 30));
+        assert_eq!(core.stream.lock().orientation, 270);
+        assert_eq!(core.still_size(), Some((4080, 3060)));
+        // An unavailable lens must never resolve to a different rear sensor and report tele5.
+        assert_eq!(core.start(tele5, 1920, 1080, 30), Err(libc::EACCES));
+        assert_eq!(opened.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn fallback_backend_handles_hal_or_ndk_unavailability() {
+        struct StubBackend {
+            name: &'static str,
+            list_res: Result<usize, i32>,
+            start_err: Option<i32>,
+            started: Arc<AtomicBool>,
+        }
+        impl Backend for StubBackend {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+            fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+                match self.list_res {
+                    Ok(0) => Ok(Vec::new()),
+                    Ok(n) => Ok(TestBackend::default().list(max.min(n)).unwrap()),
+                    Err(e) => Err(e),
+                }
+            }
+            fn start(&mut self, _: &CamInfo, _: i32, _: i32, _: i32, _: i32, _: Arc<dyn FrameSink>) -> Result<(), i32> {
+                if let Some(e) = self.start_err {
+                    return Err(e);
+                }
+                self.started.store(true, Ordering::Release);
+                Ok(())
+            }
+            fn stop(&mut self) {
+                self.started.store(false, Ordering::Release);
+            }
+        }
+
+        // Case 1: Primary HAL returns ENOENT (e.g. HIDL-only device without AIDL ICameraProvider) -> NDK fallback.
+        let p_started = Arc::new(AtomicBool::new(false));
+        let s_started = Arc::new(AtomicBool::new(false));
+        let fb = FallbackBackend::new(
+            Box::new(StubBackend { name: "hal", list_res: Err(libc::ENOENT), start_err: None, started: p_started }),
+            Box::new(StubBackend { name: "ndk", list_res: Ok(2), start_err: None, started: Arc::clone(&s_started) }),
+        );
+        let mut core = Core::with_backend(Box::new(fb), None, None).unwrap();
+        assert_eq!(core.list(), Ok(2));
+        assert_eq!(core.backend_name(), "ndk");
+        assert_eq!(core.start(core.find("wide").unwrap(), 1280, 720, 30), Ok(()));
+        assert!(s_started.load(Ordering::Acquire));
+        core.stop();
+        assert!(!s_started.load(Ordering::Acquire));
+
+        // Case 2: Primary NDK lists cameras but start() returns EACCES (permission denied) -> HAL fallback.
+        let p_started = Arc::new(AtomicBool::new(false));
+        let s_started = Arc::new(AtomicBool::new(false));
+        let fb = FallbackBackend::new(
+            Box::new(StubBackend { name: "ndk", list_res: Ok(2), start_err: Some(libc::EACCES), started: p_started }),
+            Box::new(StubBackend { name: "hal", list_res: Ok(2), start_err: None, started: Arc::clone(&s_started) }),
+        );
+        let mut core = Core::with_backend(Box::new(fb), None, None).unwrap();
+        assert_eq!(core.list(), Ok(2));
+        assert_eq!(core.backend_name(), "ndk");
+        assert_eq!(core.start(core.find("front").unwrap(), 1280, 720, 30), Ok(()));
+        assert_eq!(core.backend_name(), "hal");
+        assert!(s_started.load(Ordering::Acquire));
+        core.stop();
+
+        // The secondary lists a wide and front only. A shared facing is no proof of a telephoto.
+        let s_started = Arc::new(AtomicBool::new(false));
+        let fb = FallbackBackend::new(
+            Box::new(StubBackend {
+                name: "ndk",
+                list_res: Ok(5),
+                start_err: Some(libc::EACCES),
+                started: Arc::new(AtomicBool::new(false)),
+            }),
+            Box::new(StubBackend { name: "hal", list_res: Ok(2), start_err: None, started: Arc::clone(&s_started) }),
+        );
+        let mut core = Core::with_backend(Box::new(fb), None, None).unwrap();
+        assert_eq!(core.list(), Ok(5));
+        assert_eq!(core.start(core.find("tele5").unwrap(), 1920, 1080, 30), Err(libc::EACCES));
+        assert!(!s_started.load(Ordering::Acquire));
+
+        // A failed fallback must not take over future opens from the primary.
+        let fb = FallbackBackend::new(
+            Box::new(StubBackend {
+                name: "ndk",
+                list_res: Ok(2),
+                start_err: Some(libc::EACCES),
+                started: Arc::new(AtomicBool::new(false)),
+            }),
+            Box::new(StubBackend {
+                name: "hal",
+                list_res: Ok(2),
+                start_err: Some(libc::EIO),
+                started: Arc::new(AtomicBool::new(false)),
+            }),
+        );
+        let mut core = Core::with_backend(Box::new(fb), None, None).unwrap();
+        core.list().unwrap();
+        assert_eq!(core.start(core.find("wide").unwrap(), 1920, 1080, 30), Err(libc::EIO));
+        let front = core.find("front").unwrap();
+        let selected = core.backend.select_for_start(&core.cameras[front], None).unwrap();
+        assert_eq!(selected.role, Role::Front);
+        assert_eq!(core.backend_name(), "ndk");
+
+        // Case 3: Primary start() returns EOPNOTSUPP -> must NOT switch backends (stays on primary for mode retry).
+        let p_started = Arc::new(AtomicBool::new(false));
+        let s_started = Arc::new(AtomicBool::new(false));
+        let fb = FallbackBackend::new(
+            Box::new(StubBackend {
+                name: "hal",
+                list_res: Ok(2),
+                start_err: Some(libc::EOPNOTSUPP),
+                started: p_started,
+            }),
+            Box::new(StubBackend { name: "ndk", list_res: Ok(2), start_err: None, started: Arc::clone(&s_started) }),
+        );
+        let mut core = Core::with_backend(Box::new(fb), None, None).unwrap();
+        assert_eq!(core.list(), Ok(2));
+        assert_eq!(core.start(core.find("wide").unwrap(), 1280, 720, 30), Err(libc::EOPNOTSUPP));
+        assert_eq!(core.backend_name(), "hal");
+        assert!(!s_started.load(Ordering::Acquire));
+
+        // Case 4: Gate disabled (e.g. takeover mode with cameraserver stopped): HAL failure on list() or start()
+        // must NEVER touch the secondary NDK backend (avoids multi-second cameraserver hangs).
+        let sec_touched = Arc::new(AtomicBool::new(false));
+        struct PanicIfUsed {
+            touched: Arc<AtomicBool>,
+        }
+        impl Backend for PanicIfUsed {
+            fn name(&self) -> &'static str {
+                "ndk"
+            }
+            fn list(&mut self, _: usize) -> Result<Vec<CamInfo>, i32> {
+                self.touched.store(true, Ordering::Release);
+                Err(libc::EIO)
+            }
+            fn start(&mut self, _: &CamInfo, _: i32, _: i32, _: i32, _: i32, _: Arc<dyn FrameSink>) -> Result<(), i32> {
+                self.touched.store(true, Ordering::Release);
+                Err(libc::EIO)
+            }
+            fn stop(&mut self) {}
+        }
+        // 4a: HAL unavailable on list() with cameraserver stopped -> skips NDK.
+        let fb = FallbackBackend::with_gate(
+            Box::new(StubBackend {
+                name: "hal",
+                list_res: Err(libc::ENOENT),
+                start_err: None,
+                started: Arc::new(AtomicBool::new(false)),
+            }),
+            Box::new(PanicIfUsed { touched: Arc::clone(&sec_touched) }),
+            Box::new(|| false),
+        );
+        let mut core = Core::with_backend(Box::new(fb), None, None).unwrap();
+        assert_eq!(core.list(), Err(libc::ENOENT));
+        assert!(!sec_touched.load(Ordering::Acquire));
+
+        // 4b: HAL enumerated cameras, start() fails with EIO or EACCES while cameraserver stopped -> skips NDK.
+        for err in [libc::EIO, libc::EBUSY, libc::EACCES, libc::ENODEV] {
+            let fb = FallbackBackend::with_gate(
+                Box::new(StubBackend {
+                    name: "hal",
+                    list_res: Ok(2),
+                    start_err: Some(err),
+                    started: Arc::new(AtomicBool::new(false)),
+                }),
+                Box::new(PanicIfUsed { touched: Arc::clone(&sec_touched) }),
+                Box::new(|| false),
+            );
+            let mut core = Core::with_backend(Box::new(fb), None, None).unwrap();
+            assert_eq!(core.list(), Ok(2));
+            assert_eq!(core.start(core.find("wide").unwrap(), 1280, 720, 30), Err(err));
+            assert_eq!(core.backend_name(), "hal");
+            assert!(!sec_touched.load(Ordering::Acquire));
+        }
+
+        // Case 5: process_cmdline_matches detects both bare and full-path argv[0].
+        assert!(process_cmdline_matches(b"system_server\0", b"system_server"));
+        assert!(process_cmdline_matches(b"/system/bin/cameraserver\0--foo\0", b"cameraserver"));
+        assert!(process_cmdline_matches(b"cameraserver\0", b"cameraserver"));
+        assert!(!process_cmdline_matches(b"/system/bin/cameraserver2\0", b"cameraserver"));
+        assert!(!process_cmdline_matches(b"", b"cameraserver"));
     }
 }

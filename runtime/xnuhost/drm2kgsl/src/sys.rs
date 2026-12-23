@@ -79,3 +79,35 @@ pub fn kgsl_layout() -> &'static [u64] {
         &[]
     }
 }
+
+#[cfg(all(not(target_os = "android"), drm2kgsl))]
+extern "C" {
+    fn oneios_fence_check() -> c_int;
+}
+
+/// Host builds: patch 0013's check (glue/oneios_fence_check.c): two contexts' sync-file timelines with the same fence
+/// id retire each on its own, a close-on-exec descriptor is reused and another duplicated. 0, or the failed check's
+/// number; 0 without the renderer.
+#[cfg(not(target_os = "android"))]
+pub fn fence_check() -> i32 {
+    #[cfg(drm2kgsl)]
+    {
+        // SAFETY: the check takes nothing and owns every descriptor and thread it makes.
+        unsafe { oneios_fence_check() }
+    }
+    #[cfg(not(drm2kgsl))]
+    {
+        0
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    /// Patch 0013 (Clysmic590/OneIOS-s25plus's S25+ fence fix): no "virgl_fence_set_fd: failed" collision when two
+    /// contexts submit the same fence id, each retires on its own timeline, and the timeline's close-on-exec sync file
+    /// is handed over without a dup.
+    #[test]
+    fn fence_timelines() {
+        assert_eq!(super::fence_check(), 0, "glue/oneios_fence_check.c's check number");
+    }
+}

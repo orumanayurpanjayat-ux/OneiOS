@@ -1,0 +1,39 @@
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -17,6 +17,7 @@
+ 
+ #define BCM2837
+ #define ARM_ARCH_TIMER
++#define PL011_UART 1
+ 
+ #define __ARM_ARCH__              8
+ #define __ARM_VMSA__              8
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -911,6 +911,14 @@
+ 	// Get the phandle of the serial device XNU has been configured to use.
+ 	uint32_t phandle;
+ 	if (!get_serial_device_phandle(&phandle)) {
++#ifdef PL011_UART
++		/* OneOS Gunyah: crosvm SBSA PL011 UART lives at physical 0x6000 (--serial hardware=sbsa). */
++		pl011_registers = (pl011_registers_t *)ml_io_map(0x6000, 0x1000);
++		if (pl011_registers) {
++			register_serial_functions(&pl011_uart_serial_functions);
++			goto oneos_pl011_ready;
++		}
++#endif
+ 		// XNU has not been configured to use a serial device; return early.
+ 		return 0;
+ 	}
+@@ -940,6 +948,9 @@
+ 		panic("Unable to find serial device driver for '%s'", compatible);
+ 	}
+ 
++#ifdef PL011_UART
++oneos_pl011_ready:
++#endif
+ 	fns = gPESF;
+ 	while (fns != NULL) {
+ 		serial_do_transmit = 1;

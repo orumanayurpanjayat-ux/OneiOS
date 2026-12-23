@@ -1,0 +1,6 @@
+id=oneios-gunyah-boot
+name=OneiOS Gunyah session boot (Galaxy S25)
+version=v1.0
+versionCode=100
+author=Cris (crisazas), OneiOS
+description=Starts the OneiOS Gunyah iOS session (runtime/scripts/oneios_gunyah.sh) at boot or from the Action button. Vol+ and Vol- for 1.5 s return to One UI. Vol- at boot cancels.

@@ -1,0 +1,61 @@
+From: OneOS <oneos@local>
+Subject: [PATCH] FdtAdt: publish /arm-io/bridge for OneiOS virtio-mmio bridge (0x4f42)
+
+When crosvm exposes a virtio-mmio device with device ID 0x4f42
+(OB_VIRTIO_DEVICE_ID), emit /arm-io/bridge (compatible "oneios,bridge",
+with its reg window and droidvm,intid SPI) so native-EL1 XNU's
+OneiOSBridge.c attaches automatically.
+
+--- a/DarwinBootPkg/Driver/FdtAdt.c
++++ b/DarwinBootPkg/Driver/FdtAdt.c
+@@ -456,7 +456,7 @@ STATIC
+ EFI_STATUS
+ FillDevices (DB_FDT_CLIENT *Fdt, VOID **Tree, UINTN *TreeSize)
+ {
+-  STATIC CONST CHAR8  *Taken[] = { "data-store", "net", "virtio-gpu", "virtio-snd", "battery", "cpufreq", "input-0", "virtio-mmio-0", "virtio-media-0" };
++  STATIC CONST CHAR8  *Taken[] = { "data-store", "net", "virtio-gpu", "virtio-snd", "bridge", "battery", "cpufreq", "input-0", "virtio-mmio-0", "virtio-media-0" };
+   WINDOW       Windows[MAX_WINDOWS];
+   ADT_BUILDER  B;
+   UINT8        *Data;
+@@ -471,6 +471,7 @@ FillDevices (DB_FDT_CLIENT *Fdt, VOID **Tree, UINTN *TreeSize)
+   BOOLEAN      Net;
+   BOOLEAN      Gpu;
+   BOOLEAN      Sound;
++  BOOLEAN      Bridge;
+   UINT64       DrmPool[2];
+   UINT64       MediaPool[2];
+   UINT64       Battery[2];
+@@ -520,7 +521,7 @@ FillDevices (DB_FDT_CLIENT *Fdt, VOID **Tree, UINTN *TreeSize)
+     AsciiSPrint (Name, sizeof (Name), "input-%u", (UINT32)Inputs++);
+     AddWindow (&B, Name, "droidvm,virtio-input", Windows[Index].Base, Windows[Index].Size, TRUE, NULL, NULL);
+   }
+-  Net = Gpu = Sound = FALSE;
++  Net = Gpu = Sound = Bridge = FALSE;
+   for (Index = 0; Index < Count; Index++) {
+     if ((Windows[Index].Device == 1) && !Net) {
+       AddWindow (&B, "net", "droidvm,net", Windows[Index].Base, Windows[Index].Size, TRUE, NULL, NULL);
+@@ -539,6 +540,12 @@ FillDevices (DB_FDT_CLIENT *Fdt, VOID **Tree, UINTN *TreeSize)
+       Sound = TRUE;
+     }
+   }
++  for (Index = 0; Index < Count; Index++) {
++    if ((Windows[Index].Device == 0x4f42) && !Bridge) {
++      AddWindow (&B, "bridge", "oneios,bridge", Windows[Index].Base, Windows[Index].Size, TRUE, NULL, NULL);
++      Bridge = TRUE;
++    }
++  }
+   Media = 0;
+   for (Index = 0; Index < Count; Index++) {
+     if (Windows[Index].Device != 48) { continue; }
+@@ -554,9 +561,9 @@ FillDevices (DB_FDT_CLIENT *Fdt, VOID **Tree, UINTN *TreeSize)
+   Status = AdtAppend (Tree, TreeSize, ArmIo, &B);
+   FreePool (B.Data);
+   if (EFI_ERROR (Status)) { return Status; }
+-  Print (L"DARWINBOOT: FDT devices: %u disk(s)%a, %u input, %a%a%a%u media, pools drm 0x%lx+0x%lx media 0x%lx+0x%lx%a%a\n",
++  Print (L"DARWINBOOT: FDT devices: %u disk(s)%a, %u input, %a%a%a%a%u media, pools drm 0x%lx+0x%lx media 0x%lx+0x%lx%a%a\n",
+          (UINT32)Disks, Store ? " + data store" : "", (UINT32)Inputs, Net ? "net, " : "", Gpu ? "gpu, " : "",
+-         Sound ? "snd, " : "", (UINT32)Media, DrmPool[0], DrmPool[1], MediaPool[0], MediaPool[1], Battery[1] ? ", battery" : "",
++         Sound ? "snd, " : "", Bridge ? "bridge, " : "", (UINT32)Media, DrmPool[0], DrmPool[1], MediaPool[0], MediaPool[1], Battery[1] ? ", battery" : "",
+          Cpufreq[1] ? ", cpufreq" : "");
+   return EFI_SUCCESS;
+ }

@@ -250,7 +250,7 @@ mod smoke {
         const IO: u64 = 0x900_0000;
         const RAM: u64 = 16 << 20;
         // The RAM memfd, then the task factory (before any other thread, before the RAM is mapped), then the window.
-        mem::create(RAM).map_err(|e| format!("mem::create: {e}"))?;
+        mem::create(RAM, false).map_err(|e| format!("mem::create: {e}"))?;
         task::init(&config::Config::new()).map_err(|e| format!("task::init: {e}"))?;
         mem::map(0, false).map_err(|e| format!("mem::map: {e}"))?;
         let m = mem::state();

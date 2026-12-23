@@ -29,6 +29,8 @@
 # 2. The compiler. Stock clang has no __builtin_xnu_type_*: data-only fallbacks, compiled only where the builtins
 #    are missing (Apple clang on a Mac keeps the real ones). From xnu-linux-toolchain at its pin.
 ../../../../external/xnu-linux-toolchain/patches/xnu/portable-kalloc-type-builtins.patch
+# Build-host tool discovery, adapted from xnu-linux-toolchain linux-host-tools.patch.
+linux-host-tools.patch
 #
 # 3. OneiOS's own (this directory).
 oneios-stock-clang-ptrauth.patch

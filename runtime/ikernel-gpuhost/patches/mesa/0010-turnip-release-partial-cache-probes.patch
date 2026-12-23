@@ -1,0 +1,24 @@
+From: OneiOS <oneios@localhost>
+Date: Tue, 15 Dec 2026 15:10:00 +0000
+Subject: [PATCH] turnip: release partial graphics cache hits on compile refusal
+
+A cache-only create can find earlier stages and then miss another stage
+or the retained NIR. Drop each lookup reference before returning
+VK_PIPELINE_COMPILE_REQUIRED. Ordinary compiles still take ownership.
+
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -2028,5 +2028,12 @@
+    if (!cache_hit) {
+       if (builder->create_flags &
+           VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {
++         /* A later stage or the retained NIR missed. No compile will take
++          * ownership of the references acquired before that miss.
++          */
++         for (struct tu_shader *shader : shaders) {
++            if (shader)
++               vk_pipeline_cache_object_unref(&builder->device->vk, &shader->base);
++         }
+          return VK_PIPELINE_COMPILE_REQUIRED;
+       }

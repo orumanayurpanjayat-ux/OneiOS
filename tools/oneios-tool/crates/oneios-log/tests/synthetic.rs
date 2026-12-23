@@ -101,11 +101,20 @@ fn stacks_log() -> String {
     t += "[   400.000] xnuhost I the guest asked for a restart: starting again (1)\n";
     t += "[   401.000] guest     Darwin Kernel Version 25.5.0: a test; root:xnu/DEVELOPMENT\n";
     t += "[   500.000] guest     oneios-ubt: 1 thread(s) of appd\n";
-    t += &format!("[   500.001] guest     oneios-ubt: appd[9] thread 0x20 state 0x1: {} {} {} {}\n", q(1), q(2), q(3), q(4));
+    t += &format!(
+        "[   500.001] guest     oneios-ubt: appd[9] thread 0x20 state 0x1: {} {} {} {}\n",
+        q(1),
+        q(2),
+        q(3),
+        q(4)
+    );
     t += "[   510.000] guest     sheng-exc: crashd[12] exception type=0x1 code=0x1 subcode=0x0\n";
     t += &format!("[   510.000] guest     sheng-exc: pc=0x0 lr={} sp=0x16f000000 far=0x0 esr=0x8200000f\n", q(5));
     t += "[   510.000] guest     sheng-exc: x0=0x1 0x2 0x3 0x4\n";
-    t += &format!("[   510.001] guest     sheng-ubt sheng-exc: pc=0x0 lr={} sp=0x16f000000 fp=0x16f000010 x0=0x1 x1=0x2 x2=0x3\n", q(5));
+    t += &format!(
+        "[   510.001] guest     sheng-ubt sheng-exc: pc=0x0 lr={} sp=0x16f000000 fp=0x16f000010 x0=0x1 x1=0x2 x2=0x3\n",
+        q(5)
+    );
     t += &format!("[   510.001] guest     sheng-ubt sheng-exc: #0 fp=0x16f000020 ret={}\n", q(2));
     t += &format!("[   510.001] guest     sheng-ubt sheng-exc: #1 fp=0x16f000030 ret={}\n", q(1));
     t
@@ -158,7 +167,9 @@ fn joined_and_cut_lines_become_records() {
     assert!(line6[0].tail_cut && !line6[0].appended && line6[1].appended && !line6[1].tail_cut);
     // Line 7: the vm: record is cut, the header appended.
     let line7: Vec<&parse::Rec> = log.recs.iter().filter(|r| r.line == 7).collect();
-    assert!(line7[0].text.starts_with("vm: ") && line7[0].tail_cut && line7[1].text == "oneios-ubt: 2 thread(s) of appd");
+    assert!(
+        line7[0].text.starts_with("vm: ") && line7[0].tail_cut && line7[1].text == "oneios-ubt: 2 thread(s) of appd"
+    );
     // Line 9 lost its first letter: put back, and the record before it counts as cut.
     let line9 = log.recs.iter().find(|r| r.line == 9).unwrap();
     assert!(line9.head_cut && line9.text.starts_with("oneios-ubt: appd[7] thread 0x11"));
@@ -169,8 +180,14 @@ fn joined_and_cut_lines_become_records() {
     assert_eq!(log.recs[2].src, Src::Guest);
     // `sheng-ubt sheng-exc:` is one record; boot arguments are not split.
     assert_eq!(parse::split_joined("sheng-ubt sheng-exc: #0 fp=0x1 ret=0x2").len(), 1);
-    assert_eq!(parse::split_joined("boot-args = sheng-smp=1 sheng-exc-name=a,b oneios-ubt=a oneios-gpu-report=10").len(), 1);
-    assert_eq!(parse::split_joined("x 0x1oneios-cpu: 10 s: a[1] 2% (all 2%)ONEIOS WIFI: on"), ["x 0x1", "oneios-cpu: 10 s: a[1] 2% (all 2%)", "ONEIOS WIFI: on"]);
+    assert_eq!(
+        parse::split_joined("boot-args = sheng-smp=1 sheng-exc-name=a,b oneios-ubt=a oneios-gpu-report=10").len(),
+        1
+    );
+    assert_eq!(
+        parse::split_joined("x 0x1oneios-cpu: 10 s: a[1] 2% (all 2%)ONEIOS WIFI: on"),
+        ["x 0x1", "oneios-cpu: 10 s: a[1] 2% (all 2%)", "ONEIOS WIFI: on"]
+    );
     assert_eq!(parse::boots(&log).len(), 2);
 }
 
@@ -180,10 +197,23 @@ fn stacks_per_thread_with_the_slide_of_each_boot() {
     let path = f.log("x.log", &stacks_log());
     let out = f.run(&["stacks", &path]);
     // Boot 1: slide 0x4000 from its own addresses; boot 2: 0xc000.
-    assert!(out.contains("boot 1 (lines 1-12): 3 sample(s), 0 exception(s); slide 0x4000 (5 of 5 distinct addresses follow a call)"), "{out}");
-    assert!(out.contains("boot 2 (lines 13-22): 1 sample(s), 1 exception(s); slide 0xc000 (5 of 5 distinct addresses follow a call)"), "{out}");
+    assert!(
+        out.contains(
+            "boot 1 (lines 1-12): 3 sample(s), 0 exception(s); slide 0x4000 (5 of 5 distinct addresses follow a call)"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "boot 2 (lines 13-22): 1 sample(s), 1 exception(s); slide 0xc000 (5 of 5 distinct addresses follow a call)"
+        ),
+        "{out}"
+    );
     assert!(out.contains("  sample 2 (260.000 s, line 7): 2 thread(s) read of the 2 of appd\n"), "{out}");
-    assert!(out.contains("  sample 3 (320.001 s, line 10): 2 thread(s) read (its header line is not in the log)\n"), "{out}");
+    assert!(
+        out.contains("  sample 3 (320.001 s, line 10): 2 thread(s) read (its header line is not in the log)\n"),
+        "{out}"
+    );
     // Thread 0x10: one stack in all three samples (the cut line of sample 2 is its start).
     let stuck = "== appd[7] thread 0x10: in 3 of 3 sample(s), 1 stack(s)\n  \
                  sample 1 (200.000 s, line 5); samples 2-3: same; state 0x1 wait; 1 of 3 line(s) cut:\n    \
@@ -222,14 +252,25 @@ fn stacks_per_thread_with_the_slide_of_each_boot() {
 
     // Filters, a given slide, no names.
     let one = f.run(&["stacks", &path, "--proc", "appd", "--thread", "0x20"]);
-    assert!(one.contains("== appd[9] thread 0x20: in 1 of 1 sample(s), 1 stack(s)") && !one.contains("thread 0x10:") && !one.contains("crashd"), "{one}");
+    assert!(
+        one.contains("== appd[9] thread 0x20: in 1 of 1 sample(s), 1 stack(s)")
+            && !one.contains("thread 0x10:")
+            && !one.contains("crashd"),
+        "{one}"
+    );
     let raw = f.run(&["stacks", &path, "--no-sym", "--proc", "appd"]);
-    assert!(raw.contains("; addresses not named\n") && raw.contains("    0x180005108\n") && !raw.contains("libtest"), "{raw}");
+    assert!(
+        raw.contains("; addresses not named\n") && raw.contains("    0x180005108\n") && !raw.contains("libtest"),
+        "{raw}"
+    );
     let given = f.run(&["stacks", &path, "--slide", "0x4000", "--summary"]);
     assert!(given.contains("slide 0x4000 (given)") && !given.contains("== appd"), "{given}");
     // The library's parser on one line.
     let t = stacks::parse_thread("My App[41] thread 0x2b5 state 0x41: 0x10 0x20 x", false, 3).unwrap();
-    assert_eq!((t.proc_name.as_str(), t.pid, t.tid, t.state, t.addrs.as_slice()), ("My App", 41, 0x2b5, 0x41, [0x10, 0x20].as_slice()));
+    assert_eq!(
+        (t.proc_name.as_str(), t.pid, t.tid, t.state, t.addrs.as_slice()),
+        ("My App", 41, 0x2b5, 0x41, [0x10, 0x20].as_slice())
+    );
     assert!(stacks::parse_thread("appd[x] thread 0x1 state 0x1: 0x1", false, 1).is_none());
 }
 
@@ -241,7 +282,10 @@ fn a_tie_is_settled_by_the_unnest_range() {
     let banner = "[   101.000] guest     Darwin Kernel Version 25.5.0: a test; root:xnu/DEVELOPMENT\n";
     let alone = f.log("alone.log", &format!("{banner}{thread}"));
     let out = f.run(&["stacks", &alone]);
-    assert!(out.contains("slide 0x4000 (1 of 1 distinct addresses follow a call; 2 slides fit as well: NOT reliable)"), "{out}");
+    assert!(
+        out.contains("slide 0x4000 (1 of 1 distinct addresses follow a call; 2 slides fit as well: NOT reliable)"),
+        "{out}"
+    );
     // The kernel's unnest line: the cache's data (BASE) slid is at 0x180008000, so the slide is 0x8000.
     let unnest = "[   150.000] guest     appd[7] triggered unnest of range 0x180008000->0x182008000 of DYLD shared region in VM map 0x1. While not abnormal for debuggers, this increases system memory footprint\n";
     let with = f.log("with.log", &format!("{banner}{unnest}{thread}"));
@@ -256,7 +300,8 @@ fn a_tie_is_settled_by_the_unnest_range() {
 fn timeline_log() -> String {
     let mut t = String::new();
     t += "[   100.000] xnuhost I xnuhost: session ABI 1, mode takeover, pid 100\n";
-    t += "[   100.500] xnuhost I placed: entry 0x1; boot-args \"debug=0x14e -v oneios-ubt=appd oneios-gpu-report=10\"\n";
+    t +=
+        "[   100.500] xnuhost I placed: entry 0x1; boot-args \"debug=0x14e -v oneios-ubt=appd oneios-gpu-report=10\"\n";
     t += "[   101.000] xnuhost I cpu0: entering the kernel at 0x2003dbb488\n";
     t += "[   101.100] guest     Darwin Kernel Version 25.5.0: a test; root:xnu/DEVELOPMENT\n";
     t += "[   101.500] guest     BSD root: disk7s1, major 1, minor 10\n";
@@ -293,9 +338,14 @@ fn timeline_milestones_and_gestures() {
     let path = f.log("t.log", &timeline_log());
     let out = f.run(&["timeline", &path]);
     let lines: Vec<&str> = out.lines().collect();
-    let row = |what: &str| lines.iter().find(|l| l.contains(what)).unwrap_or_else(|| panic!("no {what:?} in\n{out}")).to_string();
+    let row = |what: &str| {
+        lines.iter().find(|l| l.contains(what)).unwrap_or_else(|| panic!("no {what:?} in\n{out}")).to_string()
+    };
     assert!(out.contains("swaps: 3 W record(s); the guest's clock is the log's + 250.000 s (exact)"), "{out}");
-    assert_eq!(row("xnuhost starts"), "     100.000     +0.000       1  xnuhost starts: session ABI 1, mode takeover, pid 100");
+    assert_eq!(
+        row("xnuhost starts"),
+        "     100.000     +0.000       1  xnuhost starts: session ABI 1, mode takeover, pid 100"
+    );
     assert_eq!(row("cpu0 enters"), "     101.000     +1.000       3  cpu0 enters the kernel");
     assert!(row("kernel starts").contains("Darwin Kernel Version 25.5.0"));
     assert!(row("BSD root").ends_with("  5  BSD root: disk7s1, major 1, minor 10"));
@@ -305,7 +355,11 @@ fn timeline_milestones_and_gestures() {
     assert!(row("SpringBoard first seen").contains("    12  "));
     assert!(row("GUEST READY").starts_with("     111.100    +11.100      11  "));
     assert!(row("10 touch frames").ends_with("gesture: 10 touch frames in 100 ms; xnuhost: the guest's next frame 12.5 ms after the touch-down; W records: 1 swap(s)"), "{out}");
-    assert!(row("20 touch frames").ends_with("xnuhost: NO guest frame from the touch-down to the lift; W records: 0 swap(s)"), "{out}");
+    assert!(
+        row("20 touch frames")
+            .ends_with("xnuhost: NO guest frame from the touch-down to the lift; W records: 0 swap(s)"),
+        "{out}"
+    );
     // After the last report nothing says how many swaps came.
     assert!(row("5 touch frames").ends_with("xnuhost: not measured (the screen was not still at the touch-down); W records: 0 swap(s) or more (they do not hold every swap of that time)"), "{out}");
     assert!(row("display report").ends_with("display report: 3 swap(s) since the report before (3 since the boot)"));
@@ -336,15 +390,24 @@ fn diff_of_two_logs() {
     let b = f.log("b.log", &other);
     let out = f.run(&["diff", &a, &b]);
     assert!(out.contains("  differs:   oneios-ubt: A appd  B appd,other\n"), "{out}");
-    assert!(out.contains("  only in A: oneios-gpu-report=10\n") && out.contains("  only in B: sheng-vsync=120\n"), "{out}");
+    assert!(
+        out.contains("  only in A: oneios-gpu-report=10\n") && out.contains("  only in B: sheng-vsync=120\n"),
+        "{out}"
+    );
     assert!(out.contains("== only in A (1 kinds)\n   count    line  kind\n       1      23  xnuhost E drmNkgsl: context N: constrained\n"), "{out}");
     assert!(out.contains("== only in B (1 kinds)\n   count    line  kind\n       1      28  guest ONEIOS WIFI: wifid[N] gets N: len ...\n"), "{out}");
     // The pid does not make a kind; the gesture lines are in both: 3 and 6.
     assert!(!out.contains("crashd"), "{out}");
     assert!(out.contains("       3       6      13      13  xnuhost I input: touch: N frames in N ...\n"), "{out}");
-    assert_eq!(diff::kind(Src::Guest, "oneios-ubt: appd[7] thread 0x10 state 0x1: 0x180005108 0x180005208 0x1", 6), "guest oneios-ubt: appd[N] thread 0xN state 0xN: ...");
+    assert_eq!(
+        diff::kind(Src::Guest, "oneios-ubt: appd[7] thread 0x10 state 0x1: 0x180005108 0x180005208 0x1", 6),
+        "guest oneios-ubt: appd[N] thread 0xN state 0xN: ..."
+    );
     assert_eq!(diff::kind(Src::Guest, "oneios-cpu: 10 s: a[1] 2%, b[2] 1% (all 3%)", 6), "guest oneios-cpu: N s: ...");
-    assert_eq!(diff::kind(Src::Guest, "handle_mount:893: disk8s1 vol-uuid: BBA627F7-F5DC-47E9-BD09-F4186021465B block", 6), "guest handle_mount:N: diskNsN vol-uuid: HEX block");
+    assert_eq!(
+        diff::kind(Src::Guest, "handle_mount:893: disk8s1 vol-uuid: BBA627F7-F5DC-47E9-BD09-F4186021465B block", 6),
+        "guest handle_mount:N: diskNsN vol-uuid: HEX block"
+    );
 }
 
 fn reports_log() -> String {
@@ -371,8 +434,65 @@ fn reports_log() -> String {
     t += "[   341.000] xnuhost I perf:   kernel: syscall    n    11001  mean  384.52  p50   40.96  p90  196.61  p99 10485.76  max  242913.6 us\n";
     t += "[   341.000] xnuhost I perf: cpu3: 19% of a core; of its wall time 28% kernel, 6% an iOS thread's turn, 66% idle; 754 traps/s; last on host CPU 3; waited for a host CPU 12% (runnable, not running)\n";
     t += "[   341.000] xnuhost I perf: qos: the iOS threads' turns, % of each vCPU's wall time (realtime/UI/default/background): cpu0 E 0/2/10/40, cpu7 P 3/30/5/0\n";
-    t += "[   342.000] xnuhost I thermal: 30 s clocks: policy0 (cpu0-1) busy 40%, mean 1478 of 2265 MHz, at the top 33%, under half 33%; policy7 (cpu7) busy 12%, no time counted\n";
+    t += "[   342.000] xnuhost I thermal: 30 s clocks: policy0 (cpu0-1) busy 40%, mean 1478 of 2265 MHz, at the top 33%, under half 33%, ceiling now 1804 MHz; policy7 (cpu7) busy 12%, no time counted\n";
+    t += "[   400.000] xnuhost I thermal: on: 29 zones; case 30.6 C (lrp), SoC 52.9 C (cpu-2-1-1), battery 29.5 C; nominal; read every 5000 ms\n";
+    t += "[   410.000] xnuhost I thermal: heavy (was nominal; by SoC): case 38.4 C, SoC 95.3 C (cpu-2-1-1), battery 33.8 C\n";
+    t += "[   420.000] xnuhost I thermal: 30 s: host CPU 742% of 800 (sys 340%, user 347%, irq 55%), swap in 11 out 0 KiB/s, xnuhost 297%; battery 37.7 C, Full -920 mA; case 47.3 C, SoC 95.0 C (cpu-1-0-1)\n";
+    t += "[   430.000] xnuhost I thermal: sleeping (was trapping; by case): case 50.0 C, SoC 95.8 C (cpu-1-2-0), battery 43.1 C\n";
+    t += "[   431.000] xnuhost I thermal: step 2 (sleeping): P vCPUs on host CPUs 0x63\n";
+    t += "[   440.000] xnuhost I thermal: trapping (was sleeping; by case): case 47.6 C, SoC 61.4 C (cpu-2-1-1), battery 42.4 C\n";
+    t += "[   441.000] xnuhost I thermal: step 0 (trapping): P vCPUs on host CPUs 0xfc (all of their kind)\n";
+    t += "[   460.000] xnuhost I thermal: sleeping (was trapping; by case): case 50.1 C, SoC 95.9 C (cpu-1-2-0), battery 43.2 C\n";
+    t += "[   470.000] xnuhost I thermal: trapping (was sleeping; by case): case 47.0 C, SoC 63.3 C (cpu-2-1-1), battery 43.3 C\n";
     t
+}
+
+#[test]
+fn thermal_report() {
+    let log = parse::parse("r", reports_log().as_bytes());
+    let (tables, notes) = reports::thermal(&log);
+    assert_eq!(tables.len(), 5, "{}", table::render(&tables, &notes, Format::Text));
+    // The level changes: level, was, by, and the readings.
+    let levels = &tables[0];
+    assert_eq!(levels.rows.len(), 5);
+    assert_eq!(levels.rows[0][2], Cell::Text("heavy".into()));
+    assert_eq!(levels.rows[0][4], Cell::Text("SoC".into()));
+    assert_eq!(ints(&levels.rows[0][5..7]), vec![38400, 95300]); // case_C, soc_C in thousandths
+    assert_eq!(levels.rows[0][7], Cell::Text("cpu-2-1-1".into()));
+    assert_eq!(levels.rows[2][2], Cell::Text("trapping".into()));
+    assert_eq!(levels.rows[2][3], Cell::Text("sleeping".into()));
+    // The cap steps, their level and mask (a step 0 line's "(all of their kind)" tail included).
+    let caps = &tables[1];
+    assert_eq!(caps.rows.len(), 2, "{}", table::render(&tables, &notes, Format::Text));
+    assert_eq!(ints(&caps.rows[0][2..3]), vec![2]);
+    assert_eq!(caps.rows[0][3], Cell::Text("sleeping".into()));
+    assert_eq!(caps.rows[0][4], Cell::Text("0x63".into()));
+    assert_eq!(caps.rows[1][3], Cell::Text("trapping".into()));
+    assert_eq!(caps.rows[1][4], Cell::Text("0xfc".into()));
+    // The load line's fields, the battery's state and current included (ints(): floats scaled by 1000).
+    let load = &tables[2];
+    assert_eq!(load.rows.len(), 1);
+    assert_eq!(ints(&load.rows[0][2..10]), vec![30, 742000, 800000, 340000, 347000, 55000, 11000, 0]); // s, host, of, sys, user, irq, swap in, out
+    assert_eq!(ints(&load.rows[0][10..12]), vec![297000, 37700]); // xnuhost %, battery C
+    assert_eq!(load.rows[0][12], Cell::Text("Full".into()));
+    assert_eq!(ints(&load.rows[0][13..16]), vec![-920000, 47300, 95000]); // mA, case_C, soc_C
+    assert_eq!(load.rows[0][16], Cell::Text("cpu-1-0-1".into()));
+    // The clocks line, one row per policy, "no time counted" tolerated (nothing after busy).
+    let clocks = &tables[3];
+    assert_eq!(clocks.rows.len(), 2);
+    assert_eq!(clocks.rows[0][4], Cell::Text("cpu0-1".into()));
+    assert_eq!(ints(&clocks.rows[0][5..10]), vec![40000, 1478000, 2265000, 33000, 33000]);
+    assert_eq!(clocks.rows[1][4], Cell::Text("cpu7".into()));
+    assert_eq!(ints(&clocks.rows[1][5..10]), vec![12000, -1, -1, -1, -1]);
+    // The spans: heavy 20 s (410-430); the trap-sleep-trap ride at the end, the last spanning to the log's end.
+    let spans = &tables[4];
+    assert_eq!(spans.rows.len(), 3);
+    assert_eq!(spans.rows[0][0], Cell::Text("heavy".into()));
+    assert_eq!(ints(&spans.rows[0][1..3]), vec![1, 20000]);
+    assert_eq!(ints(&spans.rows[1][1..4]), vec![2, 20000, 10000]);
+    assert_eq!(ints(&spans.rows[2][1..4]), vec![2, 20000, 20000]);
+    // Two rides (sleeping-trapping-sleeping and back) inside 150 s; the 410/430 pair is not one.
+    assert!(notes.iter().any(|n| n.contains("bounce: 2 ")), "{notes:?}");
 }
 
 fn ints(row: &[Cell]) -> Vec<i64> {
@@ -402,7 +522,10 @@ fn report_tables() {
     assert_eq!(ints(&tables[1].rows[1]), [320_000, 34, 1, 0, 0, 0, 22, 20, 13, 2, 17, 0, 1]);
     assert_eq!(tables[2].rows.len(), 2);
     assert_eq!(tables[2].rows[1][2..], [Cell::text("SpringBoard"), Cell::Int(191), Cell::Int(4)]);
-    assert_eq!(ints(&tables[3].rows[0]), [321_000, 36, 10, 74, 3859, 20242, 26, 783, 7, 7800, 183, 883, 40295, 427, 1, 28]);
+    assert_eq!(
+        ints(&tables[3].rows[0]),
+        [321_000, 36, 10, 74, 3859, 20242, 26, 783, 7, 7800, 183, 883, 40295, 427, 1, 28]
+    );
     // The older host line has no udmabufs, clock hold or keep-alives.
     assert_eq!(ints(&tables[3].rows[1]), [322_000, 37, 75, 0, 0, 0, 0, 0, 0, 0, 2, 1145, 2236, -1, -1, -1]);
     assert_eq!(tables[3].rows.len(), 2);
@@ -422,12 +545,38 @@ fn report_tables() {
     assert_eq!(tables[1].rows[1][..4], [Cell::text("My App"), Cell::Int(41), Cell::Int(1), Cell::Int(50)]);
     // The host's side: what ran where (perf: qos) and each policy's clocks (thermal: N s clocks).
     assert_eq!(tables[2].rows.len(), 2);
-    assert_eq!(tables[2].rows[1][2..], [Cell::Int(7), Cell::text("P"), Cell::Int(3), Cell::Int(30), Cell::Int(5), Cell::Int(0)]);
+    assert_eq!(
+        tables[2].rows[1][2..],
+        [Cell::Int(7), Cell::text("P"), Cell::Int(3), Cell::Int(30), Cell::Int(5), Cell::Int(0)]
+    );
     assert_eq!(tables[3].rows.len(), 2);
-    assert_eq!(tables[3].rows[0][2..], [Cell::Int(0), Cell::text("cpu0-1"), Cell::Int(40), Cell::Int(1478), Cell::Int(2265), Cell::Int(33), Cell::Int(33)]);
+    assert_eq!(
+        tables[3].rows[0][2..],
+        [
+            Cell::Int(0),
+            Cell::text("cpu0-1"),
+            Cell::Int(40),
+            Cell::Int(1478),
+            Cell::Int(2265),
+            Cell::Int(33),
+            Cell::Int(33),
+            Cell::Int(1804)
+        ]
+    );
     // -2: the text "cpu7"; -1: no number
-    assert_eq!(ints(&tables[3].rows[1]), [342_000, 50, 7, -2, 12, -1, -1, -1, -1]);
-    assert_eq!(tables[1].rows[2], [Cell::text("launchd"), Cell::Int(1), Cell::Int(2), Cell::Int(20), Cell::Float(10.0, 1), Cell::Float(10.0, 1), Cell::Int(18)]);
+    assert_eq!(ints(&tables[3].rows[1]), [342_000, 50, 7, -2, 12, -1, -1, -1, -1, -1]);
+    assert_eq!(
+        tables[1].rows[2],
+        [
+            Cell::text("launchd"),
+            Cell::Int(1),
+            Cell::Int(2),
+            Cell::Int(20),
+            Cell::Float(10.0, 1),
+            Cell::Float(10.0, 1),
+            Cell::Int(18)
+        ]
+    );
 
     let (tables, _) = reports::display(&log);
     assert_eq!(ints(&tables[0].rows[0]), [200_000, 17, 3, 2, 3, 3, 3, 0, 3, 3, 6, 1, 0, 2, 0, 0, 3, 0, 0, 0, 3]);
@@ -438,12 +587,40 @@ fn report_tables() {
 
     let (tables, notes) = reports::perf(&log);
     assert!(notes.is_empty(), "{notes:?}");
-    assert_eq!(ints(&tables[0].rows[0]), [340_000, 41, 30, 68183, 20558, 16069, 4156677, 4450, 168124, 39, 577, 47054, 27605, 77014, 19455, 2868024, 19456, 571, 29, 23]);
-    assert_eq!(ints(&tables[1].rows[0]), [340_000, 42, 47060, 15896, 1699986, 13408, 1880200, 188276, 4257163, 14_100, 11354514, 37_800, 20251, 261]);
+    assert_eq!(
+        ints(&tables[0].rows[0]),
+        [
+            340_000, 41, 30, 68183, 20558, 16069, 4156677, 4450, 168124, 39, 577, 47054, 27605, 77014, 19455, 2868024,
+            19456, 571, 29, 23
+        ]
+    );
+    assert_eq!(
+        ints(&tables[1].rows[0]),
+        [340_000, 42, 47060, 15896, 1699986, 13408, 1880200, 188276, 4257163, 14_100, 11354514, 37_800, 20251, 261]
+    );
     assert_eq!(tables[2].rows.len(), 4);
     assert_eq!(tables[2].rows[3][2..], [Cell::text("mach"), Cell::Int(-18), Cell::Int(6393), Cell::Int(11)]);
-    assert_eq!(ints(&tables[3].rows[0]), [341_000, 45, 30_000, 46936, 1562, 11002, 35575, 359, 0, 58193, 16287, 46933, 0, 16288, 35574, 3, 171011, 171012]);
-    assert_eq!(tables[4].rows[1], [Cell::Float(341.0, 3), Cell::Int(47), Cell::text("kernel: syscall"), Cell::Int(11001), Cell::Float(384.52, 2), Cell::Float(40.96, 2), Cell::Float(196.61, 2), Cell::Float(10485.76, 2), Cell::Float(242913.6, 1)]);
+    assert_eq!(
+        ints(&tables[3].rows[0]),
+        [
+            341_000, 45, 30_000, 46936, 1562, 11002, 35575, 359, 0, 58193, 16287, 46933, 0, 16288, 35574, 3, 171011,
+            171012
+        ]
+    );
+    assert_eq!(
+        tables[4].rows[1],
+        [
+            Cell::Float(341.0, 3),
+            Cell::Int(47),
+            Cell::text("kernel: syscall"),
+            Cell::Int(11001),
+            Cell::Float(384.52, 2),
+            Cell::Float(40.96, 2),
+            Cell::Float(196.61, 2),
+            Cell::Float(10485.76, 2),
+            Cell::Float(242913.6, 1)
+        ]
+    );
     assert_eq!(ints(&tables[5].rows[0]), [341_000, 48, 3, 19, 28, 6, 66, 754, 12]);
 
     // The three formats of one table.
@@ -459,8 +636,16 @@ fn report_tables() {
     let csv = table::render(&tables[..1], &notes, Format::Csv);
     assert!(csv.ends_with("time,line,s,all%,top\n300.000,29,10,277,\"kernel_task[0] 259%, launchd[1] 18%\"\n310.000,30,10,52,\"My App[41] 50%, launchd[1] 2%\"\n"), "{csv}");
     let json = table::render(&tables[..1], &notes, Format::Json);
-    assert!(json.contains("{\"time\": 310.000, \"line\": 30, \"s\": 10, \"all%\": 52, \"top\": \"My App[41] 50%, launchd[1] 2%\"}"), "{json}");
-    assert!(json.starts_with("{\"tables\": [\n{\"table\": \"guest CPU") && json.ends_with("], \"notes\": []}\n"), "{json}");
+    assert!(
+        json.contains(
+            "{\"time\": 310.000, \"line\": 30, \"s\": 10, \"all%\": 52, \"top\": \"My App[41] 50%, launchd[1] 2%\"}"
+        ),
+        "{json}"
+    );
+    assert!(
+        json.starts_with("{\"tables\": [\n{\"table\": \"guest CPU") && json.ends_with("], \"notes\": []}\n"),
+        "{json}"
+    );
 }
 
 #[test]
@@ -540,12 +725,27 @@ fn kernel_panics_of_a_log() {
     let none = f.root.join("none/kernel.kc").display().to_string();
     let out = f.run(&["panic", &path, "--kc", &none]);
     assert!(out.starts_with("kernel addresses are not named: "), "{out}");
-    assert!(out.contains("p.log line 3: Unexpected fault in kernel physical aperture at pc 0x000000200454c094"), "{out}");
+    assert!(
+        out.contains("p.log line 3: Unexpected fault in kernel physical aperture at pc 0x000000200454c094"),
+        "{out}"
+    );
     let rows: Vec<&str> = out.lines().filter(|l| l.starts_with("  ")).collect();
-    assert_eq!(rows, ["  caller 0xfffffff00b4d5210", "  pc     0x200454c094", "  lr     0x2003ff1038", "  frame  0xfffffff00b54c094", "  frame  0xfffffff00b496984"]);
+    assert_eq!(
+        rows,
+        [
+            "  caller 0xfffffff00b4d5210",
+            "  pc     0x200454c094",
+            "  lr     0x2003ff1038",
+            "  frame  0xfffffff00b54c094",
+            "  frame  0xfffffff00b496984"
+        ]
+    );
     // `stacks` ends with the same part; --no-sym leaves it out.
     let stacks = f.run(&["stacks", &path, "--kc", &none]);
-    assert!(stacks.contains("\n== kernel panics (oneios-tool sym kernel) ==\nkernel addresses are not named: "), "{stacks}");
+    assert!(
+        stacks.contains("\n== kernel panics (oneios-tool sym kernel) ==\nkernel addresses are not named: "),
+        "{stacks}"
+    );
     assert!(stacks.ends_with("  frame  0xfffffff00b496984\n"), "{stacks}");
     assert!(!f.run(&["stacks", &path, "--kc", &none, "--no-sym"]).contains("kernel panics"));
     // A log without a panic: `panic` says so, `stacks` has no such part.
@@ -569,7 +769,8 @@ fn summary_log() -> String {
     t += "[   460.000] xnuhost I memory: host MemAvailable 1569 MiB of 11084 MiB; given back 0 MiB of free pages in 0 calls (0 failed, 0 ms)\n";
     t += "[   470.000] xnuhost I virtio: 60 s: gpu#0 q0 +1200 q1 +30, input#0 q0 +5400\n";
     t += "[   480.000] xnuhost I virtio gpu#0: queue 0: 2 chain(s) in flight and none returned in 60 s (taken 1232, returned 1230 since the boot)\n";
-    t += "[   490.000] xnuhost I tasks: pid 4242 died on its own (wait status 0x9: signal 9), not asked by the kernel\n";
+    t +=
+        "[   490.000] xnuhost I tasks: pid 4242 died on its own (wait status 0x9: signal 9), not asked by the kernel\n";
     t += "[   500.000] xnuhost I tasks: 60 s: +3 made, +2 ended by the kernel, +1 died on their own, +0 fatal traps, +0 refused; live 7 (most 8)\n";
     t += "[   505.000] xnuhost E disk data: a flush failed: I/O error\n";
     t += "[   510.000] guest     memorystatus: sending suspended process WeatherPoster (pid 248) SIGKILL\n";
@@ -579,12 +780,93 @@ fn summary_log() -> String {
 }
 
 #[test]
+fn summary_separates_native_watchdog_breakpoints_and_launchd_abort() {
+    let f = Fixture::new("summary-native-exits");
+    let mut text = String::from(
+        "[1.000] xnuhost I xnuhost: session ABI 1, mode ikernel\n\
+         [2.000] xnuhost I ikernel: guest breakpoint (brk) (/system/chronod pid 57): signal 5 code 1 pc 0x10\n\
+         [3.000] xnuhost I ikernel: pid 375 (/apps/Preferences) hangs, iOS's watchdog ends it: reason\n\
+         [3.010] xnuhost I ikernel: WatchdogEvent: process-exit\n\
+         [3.020] xnuhost I ikernel: pid 375 (/apps/Preferences, host 4434) SIGKILL requested by guest pid 26 (runningboardd) namespace 10 code 0x8badf00d\n",
+    );
+    // Exercise the parallel tally, including the first event across chunks.
+    text.push_str(&"[4.000] xnuhost I unrelated\n".repeat(8200));
+    text.push_str(
+        "[5.000] xnuhost I ikernel: guest breakpoint (brk) (/apps/InputUI pid 517): signal 5 code 1 pc 0x20\n\
+         [6.000] xnuhost I ikernel: pid 517 (/apps/InputUI, host 14283) SIGKILL requested by guest pid 26 (runningboardd) namespace 15 code 0xb111b111\n\
+         [7.000] xnuhost I ikernel: abort_with_payload (pid 1 /sbin/launchd) namespace 7 code 0x1: private payload\n\
+         [8.000] xnuhost I ikernel: launchd ended (exit 134)\n\
+         [9.000] xnuhost I ikernel: end: 219 process(es) killed, exit 4\n",
+    );
+    let path = f.log("native-exits.log", &text);
+    let out = f.run(&["summary", &path]);
+    assert!(out.contains("watchdog kill(s) 1, first Preferences (pid 375) at +2.0 s (line 5)"), "{out}");
+    assert!(out.contains("breakpoint report(s) 2, first chronod (pid 57)"), "{out}");
+    assert!(out.contains("abort(s) with payload 1, first launchd (pid 1)"), "{out}");
+    assert!(!out.contains("private payload"));
+    let tail = f.run(&["summary", &path, "--since", "+4"]);
+    assert!(!tail.contains("watchdog kill(s)"));
+    assert!(tail.contains("breakpoint report(s) 1, first InputUI (pid 517)"), "{tail}");
+    let json: serde_json::Value = serde_json::from_str(&f.run(&["summary", &path, "--json"])).unwrap();
+    assert_eq!(json["end"]["short"], "exit 4 · guest launchd ended (exit 134)");
+    let deaths = json["deaths"].as_array().unwrap();
+    assert_eq!(deaths.len(), 2);
+    assert!(deaths.iter().any(|d| d["name"] == "Preferences" && d["signals"]["9"] == 1));
+    assert!(deaths.iter().any(|d| d["name"] == "launchd" && d["signals"]["6"] == 1));
+    assert!(!json.to_string().contains("private payload"));
+}
+
+#[test]
+fn summary_of_ikernel_gpu_abort_under_pressure() {
+    let f = Fixture::new("summary-native");
+    let text = "\
+[1.000] xnuhost I xnuhost: session ABI 1, mode ikernel
+[2.000] xnuhost I guest ready: first frame (it has content)
+[3.000] xnuhost I gpu-host: reims-vgpu: newRenderPipelineStateWithDescriptor:error:: made it with a precision note
+[4.000] xnuhost I ikernel: jetsam: pid 12 (Example, host 34) shed at memory level 6 (available 60 of 1000 kB)
+[5.000] xnuhost I ikernel: pid 13 (Other, host 35) SIGKILL requested by guest pid 26
+[6.000] xnuhost I gpu-host: metal2vulkan: the driver ended vkCreateGraphicsPipelines with signal 6: the pipeline is not made
+[7.000] xnuhost I gpu-host: mprotect failed on atexit array: Out of memory
+[8.000] xnuhost I gpu-host: memory allocation of 4096 bytes failed
+[9.000] xnuhost I gpu-host: fatal runtime error: Rust cannot catch foreign exceptions, aborting
+[10.000] xnuhost E ikernel: gpu-host (pid 90) ended (signal 6): returning to One UI
+[11.000] xnuhost I ikernel: end: 50 process(es) killed, exit 4
+";
+    let path = f.log("ikernel.log", text);
+    let out = f.run(&["summary", &path]);
+    assert!(out.contains("1 jetsam kill(s)"), "{out}");
+    assert!(out.contains("first: ikernel: jetsam: pid 12 shed at memory level 6 (available 60 of 1000 kB)"), "{out}");
+    assert!(out.lines().any(|l| l.starts_with("  gpu ") && l.contains("    6  5 (1 E)")), "{out}");
+    assert!(out.contains("first: gpu-host: metal2vulkan: the driver ended"), "{out}");
+    assert!(out.contains("GPU host out of memory at +6.0 s (line 7): gpu-host: mprotect failed"), "{out}");
+    assert!(out.lines().any(|l| l.starts_with("  the end ") && l.contains("ikernel: end:")), "{out}");
+    let alloc = f.run(&["summary", &path, "--since", "+7"]);
+    assert!(alloc.contains("GPU host out of memory at +7.0 s (line 8)"), "{alloc}");
+    let tail = f.run(&["summary", &path, "--since", "+8"]);
+    assert!(tail.contains("0 jetsam kill(s)") && !tail.contains("GPU host out of memory"), "{tail}");
+
+    let telem = oneios_log::telemetry::extract(text);
+    assert_eq!(telem.jetsam, 1);
+    assert!(telem.failed.iter().any(|(part, reason)| part == "gpu" && reason.contains("the driver ended")));
+    let json: serde_json::Value = serde_json::from_str(&f.run(&["summary", &path, "--json"])).unwrap();
+    let end = &json["end"];
+    assert_eq!(end["kind"], "HOST_FAULT");
+    assert_eq!(end["exit_code"], 4);
+    assert!(end["signal"].is_null());
+    assert_eq!(end["short"], "exit 4 · GPU host ended (signal 6)");
+    assert!(end["text"].as_str().unwrap().contains("out-of-memory"));
+    assert!(!end["text"].as_str().unwrap().contains("kernel panic"));
+}
+
+#[test]
 fn summary_of_a_boot() {
     let f = Fixture::new("summary");
     let path = f.log("s.log", &summary_log());
     let out = f.run(&["summary", &path]);
     let lines: Vec<&str> = out.lines().collect();
-    let row = |what: &str| lines.iter().find(|l| l.contains(what)).unwrap_or_else(|| panic!("no {what:?} in\n{out}")).to_string();
+    let row = |what: &str| {
+        lines.iter().find(|l| l.contains(what)).unwrap_or_else(|| panic!("no {what:?} in\n{out}")).to_string()
+    };
     assert!(out.contains(": 45 lines, 2 boot(s)"), "{out}");
     assert!(out.contains("\nboot 2 of 2 (lines 29-45), 230.0 s of log\n"), "{out}");
     assert!(!out.contains("boot 1 of 2"), "{out}");
@@ -605,9 +887,16 @@ fn summary_of_a_boot() {
     assert!(out.contains("first: virtio gpu#0: queue 0: 2 chain(s) in flight and none returned in 60 s"), "{out}");
     assert!(row("  tasks ").contains("    2        1"), "{out}");
     assert!(row("  encoder ").ends_with("0  -"), "{out}");
-    assert!(row("crashes and kills").contains("1 task(s) died on their own, 1 jetsam kill(s); 1 virtio queue(s) held chains"), "{out}");
+    assert!(
+        row("crashes and kills")
+            .contains("1 task(s) died on their own, 1 jetsam kill(s); 1 virtio queue(s) held chains"),
+        "{out}"
+    );
     assert!(row("gestures:").contains("gestures: 1, 0 with no guest frame"), "{out}");
-    assert!(row("`xnuhost E` lines").contains("1; the first at +205.0 s (line 42): disk data: a flush failed"), "{out}");
+    assert!(
+        row("`xnuhost E` lines").contains("1; the first at +205.0 s (line 42): disk data: a flush failed"),
+        "{out}"
+    );
 
     // every boot
     let all = f.run(&["summary", &path, "--all"]);
@@ -625,8 +914,13 @@ fn summary_of_a_boot() {
     assert!(absolute.contains("`xnuhost E` lines: 1"), "{absolute}");
     // the timeline has the same new milestones
     let timeline = f.run(&["timeline", &path]);
-    for what in ["the guest's first frame: all black", "the guest's first virtio driver is up: gpu#0", "host: pid 4242 died on its own",
-                 "virtio gpu#0: queue 0: 2 chain(s) in flight and none returned", "memory: the guest's RAM is held: 3072 MiB"] {
+    for what in [
+        "the guest's first frame: all black",
+        "the guest's first virtio driver is up: gpu#0",
+        "host: pid 4242 died on its own",
+        "virtio gpu#0: queue 0: 2 chain(s) in flight and none returned",
+        "memory: the guest's RAM is held: 3072 MiB",
+    ] {
         assert!(timeline.contains(what), "no {what:?} in\n{timeline}");
     }
     let args: Vec<String> = ["summary", &path, "--since", "soon"].iter().map(|a| a.to_string()).collect();
@@ -658,7 +952,9 @@ fn summary_names_the_versions() {
     assert_eq!(out.lines().nth(1), Some(format!("{v1} (line 2)").as_str()), "{out}");
     // a second boot with another kernel collection: the last line, and that the log holds two
     let v2 = v1.replace("a28fedfdf524", "0123456789ab");
-    let two = format!("{t}[   300.000] xnuhost I xnuhost: session ABI 1, mode takeover, pid 200\n[   300.001] xnuhost I {v2}\n");
+    let two = format!(
+        "{t}[   300.000] xnuhost I xnuhost: session ABI 1, mode takeover, pid 200\n[   300.001] xnuhost I {v2}\n"
+    );
     let out = f.run(&["summary", &f.log("two.log", &two)]);
     assert_eq!(out.lines().nth(1), Some(format!("{v2} (line 8; 2 different ones in the log)").as_str()), "{out}");
     // a guest line that says "versions: " is not xnuhost's
@@ -695,7 +991,19 @@ fn pen_report() {
     let (tables, notes) = reports::pen(&parse::load(Path::new(&log)).unwrap());
     let stage = |name: &str| tables[0].rows.iter().find(|r| r[0] == Cell::text(name)).unwrap().clone();
     // Every stage seen once, the transport's line is the pen's (input-1), not the touch screen's.
-    for name in ["device found", "guest device", "pen IC woken", "transport", "HID device", "event driver", "published", "backboardd", "first event", "guest frames", "guest queue"] {
+    for name in [
+        "device found",
+        "guest device",
+        "pen IC woken",
+        "transport",
+        "HID device",
+        "event driver",
+        "published",
+        "backboardd",
+        "first event",
+        "guest frames",
+        "guest queue",
+    ] {
         assert_eq!(stage(name)[2], Cell::Int(1), "{name}");
     }
     assert_eq!(stage("in range")[2], Cell::Int(2));
@@ -703,7 +1011,10 @@ fn pen_report() {
     assert_eq!(stage("backboardd")[4], Cell::Int(10));
     assert_eq!(tables[1].rows.len(), 1, "the drop is a stop line");
     // Each time in range; the second has no tilt.
-    assert_eq!(ints(&tables[2].rows[0]), [42_000, 12, 1988, 70, 8, 62, 2, 3800, 1, 200, 0, 40, -30, 0, 1, 0, -1, -1, -1]);
+    assert_eq!(
+        ints(&tables[2].rows[0]),
+        [42_000, 12, 1988, 70, 8, 62, 2, 3800, 1, 200, 0, 40, -30, 0, 1, 0, -1, -1, -1]
+    );
     assert_eq!(ints(&tables[2].rows[1]), [43_000, 13, 500, 9, 9, 0, 0, 0, -1, -1, -1, -1, -1, -1, 0, 3, 4, 1, 2]);
     // The guest's counts, the queue's line on the same row.
     assert_eq!(ints(&tables[3].rows[0]), [44_000, 14, 79, 79, 79, 62, 0, 70, 0]);
@@ -736,7 +1047,9 @@ fn summary_says_how_xnuhost_ended() {
     t += "[   300.000] guest     ONEIOS CODEC: counters: service opened 5 closed 3\n";
     let killed = format!("{t}oneios inner: 2026-11-23 19:06:31 xnuhost 1043 ended: killed by signal 9 (SIGKILL)\n");
     let out = f.run(&["summary", &f.log("killed.log", &killed)]);
-    let row = |out: &str, what: &str| out.lines().find(|l| l.contains(what)).unwrap_or_else(|| panic!("no {what:?} in\n{out}")).to_string();
+    let row = |out: &str, what: &str| {
+        out.lines().find(|l| l.contains(what)).unwrap_or_else(|| panic!("no {what:?} in\n{out}")).to_string()
+    };
     assert!(row(&out, "the end").contains("no stop line"), "{out}");
     assert!(row(&out, "how xnuhost ended").ends_with("line      5  killed by signal 9 (SIGKILL)"), "{out}");
     let abort = format!(
@@ -754,7 +1067,84 @@ fn summary_says_how_xnuhost_ended() {
     let over = "[   280.000] xnuhost I memory: the host's shortage is over after 30 s: lowest MemAvailable 1503 MiB, swap-ins 0 MiB in all; now MemAvailable 1700 MiB\n";
     let end = "oneios inner: 2026-11-23 19:06:31 xnuhost 1043 ended: killed by signal 9 (SIGKILL)\n";
     let out = f.run(&["summary", &f.log("short.log", &format!("{t}{short}{end}"))]);
-    assert!(row(&out, "host short of memory at the end").contains("line      5  MemAvailable 1503 MiB, under the 1536 MiB"), "{out}");
+    assert!(
+        row(&out, "host short of memory at the end").contains("line      5  MemAvailable 1503 MiB, under the 1536 MiB"),
+        "{out}"
+    );
     let out = f.run(&["summary", &f.log("over.log", &format!("{t}{short}{over}{end}"))]);
     assert!(!out.contains("host short of memory at the end"), "{out}");
+}
+
+#[test]
+#[ignore]
+fn bench_log_parse_and_summary() {
+    use std::fmt::Write as _;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const TARGET_LINES: usize = 200_000;
+    let mut data = String::with_capacity(TARGET_LINES * 110);
+    data.push_str("oneios inner: 10:00:00 pid 100\n");
+    data.push_str("[     0.001] xnuhost I xnuhost: session ABI 1, mode takeover, pid 100\n");
+    data.push_str("[     0.002] xnuhost I versions: runtime 0.1.50 (git deadbeef1234), kernel xnu-12377.121.6-ios-27.0.1-24A446, kernel.kc a28fedfdf524, image iOS 27.0.1 24A446 format 1, app versionCode 250\n");
+    data.push_str("[     2.000] xnuhost I memory: the guest's RAM is held: 6144 MiB prefaulted in 1800 ms, locked (mlock: the host cannot swap it)\n");
+    data.push_str("[     2.500] xnuhost I cpu0: entering the kernel at 0x2003dbb488\n");
+    data.push_str("[     2.600] guest     Darwin Kernel Version 25.5.0: bench; root:xnu/DEVELOPMENT\n");
+    data.push_str(
+        "[     3.000] xnuhost I virtio gpu#0: the guest's driver is up (features 0x100000000, 2 queue(s) ready)\n",
+    );
+    data.push_str("[     4.000] guest     BSD root: disk7s1, major 1, minor 10\n");
+    data.push_str("[    10.000] xnuhost I display: the guest's first frame of its own (1440x3120)\n");
+    data.push_str("[    12.000] xnuhost I guest ready: first frame with content after 2.0 s\n");
+
+    let header_lines = 10usize;
+    let templates = [
+        "xnuhost I display: frame: 60.0 fps scanout 16.6 ms (surface 1440x3120)\n",
+        "xnuhost I input: touch: 7 frames in 50 ms, 1 contact, a frame every 7.9..8.5 ms; read 32/54/85 us after the scan (min/avg/max); the guest's next frame 9.1 ms after the touch-down\n",
+        "xnuhost I gpu: metal2vulkan: submitted 18 cmdbufs in 1000 ms (avg 1.2 ms, 0 timeouts)\n",
+        "xnuhost I perf: 10 s: syscalls 12450 (mean 42 us), page faults 890 (mean 28 us)\n",
+        "xnuhost I thermal: 10 s clocks: cpu0-1 1478 MHz, cpu2-4 2265 MHz, cpu5-7 2800 MHz, soc 39.2 C\n",
+        "xnuhost I memory: host MemAvailable 2400 MiB of 11084 MiB; given back 0 MiB of free pages in 0 calls (0 failed, 0 ms)\n",
+        "xnuhost I virtio: 60 s: gpu#0 q0 +1200 q1 +30, input#0 q0 +5400\n",
+        "xnuhost I tasks: 60 s: +3 made, +2 ended by the kernel, +0 died on their own, +0 fatal traps, +0 refused; live 24 (most 28)\n",
+        "guest     oneios-cpu: 10 s: SpringBoard[30] 18%, backboardd[52] 9%, kernel_task[0] 24% (all 51%)\n",
+        "guest     oneios-gpu-report: 10 s: submits +180 completes +180 depth 1.2\n",
+        "guest     oneios-display-report: 10 s: flips +600 drops 0 vsync 60.0 Hz\n",
+        "guest     vm: host_statistics64() count ok; free 128000 active 240000\n",
+        "guest     oneios-ubt: appd[7] thread 0x10 state 0x1: 0x180005108 0x180005208 0x180005308\n",
+        "guest     memorystatus: sending suspended process WeatherPoster (pid 248) SIGKILL\n",
+        "guest     vm: cut line oneios-cpu: 10 s: app[1] 2% (all 2%)\n",
+        "xnuhost E gpu: drm2kgsl: transient fence wait timeout (50 ms) recovered\n",
+    ];
+    for i in header_lines..TARGET_LINES {
+        let t = 12.0 + (i as f64) * 0.005;
+        let _ = write!(data, "[{:9.3}] {}", t, templates[i % templates.len()]);
+    }
+    let bytes = data.as_bytes();
+    let mb = bytes.len() as f64 / (1024.0 * 1024.0);
+
+    let t0 = Instant::now();
+    let log = black_box(parse::parse("bench.log", bytes));
+    let parse_elapsed = t0.elapsed();
+    let parse_ms = parse_elapsed.as_secs_f64() * 1000.0;
+    assert_eq!(log.lines, TARGET_LINES);
+
+    let t1 = Instant::now();
+    let report = black_box(oneios_log::summary::report(&log, oneios_log::summary::Window::default(), true));
+    let summary_elapsed = t1.elapsed();
+    let summary_ms = summary_elapsed.as_secs_f64() * 1000.0;
+    assert!(report.contains("200000 lines, 1 boot(s)"));
+
+    let total_elapsed = parse_elapsed + summary_elapsed;
+    let total_ms = total_elapsed.as_secs_f64() * 1000.0;
+    println!(
+        "BENCH bench_log_parse_and_summary: {:.2} ms (parse={:.2} ms [{:.1} MB/s], summary={:.2} ms [{:.1} MB/s], total={:.1} MB/s, {:.1} MB)",
+        total_ms,
+        parse_ms,
+        mb / parse_elapsed.as_secs_f64(),
+        summary_ms,
+        mb / summary_elapsed.as_secs_f64(),
+        mb / total_elapsed.as_secs_f64(),
+        mb
+    );
 }

@@ -104,7 +104,13 @@ fn commands(data: &[u8], offset: u64, with_symbols: bool) -> Result<Commands> {
     if !header.is_little_endian() {
         bail!("not a little-endian 64-bit Mach-O header at {offset:#x}");
     }
-    let mut out = Commands { segments: Vec::new(), symbols: Vec::new(), entries: Vec::new(), uuid: None, filetype: header.filetype(LE) };
+    let mut out = Commands {
+        segments: Vec::new(),
+        symbols: Vec::new(),
+        entries: Vec::new(),
+        uuid: None,
+        filetype: header.filetype(LE),
+    };
     // The segment of every section, in the order n_sect counts them (from 1).
     let mut section_segment: Vec<u32> = Vec::new();
     let mut sections: Vec<u8> = Vec::new();
@@ -113,7 +119,11 @@ fn commands(data: &[u8], offset: u64, with_symbols: bool) -> Result<Commands> {
         match command.variant().map_err(|e| anyhow!("load command at {offset:#x}: {e}"))? {
             LoadCommandVariant::Segment64(segment, _) => {
                 section_segment.extend(std::iter::repeat_n(out.segments.len() as u32, segment.nsects(LE) as usize));
-                out.segments.push(Segment { name: name_of(segment.name()), vmaddr: segment.vmaddr(LE), vmsize: segment.vmsize(LE) });
+                out.segments.push(Segment {
+                    name: name_of(segment.name()),
+                    vmaddr: segment.vmaddr(LE),
+                    vmsize: segment.vmsize(LE),
+                });
             }
             LoadCommandVariant::FilesetEntry(entry) => {
                 let id = command.string(LE, entry.entry_id).map_err(|e| anyhow!("fileset entry: {e}"))?;
@@ -121,7 +131,9 @@ fn commands(data: &[u8], offset: u64, with_symbols: bool) -> Result<Commands> {
             }
             LoadCommandVariant::Uuid(uuid) => out.uuid = Some(uuid.uuid),
             LoadCommandVariant::Symtab(symtab) if with_symbols => {
-                let table = symtab.symbols::<MachHeader64<LE>, _>(LE, data).map_err(|e| anyhow!("symbol table at {offset:#x}: {e}"))?;
+                let table = symtab
+                    .symbols::<MachHeader64<LE>, _>(LE, data)
+                    .map_err(|e| anyhow!("symbol table at {offset:#x}: {e}"))?;
                 let strings = table.strings();
                 for nlist in table.iter() {
                     let nlist: &Nlist64<LE> = nlist;
@@ -193,7 +205,12 @@ impl Locator {
         for (m, (_, _, segments)) in members.iter().enumerate() {
             for (s, segment) in segments.iter().enumerate() {
                 if segment.vmsize != 0 {
-                    ranges.push(Range { start: segment.vmaddr, end: segment.vmaddr.saturating_add(segment.vmsize), member: m as u32, segment: s as u32 });
+                    ranges.push(Range {
+                        start: segment.vmaddr,
+                        end: segment.vmaddr.saturating_add(segment.vmsize),
+                        member: m as u32,
+                        segment: s as u32,
+                    });
                 }
             }
         }

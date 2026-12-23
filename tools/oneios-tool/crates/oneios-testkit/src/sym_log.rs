@@ -37,7 +37,8 @@ fn int0(text: &str) -> Result<u64> {
     u64::from_str_radix(digits, radix).with_context(|| format!("invalid literal for int() with base 0: '{text}'"))
 }
 
-pub const MAKE_LOG_USAGE: &str = "usage: oneios-tool debug sym-make-log DSC_DIR OUT.log [--slide HEX] [--stacks N] [--seed N]";
+pub const MAKE_LOG_USAGE: &str =
+    "usage: oneios-tool debug sym-make-log DSC_DIR OUT.log [--slide HEX] [--stacks N] [--seed N]";
 
 struct Text {
     address: u64,
@@ -66,11 +67,17 @@ pub fn make_log(argv: &[String]) -> Result<i32> {
     let mut rng = PyRandom::new(u32::try_from(seed).context("--seed: below 2^32")?);
 
     // every file's executable mappings: (address, size, file, offset)
-    let mut names: Vec<String> = std::fs::read_dir(dsc).with_context(|| dsc.clone())?.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let mut names: Vec<String> = std::fs::read_dir(dsc)
+        .with_context(|| dsc.clone())?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
     names.sort();
     let mut texts = Vec::new();
     for name in names {
-        if !name.starts_with("dyld_shared_cache_arm64e") || [".symbols", ".dylddata", ".dyldreadonly", ".dyldlinkedit"].iter().any(|s| name.ends_with(s)) {
+        if !name.starts_with("dyld_shared_cache_arm64e")
+            || [".symbols", ".dylddata", ".dyldreadonly", ".dyldlinkedit"].iter().any(|s| name.ends_with(s))
+        {
             continue;
         }
         let path = format!("{dsc}/{name}");
@@ -131,12 +138,25 @@ pub fn make_log(argv: &[String]) -> Result<i32> {
         let frames = return_addresses(&mut rng, k)?;
         let who = rng.choice(&procs);
         let list: String = frames.iter().map(|a| format!(" {a:#x}")).collect();
-        lines.push(format!("[{clock:12.6}] guest  oneios-ubt: {who}[{}] thread {:#x} state 0x5:{list}", 30 + n % 40, 0x400 + n));
+        lines.push(format!(
+            "[{clock:12.6}] guest  oneios-ubt: {who}[{}] thread {:#x} state 0x5:{list}",
+            30 + n % 40,
+            0x400 + n
+        ));
     }
     let crash = return_addresses(&mut rng, 7)?;
-    lines.push(format!("[{:12.6}] guest  sheng-ubt sheng-exc: pc={:#x} lr={:#x} sp=0x16f1648f0", clock + 1.0, crash[0] - 4, crash[1]));
+    lines.push(format!(
+        "[{:12.6}] guest  sheng-ubt sheng-exc: pc={:#x} lr={:#x} sp=0x16f1648f0",
+        clock + 1.0,
+        crash[0] - 4,
+        crash[1]
+    ));
     for (i, address) in crash[2..].iter().enumerate() {
-        lines.push(format!("[{:12.6}] guest  sheng-ubt sheng-exc: #{i} fp=0x16f164{:03x} ret={address:#x}", clock + 1.0, 0x900 + 16 * i));
+        lines.push(format!(
+            "[{:12.6}] guest  sheng-ubt sheng-exc: #{i} fp=0x16f164{:03x} ret={address:#x}",
+            clock + 1.0,
+            0x900 + 16 * i
+        ));
     }
     lines.push(format!("[{:12.6}] xnuhost: stopping: stand-in log ends", clock + 2.0));
     std::fs::write(out, lines.join("\n") + "\n").with_context(|| out.clone())?;
@@ -145,14 +165,18 @@ pub fn make_log(argv: &[String]) -> Result<i32> {
 }
 
 pub fn cases(work: &str, logs: &[String]) -> Result<i32> {
-    let thread = Regex::new(r"^\[[^\]]*\] guest\s+oneios-ubt: \S+\[\d+\] thread 0x[0-9a-f]+ state 0x[0-9a-f]+:((?: 0x[0-9a-f]+)+)$").unwrap();
+    let thread = Regex::new(
+        r"^\[[^\]]*\] guest\s+oneios-ubt: \S+\[\d+\] thread 0x[0-9a-f]+ state 0x[0-9a-f]+:((?: 0x[0-9a-f]+)+)$",
+    )
+    .unwrap();
     let frame = Regex::new(r"sheng-ubt sheng-exc: #\d+ fp=0x[0-9a-f]+ ret=(0x[0-9a-f]+)$").unwrap();
     let first_lr = Regex::new(r"sheng-ubt sheng-exc: pc=0x[0-9a-f]+ lr=(0x[0-9a-f]+) ").unwrap();
     let write = |name: &str, args: &[String]| -> Result<()> {
         let text: String = args.iter().map(|a| format!("{a}\n")).collect();
         std::fs::write(format!("{work}/{name}.args"), text).with_context(|| format!("{work}/{name}.args"))
     };
-    let (mut whole, mut every, mut crashes): (Vec<Vec<String>>, Vec<String>, Vec<Vec<String>>) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut whole, mut every, mut crashes): (Vec<Vec<String>>, Vec<String>, Vec<Vec<String>>) =
+        (Vec::new(), Vec::new(), Vec::new());
     for path in logs {
         let bytes = std::fs::read(path).with_context(|| path.clone())?;
         // text mode: invalid UTF-8 replaced, universal newlines
@@ -196,7 +220,10 @@ pub fn cases(work: &str, logs: &[String]) -> Result<i32> {
     let first = whole.first().or(crashes.first()).unwrap();
     let owned = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     write("c1", &owned(&["0x1007c9084", "0x16f1648f8", "0x0", "0x7fffffffffff", "0xffffffffffffffff"]))?;
-    write("c2", &owned(&["--slide", "0xedb4000", "0x1007c9084", "0x16f1648f8", "0x0", "0x7fffffffffff", "0x180000000"]))?;
+    write(
+        "c2",
+        &owned(&["--slide", "0xedb4000", "0x1007c9084", "0x16f1648f8", "0x0", "0x7fffffffffff", "0x180000000"]),
+    )?;
     write("d1", &first[1.min(first.len())..3.min(first.len())])?;
     write("d2", &first[..1])?;
     if !every.is_empty() {

@@ -1,5 +1,9 @@
 # iOS 27.0.1 on an iPhone18,2 identity: the kernel profile
 
+The Galaxy S25 Gunyah setup uses this build's 24A446 IPSW and a separate native kernel seed. Its prelink
+input table comes from the native overlay and preserves EL1 instructions. The hosted kernel remains
+separate. [Gunyah setup](../../docs/gunyah.md#on-phone-setup-with-the-guest-kit)
+
 What an **iOS** profile needs compared with UniXNU's **iPadOS** 27.0.1 profile, which is the only 27.0.1 profile
 UniXNU and Droid-VM publish. Marks: **[F]** read from the linked source, **[I]** inference, **[U]** unknown until
 measured. Nothing here has booted.

@@ -1,1 +1,14 @@
-.github/patches/*.patch whitespace=-blank-at-eol
+# Keep scripts executable and patch lines identical with core.autocrlf enabled.
+*.sh text eol=lf
+*.patch text eol=lf
+*.diff text eol=lf
+series text eol=lf
+Dockerfile text eol=lf
+kernel/linux/clang-wrapper text eol=lf
+runtime/ndk-cc text eol=lf
+scripts/ios/ios-clang text eol=lf
+scripts/ios/ios-ld text eol=lf
+userland/metal/shim/* text eol=lf
+
+# This patch targets edk2's CRLF source and has LF diff headers.
+runtime/gunyah/patches/edk2/0001-virtio-mmio-v2-queue-num.patch -text !eol

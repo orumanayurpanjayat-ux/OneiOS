@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 21 Dec 2026 15:00:00 +0300
+Subject: [PATCH] Runtime: Resolve two-plane fetches through the target's slot
+
+RGB8 two-plane code textures publish the sampled float view through
+the original target's second descriptor. Asking the private view-only
+backing for an index rejects otherwise valid framebuffer fetches.
+Use the owner already used by the push data and the plane store.
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 1074279246f6756d2faeefac8b809bd1469c3dee..c1a29e27c72c0b01900fdcc2f9d40ea7fce52b00 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -6062,7 +6062,9 @@ impl RenderCommandEncoder {
+                     return fetched();
+                 }
+             }
+-            if texture.ensure_fetched_element()?.is_none() {
++            // A two-plane target publishes the float backing in its second descriptor.
++            // The backing itself has no texture index.
++            if target.texture.ensure_fetched_element()?.is_none() {
+                 return fetched();
+             }
+             if !texture.looped() {

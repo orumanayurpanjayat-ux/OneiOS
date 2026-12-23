@@ -16,7 +16,6 @@
 #include "virgl_context.h"
 #include "virgl_resource.h"
 #include "virgl_util.h"
-#include "virgl_fence.h"
 #include "drm_hw.h"
 #include "drm2kgsl/drm2kgsl_renderer.h"
 #include "oneios_drm2kgsl.h"
@@ -77,7 +76,8 @@ int oneios_d2k_init(oneios_d2k_line_fn on_line, oneios_d2k_retire_fn on_retire)
   line_sink = on_line;
   retire_sink = on_retire;
   virgl_log_set_handler(virgl_line, NULL, NULL);
-  return virgl_context_table_init() || virgl_resource_table_init(NULL) || virgl_fence_table_init() ? -ENOMEM : 0;
+  // No virgl_fence_table_init: the sync-file export table is not built (patch 0013); fences retire per timeline.
+  return virgl_context_table_init() || virgl_resource_table_init(NULL) ? -ENOMEM : 0;
 }
 
 int oneios_d2k_probe(int fd, void *capset, size_t max, struct oneios_d2k_caps *caps)

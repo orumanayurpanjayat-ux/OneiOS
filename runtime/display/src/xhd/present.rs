@@ -27,7 +27,7 @@
 use super::run::{Layer, Locked};
 use super::{Rect, BUFFER_BGRA_8888, BUFFER_RGBX_8888, FORMAT_BGRX, OPTION_PRESENT_AHB};
 use crate::sys;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -85,21 +85,155 @@ pub fn wanted(options: u32, env: Option<&str>) -> bool {
 /// What the completions change, shared with them.
 #[derive(Default)]
 struct Flight {
-    inflight: usize,
-    release: [Option<OwnedFd>; SLOTS],
+    /// Transactions currently in flight as `(tx_id, slot)` in submission order.
+    pending: Vec<(u64, usize)>,
+    next_id: u64,
+    /// The slot currently latched on screen by SurfaceFlinger.
+    on_screen: Option<usize>,
+    /// Slots whose release is deferred to the next in-flight transaction because a prior completion returned no
+    /// release fence while a newer transaction was already queued (SurfaceFlinger coalesced/superseded transaction
+    /// or synchronous release; holding both candidates until the newer transaction finishes prevents overwriting a
+    /// scanned-out buffer and ensures the real release fence is waited on).
+    deferred: [bool; SLOTS],
+    release: [Option<Arc<OwnedFd>>; SLOTS],
     /// Completions that came (the end's log).
     completed: u64,
+    /// True only while the poster polls release fences instead of sleeping on the completion condvar.
+    fence_waiting: bool,
 }
 
-#[derive(Default)]
+impl Flight {
+    fn inflight(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn slot_busy(&self, slot: usize) -> bool {
+        self.on_screen == Some(slot) || self.deferred[slot] || self.pending.iter().any(|&(_, s)| s == slot)
+    }
+
+    fn complete(&mut self, tx_id: u64, slot: usize, fence: Option<OwnedFd>) {
+        let Some(pos) = self.pending.iter().position(|&(id, _)| id == tx_id) else { return };
+        self.pending.remove(pos);
+        // If a transaction completes without a release fence while a newer transaction is already queued behind it
+        // and another buffer was already on screen, SurfaceFlinger may have superseded this transaction without
+        // unlatching `on_screen` yet (or latched `slot` without a fence). Hold both `on_screen` and `slot` in
+        // `deferred` until the newer transaction completes and delivers the real release fence.
+        if fence.is_none() && self.on_screen.is_some() && !self.pending.is_empty() {
+            if let Some(prev) = self.on_screen {
+                self.deferred[prev] = true;
+            }
+            self.deferred[slot] = true;
+            self.completed += 1;
+            return;
+        }
+        let mut attach = [false; SLOTS];
+        if let Some(prev) = self.on_screen {
+            if prev != slot {
+                attach[prev] = true;
+            }
+        }
+        for (s, flag) in self.deferred.iter_mut().enumerate() {
+            if *flag {
+                *flag = false;
+                if s != slot {
+                    attach[s] = true;
+                }
+            }
+        }
+        // One fence can cover several superseded slots. Sharing its ownership also avoids a failed dup()
+        // turning an unreleased slot into one that falsely appears immediately reusable.
+        let fence = fence.map(Arc::new);
+        for (s, &need) in attach.iter().enumerate() {
+            if need {
+                self.release[s] = fence.clone();
+            }
+        }
+        self.on_screen = Some(slot);
+        self.completed += 1;
+    }
+}
+
 struct Flights {
     state: Mutex<Flight>,
     changed: Condvar,
+    /// Makes a SurfaceFlinger completion visible to a poster blocked on any of several release fences.
+    fence_wake: Option<OwnedFd>,
+}
+
+impl Default for Flights {
+    fn default() -> Self {
+        // SAFETY: eventfd has no pointer arguments; a nonnegative result is a new owned descriptor.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        let fence_wake = if fd < 0 {
+            None
+        } else {
+            // SAFETY: eventfd returned a fresh owned descriptor; only this OwnedFd closes it.
+            Some(unsafe { OwnedFd::from_raw_fd(fd) })
+        };
+        Self { state: Mutex::new(Flight::default()), changed: Condvar::new(), fence_wake }
+    }
 }
 
 impl Flights {
     fn lock(&self) -> MutexGuard<'_, Flight> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn signal_fence_waiter(&self) {
+        let Some(wake) = &self.fence_wake else { return };
+        let one = 1u64;
+        loop {
+            // SAFETY: the descriptor is owned by Flights and the u64 lives through the write.
+            let n = unsafe { libc::write(wake.as_raw_fd(), (&one as *const u64).cast(), size_of::<u64>()) };
+            if n >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                // EAGAIN means a wake is already pending.
+                break;
+            }
+        }
+    }
+
+    fn wait_for_fence<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, Flight>,
+        fences: &[Option<Arc<OwnedFd>>; SLOTS],
+        deadline: Instant,
+    ) -> MutexGuard<'a, Flight> {
+        let Some(wake) = &self.fence_wake else {
+            // Extremely rare: no eventfd. Retain the old bounded recheck, so an unrelated descriptor limit
+            // doesn't turn a healthy release fence into a window-path fallback.
+            let wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(4));
+            return self.changed.wait_timeout(state, wait).unwrap_or_else(|e| e.into_inner()).0;
+        };
+
+        // Drain any old wake while holding the state lock; no completion can change the predicate between the
+        // caller's slot scan and arming this waiter. A completion after unlock either interrupts poll or is already
+        // readable when poll starts.
+        let mut value = 0u64;
+        loop {
+            // SAFETY: the nonblocking eventfd is live; the u64 is valid writable memory.
+            let n = unsafe { libc::read(wake.as_raw_fd(), (&mut value as *mut u64).cast(), size_of::<u64>()) };
+            if n >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+        state.fence_waiting = true;
+        drop(state);
+
+        let mut poll = [libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 }; SLOTS + 1];
+        poll[0].fd = wake.as_raw_fd();
+        for (pfd, fd) in poll[1..].iter_mut().zip(fences) {
+            if let Some(fd) = fd {
+                pfd.fd = fd.as_raw_fd();
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let ms = remaining.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+        // SAFETY: each live descriptor is held by wake or fences, and poll is a valid writable array.
+        // A signal or an error also returns to the caller, which checks the real slot state under the lock.
+        unsafe { libc::poll(poll.as_mut_ptr(), poll.len() as libc::nfds_t, ms) };
+        let mut state = self.lock();
+        state.fence_waiting = false;
+        state
     }
 }
 
@@ -129,6 +263,7 @@ struct Inner<B: Backend> {
     flight_waits: u64,
     late: u64,
     fence_waits: u64,
+    in_flight_wait: Duration,
 }
 
 /// The run loop's layer: the write-only buffers when asked for and to be had, else the window `W`.
@@ -160,10 +295,21 @@ impl<W: Layer, B: Backend> Present<W, B> {
                 flight_waits: 0,
                 late: 0,
                 fence_waits: 0,
+                in_flight_wait: IN_FLIGHT_WAIT,
             }),
             flights: Arc::new(Flights::default()),
             env,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_in_flight_wait(&self, wait: Duration) {
+        self.inner().in_flight_wait = wait;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting_for_fence(&self) -> bool {
+        self.flights.lock().fence_waiting
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner<B>> {
@@ -236,16 +382,19 @@ impl<W: Layer, B: Backend> Present<W, B> {
 
     /// Waits (a little) for what is in flight, then hides the child and lets everything go.
     fn end_ahb(&self, i: &mut Inner<B>) {
-        let deadline = Instant::now() + IN_FLIGHT_WAIT;
+        let deadline = Instant::now() + i.in_flight_wait;
         let mut f = self.flights.lock();
-        while f.inflight > 0 {
+        while f.inflight() > 0 {
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
             f = self.flights.changed.wait_timeout(f, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
         }
-        let (left, completed) = (f.inflight, f.completed);
+        let (left, completed) = (f.inflight(), f.completed);
+        // Late SurfaceFlinger callbacks may still arrive after the fallback. Their transactions no longer
+        // own slots in this pool.
+        f.pending.clear();
         for fence in f.release.iter_mut() {
             *fence = None;
         }
@@ -258,36 +407,75 @@ impl<W: Layer, B: Backend> Present<W, B> {
             if left > 0 { format!(", {left} still in flight at the end") } else { String::new() },
             i.flight_waits,
             i.late,
-            IN_FLIGHT_WAIT.as_millis(),
+            i.in_flight_wait.as_millis(),
             i.fence_waits
         );
     }
 
     fn lock_ahb(&self, i: &mut Inner<B>) -> Result<Locked, i32> {
-        // At most IN_FLIGHT transactions: the compositor keeps up, or the next frame waits for it (up to a second).
-        let deadline = Instant::now() + IN_FLIGHT_WAIT;
+        // At most IN_FLIGHT transactions and only a slot that is neither on screen, deferred, nor in flight.
+        let start = i.shown.map_or(0, |s| (s + 1) % SLOTS);
+        let deadline = Instant::now() + i.in_flight_wait;
         let mut f = self.flights.lock();
-        if f.inflight >= IN_FLIGHT {
-            i.flight_waits += 1;
-        }
-        while f.inflight >= IN_FLIGHT {
+        let mut release_deadline = None;
+        let mut counted_flight_wait = false;
+        let slot = loop {
+            let mut fenced = false;
+            let mut release_fds: [Option<Arc<OwnedFd>>; SLOTS] = std::array::from_fn(|_| None);
+            if f.inflight() < IN_FLIGHT {
+                let mut ready = None;
+                for slot in (0..SLOTS).map(|k| (start + k) % SLOTS) {
+                    if f.slot_busy(slot) {
+                        continue;
+                    }
+                    if let Some(fence) = &f.release[slot] {
+                        // An fd that timed out, returned an error or reports only HUP is not a release.
+                        match sys::poll_one(fence.as_fd(), libc::POLLIN, 0, true) {
+                            Ok(r) if r & libc::POLLIN != 0 => {}
+                            result => {
+                                fenced = true;
+                                // A broken/hung-up fence still owns its slot. Don't include that descriptor in
+                                // the blocking set: doing so would make every poll return immediately.
+                                if matches!(result, Ok(0)) {
+                                    release_fds[slot] = Some(Arc::clone(fence));
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    ready = Some(slot);
+                    break;
+                }
+                if let Some(slot) = ready {
+                    f.release[slot] = None;
+                    break slot;
+                }
+            }
             let now = Instant::now();
-            if now >= deadline {
-                i.late += 1;
-                break;
+            if fenced {
+                let release = *release_deadline.get_or_insert_with(|| {
+                    i.fence_waits += 1;
+                    now + Duration::from_millis(RELEASE_WAIT_MS as u64)
+                });
+                if now >= release {
+                    // Keep the fence and the old pixels. The caller abandons the AHB pool and safely uses the
+                    // separate window buffers rather than writing a compositor-owned slot.
+                    return Err(-libc::ETIMEDOUT);
+                }
+                f = self.flights.wait_for_fence(f, &release_fds, release);
+            } else {
+                if !counted_flight_wait {
+                    i.flight_waits += 1;
+                    counted_flight_wait = true;
+                }
+                if now >= deadline {
+                    i.late += 1;
+                    return Err(-libc::ETIMEDOUT);
+                }
+                f = self.flights.changed.wait_timeout(f, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
             }
-            f = self.flights.changed.wait_timeout(f, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
-        }
-        let slot = i.shown.map_or(0, |s| (s + 1) % SLOTS);
-        let fence = f.release[slot].take();
+        };
         drop(f);
-        // The compositor is done with this buffer once its release fence signals.
-        if let Some(fence) = fence {
-            if !matches!(sys::poll(&[(fence.as_fd(), libc::POLLIN)], 0, false), Ok((1, _))) {
-                i.fence_waits += 1;
-                let _ = sys::poll(&[(fence.as_fd(), libc::POLLIN)], RELEASE_WAIT_MS, true);
-            }
-        }
         let bits = i.backend.lock(slot)?;
         if bits.is_null() {
             return Err(-libc::EFAULT);
@@ -311,22 +499,29 @@ impl<W: Layer, B: Backend> Present<W, B> {
         if !damage.clip(i.width, i.height) {
             damage = Rect::whole(i.width, i.height);
         }
-        let replaced = i.shown;
+        let tx_id = {
+            let mut f = self.flights.lock();
+            f.next_id += 1;
+            let id = f.next_id;
+            f.pending.push((id, slot));
+            id
+        };
         let flights = self.flights.clone();
         let done: Done = Box::new(move |fence| {
             let mut f = flights.lock();
-            if let Some(r) = replaced {
-                f.release[r] = fence;
-            }
-            f.inflight = f.inflight.saturating_sub(1);
-            f.completed += 1;
+            f.complete(tx_id, slot, fence);
+            let poller = f.fence_waiting;
             drop(f);
             flights.changed.notify_all();
+            if poller {
+                flights.signal_fence_waiter();
+            }
         });
-        self.flights.lock().inflight += 1;
         if let Err(e) = i.backend.post(slot, acquire, damage, first.then_some(i.dataspace), done) {
             let mut f = self.flights.lock();
-            f.inflight = f.inflight.saturating_sub(1);
+            if let Some(pos) = f.pending.iter().position(|&(id, _)| id == tx_id) {
+                f.pending.remove(pos);
+            }
             return Err(e);
         }
         i.shown = Some(slot);

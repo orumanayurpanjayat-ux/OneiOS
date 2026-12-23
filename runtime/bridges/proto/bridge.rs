@@ -7,6 +7,7 @@
 //! buffers of OB_MAX_MESSAGE bytes; the host fills one per message. A message is this header and `length` payload
 //! bytes. All values little-endian.
 
+use super::wire::Wire;
 use crate::wire_struct;
 
 pub const OB_VIRTIO_DEVICE_ID: u32 = 0x4f42; // not a registered VirtIO id; the guest matches the node, not the id
@@ -35,7 +36,10 @@ pub const OB_CH_CAMERA: u16 = 3;
 pub const OB_CH_BRIGHTNESS: u16 = 4;
 pub const OB_CH_BATTERY: u16 = 5;
 pub const OB_CH_THERMAL: u16 = 6;
-pub const OB_CH_COUNT: u16 = 7;
+pub const OB_CH_KEYSTORE: u16 = 7; // advertised only for a ready, opted-in helper
+pub const OB_CH_OSLOG: u16 = 8; // guest -> host: live iOS os_log text chunks
+pub const OB_CH_BASEBAND: u16 = 9; // never aliases channel 7 (keystore)
+pub const OB_CH_COUNT: u16 = 10;
 
 // ---- control ----------------------------------------------------------------------------------
 // guest -> host OB_CTL_HELLO { u32 version }; host -> guest OB_CTL_HELLO { u32 version, u32 channels } where bit n of
@@ -98,6 +102,8 @@ pub const OB_BRIGHT_QUERY: u16 = 2; // guest -> host: no payload; the host answe
 pub const OB_BRIGHT_STATE: u16 = 3; // host -> guest: struct ob_bright_state
 pub const OB_BRIGHT_ALS: u16 = 4; // host -> guest: struct ob_bright_als, when the light changes and every 2 s
 pub const OB_BRIGHT_POWER: u16 = 5; // guest -> host: struct ob_bright_power, iOS's display on or off
+pub const OB_BRIGHT_PROXIMITY: u16 = 6;
+pub const OB_BRIGHT_PRESSURE: u16 = 7;
 pub const OB_BRIGHT_LINEAR: u32 = 1; // ob_bright_set.flags: the level is a fraction of the light, not of the slider
 pub const OB_BRIGHT_HAS_PANEL: u32 = 1; // ob_bright_state.flags
 pub const OB_BRIGHT_HAS_ALS: u32 = 2;
@@ -203,4 +209,86 @@ pub fn message(channel: u16, kind: u16, payload: &[u8]) -> Vec<u8> {
     let mut out = ObHeader { channel, kind, length: payload.len() as u32 }.to_bytes();
     out.extend_from_slice(payload);
     out
+}
+
+pub const OB_KEYSTORE_REQUEST: u16 = 1;
+pub const OB_KEYSTORE_REPLY: u16 = 2;
+
+// ---- live os_log stream (guest -> host) -------------------------------------------------------
+pub const OB_OSLOG_DATA: u16 = 1;
+pub const OB_OSLOG_MAX_CHUNK: usize = 3840;
+
+pub const KEYSTORE_READY: &[u8; 4] = b"OKS\x01";
+pub const KEYSTORE_MAX_KEY: usize = 512;
+pub const KEYSTORE_OVERHEAD: usize = 36;
+pub const KEYSTORE_MAX_BODY: usize = KEYSTORE_MAX_KEY + KEYSTORE_OVERHEAD;
+pub const KEYSTORE_MAX_PACKET: usize = KeystoreHeader::SIZE + KEYSTORE_MAX_BODY;
+pub const KEYSTORE_WRAP: u16 = 1;
+pub const KEYSTORE_UNWRAP: u16 = 2;
+pub const KEYSTORE_OK: u16 = 0;
+pub const KEYSTORE_INVALID: u16 = 1;
+pub const KEYSTORE_FAILED: u16 = 2;
+pub const KEYSTORE_ALIAS_PREFIX: &str = "oneios.wrap.v1.";
+
+wire_struct! {
+    /// A complete socket packet starts with this header and ends after length body bytes.
+    pub struct KeystoreHeader {
+        pub id: u64,
+        pub code: u16,
+        pub scope: u8,
+        pub reserved: u8,
+        pub length: u32,
+    }
+}
+
+pub fn keystore_alias_valid(alias: &str) -> bool {
+    alias.strip_prefix(KEYSTORE_ALIAS_PREFIX).is_some_and(|suffix| {
+        suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+// ---- experimental baseband wire format (ASoftware, remapped to channel 9) ----------------------
+pub const OB_BB_OPEN: u16 = 1;
+pub const OB_BB_CLOSE: u16 = 2;
+pub const OB_BB_DATA: u16 = 3;
+pub const OB_BB_STATE: u16 = 4;
+pub const OB_BB_QUERY: u16 = 5;
+pub const OB_BB_PACKET: u16 = 6;
+pub const OB_BB_IF_QMUX1: u32 = 4;
+pub const OB_BB_IF_QMUX2: u32 = 5;
+pub const OB_BB_DATA_UNITS: u32 = 10;
+
+wire_struct! {
+    pub struct ObBbState {
+        pub link: u32,
+        pub stage: u32,
+    }
+}
+
+pub const OB_BB_IF_PBL: u32 = 0;
+pub const OB_BB_IF_SAHARA: u32 = 1;
+pub const OB_BB_IF_DIAG: u32 = 2;
+pub const OB_BB_IF_REFS: u32 = 3;
+pub const OB_BB_IF_ROM: u32 = 6;
+pub const OB_BB_IF_BOOT: u32 = 7;
+pub const OB_BB_IF_ARI: u32 = 8;
+pub const OB_BB_IF_TRACE: u32 = 9;
+pub const OB_BB_IF_AT: u32 = 10;
+pub const OB_BB_IF_DPL: u32 = 11;
+pub const OB_BB_IF_MEDIACTL: u32 = 12;
+pub const OB_BB_IF_VCOM: u32 = 13;
+pub const OB_BB_IF_GNSS: u32 = 14;
+pub const OB_BB_IF_QDSS: u32 = 15;
+pub const OB_BB_IF_TIMESYNC: u32 = 17;
+pub const OB_BB_IF_BOOT_LOGGER: u32 = 22;
+pub const OB_BB_LINK_DOWN: u32 = 0;
+pub const OB_BB_LINK_UP: u32 = 1;
+pub const OB_BB_STAGE_DOWN: u32 = 0;
+pub const OB_BB_STAGE_AMSS: u32 = 3;
+
+wire_struct! {
+    pub struct ObBbIf { pub iface: u32 }
+}
+wire_struct! {
+    pub struct ObBbPacket { pub unit: u32 }
 }

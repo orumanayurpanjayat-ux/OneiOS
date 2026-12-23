@@ -1,0 +1,162 @@
+From: OneiOS <oneios@localhost>
+Date: Tue, 15 Dec 2026 15:10:00 +0000
+Subject: [PATCH] turnip: keep private scratch growth valid on allocation failure
+
+Keep the 512-byte IR3 stride for large shaders instead of rounding up
+across every fiber on every SP. Retain geometric growth for small and
+successive live allocations. Validate register units before allocating
+and use 64-bit arithmetic for the BO size.
+
+Never publish a larger layout while the cache still points at an old or
+released BO. Release all shader resources on upload failure and drop
+only our references to partially cached stages.
+
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3154,36 +3154,65 @@
+     *
+     * To avoid this, we create private memory BOs on a per-device level with
+     * an associated private memory layout then dynamically grow them when
+-    * needed and reuse them across pipelines. Growth is done in terms of
+-    * powers of two so that we can avoid frequent reallocation of the
+-    * private memory BOs.
++    * needed and reuse them across pipelines.
+     */
+
++   /* SP_*_PVT_MEM_PARAM.MEMSIZEPERITEM is eight bits in 512-byte units.
++    * A larger stride would wrap to a smaller one in the draw state.
++    */
++   constexpr uint32_t max_stride = 0xffu << 9;
++   if (pvtmem_bytes > max_stride)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
+    struct tu_pvtmem_bo *pvtmem_bo =
+       per_wave ? &dev->wave_pvtmem_bo : &dev->fiber_pvtmem_bo;
+    mtx_lock(&pvtmem_bo->mtx);
+
+    if (pvtmem_bo->per_fiber_size < pvtmem_bytes) {
+-      if (pvtmem_bo->bo)
+-         tu_bo_finish(dev, pvtmem_bo->bo);
++      const auto *info = dev->physical_device->info;
++      const bool shared = pvtmem_bo->bo && p_atomic_read(&pvtmem_bo->bo->refcnt) > 1;
+
+-      pvtmem_bo->per_fiber_size =
+-         util_next_power_of_two(align(pvtmem_bytes, 512));
+-      pvtmem_bo->per_sp_size =
+-         align(pvtmem_bo->per_fiber_size *
+-                  dev->physical_device->info->fibers_per_sp,
+-               1 << 12);
+-      if (per_wave && FD_QUIRK(dev->physical_device->info, QCTDD10982019_double_pvtmem_size))
+-         pvtmem_bo->per_sp_size *= 2;
+-      uint32_t total_size =
+-         dev->physical_device->info->num_sp_cores * pvtmem_bo->per_sp_size;
++      /* IR3 already aligns scratch to MEMSIZEPERITEM units. Avoid rounding
++       * a large request up again across thousands of fibers per SP. Keep
++       * geometric growth for small requests and when successive large
++       * increases would otherwise pin a BO for every 512-byte step.
++       */
++      constexpr uint32_t small = 16 * 1024;
++      uint32_t stride = align(pvtmem_bytes, 512);
++      if (stride <= small || (shared && pvtmem_bo->per_fiber_size > small))
++         stride = MIN2(util_next_power_of_two(stride), max_stride);
++
++      uint64_t per_sp = align64((uint64_t)stride * info->fibers_per_sp, 1 << 12);
++      if (per_wave && FD_QUIRK(info, QCTDD10982019_double_pvtmem_size))
++         per_sp *= 2;
++      /* SP_*_PVT_MEM_SIZE.TOTALPVTMEMSIZE is 18 bits in 4 KiB units. */
++      if (per_sp > (0x3ffffu << 12)) {
++         mtx_unlock(&pvtmem_bo->mtx);
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      }
+
+-      VkResult result = tu_bo_init_new(dev, NULL, &pvtmem_bo->bo, total_size,
++      /* Give back an idle BO before allocating its replacement. If shaders
++       * still hold the old BO, keep the cache usable if allocation fails.
++       */
++      if (pvtmem_bo->bo && !shared) {
++         tu_bo_finish(dev, pvtmem_bo->bo);
++         pvtmem_bo->bo = NULL;
++         pvtmem_bo->per_fiber_size = 0;
++         pvtmem_bo->per_sp_size = 0;
++      }
++
++      struct tu_bo *bo = NULL;
++      VkResult result = tu_bo_init_new(dev, NULL, &bo, per_sp * info->num_sp_cores,
+                                        TU_BO_ALLOC_INTERNAL_RESOURCE, "pvtmem");
+       if (result != VK_SUCCESS) {
+          mtx_unlock(&pvtmem_bo->mtx);
+          return result;
+       }
++      if (pvtmem_bo->bo)
++         tu_bo_finish(dev, pvtmem_bo->bo);
++      pvtmem_bo->bo = bo;
++      pvtmem_bo->per_fiber_size = stride;
++      pvtmem_bo->per_sp_size = per_sp;
+    }
+
+    config->per_wave = per_wave;
+@@ -3291,15 +3320,11 @@
+
+    struct tu_pvtmem_config pvtmem_config;
+
++   TU_RMV(cmd_buffer_suballoc_bo_create, dev, &shader->bo);
+    result = tu_setup_pvtmem(dev, shader, &pvtmem_config, pvtmem_size, per_wave);
+-   if (result != VK_SUCCESS) {
+-      mtx_lock(&dev->pipeline_mutex);
+-      tu_suballoc_bo_free(&dev->pipeline_suballoc, &shader->bo);
+-      mtx_unlock(&dev->pipeline_mutex);
++   if (result != VK_SUCCESS)
+       return result;
+-   }
+
+-   TU_RMV(cmd_buffer_suballoc_bo_create, dev, &shader->bo);
+    tu_cs_init_suballoc(&shader->cs, dev, &shader->bo);
+
+    uint64_t iova = tu_upload_variant(&shader->cs, v);
+@@ -3492,7 +3517,7 @@
+
+    VkResult result = tu_upload_shader(dev, shader);
+    if (result != VK_SUCCESS) {
+-      vk_free(&dev->vk.alloc, shader);
++      vk_pipeline_cache_object_unref(&dev->vk, &shader->base);
+       return NULL;
+    }
+
+@@ -3843,7 +3868,7 @@
+
+    VkResult result = tu_upload_shader(dev, shader);
+    if (result != VK_SUCCESS) {
+-      vk_free(&dev->vk.alloc, shader);
++      vk_pipeline_cache_object_unref(&dev->vk, &shader->base);
+       return result;
+    }
+
+@@ -4085,7 +4110,8 @@
+    for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+         stage = static_cast<mesa_shader_stage>(stage + 1)) {
+       if (shaders[stage]) {
+-         tu_shader_destroy(device, shaders[stage]);
++         /* Earlier stages may already belong to the pipeline cache. */
++         vk_pipeline_cache_object_unref(&device->vk, &shaders[stage]->base);
+       }
+       if (nir_out && nir_out[stage]) {
+          ralloc_free(nir_out[stage]);
+@@ -4264,11 +4290,12 @@
+                   struct tu_shader *shader)
+ {
+    tu_cs_finish(&shader->cs);
+-   TU_RMV(resource_destroy, dev, &shader->bo);
+-
+-   mtx_lock(&dev->pipeline_mutex);
+-   tu_suballoc_bo_free(&dev->pipeline_suballoc, &shader->bo);
+-   mtx_unlock(&dev->pipeline_mutex);
++   if (shader->bo.bo) {
++      TU_RMV(resource_destroy, dev, &shader->bo);
++      mtx_lock(&dev->pipeline_mutex);
++      tu_suballoc_bo_free(&dev->pipeline_suballoc, &shader->bo);
++      mtx_unlock(&dev->pipeline_mutex);
++   }
+
+    if (shader->pvtmem_bo)
+       tu_bo_finish(dev, shader->pvtmem_bo);

@@ -250,7 +250,10 @@ pub fn dumps(value: &Value, indent: Option<usize>, sort_keys: bool) -> String {
     let done = match indent {
         Some(n) => {
             let spaces = " ".repeat(n);
-            let mut ser = serde_json::Serializer::with_formatter(&mut out, serde_json::ser::PrettyFormatter::with_indent(spaces.as_bytes()));
+            let mut ser = serde_json::Serializer::with_formatter(
+                &mut out,
+                serde_json::ser::PrettyFormatter::with_indent(spaces.as_bytes()),
+            );
             value.serialize(&mut ser)
         }
         None => value.serialize(&mut serde_json::Serializer::new(&mut out)),
@@ -282,14 +285,23 @@ mod tests {
         d.set("a", vec![Value::Int(1), Value::Null, Value::Bool(true), Value::Float(1.0), Value::Float(f64::NAN)]);
         d.set("e", Value::list());
         d.set("s", "a\"\\\n\u{e9}\u{7f}");
-        assert_eq!(dumps(&d, None, false), "{\"b\":1,\"a\":[1,null,true,1.0,null],\"e\":[],\"s\":\"a\\\"\\\\\\n\u{e9}\u{7f}\"}");
+        assert_eq!(
+            dumps(&d, None, false),
+            "{\"b\":1,\"a\":[1,null,true,1.0,null],\"e\":[],\"s\":\"a\\\"\\\\\\n\u{e9}\u{7f}\"}"
+        );
         assert!(dumps(&d, None, true).starts_with("{\"a\":"));
         let mut small = Value::dict();
         small.set("k", vec![Value::Int(1), Value::Int(2)]);
         small.set("d", Value::dict());
         small.set("big", Value::Int(1 << 70));
-        assert_eq!(dumps(&small, Some(1), false), "{\n \"k\": [\n  1,\n  2\n ],\n \"d\": {},\n \"big\": 1180591620717411303424\n}");
-        assert_eq!(dumps(&small, Some(0), false), "{\n\"k\": [\n1,\n2\n],\n\"d\": {},\n\"big\": 1180591620717411303424\n}");
+        assert_eq!(
+            dumps(&small, Some(1), false),
+            "{\n \"k\": [\n  1,\n  2\n ],\n \"d\": {},\n \"big\": 1180591620717411303424\n}"
+        );
+        assert_eq!(
+            dumps(&small, Some(0), false),
+            "{\n\"k\": [\n1,\n2\n],\n\"d\": {},\n\"big\": 1180591620717411303424\n}"
+        );
     }
 
     #[test]

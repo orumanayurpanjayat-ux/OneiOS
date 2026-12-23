@@ -84,10 +84,16 @@ bool droidvm_motion_present(void);
 int droidvm_sensor_processor_register(void);
 extern volatile uint32_t droidvm_spu_opens, droidvm_spu_commands;
 extern volatile uint64_t oneios_motion_frames, oneios_motion_reports[4];
-// The light sensor's dispatch wrapper (OneiOSALSEvents.cpp) and the device's part after it (OneiOSALSDevice.cpp).
+// The light, proximity and barometer sensors' dispatch wrappers (OneiOSALSEvents.cpp) and devices (OneiOSALSDevice.cpp).
 int oneios_als_spu_wrap(IORegistryEntry *driver);
+int oneios_prox_spu_wrap(IORegistryEntry *driver);
+int oneios_baro_spu_wrap(IORegistryEntry *driver);
 void oneios_als_spu_wrapped(IORegistryEntry *driver);
+void oneios_sensor_spu_wrapped(unsigned role, IORegistryEntry *driver);
+IOService *oneios_sensor_device(unsigned role);
 extern volatile uint32_t oneios_als_spu_install[3];
+extern volatile uint32_t oneios_prox_spu_install[3];
+extern volatile uint32_t oneios_baro_spu_install[3];
 
 // DroidVMVirtioInput.c's counters: devices found and started, events, frames, finger sets published.
 extern volatile uint32_t droidvm_input_found, droidvm_input_started;
@@ -127,9 +133,9 @@ bool native_hid_input_requested(void);
 }
 
 static uint32_t oneios_hid_log = 1;
-// oneios-hid-buttons-builtin=1 (fix-power-key, 2026-11-14; off by default, not proven): the buttons' event service as an
-// iPhone's built-in buttons (native_hid_live_checkpoint).
-static uint32_t oneios_hid_buttons_builtin = 0;
+// oneios-hid-buttons-builtin=1 (default 1; 0 restores externalKeyboard for A/B): publish the buttons' device, interface
+// and event service as built-in Consumer Control (0x0C, 1) with matching DeviceUsagePairs (native_hid_live_checkpoint).
+static uint32_t oneios_hid_buttons_builtin = 1;
 // oneios-pen=1 (spen, 2026-11-15; off by default until a phone session shows it): the pen digitizer is published when the
 // transport found xnuhost's pen device.
 static uint32_t oneios_pen = 0;
@@ -137,6 +143,9 @@ static uint32_t oneios_pen = 0;
 static uint32_t oneios_motion = 0;
 // oneios-als-spu=1 (default 0): the light sensor's event driver is wrapped (OneiOSALSDevice.cpp reads the same switch).
 static uint32_t oneios_als_spu = 0;
+// oneios-prox=1 / oneios-baro=1 (default 0): SPU proximity (0xff00/8) and barometer (0x20/0x31) HID services.
+static uint32_t oneios_prox = 0;
+static uint32_t oneios_baro = 0;
 // The motion class registered (1), or why not: 2 the class name is taken, 3 the registration failed, 4 com.apple.driver.AppleSPU
 // is in the collection (its load would register a second AppleSPUHIDDevice); 0 not asked for.
 static uint32_t oneios_motion_registered = 0;
@@ -189,6 +198,7 @@ struct DeviceState {
 	IOService *device;
 	IORegistryEntry *driver;
 	bool published;
+	unsigned lockKeyDelaySets;      // how often LockKeyDelay was put into the event service's properties (setLockKeyDelay)
 	unsigned clients;
 	uint64_t reports;
 	unsigned long long queued;
@@ -309,6 +319,42 @@ setQueueSize(IORegistryEntry *driver, const char *what)
 	    open ? "; already open: theirs stays 16 KiB until they open again" : "");
 }
 
+// The power key's 150 ms (YumikoHayamato/OneiOS b4619f8b). iOS's keyboard service filter (IOHIDKeyboardFilter, in
+// backboardd; read in 24A446's shared cache) holds a Consumer/Power key-down for its "lock key delay" when the HID
+// service conforms to a keyboard (usage page 1, usage 6): IOHIDKeyboardFilter::processLockKeyDelay arms a timer of
+// _lockKeyDelayMS (default 150 ms) unless the service's HIDEventServiceProperties has "LockKeyDelay" = 0. The buttons'
+// device is such a keyboard (1, 6), so every press of power reached SpringBoard 150 ms late; an iPhone's own buttons
+// are Consumer Control and never held. oneios-hid-lock-key-delay=N (ms) sets another value; 150 is iOS's own.
+static uint32_t oneios_hid_lock_key_delay = 0;
+
+static bool
+hasLockKeyDelay(IORegistryEntry *driver)
+{
+	OSObject *have = driver->copyProperty("HIDEventServiceProperties");
+	OSDictionary *properties = OSDynamicCast(OSDictionary, have);
+	OSNumber *delay = properties ? OSDynamicCast(OSNumber, properties->getObject("LockKeyDelay")) : nullptr;
+	const bool there = delay && delay->unsigned32BitValue() == oneios_hid_lock_key_delay;
+	OSSafeReleaseNULL(have);
+	return there;
+}
+
+static void
+setLockKeyDelay(IORegistryEntry *driver)
+{
+	OSObject *have = driver->copyProperty("HIDEventServiceProperties");
+	OSDictionary *old = OSDynamicCast(OSDictionary, have);
+	OSDictionary *properties = old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(1);
+	OSNumber *delay = OSNumber::withNumber((unsigned long long)oneios_hid_lock_key_delay, 32);
+	const bool set = properties && delay && properties->setObject("LockKeyDelay", delay) &&
+	    driver->setProperty("HIDEventServiceProperties", properties);
+	OSSafeReleaseNULL(delay);
+	OSSafeReleaseNULL(properties);
+	OSSafeReleaseNULL(have);
+	IOLog("oneios-hid: buttons: LockKeyDelay %u ms %s the event service's HIDEventServiceProperties (iOS's keyboard "
+	    "filter holds a keyboard's power key-down for 150 ms without it)\n", oneios_hid_lock_key_delay,
+	    set ? "published in" : "NOT published in");
+}
+
 // The motion devices' line, every 60 s while the host sends frames: frames and reports since the last line, the SPU channel's
 // opens and commands since the boot. From the touch screen's 1 s tick (no timer of its own).
 static void
@@ -341,6 +387,27 @@ motionMinute(void)
 	}
 }
 
+static OSArray *
+makeConsumerControlUsagePairs(void)
+{
+	OSArray *pairs = OSArray::withCapacity(1);
+	OSDictionary *pair = OSDictionary::withCapacity(2);
+	OSNumber *page = OSNumber::withNumber((unsigned long long)0x0c, 32);
+	OSNumber *usage = OSNumber::withNumber((unsigned long long)1, 32);
+	const bool ok = pairs && pair && page && usage &&
+	    pair->setObject("DeviceUsagePage", page) &&
+	    pair->setObject("DeviceUsage", usage) &&
+	    pairs->setObject(pair);
+	OSSafeReleaseNULL(page);
+	OSSafeReleaseNULL(usage);
+	OSSafeReleaseNULL(pair);
+	if (!ok) {
+		OSSafeReleaseNULL(pairs);
+		return nullptr;
+	}
+	return pairs;
+}
+
 // Called by each NativeHidInput once a second, on its work loop (its tick).
 //
 // backboardd classifies a digitizer by the event service it opened, not by the HID device below it: it drops a
@@ -356,9 +423,10 @@ native_hid_live_checkpoint(IOService *device)
 	if (!state) {
 		return;
 	}
-	// The pen device is Built-In too; only it has a hover range (staged/hid_pen.rs).
+	// Both touch screen and pen are DisplayIntegrated; only the pen has a hover range (staged/hid_pen.rs).
+	// Do not distinguish touch from buttons by Built-In alone because the buttons device is also Built-In.
 	const bool pen = device->getProperty("MaxHoverHeight") != nullptr;
-	const bool touch = !pen && device->getProperty("Built-In") != nullptr;
+	const bool touch = !pen && device->getProperty("DisplayIntegrated") != nullptr;
 	const char *what = pen ? "pen" : touch ? "touch screen" : "buttons";
 	if (touch) {
 		motionMinute();
@@ -367,6 +435,7 @@ native_hid_live_checkpoint(IOService *device)
 	if (driver && driver != state->driver) {
 		state->driver = driver;
 		state->published = false;
+		state->lockKeyDelaySets = 0;
 		state->clients = 0;
 		IOLog("oneios-hid: %s: event driver %s attached (registry id 0x%llx)\n", what, driver->getMetaClass()->getClassName(),
 		    driver->getRegistryEntryID());
@@ -418,23 +487,40 @@ native_hid_live_checkpoint(IOService *device)
 		IOLog("oneios-hid: pen: Digitizer/Stylus, Built-In, DisplayIntegrated, MaxHoverHeight, AccurateMaxDigitizerPressureValue "
 		    "published on the event service; edge wrapper %u\n", native_touch_edge_install[0]);
 	}
-	// The buttons (oneios-hid-buttons-builtin=1; fix-power-key, docs/hardware.md 5). backboardd lists them as
-	// "eventSource: externalKeyboard; primaryUsagePage: 0x1; primaryUsage: 0x6; transport: Virtual" (the PC boot of
-	// 2026-11-14) and logs each volume press with "source:externalKeyboard ... destinations:<none>": the boot keyboard
-	// collection that holds report 2 makes the service a keyboard that is not built in. An iPhone's buttons are a
-	// built-in Consumer Control service. Built-In and the Consumer Control pair on the event service and its interface,
-	// as for the touch screen; the device's usage pair (1, 6), which the personality matches, stays.
+	// The buttons' power key is not held back by iOS's keyboard filter (setLockKeyDelay).
+	if (!touch && !pen && state->lockKeyDelaySets < 5 && (!state->lockKeyDelaySets || !hasLockKeyDelay(driver))) {
+		state->lockKeyDelaySets++;
+		setLockKeyDelay(driver);
+	}
+	// The buttons (oneios-hid-buttons-builtin=1, default 1; fix-power-key, docs/hardware.md 5). Without this,
+	// backboardd lists them as "eventSource: externalKeyboard; primaryUsagePage: 0x1; primaryUsage: 0x6; transport:
+	// Virtual" and SpringBoard registers a phantom external hardware keyboard (BKSHIDKeyboardDevice): the boot keyboard
+	// collection that holds report 2 makes the service conform to Generic Desktop / Keyboard (1, 6). An iPhone's
+	// buttons are a built-in Consumer Control (0x0C, 1) service. Publish Built-In on the device, interface and event
+	// service, and replace PrimaryUsagePage/PrimaryUsage and DeviceUsagePairs on the interface and event service with
+	// Consumer Control (0x0C, 1) once the event driver has attached (the device's own (1, 6) pair, which the personality
+	// matches, stays).
 	if (!touch && !pen && oneios_hid_buttons_builtin && !state->published) {
 		state->published = true;
-		driver->setProperty("Built-In", kOSBooleanTrue);
-		driver->setProperty("PrimaryUsagePage", (unsigned long long)0x0c, 32);
-		driver->setProperty("PrimaryUsage", (unsigned long long)1, 32);
-		if (IORegistryEntry *interface = driver->getParentEntry(gIOServicePlane)) {
-			interface->setProperty("Built-In", kOSBooleanTrue);
-			interface->setProperty("PrimaryUsagePage", (unsigned long long)0x0c, 32);
-			interface->setProperty("PrimaryUsage", (unsigned long long)1, 32);
+		OSArray *pairs = makeConsumerControlUsagePairs();
+		const bool hasPairs = pairs != nullptr;
+		device->setProperty("Built-In", kOSBooleanTrue);
+		IORegistryEntry *interface = driver->getParentEntry(gIOServicePlane);
+		IORegistryEntry *const services[] = {driver, interface};
+		for (IORegistryEntry *service : services) {
+			if (!service) {
+				continue;
+			}
+			service->setProperty("Built-In", kOSBooleanTrue);
+			service->setProperty("PrimaryUsagePage", (unsigned long long)0x0c, 32);
+			service->setProperty("PrimaryUsage", (unsigned long long)1, 32);
+			if (pairs) {
+				service->setProperty("DeviceUsagePairs", pairs);
+			}
 		}
-		IOLog("oneios-hid: buttons: Consumer Control, Built-In published on the event service (oneios-hid-buttons-builtin=1)\n");
+		OSSafeReleaseNULL(pairs);
+		IOLog("oneios-hid: buttons: Consumer Control, Built-In%s published on the event service (oneios-hid-buttons-builtin=1)\n",
+		    hasPairs ? ", DeviceUsagePairs" : "");
 	}
 	if (!oneios_hid_log) {
 		return;
@@ -537,50 +623,74 @@ describeBelow(IORegistryEntry *entry, unsigned depth, char *text, size_t size, s
 	it->release();
 }
 
-// The light sensor's device has no tick of its own: for half an hour, say what is attached below it each time
-// that changes (the interface, then whichever event service takes it: AppleUSBALSService is the one hoped for).
+// The light, proximity and barometer sensors have no tick of their own: watch for their event drivers to attach,
+// wrap them within 100 ms so CoreBrightness / backboardd / CoreMotion see their properties and wrapped dispatch
+// immediately (eliminating the previous 5 s startup window), then log attachment changes every 5 s for half an hour.
 static void
 watchLightSensor(void)
 {
-	OSDictionary *match = IOService::serviceMatching("OneiOSALSDevice");
-	IOService *device = match ? IOService::waitForMatchingService(match, 5ULL * NSEC_PER_SEC) : nullptr;
-	OSSafeReleaseNULL(match);
-	if (!device) {
+	IOService *als = oneios_sensor_device(0);
+	IOService *prox = oneios_prox ? oneios_sensor_device(1) : nullptr;
+	IOService *baro = oneios_baro ? oneios_sensor_device(2) : nullptr;
+	if (!als && !prox && !baro) {
 		return;
 	}
+	struct SensorWatch {
+		unsigned role;
+		IOService *device;
+		const char *tag;
+		const char *what;
+		bool wantWrap;
+		bool wrapped;
+		IORegistryEntry *tried;
+		int (*wrapFn)(IORegistryEntry *);
+		volatile uint32_t *install;
+	} watches[3] = {
+		{0, als, "ONEIOS ALS", "ambient light events", oneios_als_spu != 0, false, nullptr, oneios_als_spu_wrap, oneios_als_spu_install},
+		{1, prox, "ONEIOS PROX", "proximity events", oneios_prox != 0, false, nullptr, oneios_prox_spu_wrap, oneios_prox_spu_install},
+		{2, baro, "ONEIOS BARO", "atmospheric pressure events", oneios_baro != 0, false, nullptr, oneios_baro_spu_wrap, oneios_baro_spu_install},
+	};
 	char last[512] = "", now[512];
-	// oneios-als-spu=1: the event driver below the device gets the dispatch wrapper (OneiOSALSEvents.cpp) once it is there,
-	// whatever oneios-hid-log says; a driver that cannot be wrapped is said once, and a later one is tried again.
-	IORegistryEntry *tried = nullptr;
-	bool wrapped = false;
-	for (unsigned waited = 0; waited < 1800 && (oneios_hid_log || (oneios_als_spu && !wrapped)); waited += 5) {
-		if (oneios_hid_log) {
+	uint32_t waitedMs = 0;
+	while (waitedMs < 1800000u) {
+		if (oneios_hid_log && als && (waitedMs == 0 || waitedMs % 5000u == 0)) {
 			size_t used = 0;
 			now[0] = 0;
-			describeBelow(device, 4, now, sizeof(now), used);
+			describeBelow(als, 4, now, sizeof(now), used);
 			if (strcmp(now, last)) {
 				strlcpy(last, now, sizeof(last));
 				IOLog("oneios-hid: light sensor: OneiOSALSDevice%s\n", now[0] ? now : " (nothing attached)");
 			}
 		}
-		IORegistryEntry *driver = oneios_als_spu && !wrapped ? eventDriver(device, 3) : nullptr;
-		if (driver && driver != tried) {
-			tried = driver;
-			const int slots = oneios_als_spu_wrap(driver);
-			if (slots > 0) {
-				wrapped = true;
-				oneios_als_spu_wrapped(driver);
-				IOLog("ONEIOS ALS: IOHIDEventDriver's dispatch wrapped (%d slots): its lux events go on as ambient light events\n", slots);
-			} else {
-				const uint32_t why = oneios_als_spu_install[0];
-				IOLog("ONEIOS ALS: the event driver's dispatch is not wrapped (%s%s): no ambient light events\n",
-				    why == 1 ? "not IOHIDEventDriver: " : why == 2 ? "a slot of its table did not check out" : why == 4 ?
-				    "NativeHidInput has no slot table" : "no memory", why == 1 ? driver->getMetaClass()->getClassName() : "");
+		bool pending = false;
+		for (SensorWatch &w : watches) {
+			if (!w.device || !w.wantWrap || w.wrapped) {
+				continue;
+			}
+			pending = true;
+			IORegistryEntry *driver = eventDriver(w.device, 3);
+			if (driver && driver != w.tried) {
+				w.tried = driver;
+				const int slots = w.wrapFn(driver);
+				if (slots > 0) {
+					w.wrapped = true;
+					oneios_sensor_spu_wrapped(w.role, driver);
+					IOLog("%s: IOHIDEventDriver's dispatch wrapped (%d slots): its events go on as %s\n", w.tag, slots, w.what);
+				} else {
+					const uint32_t why = w.install[0];
+					IOLog("%s: the event driver's dispatch is not wrapped (%s%s): no %s\n", w.tag,
+					    why == 1 ? "not IOHIDEventDriver: " : why == 2 ? "a slot of its table did not check out" : why == 4 ?
+					    "NativeHidInput has no slot table" : "no memory", why == 1 ? driver->getMetaClass()->getClassName() : "", w.what);
+				}
 			}
 		}
-		IOSleep(5000);
+		if (!oneios_hid_log && !pending) {
+			break;
+		}
+		const uint32_t stepMs = (pending && waitedMs < 10000u) ? 100u : 5000u;
+		IOSleep(stepMs);
+		waitedMs += stepMs;
 	}
-	device->release();
 }
 
 // OSMetaClass as laid out in libkern/c++/OSMetaClass.h: the vtable pointer, reserved, superClassLink.
@@ -628,23 +738,26 @@ oneios_hid_personalities(void)
 	// device's one pair is Generic Desktop / Keyboard (1, 6), never page 12. A page-12 personality did not match it; the
 	// candidates were Apple's deferred "HID Keyboard Driver", then the DriverKit driver, and the side keys reached
 	// backboardd only after the DriverKit driver's 120 s (phone, 2026-11-12: +256 s into the boot).
-	// sensors-als, 2026-11-25: the motion devices (DroidVMMotionHid.inc: every descriptor ends with an empty {0xff0c, 3}
-	// application collection, the pair of IOHIDFamily's "HID Sensor" personality) and the SPU light sensor {0xff00, 4}, both on
-	// the SPU transport. A higher score does not keep Apple's personalities of the same pairs from being tried: probeCandidates
-	// loads the kext of every candidate that passes matchPassive (IOCatalogue::isModuleLoaded) before it starts the best one.
-	// v0.1.29 (2026-11-25) panicked so: com.apple.driver.AppleSPU's AppleSPUGestureDriver ({0xff0c, 3}, Transport SPU) matched
-	// the motion devices, the kext loaded, and its AppleSPUHIDDevice was a duplicate of the one registered here. AppleSPU and the
-	// kexts that link it are left out of the collection since (prelink roots, FORCE_OUT), and oneios_motion_register refuses
-	// a collection that still has it.
+	// sensors-als, 2026-11-25 / Boot 15k, 2026-12-06: the motion devices (staged DroidVMMotionHid.inc strips the
+	// upstream iPad-only trailing {0xff0c, 3} collection because on iPhone18,2 CoreMotion's CMWakeGestureManager /
+	// CLGestureService opens {0xff0c, 3} and aborts in +[CMWakeGestureManager toPropertyC:] when it receives the
+	// orientation device's 8-byte vendor timestamp report) and the SPU light/prox/barometer devices, all on SPU.
+	// Registering each exact primary usage pair binds IOHIDEventDriver directly at score 100000 without advertising
+	// {0xff0c, 3}. AppleSPU and the kexts that link it remain out of the collection (prelink roots, FORCE_OUT).
 	static const struct { const char *transport; uint32_t page, usage; } devices[] = {
-		{"SPI", 0x0d, 0},       // the touch screen (NativeHidInput::newTransportString): Digitizer, any usage
+		{"SPI", 0x0d, 0},        // the touch screen (NativeHidInput::newTransportString): Digitizer, any usage
 		{"Virtual", 0x01, 0x06}, // the buttons: Generic Desktop / Keyboard
-		{"SPU", 0xff0c, 0x03},   // the motion devices
+		{"SPU", 0xff00, 0x03},   // the accelerometer (DroidVMMotionHid.inc)
+		{"SPU", 0xff00, 0x09},   // the gyroscope
+		{"SPU", 0x0020, 0x008a}, // the device orientation
+		{"SPU", 0xff00, 0x0a},   // the compass
 		{"SPU", 0xff00, 0x04},   // the SPU light sensor (oneios-als-spu=1)
+		{"SPU", 0xff00, 0x08},   // the SPU proximity sensor (oneios-prox=1)
+		{"SPU", 0x0020, 0x0031}, // the SPU barometer (oneios-baro=1)
 	};
 	uint32_t driverkit = 0;
 	PE_parse_boot_argn("oneios-hid-driverkit", &driverkit, sizeof(driverkit));
-	OSArray *drivers = driverkit ? nullptr : OSArray::withCapacity(4);
+	OSArray *drivers = driverkit ? nullptr : OSArray::withCapacity(9);
 	if (!drivers) {
 		IOLog("oneios-hid: no personalities added: the collection's own order (DriverKit first) decides the event driver\n");
 		return;
@@ -842,7 +955,8 @@ oneios_hid_register(void)
 		}
 		linked = linked && head->superClassLink == bound;
 	}
-	if (!linked || OSMetaClass::postModLoad(module)) {
+	const OSReturn postStatus = OSMetaClass::postModLoad(module); // always: ends the class-loading lock preModLoad took
+	if (!linked || postStatus != kOSReturnSuccess) {
 		oneios_hid_stage = 0x82;
 		IOLog("oneios-hid: the classes did not register below IOHIDDevice (%p)\n", bound);
 		return false;
@@ -901,11 +1015,14 @@ oneios_hid_input_start(void)
 	PE_parse_boot_argn("oneios-hid", &enabled, sizeof(enabled));
 	PE_parse_boot_argn("oneios-hid-log", &oneios_hid_log, sizeof(oneios_hid_log));
 	PE_parse_boot_argn("oneios-hid-buttons-builtin", &oneios_hid_buttons_builtin, sizeof(oneios_hid_buttons_builtin));
+	PE_parse_boot_argn("oneios-hid-lock-key-delay", &oneios_hid_lock_key_delay, sizeof(oneios_hid_lock_key_delay));
 	PE_parse_boot_argn("oneios-hid-queue-kib", &oneios_hid_queue_kib, sizeof(oneios_hid_queue_kib));
 	PE_parse_boot_argn("oneios-pen", &oneios_pen, sizeof(oneios_pen));
 	PE_parse_boot_argn("oneios-motion", &oneios_motion, sizeof(oneios_motion));
 	oneios_motion &= 0xf;
 	PE_parse_boot_argn("oneios-als-spu", &oneios_als_spu, sizeof(oneios_als_spu));
+	PE_parse_boot_argn("oneios-prox", &oneios_prox, sizeof(oneios_prox));
+	PE_parse_boot_argn("oneios-baro", &oneios_baro, sizeof(oneios_baro));
 	if (!enabled || oneios_hid_stage) {
 		return;
 	}

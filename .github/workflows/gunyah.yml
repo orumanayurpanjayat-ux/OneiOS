@@ -1,0 +1,114 @@
+# The Galaxy S25 Gunyah runtime (by Cris; docs/gunyah.md sections 5 and 9).
+#   overlay: kernel/build-native-vm.sh --overlay-only: the pinned sources are fetched into a worktree, every patch of
+#            kernel/native-vm/gunyah applies there, and this checkout stays unchanged. No compile.
+#   build:   oneios-tool build gunyah (pins, patch folders, verified root, ADT, stage) and oneios-tool kernel gen
+#            gunyah-storage: their unit tests. crosvm, the firmware and the host modules need the NDK, edk2's tools and
+#            the DDK container, so CI does not build them.
+#   engine:  the switch's engine=gunyah preflight against a fake phone, shellcheck of the scripts, and the tests of the
+#            Gunyah runtime crate (oneios-gunyah) and the bridges it uses (onebridges).
+# No phone and no Apple files. The kernel compile and a phone boot stay manual (docs/gunyah.md).
+name: gunyah
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "kernel/native-vm/**"
+      - "kernel/build-native-vm.sh"
+      - "kernel/pins.sh"
+      - "kernel/fetch.sh"
+      - "kernel/device/patches/xnu-12377/**"
+      - "kernel/patches/armcpu/**"
+      - "runtime/gunyah/**"
+      - "runtime/bridges/**"
+      - "runtime/scripts/oneios_switch.sh"
+      - "runtime/scripts/oneios_gunyah.sh"
+      - "runtime/scripts/test-gunyah-engine.sh"
+      - "tools/oneios-tool/crates/oneios-tool/src/build_gunyah/**"
+      - "tools/oneios-tool/crates/oneios-tool/src/build_package.rs"
+      - "tools/oneios-tool/crates/oneios-kernel/src/build_gunyah_storage.rs"
+      - "profiles/host-galaxy-s25*"
+      - ".github/workflows/gunyah.yml"
+  push:
+    branches: [main]
+    paths:
+      - "kernel/native-vm/**"
+      - "kernel/build-native-vm.sh"
+      - "kernel/pins.sh"
+      - "kernel/fetch.sh"
+      - "kernel/device/patches/xnu-12377/**"
+      - "kernel/patches/armcpu/**"
+      - "runtime/gunyah/**"
+      - "runtime/bridges/**"
+      - "runtime/scripts/oneios_switch.sh"
+      - "runtime/scripts/oneios_gunyah.sh"
+      - "runtime/scripts/test-gunyah-engine.sh"
+      - "tools/oneios-tool/crates/oneios-tool/src/build_gunyah/**"
+      - "tools/oneios-tool/crates/oneios-tool/src/build_package.rs"
+      - "tools/oneios-tool/crates/oneios-kernel/src/build_gunyah_storage.rs"
+      - "profiles/host-galaxy-s25*"
+      - ".github/workflows/gunyah.yml"
+permissions:
+  contents: read
+concurrency:
+  group: gunyah-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  overlay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore executable bits
+        run: git grep -zIl -e '^#!' | xargs -0 -r chmod +x
+      - name: Apply the Gunyah overlay in a worktree
+        run: |
+          set -euo pipefail
+          git config --global user.email ci@example.invalid
+          git config --global user.name ci
+          KERNEL_OUT="$RUNNER_TEMP/native-vm" kernel/build-native-vm.sh --overlay-only 2>&1 | tee "$RUNNER_TEMP/overlay.log"
+      - name: The S25 profiles name the Gunyah default and option
+        run: |
+          set -euo pipefail
+          grep -qx 'vm_backend_default = "gunyah"' profiles/host-galaxy-s25-sm8750.toml
+          grep -qx 'gunyah = "default"' profiles/host-galaxy-s25-sm8750.toml
+          grep -qx 'vm_backend_default = "xnuhost"' profiles/host-galaxy-s25-ultra-sm8750.toml
+          grep -qx 'gunyah = "option_untested"' profiles/host-galaxy-s25-ultra-sm8750.toml
+          echo "profiles ok: Gunyah is the default on the Galaxy S25 only"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: gunyah-overlay-log
+          path: ${{ runner.temp }}/overlay.log
+          if-no-files-found: ignore
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: oneios-tool build gunyah tests
+        run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool build_gunyah
+      - name: oneios-tool kernel gen gunyah-storage tests
+        run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-kernel build_gunyah_storage
+      - name: The command line names every component
+        run: |
+          set -euo pipefail
+          cargo run --locked --quiet --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool -- build gunyah -h 2>&1 | tee "$RUNNER_TEMP/usage.txt"
+          for c in host crosvm edk2 host-mods hugepage loaders policies adt disk stage all; do
+            grep -q "$c" "$RUNNER_TEMP/usage.txt" || { echo "build gunyah -h does not name $c"; exit 1; }
+          done
+  engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore executable bits
+        run: git grep -zIl -e '^#!' | xargs -0 -r chmod +x
+      - name: Shell checks
+        run: |
+          set -euo pipefail
+          bash -n kernel/build-native-vm.sh runtime/scripts/oneios_switch.sh runtime/scripts/oneios_gunyah.sh runtime/scripts/test-gunyah-engine.sh
+          shellcheck -S error kernel/build-native-vm.sh runtime/scripts/oneios_switch.sh runtime/scripts/oneios_gunyah.sh runtime/scripts/test-gunyah-engine.sh
+      - name: engine=gunyah in the switch preflight (fake phone)
+        run: sh runtime/scripts/test-gunyah-engine.sh
+      - name: Gunyah runtime and bridge tests
+        run: cargo test --locked --manifest-path runtime/Cargo.toml -p oneios-gunyah -p onebridges

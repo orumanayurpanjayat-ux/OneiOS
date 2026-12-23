@@ -4,15 +4,19 @@
 //! joined. One line a minute while anything moved, none while idle. A lasting line (2026-11-23): the session of 18:24
 //! that day joined, got its DHCP lease, and then said nothing at all about the traffic that did not load web pages.
 
+use super::frames::RxDrop;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 /// The counters (the frames thread, the guest's sends and the control thread add to them).
 #[derive(Default)]
 pub struct Traffic {
-    pub rx_frames: AtomicU64,    // frames given to the guest (a cut frame counts once per segment)
-    pub rx_bytes: AtomicU64,     // their bytes
-    pub rx_cut: AtomicU64,       // coalesced frames cut into segments (frames::segment)
-    pub rx_too_long: AtomicU64,  // longer than the link and not TCP: dropped
+    pub rx_frames: AtomicU64,  // frames given to the guest (a cut frame counts once per segment)
+    pub rx_bytes: AtomicU64,   // their bytes
+    pub rx_cut: AtomicU64,     // coalesced frames cut into segments (frames::segment, segment_udp)
+    pub rx_udp_cut: AtomicU64, // of those, UDP frames cut into datagrams (GSO type UDP_L4, frames::segment_udp)
+    /// not handed on, by kind (frames::RxDrop: a coalesced frame not cut, or a frame longer than the link and not
+    /// TCP: UDP, other IP, not IP)
+    pub rx_drops: [AtomicU64; RxDrop::COUNT],
     pub rx_ring_full: AtomicU64, // dropped: the guest's receive ring stayed full (devices::virtio_net's wait)
     pub rx_errors: AtomicU64,    // recv on the AF_PACKET socket failed (not EAGAIN or EINTR)
     pub rx_last_errno: AtomicI32,
@@ -37,7 +41,8 @@ pub struct Counts {
     pub rx_frames: u64,
     pub rx_bytes: u64,
     pub rx_cut: u64,
-    pub rx_too_long: u64,
+    pub rx_udp_cut: u64,
+    pub rx_drops: [u64; RxDrop::COUNT],
     pub rx_ring_full: u64,
     pub rx_errors: u64,
     pub rx_last_errno: i32,
@@ -62,7 +67,8 @@ impl Traffic {
             rx_frames: l(&self.rx_frames),
             rx_bytes: l(&self.rx_bytes),
             rx_cut: l(&self.rx_cut),
-            rx_too_long: l(&self.rx_too_long),
+            rx_udp_cut: l(&self.rx_udp_cut),
+            rx_drops: std::array::from_fn(|k| l(&self.rx_drops[k])),
             rx_ring_full: l(&self.rx_ring_full),
             rx_errors: l(&self.rx_errors),
             rx_last_errno: self.rx_last_errno.load(Ordering::Relaxed),
@@ -100,11 +106,10 @@ fn size(bytes: u64) -> String {
 pub fn line(span_s: u64, before: &Counts, now: &Counts, ring: (u64, u64), sent_longest_us: u64) -> Option<String> {
     let d = |a: u64, b: u64| b.wrapping_sub(a);
     let (rx, tx) = (d(before.rx_frames, now.rx_frames), d(before.tx_frames, now.tx_frames));
-    let drops = [
-        (d(before.rx_ring_full, now.rx_ring_full), "the guest's ring full"),
-        (d(before.rx_too_long, now.rx_too_long), "too long"),
-        (d(before.rx_errors, now.rx_errors), "receive errors"),
-    ];
+    // the ring, then what could not be handed on by kind (frames::RxDrop), then the receive errors
+    let mut drops = vec![(d(before.rx_ring_full, now.rx_ring_full), "the guest's ring full")];
+    drops.extend(RxDrop::ALL.iter().map(|k| (d(before.rx_drops[*k as usize], now.rx_drops[*k as usize]), k.name())));
+    drops.push((d(before.rx_errors, now.rx_errors), "receive errors"));
     let wait_dropped = format!("dropped after a {} ms wait", super::uplink::WAIT_MS);
     let held_full = format!("dropped with {} waiting", super::uplink::HELD_MAX);
     let tx_drops = [
@@ -140,11 +145,15 @@ pub fn line(span_s: u64, before: &Counts, now: &Counts, ring: (u64, u64), sent_l
         }
     };
     let mut out = format!(
-        "wifi: {span_s} s: to iOS {rx} frames ({}, {} cut from coalesced), from iOS {tx} frames ({}); dropped to iOS: {}; \
+        "wifi: {span_s} s: to iOS {rx} frames ({}, {} cut from coalesced{}), from iOS {tx} frames ({}); dropped to iOS: {}; \
          from iOS: {}; ring full and waited {} (longest wait that got a buffer {} us); send buffer full and waited \
          {waited} ({wait_sent} sent, longest wait that sent {sent_longest_us} us)",
         size(d(before.rx_bytes, now.rx_bytes)),
         d(before.rx_cut, now.rx_cut),
+        match d(before.rx_udp_cut, now.rx_udp_cut) {
+            0 => String::new(),
+            n => format!(", {n} of them UDP"),
+        },
         size(d(before.tx_bytes, now.tx_bytes)),
         list(&drops, now.rx_last_errno, "receive errors"),
         list(&tx_drops, now.tx_last_errno, "send failed"),
@@ -225,5 +234,34 @@ mod tests {
         let later = t.read();
         Traffic::add(&t.tx_waited, 1);
         assert!(line(60, &later, &t.read(), (0, 0), 0).is_some());
+    }
+
+    // The drops to iOS by kind (frames::RxDrop): a coalesced UDP frame not cut is told from a too-long one; the UDP
+    // frames cut into datagrams are said beside the cut count.
+    #[test]
+    fn drops_by_kind_and_udp_cut() {
+        let t = Traffic::default();
+        let zero = t.read();
+        Traffic::add(&t.rx_frames, 30);
+        Traffic::add(&t.rx_cut, 5);
+        Traffic::add(&t.rx_udp_cut, 4);
+        Traffic::add(&t.rx_drops[RxDrop::UdpGso as usize], 2);
+        Traffic::add(&t.rx_drops[RxDrop::Udp as usize], 1);
+        Traffic::add(&t.rx_drops[RxDrop::NotIp as usize], 3);
+        let now = t.read();
+        let l = line(60, &zero, &now, (0, 0), 0).unwrap();
+        assert!(l.starts_with("wifi: 60 s: to iOS 30 frames (0.0 KiB, 5 cut from coalesced, 4 of them UDP), "), "{l}");
+        assert!(
+            l.contains("dropped to iOS: 2 UDP aggregated not cut, 1 too long UDP, 3 too long not IP; from iOS: none;"),
+            "{l}"
+        );
+        // drops alone are a line; a kind that did not move is not named
+        Traffic::add(&t.rx_drops[RxDrop::OtherGso as usize], 1);
+        let l = line(60, &now, &t.read(), (0, 0), 0).unwrap();
+        assert!(
+            l.contains("(0.0 KiB, 0 cut from coalesced), ")
+                && l.contains("dropped to iOS: 1 other aggregated not cut;"),
+            "{l}"
+        );
     }
 }

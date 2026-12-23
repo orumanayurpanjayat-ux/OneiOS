@@ -1,0 +1,19 @@
+diff --git a/kernel/patches/oneios-hosted/gpu/OneiOSAdreno.cpp b/kernel/patches/oneios-hosted/gpu/OneiOSAdreno.cpp
+--- a/kernel/patches/oneios-hosted/gpu/OneiOSAdreno.cpp
++++ b/kernel/patches/oneios-hosted/gpu/OneiOSAdreno.cpp
+@@ -945,6 +945,15 @@ extern "C" __attribute__((weak)) uint64_t oneios_clpc_frame_deadline(thread_t) {
+ extern "C" void oneios_gpu_hint(uint8_t *out)
+ {
++#if !defined(XNU_HOSTED) || !XNU_HOSTED
++    /* Native-EL1 Gunyah (crosvm + upstream virglrenderer): virgl_renderer_context_create_with_flags()
++     * rejects any non-zero bits outside VIRGL_RENDERER_CONTEXT_FLAG_CAPSET_ID_MASK (0xff) with EINVAL.
++     * Keep hint bytes zeroed on standard virtio-gpu hosts. */
++    out[0] = 0;
++    out[1] = 0;
++    out[2] = 0;
++    return;
++#endif
+     enum { PolicyDarwinBG = 0x21, PolicyRole = 0x2A, PolicyQoS = 0x35 };   // TASK_POLICY_DARWIN_BG, _ROLE, _QOS (policy_internal.h)
+     thread_t thread = current_thread();
+     int role = oneios_clpc_thread_role(thread);
+     if (role < 0 || role > 15) role = proc_get_effective_task_policy(current_task(), PolicyRole);

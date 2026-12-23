@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS contributors <akshaynexus@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 14:20:00 +0000
+Subject: [PATCH] Reset recorded submissions when a Vulkan device handle is reused
+
+The loader reuses device handles between validation runs. The recorder
+forgot the previous queues but retained the submitted timestamps, copy
+tails and ownership transfers. The end-stamp test then counted copies
+from unrelated devices, depending on the allocator. Start each device
+with empty submission histories. No change to the runtime.
+---
+diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+index ef4a027fa2aa55a5368e7f67df282adf3bfec712..aea94c20f2ab6c4957ea7b588f3b867cddd6380d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+@@ -764,6 +764,8 @@ pub(crate) unsafe fn recorded(
+     fresh.asked.insert(handle, asked);
+     fresh.gotten.remove(&handle);
+     fresh.submitted_on.remove(&handle);
++    fresh.submitted.remove(&handle);
++    fresh.handed_over.remove(&handle);
+     fresh.mapped.retain(|&(device, _), _| device != handle);
+     fresh.imported.retain(|&(device, _)| device != handle);
+     fresh.foreign.retain(|&(device, _)| device != handle);

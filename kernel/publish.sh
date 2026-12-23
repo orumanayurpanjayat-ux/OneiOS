@@ -48,11 +48,11 @@ EPOCH=$(git -C "$ROOT" log -1 --format=%ct)
 ARCHIVE=$OUT/$ID.tar.zst
 ( cd "$STAGE" && ls | LC_ALL=C sort > "$OUT/.members" )
 if tar --version 2>/dev/null | grep -q 'GNU tar'; then
-  tar -C "$STAGE" --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$EPOCH" -T "$OUT/.members" -cf - | zstd -q -19 -f -o "$ARCHIVE"
+  tar -C "$STAGE" --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$EPOCH" -T "$OUT/.members" -cf - | zstd -q -19 -T"${JOBS:-0}" -f -o "$ARCHIVE"
 else
   # macOS's bsdtar has no --mtime: the same ustar layout from oneios-tool (runtime/package.sh does the same)
   "$ONEIOS_TOOL" package archive "$STAGE" "$OUT/.members" "$EPOCH" "$OUT/.archive.tar"
-  zstd -q -19 -f "$OUT/.archive.tar" -o "$ARCHIVE"; rm -f "$OUT/.archive.tar"
+  zstd -q -19 -T"${JOBS:-0}" -f "$OUT/.archive.tar" -o "$ARCHIVE"; rm -f "$OUT/.archive.tar"
 fi
 rm -f "$OUT/.members"
 SHA=$( { sha256sum "$ARCHIVE" 2>/dev/null || shasum -a 256 "$ARCHIVE"; } | cut -d" " -f1)

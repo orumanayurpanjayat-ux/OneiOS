@@ -1,5 +1,6 @@
 # OneiOS build profile: iOS 16.5 (20F66), the iPhone X restore file (iPhone10,3 and iPhone10,6, D22AP, T8015), for
-# the Galaxy A56 (SM-A566, a56x, Exynos 1580): docs/a56.md.
+# the Galaxy A56 (SM-A566, a56x, Exynos 1580): docs/a56.md. The Galaxy A55 (SM-A556, a55x, s5e8845) makes the same set
+# from this same file (docs/a55.md): the host phone does not enter the image, so one profile serves both.
 #
 # The image set is iOS 16.5's own, all of it from this one restore file: the OS, SystemOS and AppOS images, their
 # trust caches and root hashes, and the Data seed made from this OS image's /private/var. Nothing of 24A446 is in it.

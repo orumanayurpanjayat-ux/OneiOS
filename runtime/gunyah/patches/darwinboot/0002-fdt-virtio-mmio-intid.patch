@@ -1,0 +1,129 @@
+From: OneOS <oneos@local>
+Subject: [PATCH] FdtAdt: propagate FDT GICv3 SPI interrupts as droidvm,intid on virtio-mmio nodes
+
+Parse each virtio,mmio node's 3-cell GICv3 `interrupts` property
+(<0 spi flags>) and publish `droidvm,intid` (UINT32 = 32 + spi) on the
+emitted /arm-io ADT node so XNU drivers (virtio-media, virtio-gpu,
+virtio-input, virtio-net, oneios-bridge) attach real GIC SPI interrupts
+via armcpu_spi_attach instead of falling back to busy timer polling.
+
+--- a/DarwinBootPkg/Driver/FdtAdt.c
++++ b/DarwinBootPkg/Driver/FdtAdt.c
+@@ -71,6 +71,7 @@ STATIC EFI_GUID  mFdtClientGuid = { 0xE11FACA0, 0x4710, 0x4C8E, { 0xA7, 0xA2, 0x
+ 
+ STATIC UINT32 U32 (CONST VOID *P) { return ReadUnaligned32 ((CONST UINT32 *)P); }
+ STATIC UINT64 U64 (CONST VOID *P) { return ReadUnaligned64 ((CONST UINT64 *)P); }
++STATIC UINT32 Be32 (CONST VOID *P) { return SwapBytes32 (ReadUnaligned32 ((CONST UINT32 *)P)); }
+ STATIC UINT64 Be64 (CONST VOID *P) { return SwapBytes64 (ReadUnaligned64 ((CONST UINT64 *)P)); }
+ 
+ //
+@@ -284,12 +285,13 @@ AdtAppend (VOID **Tree, UINTN *TreeSize, UINTN Parent, ADT_BUILDER *B)
+ STATIC
+ VOID
+ AddWindow (ADT_BUILDER *B, CONST CHAR8 *Name, CONST CHAR8 *Compatible, UINT64 Base, UINT64 Size, BOOLEAN Coherent,
+-           CONST CHAR8 *PoolName, CONST UINT64 *Pool)
++           UINT32 IntId, CONST CHAR8 *PoolName, CONST UINT64 *Pool)
+ {
+   BeginNode (B, Name);
+   AddString (B, "compatible", Compatible);
+   AddPair (B, "reg", Base - ARMIO_BASE, Size);
+   if (Coherent) { AddProperty (B, "dma-coherent", "", 0); }
++  if (IntId >= 32) { AddProperty (B, "droidvm,intid", &IntId, sizeof (IntId)); }
+   if ((PoolName != NULL) && (Pool[1] != 0)) { AddPair (B, PoolName, Pool[0], Pool[1]); }
+ }
+ 
+@@ -384,6 +386,7 @@ typedef struct {
+   UINT64  Base;
+   UINT64  Size;
+   UINT32  Device;
++  UINT32  IntId;
+   BOOLEAN ReadOnly;
+ } WINDOW;
+ 
+@@ -403,6 +406,8 @@ FindWindows (DB_FDT_CLIENT *Fdt, WINDOW *Windows)
+   UINTN      Count;
+   UINTN      Index;
+   UINTN      Sorted;
++  CONST VOID *Irq;
++  UINT32     IrqLen;
+   WINDOW     Window;
+   EFI_STATUS Status;
+ 
+@@ -412,6 +417,10 @@ FindWindows (DB_FDT_CLIENT *Fdt, WINDOW *Windows)
+     ZeroMem (&Window, sizeof (Window));
+     if (!FdtReg (Fdt, Node, &Window.Base, &Window.Size) || (Window.Size < 0x100) || (Window.Base < ARMIO_BASE) ||
+         (Window.Base > ARMIO_END - Window.Size)) { continue; }
++    if (!EFI_ERROR (Fdt->GetNodeProperty (Fdt, Node, "interrupts", &Irq, &IrqLen)) &&
++        (IrqLen >= 12) && (Be32 (Irq) == 0)) {
++      Window.IntId = 32 + Be32 ((CONST UINT8 *)Irq + 4);
++    }
+     if ((Mmio32 (Window.Base) == VIRTIO_MAGIC) && (Mmio32 (Window.Base + 4) == 2)) {
+       Window.Device = Mmio32 (Window.Base + 8);
+       if (Window.Device == 2) {
+@@ -507,56 +516,56 @@ FillDevices (DB_FDT_CLIENT *Fdt, VOID **Tree, UINTN *TreeSize)
+   for (Index = 0; Index < Count; Index++) {
+     if ((Windows[Index].Device != 2) || !Windows[Index].ReadOnly) { continue; }
+     AsciiSPrint (Name, sizeof (Name), "virtio-mmio-%u", (UINT32)Disks++);
+-    AddWindow (&B, Name, "virtio,mmio", Windows[Index].Base, Windows[Index].Size, TRUE, NULL, NULL);
++    AddWindow (&B, Name, "virtio,mmio", Windows[Index].Base, Windows[Index].Size, TRUE, Windows[Index].IntId, NULL, NULL);
+   }
+   Store = FALSE;
+   for (Index = 0; (Index < Count) && !Store; Index++) {
+     if ((Windows[Index].Device != 2) || Windows[Index].ReadOnly) { continue; }
+-    AddWindow (&B, "data-store", "droidvm,data-store", Windows[Index].Base, Windows[Index].Size, TRUE, NULL, NULL);
++    AddWindow (&B, "data-store", "droidvm,data-store", Windows[Index].Base, Windows[Index].Size, TRUE, Windows[Index].IntId, NULL, NULL);
+     Store = TRUE;
+   }
+   Inputs = 0;
+   for (Index = 0; Index < Count; Index++) {
+     if (Windows[Index].Device != 18) { continue; }
+     AsciiSPrint (Name, sizeof (Name), "input-%u", (UINT32)Inputs++);
+-    AddWindow (&B, Name, "droidvm,virtio-input", Windows[Index].Base, Windows[Index].Size, TRUE, NULL, NULL);
++    AddWindow (&B, Name, "droidvm,virtio-input", Windows[Index].Base, Windows[Index].Size, TRUE, Windows[Index].IntId, NULL, NULL);
+   }
+   Net = Gpu = Sound = Bridge = FALSE;
+   for (Index = 0; Index < Count; Index++) {
+     if ((Windows[Index].Device == 1) && !Net) {
+-      AddWindow (&B, "net", "droidvm,net", Windows[Index].Base, Windows[Index].Size, TRUE, NULL, NULL);
++      AddWindow (&B, "net", "droidvm,net", Windows[Index].Base, Windows[Index].Size, TRUE, Windows[Index].IntId, NULL, NULL);
+       Net = TRUE;
+     }
+   }
+   for (Index = 0; Index < Count; Index++) {
+     if ((Windows[Index].Device == 16) && !Gpu) {
+-      AddWindow (&B, "virtio-gpu", "droidvm,virtio-gpu", Windows[Index].Base, Windows[Index].Size, TRUE, "drm-host-pool", DrmPool);
++      AddWindow (&B, "virtio-gpu", "droidvm,virtio-gpu", Windows[Index].Base, Windows[Index].Size, TRUE, Windows[Index].IntId, "drm-host-pool", DrmPool);
+       Gpu = TRUE;
+     }
+   }
+   for (Index = 0; Index < Count; Index++) {
+     if ((Windows[Index].Device == 25) && !Sound) {
+-      AddWindow (&B, "virtio-snd", "droidvm,virtio-snd", Windows[Index].Base, Windows[Index].Size, TRUE, NULL, NULL);
++      AddWindow (&B, "virtio-snd", "droidvm,virtio-snd", Windows[Index].Base, Windows[Index].Size, TRUE, Windows[Index].IntId, NULL, NULL);
+       Sound = TRUE;
+     }
+   }
+   for (Index = 0; Index < Count; Index++) {
+     if ((Windows[Index].Device == 0x4f42) && !Bridge) {
+-      AddWindow (&B, "bridge", "oneios,bridge", Windows[Index].Base, Windows[Index].Size, TRUE, NULL, NULL);
++      AddWindow (&B, "bridge", "oneios,bridge", Windows[Index].Base, Windows[Index].Size, TRUE, Windows[Index].IntId, NULL, NULL);
+       Bridge = TRUE;
+     }
+   }
+   Media = 0;
+   for (Index = 0; Index < Count; Index++) {
+     if (Windows[Index].Device != 48) { continue; }
+     AsciiSPrint (Name, sizeof (Name), "virtio-media-%u", (UINT32)Media++);
+-    AddWindow (&B, Name, "droidvm,virtio-media", Windows[Index].Base, Windows[Index].Size, TRUE, "media-host-pool", MediaPool);
++    AddWindow (&B, Name, "droidvm,virtio-media", Windows[Index].Base, Windows[Index].Size, TRUE, Windows[Index].IntId, "media-host-pool", MediaPool);
+   }
+   if ((Battery[1] != 0) && (Battery[0] >= ARMIO_BASE) && (Battery[0] <= ARMIO_END - Battery[1])) {
+-    AddWindow (&B, "battery", "google,goldfish-battery", Battery[0], Battery[1], FALSE, NULL, NULL);
++    AddWindow (&B, "battery", "google,goldfish-battery", Battery[0], Battery[1], FALSE, 0, NULL, NULL);
+   }
+   if ((Cpufreq[1] != 0) && (Cpufreq[0] >= ARMIO_BASE) && (Cpufreq[0] <= ARMIO_END - Cpufreq[1])) {
+-    AddWindow (&B, "cpufreq", "qemu,virtual-cpufreq", Cpufreq[0], Cpufreq[1], FALSE, NULL, NULL);
++    AddWindow (&B, "cpufreq", "qemu,virtual-cpufreq", Cpufreq[0], Cpufreq[1], FALSE, 0, NULL, NULL);
+   }
+   Status = AdtAppend (Tree, TreeSize, ArmIo, &B);
+   FreePool (B.Data);

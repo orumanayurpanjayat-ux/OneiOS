@@ -86,10 +86,18 @@ pub fn run(args: Args) -> Result<()> {
     let wanted = wanted(&fixture)?;
     let mut found: Vec<(Key, Vec<u64>)> = find(&kernel, &wanted)?.into_iter().collect();
     found.sort_by(|a, b| a.1.cmp(&b.1));
-    let kept: Vec<Value> = reviewed.get("functions").and_then(Value::as_list).unwrap_or(&[]).iter().filter(|r| !truthy(r.get("ported"))).cloned().collect();
+    let kept: Vec<Value> = reviewed
+        .get("functions")
+        .and_then(Value::as_list)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|r| !truthy(r.get("ported")))
+        .cloned()
+        .collect();
     let by_hand: HashSet<&str> = kept.iter().map(|r| text(r, "original")).collect::<Result<_>>()?;
     let ipad = text(field(&fixture, "inputs")?, "kernelcache_sha256")?;
-    let fixture_name = std::path::Path::new(&args.fixture).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let fixture_name =
+        std::path::Path::new(&args.fixture).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let (mut ported, mut ambiguous) = (Vec::new(), 0);
     for (key, addresses) in &found {
         if addresses.len() != 1 {
@@ -124,7 +132,8 @@ pub fn run(args: Args) -> Result<()> {
     }
     let count = ported.len();
     reviewed.set("functions", kept.into_iter().chain(ported).collect::<Vec<Value>>());
-    std::fs::write(&args.reviewed, json::dumps(&reviewed, Some(1), false) + "\n").with_context(|| args.reviewed.clone())?;
+    std::fs::write(&args.reviewed, json::dumps(&reviewed, Some(1), false) + "\n")
+        .with_context(|| args.reviewed.clone())?;
     println!("port-fixture: {count} of {} reviewed functions carried over ({ambiguous} with more than one identical function here, left out)", wanted.len());
     Ok(())
 }

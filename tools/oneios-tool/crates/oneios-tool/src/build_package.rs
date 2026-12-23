@@ -1,0 +1,1615 @@
+//! Assemble the release runtime without routing repo-owned orchestration through a shell.
+//!
+//! `oneios_package` remains the single implementation of the Apple-file rules, manifest and
+//! ustar writer. This module builds or collects the inputs, checks the staged Android binaries,
+//! and writes the reproducible zstd release assets.
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use oneios_common::job;
+use oneios_package::pack;
+use serde_json::Value;
+
+const NDK_REVISION: &str = "28.2.13676358";
+const TARGET: &str = "aarch64-linux-android";
+const IOSPLUS10_PIN: &str = "146e889430bab755329dde7104cc0fa002f44bfb";
+const ENT_NB: &str = "NativeAdrenoMetal";
+const USAGE: &str = "usage: oneios-tool build package [--with-gunyah] [--with-ikernel] [all] VERSION\n       oneios-tool build package runtime [--with-gunyah] [--with-ikernel] STAGE\n       oneios-tool build package phone-tool VERSION STAGE\n       oneios-tool build package catalogs STAGE";
+
+type Result<T> = std::result::Result<T, Failure>;
+
+#[derive(Debug)]
+struct Failure {
+    message: String,
+    code: i32,
+}
+
+impl Failure {
+    fn new(message: impl Into<String>) -> Self {
+        Self { message: message.into(), code: 1 }
+    }
+
+    fn refused(message: impl Into<String>) -> Self {
+        Self { message: message.into(), code: 3 }
+    }
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Self {
+        Self::new(error.to_string())
+    }
+}
+
+fn fail<T>(message: impl Into<String>) -> Result<T> {
+    Err(Failure::new(message))
+}
+
+fn setting(name: &str) -> Option<OsString> {
+    env::var_os(name).filter(|value| !value.is_empty())
+}
+
+fn path_setting(name: &str) -> Option<PathBuf> {
+    setting(name).map(PathBuf::from)
+}
+
+fn enabled(name: &str) -> bool {
+    setting(name).as_deref() == Some(OsStr::new("1"))
+}
+
+fn jobs() -> usize {
+    if job::jobs_given() {
+        job::jobs()
+    } else {
+        std::env::var("JOBS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+    }
+}
+
+fn executable(path: &Path) -> bool {
+    path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+fn mode(path: &Path, bits: u32) -> Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(bits))?;
+    Ok(())
+}
+
+fn tool() -> Result<PathBuf> {
+    env::current_exe().map_err(|error| Failure::new(format!("current oneios-tool: {error}")))
+}
+
+fn checked(command: &mut Command, what: &str) -> Result<()> {
+    let status = command.status().map_err(|error| {
+        Failure::new(format!("{what}: could not start {}: {error}", command.get_program().to_string_lossy()))
+    })?;
+    if status.success() {
+        Ok(())
+    } else {
+        fail(format!("{what}: {status}"))
+    }
+}
+
+fn output(command: &mut Command, what: &str) -> Result<Output> {
+    let output = command.output().map_err(|error| {
+        Failure::new(format!("{what}: could not start {}: {error}", command.get_program().to_string_lossy()))
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return fail(format!(
+            "{what}: {}{}",
+            output.status,
+            if stderr.trim().is_empty() { String::new() } else { format!(": {}", stderr.trim()) }
+        ));
+    }
+    Ok(output)
+}
+
+fn stdout(command: &mut Command, what: &str) -> Result<String> {
+    let output = output(command, what)?;
+    String::from_utf8(output.stdout).map_err(|_| Failure::new(format!("{what}: output is not UTF-8")))
+}
+
+fn require_program(name: &str) -> Result<()> {
+    let path = setting("PATH").unwrap_or_default();
+    if env::split_paths(&path).any(|dir| executable(&dir.join(name))) {
+        Ok(())
+    } else {
+        fail(format!("missing host tool {name}"))
+    }
+}
+
+fn valid_version(version: &str) -> bool {
+    let (core, suffix) = version.split_once('-').map_or((version, None), |(a, b)| (a, Some(b)));
+    let numbers: Vec<_> = core.split('.').collect();
+    let core_ok =
+        numbers.len() == 3 && numbers.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    let suffix_ok = suffix.is_none_or(|s| {
+        let mut bytes = s.bytes();
+        bytes.next().is_some_and(|b| b.is_ascii_alphanumeric()) && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'.')
+    });
+    core_ok && suffix_ok
+}
+
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Ndk {
+    root: PathBuf,
+    bin: PathBuf,
+}
+
+fn ndk() -> Result<Ndk> {
+    let home = path_setting("HOME");
+    let sdk_default = home
+        .as_ref()
+        .map(|home| home.join(if cfg!(target_os = "macos") { "Library/Android/sdk" } else { "Android/Sdk" }));
+    let root = path_setting("ANDROID_NDK_ROOT")
+        .or_else(|| path_setting("NDK"))
+        .or_else(|| path_setting("ANDROID_SDK_ROOT").map(|sdk| sdk.join("ndk").join(NDK_REVISION)))
+        .or_else(|| sdk_default.map(|sdk| sdk.join("ndk").join(NDK_REVISION)))
+        .ok_or_else(|| Failure::new("set ANDROID_NDK_ROOT to the pinned Android NDK"))?;
+    let properties = root.join("source.properties");
+    let found = fs::read_to_string(&properties).unwrap_or_default().lines().find_map(|line| {
+        line.strip_prefix("Pkg.Revision")
+            .and_then(|rest| rest.split_once('=').map(|(_, value)| value.trim().to_owned()))
+    });
+    if found.as_deref() != Some(NDK_REVISION) {
+        return fail(format!(
+            "NDK {NDK_REVISION} needed at {} (found '{}')",
+            root.display(),
+            found.as_deref().unwrap_or("none")
+        ));
+    }
+    let prebuilt = root.join("toolchains/llvm/prebuilt");
+    let mut bins: Vec<PathBuf> = fs::read_dir(&prebuilt)
+        .map_err(|error| Failure::new(format!("{}: {error}", prebuilt.display())))?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path().join("bin"))
+        .filter(|path| executable(&path.join("llvm-strip")))
+        .collect();
+    bins.sort();
+    let bin = bins.pop().ok_or_else(|| Failure::new(format!("no LLVM tools under {prebuilt:?}")))?;
+    let clang = bin.join("aarch64-linux-android30-clang");
+    if !executable(&clang) {
+        return fail(format!("no {}", clang.display()));
+    }
+    Ok(Ndk { root, bin })
+}
+
+fn copy_file(source: &Path, dest: &Path) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(source, dest)
+        .map_err(|error| Failure::new(format!("copy {} to {}: {error}", source.display(), dest.display())))?;
+    let permissions = fs::metadata(source)?.permissions();
+    fs::set_permissions(dest, permissions)?;
+    Ok(())
+}
+
+fn copy_tree(source: &Path, dest: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(source)?;
+    if meta.file_type().is_symlink() {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let target = fs::read_link(source)?;
+        symlink(target, dest)?;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(dest)?;
+        let mut entries: Vec<_> = fs::read_dir(source)?.collect::<std::result::Result<_, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            copy_tree(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+    } else if meta.is_file() {
+        copy_file(source, dest)?;
+    } else {
+        return fail(format!("{}: not a regular file, directory or symbolic link", source.display()));
+    }
+    Ok(())
+}
+
+fn copy_tree_contents(source: &Path, dest: &Path) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(source)
+        .map_err(|error| Failure::new(format!("{}: {error}", source.display())))?
+        .collect::<std::result::Result<_, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        copy_tree(&entry.path(), &dest.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+fn runtime_stage(root: &Path, stage: &Path, with_gunyah: bool, with_ikernel: bool, workers: usize) -> Result<bool> {
+    job::step("Android runtime");
+    if let Some(source) = path_setting("ONEIOS_HOSTED_RUNTIME_STAGE") {
+        if !executable(&source.join("bin/xnuhost")) {
+            return fail("ONEIOS_HOSTED_RUNTIME_STAGE needs executable bin/xnuhost");
+        }
+        println!("package: use prebuilt Hosted XNU stage");
+        copy_tree_contents(&source, stage)?;
+        if with_ikernel {
+            let ikernel = path_setting("IKERNEL_DIR")
+                .ok_or_else(|| Failure::new("prebuilt Hosted XNU with --with-ikernel also requires IKERNEL_DIR"))?;
+            crate::build_ikernel::stage_runtime_from_dir(root, &ikernel, stage).map_err(Failure::new)?;
+        }
+        return Ok(false);
+    }
+    let tool = tool()?;
+    if root.join("runtime/build.sh").is_file() || root.join("runtime/Cargo.toml").is_file() {
+        println!("package: build runtime");
+        let mut command = Command::new(tool);
+        command.args(["build", "--progress", "off", "runtime"]);
+        command.env("JOBS", workers.max(1).to_string());
+        if with_gunyah && setting("GUNYAH_BIN").is_none() && root.join("runtime/gunyah/Cargo.toml").is_file() {
+            command.arg("--with-gunyah");
+        }
+        if with_ikernel {
+            command.arg("--with-ikernel");
+        }
+        command.arg(stage).env("ONEIOS_ROOT", root).env("SOURCE_DATE_EPOCH", source_epoch(root)?);
+        if let Some(ndk) = path_setting("NDK") {
+            command.env("NDK", ndk);
+        }
+        checked(&mut command, "runtime build")?;
+        if !stage.join("bin/xnuhost").is_file() {
+            return fail("runtime build left no bin/xnuhost");
+        }
+        Ok(false)
+    } else {
+        if with_ikernel {
+            return fail("--with-ikernel requires the runtime builder");
+        }
+        println!("package: no runtime builder yet: placeholder xnuhost");
+        let ndk = ndk()?;
+        fs::create_dir_all(stage.join("bin"))?;
+        let api = setting("ANDROID_API").unwrap_or_else(|| OsString::from("35"));
+        let clang = ndk.bin.join(format!("aarch64-linux-android{}-clang", api.to_string_lossy()));
+        if !executable(&clang) {
+            return fail(format!("no {}", clang.display()));
+        }
+        checked(
+            Command::new("rustc")
+                .args([
+                    "--edition",
+                    "2021",
+                    "--target",
+                    TARGET,
+                    "-C",
+                    "opt-level=s",
+                    "-C",
+                    "panic=abort",
+                    "-C",
+                    "relocation-model=static",
+                    "-C",
+                ])
+                .arg(format!("linker={}", clang.display()))
+                .args([
+                    "-C",
+                    "link-arg=-nostdlib",
+                    "-C",
+                    "link-arg=-static",
+                    "-C",
+                    "link-arg=-Wl,-e,_start",
+                    "-C",
+                    "link-arg=-Wl,--build-id=none",
+                    "-C",
+                    "strip=symbols",
+                    "-A",
+                    "linker_messages",
+                    "-o",
+                ])
+                .arg(stage.join("bin/xnuhost"))
+                .arg(root.join("runtime/package/placeholder-xnuhost.rs")),
+            "placeholder xnuhost",
+        )?;
+        Ok(true)
+    }
+}
+
+fn phone_tool(root: &Path, stage: &Path, version: &str, ndk: &Ndk, workers: usize) -> Result<()> {
+    job::step("phone oneios-tool");
+    let source = if let Some(source) = path_setting("ONEIOS_TOOL_ANDROID") {
+        if !source.is_file() {
+            return fail(format!("ONEIOS_TOOL_ANDROID={} is not a file", source.display()));
+        }
+        source
+    } else {
+        println!("package: oneios-tool for {TARGET} (cargo build --release --target {TARGET})");
+        let cargo = setting("HOME")
+            .map(PathBuf::from)
+            .map(|home| home.join(".cargo/bin/cargo"))
+            .filter(|path| executable(path))
+            .unwrap_or_else(|| PathBuf::from("cargo"));
+        let clang = ndk.bin.join("aarch64-linux-android30-clang");
+        let mut command = Command::new(&cargo);
+        command
+            .env("ONEIOS_VERSION", version)
+            .env("SOURCE_DATE_EPOCH", source_epoch(root)?)
+            .env("CC_aarch64_linux_android", &clang)
+            .env("AR_aarch64_linux_android", ndk.bin.join("llvm-ar"))
+            .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &clang)
+            .args(["build", "--release", "--locked", "--target", TARGET, "--jobs"])
+            .arg(workers.max(1).to_string())
+            .args(["-p", "oneios-tool", "--manifest-path"])
+            .arg(root.join("tools/oneios-tool/Cargo.toml"));
+        checked(&mut command, "oneios-tool Android build")
+            .map_err(|error| Failure::new(format!("{} (rustup target add {TARGET}?)", error.message)))?;
+        let target = path_setting("CARGO_TARGET_DIR").unwrap_or_else(|| root.join("tools/oneios-tool/target"));
+        let target = std::path::absolute(target)?;
+        let binary = target.join(TARGET).join("release/oneios-tool");
+        if !binary.is_file() {
+            return fail(format!("no {} after the build", binary.display()));
+        }
+        binary
+    };
+    fs::create_dir_all(stage.join("bin"))?;
+    let dest = stage.join("bin/oneios-tool");
+    checked(
+        Command::new(ndk.bin.join("llvm-strip")).args(["--strip-all", "-o"]).arg(&dest).arg(&source),
+        "strip phone oneios-tool",
+    )?;
+    let headers = stdout(
+        Command::new(ndk.bin.join("llvm-readelf")).args(["-h", "-l", "-S"]).arg(&dest),
+        "read phone oneios-tool",
+    )?;
+    if !headers.lines().any(|line| line.contains("Type:") && line.split_whitespace().any(|word| word == "DYN")) {
+        return fail("bin/oneios-tool is not a position-independent arm64 executable");
+    }
+    if !headers.contains("/system/bin/linker64") {
+        return fail("bin/oneios-tool does not name /system/bin/linker64");
+    }
+    for section in [
+        ".symtab",
+        ".debug_info",
+        ".debug_line",
+        ".debug_abbrev",
+        ".debug_str",
+        ".debug_ranges",
+        ".debug_rnglists",
+        ".debug_loclists",
+        ".debug_aranges",
+    ] {
+        if headers.lines().any(|line| line.split_whitespace().any(|word| word == section)) {
+            return fail("bin/oneios-tool still has a symbol table or debug sections");
+        }
+    }
+    mode(&dest, 0o755)?;
+    Ok(())
+}
+
+fn catalogs(root: &Path, stage: &Path) -> Result<()> {
+    job::step("runtime catalogs");
+    let tool = tool()?;
+    let lib = stage.join("lib");
+    let profiles = lib.join("profiles");
+    fs::create_dir_all(&profiles)?;
+    let mut entries: Vec<_> = fs::read_dir(root.join("profiles"))?.collect::<std::result::Result<_, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        if entry.path().extension() == Some(OsStr::new("toml")) {
+            let name = name.to_string_lossy().replace(',', "-");
+            let dest = profiles.join(name);
+            copy_file(&entry.path(), &dest)?;
+            mode(&dest, 0o644)?;
+        }
+    }
+    let switches = lib.join("switches.json");
+    let data = output(Command::new(&tool).args(["switches", "--json"]), "oneios-tool switches --json")?;
+    fs::write(&switches, data.stdout)?;
+    output(Command::new(&tool).args(["switches", "--json", "--runtime"]).arg(stage), "read back lib/switches.json")?;
+    mode(&switches, 0o644)?;
+    let devices = lib.join("devices.json");
+    let data = output(Command::new(&tool).args(["devices", "--json"]), "oneios-tool devices --json")?;
+    fs::write(&devices, data.stdout)?;
+    mode(&devices, 0o644)?;
+    let checks = lib.join("checks.json");
+    let data = output(Command::new(&tool).args(["checks", "--json"]), "oneios-tool checks --json")?;
+    fs::write(&checks, data.stdout)?;
+    mode(&checks, 0o644)?;
+    for build in oneios_phone::kb::BUILDS {
+        let kb_dir = lib.join("kb").join(build);
+        oneios_phone::kb::stage_to(root, &kb_dir, build)
+            .map_err(|error| Failure::new(format!("stage lib/kb/{build}: {error:#}")))?;
+        for relative in walk_files(&kb_dir)? {
+            mode(&kb_dir.join(relative), 0o644)?;
+        }
+    }
+    Ok(())
+}
+
+fn scripts(root: &Path, stage: &Path) -> Result<()> {
+    let source = root.join("runtime/scripts");
+    if source.is_dir() && fs::read_dir(&source)?.next().is_some() {
+        copy_tree_contents(&source, &stage.join("scripts"))?;
+        for relative in walk_files(&stage.join("scripts"))? {
+            let path = stage.join("scripts").join(&relative);
+            let script = fs::read(&path)?.starts_with(b"#!");
+            mode(&path, if script { 0o755 } else { 0o644 })?;
+        }
+    }
+    Ok(())
+}
+
+fn walk_files(root: &Path) -> Result<Vec<String>> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
+        let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<std::result::Result<_, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                walk(base, &path, out)?;
+            } else {
+                let relative = path.strip_prefix(base).map_err(|error| Failure::new(error.to_string()))?;
+                out.push(
+                    relative
+                        .to_str()
+                        .ok_or_else(|| Failure::new(format!("{}: path is not UTF-8", relative.display())))?
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    if root.exists() {
+        walk(root, root, &mut out)?;
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn read_json(path: &Path) -> Result<Value> {
+    let data = fs::read(path).map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
+    serde_json::from_slice(&data).map_err(|error| Failure::new(format!("{}: {error}", path.display())))
+}
+
+fn json_string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn build_id(record: &Path) -> Result<String> {
+    let json = read_json(record)?;
+    Ok(json_string(&json, "build_id").unwrap_or_default().to_owned())
+}
+
+fn kernel(root: &Path, stage: &Path) -> Result<bool> {
+    job::step("kernels");
+    let dir = path_setting("KERNEL_DIR").unwrap_or_else(|| root.join("out/kernel/current"));
+    let kernel = dir.join("xnu.macho");
+    let record = dir.join("xnu.macho.build.json");
+    let releasable_false = kernel.is_file()
+        && read_json(&record).ok().and_then(|value| value.get("releasable").and_then(Value::as_bool)) == Some(false);
+    let have = if releasable_false && !enabled("REQUIRE_KERNEL") {
+        println!("package: the kernel at {} is not releasable (see its build record): runtime only", dir.display());
+        false
+    } else if kernel.is_file() {
+        copy_file(&kernel, &stage.join("kernel/xnu.macho"))?;
+        copy_file(&record, &stage.join("kernel/xnu.macho.build.json"))?;
+        mode(&stage.join("kernel/xnu.macho"), 0o644)?;
+        mode(&stage.join("kernel/xnu.macho.build.json"), 0o644)?;
+        println!("package: kernel {}", build_id(&record)?);
+        true
+    } else {
+        println!("package: no kernel at {} (runtime only)", dir.display());
+        false
+    };
+    for dir in split_dirs("KERNEL_MORE_DIRS") {
+        if !have {
+            return fail("KERNEL_MORE_DIRS without a default kernel: runtime.json \"kernel\" names kernel/xnu.macho");
+        }
+        let kernel = dir.join("xnu.macho");
+        let record = dir.join("xnu.macho.build.json");
+        if !kernel.is_file() || !record.is_file() {
+            return fail(format!("KERNEL_MORE_DIRS: {} holds no xnu.macho with its build record", dir.display()));
+        }
+        let value = read_json(&record)?;
+        if value.get("releasable").and_then(Value::as_bool) != Some(true) {
+            return fail(format!(
+                "KERNEL_MORE_DIRS: the kernel at {} is not releasable (see its build record)",
+                dir.display()
+            ));
+        }
+        let profile = json_string(&value, "profile").unwrap_or_default();
+        let build = profile.rsplit('-').next().unwrap_or_default();
+        if build.is_empty() || !build.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return fail(format!("KERNEL_MORE_DIRS: {}'s record names profile '{profile}'", dir.display()));
+        }
+        let dest = stage.join("kernel").join(build);
+        if dest.exists() {
+            return fail(format!("KERNEL_MORE_DIRS: a second kernel for build {build} ({})", dir.display()));
+        }
+        copy_file(&kernel, &dest.join("xnu.macho"))?;
+        copy_file(&record, &dest.join("xnu.macho.build.json"))?;
+        mode(&dest.join("xnu.macho"), 0o644)?;
+        mode(&dest.join("xnu.macho.build.json"), 0o644)?;
+        println!("package: kernel for {build} {} (kernel/{build}/)", build_id(&record)?);
+    }
+    Ok(have)
+}
+
+fn split_dirs(name: &str) -> Vec<PathBuf> {
+    setting(name).unwrap_or_default().to_string_lossy().split_whitespace().map(PathBuf::from).collect()
+}
+
+fn pack_addon(stage: &Path, have_kernel: bool, addon: &Path, dest: &str) -> Result<()> {
+    if !have_kernel {
+        return fail(format!("{dest} needs a kernel in the package (the boot addon is its sidecar)"));
+    }
+    let hashes = PathBuf::from(format!("{}.cdhashes", addon.display()));
+    if !addon.is_file() || !hashes.is_file() {
+        return fail(format!(
+            "{} and {} (the pair oneios-tool ios addon writes) are needed",
+            addon.display(),
+            hashes.display()
+        ));
+    }
+    let data = fs::read(addon)?;
+    if data.get(..8) != Some(b"NGPUADD2") {
+        return fail(format!(
+            "{} is not a boot addon (NGPUADD2): make one with oneios-tool ios addon",
+            addon.display()
+        ));
+    }
+    if data.len() > 64 << 20 {
+        return fail(format!(
+            "{} is {} bytes, over xnuhost's 64 MiB limit for the boot addon",
+            addon.display(),
+            data.len()
+        ));
+    }
+    let text = fs::read_to_string(&hashes)?;
+    let mut count = 0;
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let word = line.split_whitespace().next().unwrap_or_default();
+        if word.len() != 40 || !word.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return fail(format!(
+                "{}: {} is not a 40-digit CDHash",
+                hashes.display(),
+                line.split(' ').next().unwrap_or_default()
+            ));
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return fail(format!("{} lists no CDHash: the plug-in's code would not be trusted", hashes.display()));
+    }
+    let dest_path = stage.join(dest);
+    if dest_path.exists() {
+        return fail(format!("a second boot addon for {dest} ({})", addon.display()));
+    }
+    copy_file(addon, &dest_path)?;
+    copy_file(&hashes, &PathBuf::from(format!("{}.cdhashes", dest_path.display())))?;
+    mode(&dest_path, 0o644)?;
+    mode(&PathBuf::from(format!("{}.cdhashes", dest_path.display())), 0o644)?;
+    println!("package: boot addon {} bytes, {count} CDHashes ({dest})", data.len());
+    Ok(())
+}
+
+fn source_pin(record: &Path, name: &str, default: &str) -> Result<String> {
+    if record.as_os_str().is_empty() {
+        return Ok(default.to_owned());
+    }
+    let json = read_json(record)?;
+    Ok(json.get("sources").and_then(|sources| sources.get(name)).and_then(Value::as_str).unwrap_or(default).to_owned())
+}
+
+fn reference(root: &Path, name: &str, kernel_pins: bool) -> (String, String) {
+    let mut files = vec![root.join("scripts/setup/get-references.sh")];
+    if kernel_pins {
+        files.push(root.join("kernel/pins.sh"));
+    }
+    for file in files {
+        let Ok(text) = fs::read_to_string(file) else {
+            continue;
+        };
+        for line in text.lines() {
+            let words: Vec<_> = line.split_whitespace().collect();
+            if words.len() >= 3 && words[0] == name && words[1].starts_with("https:") {
+                return (words[1].to_owned(), words[2].to_owned());
+            }
+        }
+    }
+    (String::new(), String::new())
+}
+
+const METAL_SOURCES: &[&str] = &[
+    "NativeMetal",
+    "metal2vulkan",
+    "mesa-droidvm",
+    "Droid-VM-UniXNU",
+    "NativeAdreno",
+    "AdrenoPM4",
+    "NativeMobileDisplay",
+];
+const METAL_LICENSES: &[&str] = &[
+    "NativeMetal/LICENSE",
+    "metal2vulkan/LICENSE",
+    "metal2vulkan/LICENSE-GPL-2.0",
+    "metal2vulkan/LICENSE-GPL-3.0",
+    "metal2vulkan/LICENSE-LGPL-3.0",
+    "mesa-droidvm/LICENSING.md",
+    "mesa-droidvm/licenses",
+    "Droid-VM-UniXNU/LICENSE",
+    "NativeAdreno/LICENSE",
+    "AdrenoPM4/LICENSE",
+    "NativeMobileDisplay/LICENSE",
+];
+
+fn append_license_files(out: &mut String, base: &Path, relative: &str, label_base: &Path) -> Result<()> {
+    let path = base.join(relative);
+    if !path.exists() {
+        return fail(format!(
+            "no {}: the plug-in's licence texts come from the pinned source checkouts",
+            path.display()
+        ));
+    }
+    let mut files =
+        if path.is_dir() { walk_files(&path)?.into_iter().map(|name| path.join(name)).collect() } else { vec![path] };
+    files.sort();
+    for file in files {
+        let label = file.strip_prefix(label_base).unwrap_or(&file).to_string_lossy();
+        out.push_str(&format!("\n==== {label}\n\n"));
+        out.push_str(&fs::read_to_string(&file).map_err(|error| Failure::new(format!("{}: {error}", file.display())))?);
+    }
+    Ok(())
+}
+
+const NATIVEMETAL_SOURCES: &[&str] = &["UniXNU-NativeMetal", "mesa-unixnu"];
+const NATIVEMETAL_LICENSES: &[&str] =
+    &["UniXNU-NativeMetal/LICENSE", "mesa-unixnu/docs/license.rst", "mesa-unixnu/licenses"];
+
+fn metal_record_is_nativemetal(record: &Path) -> bool {
+    let Ok(root) = oneios_json::read(&record.to_string_lossy()) else {
+        return false;
+    };
+    let has_unixnu =
+        oneios_json::select(&root, "sources.UniXNU-NativeMetal").ok().is_some_and(|items| !items.is_empty());
+    let has_m2v = oneios_json::select(&root, "sources.metal2vulkan").ok().is_some_and(|items| !items.is_empty());
+    has_unixnu && !has_m2v
+}
+
+fn metal_notice(root: &Path, guest: &Path, metal: &Path) -> Result<()> {
+    let licenses = path_setting("METAL_LICENSES_DIR").unwrap_or_else(|| root.join("external"));
+    let record = metal.join("NativeAdrenoMetal.build.json");
+    let is_nativemetal = metal_record_is_nativemetal(&record);
+    let mut out = String::from(
+        "lib/guest/: OneiOS's iOS plug-ins, run by the guest (iOS), never on Android. NativeAdrenoMetal.bundle is built\nfrom these sources (NativeAdrenoMetal.build.json \"sources\"; this repository's userland/metal/ has the patches\napplied to them, at the commit runtime.json names), linked against stubs of the SDK, with no Apple code in it:\n\n",
+    );
+    let sources = if is_nativemetal { NATIVEMETAL_SOURCES } else { METAL_SOURCES };
+    let license_files = if is_nativemetal { NATIVEMETAL_LICENSES } else { METAL_LICENSES };
+    for name in sources {
+        let (url, fallback) = reference(root, name, true);
+        let pin = source_pin(&record, name, &fallback)?;
+        out.push_str(&format!("  {name} {url} {pin}\n"));
+    }
+    if is_nativemetal {
+        out.push_str("\nUniXNU/NativeMetal is BSD-2-Clause-Patent; Mesa (NIR and freedreno IR3 static compiler libraries)\nis MIT and the licences of its LICENSING.md (no Vulkan or Turnip runtime is linked).\nThe corresponding source is at the URLs and commits above. Their licence texts follow.\n");
+    } else {
+        out.push_str("\nmetal2vulkan is GPL-2.0-or-later or LGPL-3.0-or-later; Mesa (Turnip) MIT and the licences of its LICENSING.md;\nNativeMetal, NativeAdreno and AdrenoPM4 MIT; Droid-VM-UniXNU and NativeMobileDisplay BSD-2-Clause-Patent.\nThe corresponding source is at the URLs and commits above. Their licence texts follow.\n");
+    }
+    for relative in license_files {
+        append_license_files(&mut out, &licenses, relative, &licenses)?;
+    }
+    fs::write(guest.join("NOTICE"), out)?;
+    Ok(())
+}
+
+fn validate_metal_dir(dir: &Path, prefix: &str) -> Result<(PathBuf, PathBuf)> {
+    let bundle = dir.join("NativeAdrenoMetal.bundle");
+    let record = dir.join("NativeAdrenoMetal.build.json");
+    if !bundle.join(ENT_NB).is_file() || !bundle.join("oneios-target").is_file() || !record.is_file() {
+        return fail(format!("{prefix}{} holds no whole NativeAdrenoMetal.bundle (NativeAdrenoMetal, oneios-target) with NativeAdrenoMetal.build.json beside it (userland/metal/build.sh)", dir.display()));
+    }
+    Ok((bundle, record))
+}
+
+fn guests(root: &Path, stage: &Path, have_kernel: bool) -> Result<bool> {
+    job::step("guest plug-ins");
+    let guest = stage.join("lib/guest");
+    let metal = path_setting("METAL_DIR");
+    let have_metal = if let Some(metal) = &metal {
+        let (bundle, _) = validate_metal_dir(metal, "METAL_DIR=")?;
+        copy_tree(&bundle, &guest.join("NativeAdrenoMetal.bundle"))?;
+        copy_file(&metal.join("NativeAdrenoMetal.build.json"), &guest.join("NativeAdrenoMetal.build.json"))?;
+        metal_notice(root, &guest, metal)?;
+        let target = fs::read_to_string(bundle.join("oneios-target"))?;
+        println!("package: Metal plug-in for {} from {}", target.trim_end(), metal.display());
+        true
+    } else if enabled("REQUIRE_METAL") {
+        return fail("REQUIRE_METAL=1 and no METAL_DIR (userland/metal/build.sh's output folder)");
+    } else {
+        println!("package: no METAL_DIR: no Metal plug-in (an image made on the phone with this runtime composites on the CPU)");
+        false
+    };
+    if let Some(camera) = path_setting("CAMERA_DIR") {
+        if !have_metal {
+            return fail("CAMERA_DIR without METAL_DIR: the bundle's oneios-target says which iOS both are for");
+        }
+        let plugin = camera.join("H9ISP.mediacapture");
+        if !plugin.is_file() {
+            return fail(format!(
+                "CAMERA_DIR={} has no H9ISP.mediacapture (userland/camera/build.sh)",
+                camera.display()
+            ));
+        }
+        copy_file(&plugin, &guest.join("camera/H9ISP.mediacapture"))?;
+        println!("package: capture plug-in from {}", camera.display());
+    }
+    if let Some(addon) = path_setting("ONEIOS_GPUADDON") {
+        pack_addon(stage, have_kernel, &addon, "kernel/gpuaddon")?;
+    }
+    let more = split_dirs("METAL_MORE_DIRS");
+    for dir in &more {
+        if !have_metal {
+            return fail("METAL_MORE_DIRS without METAL_DIR: runtime.json \"metal\" names the default target's bundle");
+        }
+        let (bundle, record) = validate_metal_dir(dir, "METAL_MORE_DIRS: ")?;
+        let target = fs::read_to_string(bundle.join("oneios-target"))?;
+        let target = target.trim_end_matches('\n');
+        let Some((device, build)) = target.split_once(' ') else {
+            return fail(format!("{}/oneios-target says '{target}', not '<device> <build>'", bundle.display()));
+        };
+        if device.is_empty() || build.is_empty() || !build.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return fail(format!("{}/oneios-target says '{target}', not '<device> <build>'", bundle.display()));
+        }
+        let dest = guest.join(build);
+        if dest.exists() {
+            return fail(format!("METAL_MORE_DIRS: a second bundle for build {build} ({})", dir.display()));
+        }
+        let default_record = metal.as_ref().unwrap().join("NativeAdrenoMetal.build.json");
+        let default_is_nativemetal = metal_record_is_nativemetal(&default_record);
+        if metal_record_is_nativemetal(&record) != default_is_nativemetal {
+            return fail(format!(
+                "{} uses a different Metal runtime than {} (do not mix UniXNU/NativeMetal and metal2vulkan-rt in one package)",
+                dir.display(),
+                metal.as_ref().unwrap().display()
+            ));
+        }
+        let sources = if default_is_nativemetal { NATIVEMETAL_SOURCES } else { METAL_SOURCES };
+        for name in sources {
+            if source_pin(&record, name, "none")? != source_pin(&default_record, name, "none")? {
+                return fail(format!("{} is built from another {name} than {} (lib/guest/NOTICE lists the default's sources): build both from one checkout", dir.display(), metal.as_ref().unwrap().display()));
+            }
+        }
+        copy_tree(&bundle, &dest.join("NativeAdrenoMetal.bundle"))?;
+        copy_file(&record, &dest.join("NativeAdrenoMetal.build.json"))?;
+        println!("package: Metal plug-in for {target} from {} (lib/guest/{build}/)", dir.display());
+        let camera = dir.join("camera/H9ISP.mediacapture");
+        if camera.is_file() {
+            copy_file(&camera, &dest.join("camera/H9ISP.mediacapture"))?;
+            println!("package: capture plug-in for {target} from {}/camera", dir.display());
+        }
+    }
+    if enabled("METAL_BOOT_ADDON") {
+        let Some(metal) = &metal else {
+            return fail("METAL_BOOT_ADDON=1 without METAL_DIR");
+        };
+        if !stage.join("kernel/gpuaddon").exists() {
+            pack_addon(stage, have_kernel, &metal.join("NativeAdrenoMetal.gpuaddon"), "kernel/gpuaddon")?;
+        }
+        for dir in &more {
+            let target = fs::read_to_string(dir.join("NativeAdrenoMetal.bundle/oneios-target"))?;
+            let build = target.trim_end().split_once(' ').map(|(_, build)| build).unwrap_or_default();
+            pack_addon(
+                stage,
+                have_kernel,
+                &dir.join("NativeAdrenoMetal.gpuaddon"),
+                &format!("kernel/{build}/gpuaddon"),
+            )?;
+        }
+    }
+    metal_a56(root, &guest)?;
+    Ok(have_metal)
+}
+
+fn metal_a56(root: &Path, guest: &Path) -> Result<()> {
+    let Some(dir) = path_setting("METAL_AMD_DIR") else {
+        if enabled("REQUIRE_METAL_AMD") {
+            return fail("REQUIRE_METAL_AMD=1 and no METAL_AMD_DIR (userland/metal-amd's output folder)");
+        }
+        return Ok(());
+    };
+    let metal = dir.join("OneiOSRadeonMetal.bundle");
+    let gl = dir.join("gl/OneiOSRadeonGL.bundle");
+    if !metal.join("OneiOSRadeonMetal").is_file()
+        || !metal.join("libOneiOSRadeonAir.dylib").is_file()
+        || !metal.join("oneios-target").is_file()
+    {
+        return fail(format!(
+            "METAL_AMD_DIR={} holds no whole OneiOSRadeonMetal.bundle (userland/metal-amd/air/build.sh plugin)",
+            dir.display()
+        ));
+    }
+    if !gl.join("OneiOSRadeonGL").is_file() || !gl.join("oneios-target").is_file() {
+        return fail(format!(
+            "METAL_AMD_DIR={} holds no whole gl/OneiOSRadeonGL.bundle (userland/metal-amd/build.sh all)",
+            dir.display()
+        ));
+    }
+    let target = fs::read_to_string(metal.join("oneios-target"))?.trim_end().to_owned();
+    let gl_target = fs::read_to_string(gl.join("oneios-target"))?.trim_end().to_owned();
+    if target != gl_target {
+        return fail(format!("OneiOSRadeonGL.bundle is for {gl_target}, OneiOSRadeonMetal.bundle for {target}"));
+    }
+    copy_tree(&metal, &guest.join("OneiOSRadeonMetal.bundle"))?;
+    copy_tree(&gl, &guest.join("OneiOSRadeonGL.bundle"))?;
+    oneios_ios::metal::bundle_record(
+        root,
+        &guest.join("OneiOSRadeonMetal.bundle"),
+        &guest.join("OneiOSRadeonMetal.build.json"),
+        &target,
+        &["mesa-droidvm".to_owned(), "Jesvi-iOS".to_owned()],
+    )
+    .map_err(|error| Failure::new(error.to_string()))?;
+    oneios_ios::metal::bundle_record(
+        root,
+        &guest.join("OneiOSRadeonGL.bundle"),
+        &guest.join("OneiOSRadeonGL.build.json"),
+        &target,
+        &["mesa-droidvm".to_owned(), format!("iOSPlus10={IOSPLUS10_PIN}")],
+    )
+    .map_err(|error| Failure::new(error.to_string()))?;
+    println!("package: the A56's GPU plug-ins (Metal, OpenGL ES) for {target} from {}", dir.display());
+    let libdrm = dir.join("libdrm-2.4.133/amdgpu/amdgpu_bo.c");
+    if !libdrm.is_file() {
+        return fail(format!(
+            "no {}: libdrm's notice comes from the A56 Mesa build (userland/metal-amd/build.sh)",
+            libdrm.display()
+        ));
+    }
+    let mut out = fs::read_to_string(guest.join("NOTICE")).unwrap_or_default();
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&format!("lib/guest/OneiOSRadeonMetal.bundle and lib/guest/OneiOSRadeonGL.bundle: the Galaxy A56's GPU plug-ins for iOS 16.5\n({target}), run by the guest (iOS), never on Android, built from these sources (their .build.json \"sources\";\nthis repository's userland/metal-amd/ has the patches and the ported code, at the commit runtime.json names),\nlinked against stubs of the SDK, with no Apple code in them:\n\n"));
+    for name in ["mesa-droidvm", "Jesvi-iOS"] {
+        let (url, pin) = reference(root, name, false);
+        out.push_str(&format!("  {name} {url} {pin}\n"));
+    }
+    out.push_str(&format!("  iOSPlus10 https://github.com/akshaynexus/iOSPlus10.git {IOSPLUS10_PIN} (NegroniGL, userland/negronigl)\n  libdrm https://dri.freedesktop.org/libdrm/libdrm-2.4.133.tar.xz (2.4.133, Mesa's subprojects/libdrm.wrap)\n\nMesa (radeonsi, ACO, the amdgpu virtio context, Gallium) is MIT and the licences of its LICENSING.md; Jesvi-iOS's\nAIR frontend and Metal device (outside its xnu/) MIT; iOSPlus10's NegroniGL MIT; libdrm MIT. The corresponding\nsource is at the URLs and commits above. Their licence texts follow.\n"));
+    let external = root.join("external");
+    for relative in ["mesa-droidvm/LICENSING.md", "mesa-droidvm/licenses", "Jesvi-iOS/LICENSE", "Jesvi-iOS/NOTICE"] {
+        append_license_files(&mut out, &external, relative, &external)?;
+    }
+    for relative in ["userland/metal-amd/NOTICE", "userland/metal-amd/gl/NOTICE"] {
+        append_license_files(&mut out, root, relative, root)?;
+    }
+    out.push_str("\n==== libdrm 2.4.133 (amdgpu/amdgpu_bo.c, its notice)\n\n");
+    for line in fs::read_to_string(&libdrm)?.lines() {
+        out.push_str(line);
+        out.push('\n');
+        if line.contains("*/") {
+            break;
+        }
+    }
+    fs::write(guest.join("NOTICE"), out)?;
+    Ok(())
+}
+
+fn ikernel_gpu_staged_items(stage: &Path) -> Vec<&'static str> {
+    let mut items = Vec::new();
+    for path in
+        ["lib/libreims_vgpu.so", "bin/reims-vgpu-compile", "bin/libidroid_vulkan.so", "lib/libvulkan_freedreno.so"]
+    {
+        if stage.join(path).is_file() {
+            items.push(path);
+        }
+    }
+    if stage.join("lib/guest/reims-graphics.bundle").is_dir() {
+        items.push("lib/guest/reims-graphics.bundle");
+    }
+    items
+}
+
+fn notices(
+    root: &Path,
+    stage: &Path,
+    version: &str,
+    have_metal: bool,
+    have_kernel: bool,
+    with_ikernel: bool,
+) -> Result<()> {
+    let mut notice = format!("OneiOS runtime {version} (https://github.com/akshaynexus/OneiOS)\n\nThis package holds OneiOS's own code and builds only. It holds no Apple firmware: the iOS image set is\nbuilt by its owner from Apple's restore files and is never part of a release.\n");
+    if have_metal {
+        notice.push_str("\nlib/guest/ holds OneiOS's iOS plug-ins (the Metal plug-in, the capture plug-in), built from source: their\nlicences and sources are in lib/guest/NOTICE.\n");
+    }
+    if have_kernel {
+        notice.push_str(&fs::read_to_string(root.join("kernel/NOTICE.kernel"))?);
+    }
+    notice.push_str("\nxnuhost includes the AWDL core from https://github.com/brunostjohn/ios-on-switch-lmao\nand OneiOS's drivers/net/awdl (BSD-2-Clause-Patent).\n\n");
+    notice.push_str(include_str!("../../../../../drivers/net/awdl/LICENSE"));
+    if with_ikernel {
+        notice.push_str("\nbin/ikernel and bin/ikernel-gpuhost are GPL-3.0-or-later ports of tiann/iDroid.\nTheir source is in runtime/ikernel and runtime/ikernel-gpuhost in the OneiOS repository.\nSee LICENSE.ikernel for the license text.\n");
+        notice.push_str(&format!(
+            "\n{}/ contains the iDroid audio driver, camera provider and DNS bridge (GPL-3.0-or-later, LICENSE.ikernel).\n\
+             The sources are at {}/tree/{}/guest with OneiOS adaptations in tools/oneios-tool/crates/oneios-tool/src/build_ikernel_guest.rs.\n\
+             The OneiOS GPS bridge is built from userland/ikernel-gpsd (LICENSE).\n",
+            pack::IKERNEL_GUEST, crate::build_ikernel::IDROID_URL, crate::build_ikernel::IDROID_COMMIT,
+        ));
+        if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_ISLAND).is_file() {
+            notice.push_str("The OneiOS Ultra layout helper is built from userland/ultra-island (MIT, LICENSE).\n");
+        }
+        if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_APP).is_dir() {
+            notice.push_str("The OneiOS companion app is built from userland/OneiOSApp/LinuxUIKit (MIT, LICENSE).\n");
+        }
+        copy_file(&root.join("runtime/ikernel/LICENSE"), &stage.join("LICENSE.ikernel"))?;
+        let gpu_items = ikernel_gpu_staged_items(stage);
+        if !gpu_items.is_empty() || stage.join("lib/LICENSES.ikernel-gpu.txt").is_file() {
+            notice.push_str(&format!(
+                "\nThe iKernel GPU build ({}) uses {}/tree/{}/gpu for Reims, Metal2Vulkan, libadrenotools and Mesa Turnip.\nThe ordered patch series and OneiOS adaptations are documented in docs/port-handoff/gpu-patches.md.",
+                gpu_items.join(", "), crate::build_ikernel::IDROID_URL, crate::build_ikernel::IDROID_COMMIT
+            ));
+            if stage.join("lib/LICENSES.ikernel-gpu.txt").is_file() {
+                notice.push_str("\nDriver and library license notices are in lib/LICENSES.ikernel-gpu.txt.");
+            }
+            notice.push('\n');
+        }
+    }
+    fs::write(stage.join("NOTICE"), notice)?;
+    let license = root.join("LICENSE");
+    if license.is_file() {
+        copy_file(&license, &stage.join("LICENSE"))?;
+    }
+    if let Some(extra) = path_setting("PACKAGE_EXTRA_DIR") {
+        copy_tree_contents(&extra, stage)?;
+    }
+    Ok(())
+}
+
+fn binary_kind(path: &Path) -> Result<bool> {
+    let data = fs::read(path)?;
+    let elf = data.get(..4) == Some(b"\x7fELF")
+        && data.get(4) == Some(&2)
+        && data.get(5) == Some(&1)
+        && data.get(18..20) == Some(&[0xb7, 0]);
+    Ok(elf || data.starts_with(b"#!"))
+}
+
+fn validate_binaries(stage: &Path) -> Result<()> {
+    for entry in fs::read_dir(stage.join("bin"))? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            mode(&entry.path(), 0o755)?;
+            if !binary_kind(&entry.path())? {
+                return fail(format!("{} is not an arm64 ELF or a script", entry.path().display()));
+            }
+        }
+    }
+    if stage.join("bin/oneios-display").exists() {
+        let dex = stage.join("lib/oneios-display.dex");
+        if !stage.join("bin/liboneios-display.so").is_file()
+            || fs::read(&dex).ok().as_deref().map(|data| data.get(..4)) != Some(Some(b"dex\n"))
+        {
+            return fail("bin/oneios-display without bin/liboneios-display.so or lib/oneios-display.dex");
+        }
+    }
+    Ok(())
+}
+
+/// The Galaxy S25 Gunyah session's host files, in lib/gunyah (docs/gunyah.md): crosvm, the UEFI image and the three
+/// host modules from `oneios-tool build gunyah` (GUNYAH_HOST_DIR, default out/gunyah/host), the KernelSU boot module
+/// from runtime/gunyah/ksu and the Apache-2.0 licence of Cris's code. The session script is runtime/scripts/oneios_gunyah.sh,
+/// which `scripts` packs with the others. The EFI disk (kernel collection, ADT, trust caches) holds Apple-derived files,
+/// so it is staged on the phone with the image set and never enters this package.
+pub(crate) const GUNYAH_HOST_FILES: [&str; 12] = [
+    "crosvm",
+    "edk2-gunyah.fd",
+    "mods/gunyah-host-share-gki-6.6.ko",
+    "mods/gh-unmovable-gki-6.6.ko",
+    "mods/udmabuf-gki-6.6.ko",
+    "mods/gunyah-host-share-gki-6.1.ko",
+    "mods/gunyah-kvcalloc-gki-6.1.ko",
+    "mods/gh-unmovable-gki-6.1.ko",
+    "mods/udmabuf-gki-6.1.ko",
+    "mods/gunyah-host-share-gki-6.12.ko",
+    "mods/gh-unmovable-gki-6.12.ko",
+    "mods/udmabuf-gki-6.12.ko",
+];
+
+/// GUNYAH_LOADERS_DIR is an explicit, separately built EFI bundle. Never
+/// recurse into it or accept disk payloads named by an input manifest.
+fn gunyah_loaders(root: &Path, source: &Path, dest: &Path) -> Result<()> {
+    use crate::build_gunyah::firmware::{loader_manifest, LOADER_FILES};
+
+    let record = source.join("manifest.json");
+    let meta = record.symlink_metadata().map_err(|e| Failure::new(format!("{}: {e}", record.display())))?;
+    if !meta.is_file() || meta.len() > 65536 {
+        return Err(Failure::refused("invalid Gunyah loader manifest"));
+    }
+    let manifest = read_json(&record)?;
+    if manifest != loader_manifest(root, source).map_err(Failure::refused)? {
+        return Err(Failure::refused("Gunyah loader sources or hashes changed: run oneios-tool build gunyah loaders"));
+    }
+    for name in LOADER_FILES {
+        copy_file(&source.join(name), &dest.join(name))?;
+        mode(&dest.join(name), 0o644)?;
+    }
+    if manifest != loader_manifest(root, dest).map_err(Failure::refused)? {
+        return Err(Failure::refused("Gunyah loader bundle changed during staging"));
+    }
+    fs::write(dest.join("manifest.json"), format!("{manifest:#}\n"))?;
+    mode(&dest.join("manifest.json"), 0o644)
+}
+
+fn gunyah_lib(root: &Path, stage: &Path, with_gunyah: bool) -> Result<()> {
+    if !with_gunyah {
+        if setting("GUNYAH_LOADERS_DIR").is_some() || setting("GUNYAH_KERNEL_SEED_DIR").is_some() {
+            return fail("Gunyah guest kit inputs require --with-gunyah");
+        }
+        return Ok(());
+    }
+    job::step("Gunyah host files");
+    let host = path_setting("GUNYAH_HOST_DIR").unwrap_or_else(|| root.join("out/gunyah/host"));
+    let lib = stage.join("lib/gunyah");
+    for name in GUNYAH_HOST_FILES {
+        let source = host.join(name);
+        if !source.is_file() {
+            return fail(format!(
+                "--with-gunyah requires {} (oneios-tool build gunyah host, or GUNYAH_HOST_DIR)",
+                source.display()
+            ));
+        }
+        copy_file(&source, &lib.join(name))?;
+        mode(&lib.join(name), if name == "crosvm" { 0o755 } else { 0o644 })?;
+    }
+    let ksu = root.join("runtime/gunyah/ksu/oneios-gunyah-boot");
+    copy_tree(&ksu, &lib.join("ksu/oneios-gunyah-boot"))?;
+    // Cris's gh-hugepage-reserve KernelSU module (`build gunyah hugepage`): optional, the session runs without it
+    // with less unfragmented RAM. `oneios_gunyah.sh --install-ksu-module` installs it.
+    let hugepage = host.join("ksu/gh-hugepage-reserve");
+    if hugepage.is_dir() {
+        copy_tree(&hugepage, &lib.join("ksu/gh-hugepage-reserve"))?;
+    }
+    copy_file(&root.join("runtime/gunyah/LICENSE.Apache-2.0"), &lib.join("LICENSE.Apache-2.0"))?;
+    if let Some(source) = path_setting("GUNYAH_LOADERS_DIR") {
+        job::step("Gunyah EFI loaders and configuration");
+        gunyah_loaders(root, &source, &lib.join("loaders"))?;
+    }
+    if let Some(source) = path_setting("GUNYAH_KERNEL_SEED_DIR") {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use crate::build_gunyah::seed;
+            if !lib.join("loaders/manifest.json").is_file() {
+                return fail("GUNYAH_KERNEL_SEED_DIR also requires GUNYAH_LOADERS_DIR");
+            }
+            job::step("Gunyah native kernel seed");
+            let destination = lib.join("kernel-seed");
+            let files = seed::verify_kit(&source).map_err(Failure::refused)?;
+            for name in files {
+                copy_file(&source.join(&name), &destination.join(&name))?;
+                mode(&destination.join(&name), 0o644)?;
+            }
+            seed::verify_kit(&destination).map_err(Failure::refused)?;
+            // The GPU boot add-ons of the iOS builds this package has no session kernel for.
+            if let Some(addons) = path_setting("GUNYAH_ADDON_DIR") {
+                for (ios, _) in seed::seeds(&destination).map_err(Failure::refused)? {
+                    let from = addons.join(ios.id);
+                    if from.is_dir() {
+                        for name in ["gpuaddon", "gpuaddon.cdhashes"] {
+                            let to = lib.join("addon").join(ios.id).join(name);
+                            copy_file(&from.join(name), &to)?;
+                            mode(&to, 0o644)?;
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = source;
+            return fail("packaging a Gunyah kernel seed requires Linux");
+        }
+    }
+    Ok(())
+}
+
+fn validate_gunyah(stage: &Path, with_gunyah: bool) -> Result<()> {
+    if with_gunyah && !executable(&stage.join("bin/oneios-gunyah")) {
+        return fail(
+            "--with-gunyah requires bin/oneios-gunyah to be staged (missing runtime/gunyah/Cargo.toml or GUNYAH_BIN)",
+        );
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if with_gunyah && stage.join("lib/gunyah/kernel-seed/manifest.json").is_file() {
+        let kit = stage.join("lib/gunyah/kernel-seed");
+        for (ios, _) in crate::build_gunyah::seed::seeds(&kit).map_err(Failure::refused)? {
+            crate::build_gunyah::firmware::guest_addon(stage, ios).map_err(Failure::refused)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_ikernel(stage: &Path, with_ikernel: bool) -> Result<()> {
+    if !with_ikernel {
+        return Ok(());
+    }
+    for bin in ["bin/ikernel", "bin/ikernel-gpuhost"] {
+        if !executable(&stage.join(bin)) {
+            return fail(format!("--with-ikernel requires {bin} to be staged"));
+        }
+    }
+    if !stage.join("LICENSE.ikernel").is_file() {
+        return fail("--with-ikernel requires LICENSE.ikernel to be staged");
+    }
+    crate::build_ikernel::validate_gpu_stack(stage).map_err(Failure::new)?;
+    pack::check_ikernel_guest(&stage.join(pack::IKERNEL_GUEST)).map_err(pack_error)
+}
+
+fn elf_check(root: &Path, stage: &Path, ndk: &Ndk) -> Result<()> {
+    job::step("package ELF checks");
+    let mut command = Command::new(root.join("runtime/package/elf-check.sh"));
+    command.arg(stage).env("NDK", &ndk.root);
+    let status = command.status()?;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(1) => Err(Failure::refused("Android cannot load a file of the package (the lines above; runtime/package/elf-check.sh, docs/releases.md)")),
+        code => fail(format!("runtime/package/elf-check.sh could not run (exit {})", code.map_or_else(|| "signal".to_owned(), |code| code.to_string()))),
+    }
+}
+
+fn pack_error(error: pack::Stop) -> Failure {
+    match error {
+        pack::Stop::Refused(message) => Failure::refused(message),
+        pack::Stop::Failed(message) => Failure::new(message),
+    }
+}
+
+fn sha256(path: &Path) -> Result<String> {
+    oneios_common::sha256_file(path).map(|(_, hash)| hash).map_err(|error| Failure::new(format!("{error:#}")))
+}
+
+fn write_sum(out: &Path, name: &str) -> Result<String> {
+    let hash = sha256(&out.join(name))?;
+    fs::write(out.join(format!("{name}.sha256")), format!("{hash}  {name}\n"))?;
+    Ok(hash)
+}
+
+fn source_epoch(root: &Path) -> Result<String> {
+    if let Some(epoch) = setting("SOURCE_DATE_EPOCH") {
+        return Ok(epoch.to_string_lossy().into_owned());
+    }
+    Ok(stdout(Command::new("git").arg("-C").arg(root).args(["log", "-1", "--format=%ct"]), "git commit time")?
+        .trim()
+        .to_owned())
+}
+
+fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) -> Result<()> {
+    if !valid_version(version) {
+        return Err(Failure { message: format!("usage: expected N.N.N or N.N.N-suffix; got '{version}'"), code: 2 });
+    }
+    // Test fixtures are produced by this checkout's runtime builder and shared only within
+    // one invocation of runtime/package/test.sh. They must never be used for release packaging.
+    let test_stage = path_setting("ONEIOS_PACKAGE_TEST_STAGE");
+    if test_stage.is_some() && path_setting("ONEIOS_HOSTED_RUNTIME_STAGE").is_some() {
+        return fail("cannot combine the package test fixture and a prebuilt Hosted XNU stage");
+    }
+    if test_stage.is_some() && (version != "0.0.0-test" || with_gunyah || with_ikernel) {
+        return fail("ONEIOS_PACKAGE_TEST_STAGE is only for the default 0.0.0-test host fixture");
+    }
+    // Narrow synthetic-test speedup; real artifacts always use the normal encoder profile.
+    let compression = if enabled("ONEIOS_PACKAGE_TEST_FAST_ZSTD") {
+        if version != "0.0.0-test" {
+            return fail("ONEIOS_PACKAGE_TEST_FAST_ZSTD is only for 0.0.0-test");
+        }
+        "-1"
+    } else {
+        "-19"
+    };
+    require_program("zstd")?;
+    require_program("git")?;
+    let ndk = ndk()?;
+    let root = std::path::absolute(root)?;
+    let out = path_setting("OUT_DIR").unwrap_or_else(|| root.join("out/release"));
+    fs::create_dir_all(&out)?;
+    let out = out.canonicalize()?;
+    let name = format!("oneios-runtime-{version}-arm64");
+    let work = out.join(format!(".work-{version}"));
+    let _ = fs::remove_dir_all(&work);
+    let stage = work.join("stage");
+    fs::create_dir_all(stage.join("bin"))?;
+    let scratch = Scratch(work.clone());
+    let epoch = source_epoch(&root)?;
+
+    let workers = jobs();
+    let placeholder = if let Some(source) = test_stage {
+        if !executable(&source.join("bin/xnuhost")) {
+            return fail("package test fixture needs executable bin/xnuhost");
+        }
+        println!("package: copy host-test runtime fixture");
+        copy_tree_contents(&source, &stage)?;
+        phone_tool(&root, &stage, version, &ndk, workers)?;
+        false
+    } else if workers > 1 && setting("ONEIOS_TOOL_ANDROID").is_none() {
+        let runtime_workers = workers - workers / 2;
+        let tool_workers = workers / 2;
+        std::thread::scope(|scope| {
+            let phone = scope.spawn(|| phone_tool(&root, &stage, version, &ndk, tool_workers));
+            let runtime = runtime_stage(&root, &stage, with_gunyah, with_ikernel, runtime_workers);
+            let phone = phone.join().map_err(|_| Failure::new("phone tool worker panicked"))?;
+            phone?;
+            runtime
+        })?
+    } else {
+        let placeholder = runtime_stage(&root, &stage, with_gunyah, with_ikernel, workers)?;
+        phone_tool(&root, &stage, version, &ndk, workers)?;
+        placeholder
+    };
+    if let Some(gunyah) = path_setting("GUNYAH_BIN") {
+        if !gunyah.is_file() {
+            return fail(format!("GUNYAH_BIN={} is not a file", gunyah.display()));
+        }
+        copy_file(&gunyah, &stage.join("bin/oneios-gunyah"))?;
+        mode(&stage.join("bin/oneios-gunyah"), 0o755)?;
+    }
+    validate_binaries(&stage)?;
+    catalogs(&root, &stage)?;
+    scripts(&root, &stage)?;
+    gunyah_lib(&root, &stage, with_gunyah)?;
+    let have_kernel = kernel(&root, &stage)?;
+    let have_metal = guests(&root, &stage, have_kernel)?;
+    notices(&root, &stage, version, have_metal, have_kernel, with_ikernel)?;
+    validate_gunyah(&stage, with_gunyah)?;
+    validate_ikernel(&stage, with_ikernel)?;
+    elf_check(&root, &stage, &ndk)?;
+    job::step("runtime manifest");
+    let commit =
+        stdout(Command::new("git").arg("-C").arg(&root).args(["rev-parse", "HEAD"]), "git commit")?.trim().to_owned();
+    let dirty = stdout(
+        Command::new("git").arg("-C").arg(&root).args([
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--",
+            "runtime",
+            "kernel",
+        ]),
+        "git status",
+    )?;
+    let min_fork =
+        fs::read_to_string(root.join("runtime/package/min-oneos-fork"))?.split_whitespace().collect::<String>();
+    pack::manifest(
+        &stage,
+        version,
+        &commit,
+        if dirty.trim().is_empty() { "0" } else { "1" },
+        &min_fork,
+        if placeholder { "1" } else { "0" },
+    )
+    .map_err(pack_error)?;
+    job::step("runtime archive");
+    let mut members = vec!["runtime.json".to_owned()];
+    members.extend(walk_files(&stage)?.into_iter().filter(|path| path != "runtime.json"));
+    let list = work.join("members");
+    fs::write(&list, members.join("\n") + "\n")?;
+    let tar = work.join(format!("{name}.tar"));
+    pack::archive(&stage, &list, &epoch, &tar).map_err(pack_error)?;
+    let archive = out.join(format!("{name}.tar.zst"));
+    checked(
+        Command::new("zstd").args(["-q", compression, &format!("-T{workers}"), "-f", "-o"]).arg(&archive).arg(&tar),
+        "zstd runtime package",
+    )?;
+    let archive_hash = write_sum(&out, &format!("{name}.tar.zst"))?;
+    copy_file(&stage.join("runtime.json"), &out.join(format!("{name}.runtime.json")))?;
+    let tool_name = format!("oneios-tool-{version}-android-arm64");
+    copy_file(&stage.join("bin/oneios-tool"), &out.join(&tool_name))?;
+    mode(&out.join(&tool_name), 0o755)?;
+    let tool_hash = write_sum(&out, &tool_name)?;
+    fs::remove_dir_all(&scratch.0)?;
+    println!("package: {} ({} bytes)", archive.display(), archive.metadata()?.len());
+    println!("{archive_hash}  {name}.tar.zst");
+    println!("package: {} ({} bytes)", out.join(&tool_name).display(), out.join(&tool_name).metadata()?.len());
+    println!("{tool_hash}  {tool_name}");
+    io::stdout().flush()?;
+    Ok(())
+}
+
+fn standalone_phone_tool(root: &Path, version: &str, stage: &Path) -> Result<()> {
+    if !valid_version(version) {
+        return Err(Failure { message: format!("invalid version '{version}'"), code: 2 });
+    }
+    let ndk = ndk()?;
+    fs::create_dir_all(stage.join("bin"))?;
+    phone_tool(root, stage, version, &ndk, jobs())?;
+    if !binary_kind(&stage.join("bin/oneios-tool"))? {
+        return fail("bin/oneios-tool is not an arm64 ELF");
+    }
+    println!("package: {}", stage.join("bin/oneios-tool").display());
+    Ok(())
+}
+
+pub fn run(root: &Path, args: &[String]) -> i32 {
+    let mut with_gunyah = enabled("WITH_GUNYAH");
+    let mut with_ikernel = enabled("WITH_IKERNEL");
+    let mut literal = false;
+    let mut words = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" if !literal => {
+                println!("{USAGE}");
+                return 0;
+            }
+            "--with-gunyah" if !literal => with_gunyah = true,
+            "--with-ikernel" if !literal => with_ikernel = true,
+            "--" if !literal => literal = true,
+            option if !literal && option.starts_with('-') => {
+                eprintln!("{USAGE}");
+                return 2;
+            }
+            _ => words.push(arg.as_str()),
+        }
+    }
+    let result = match words.as_slice() {
+        ["runtime", stage] => runtime_stage(root, Path::new(stage), with_gunyah, with_ikernel, jobs()).map(|_| ()),
+        ["phone-tool", version, stage] if !with_gunyah && !with_ikernel => {
+            standalone_phone_tool(root, version, Path::new(stage))
+        }
+        ["catalogs", stage] if !with_gunyah && !with_ikernel => catalogs(root, Path::new(stage)),
+        [version] => package(root, version, with_gunyah, with_ikernel),
+        ["all", version] => package(root, version, with_gunyah, with_ikernel),
+        _ => {
+            eprintln!("{USAGE}");
+            return 2;
+        }
+    };
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            if error.code == 3 {
+                eprintln!("package: refused: {}", error.message);
+            } else {
+                eprintln!("package: {}", error.message);
+            }
+            error.code
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_match_the_release_rule() {
+        for good in ["0.1.0", "10.20.30-dev", "0.1.0-rc.1"] {
+            assert!(valid_version(good), "{good}");
+        }
+        for bad in ["", "v0.1.0", "1.2", "1.2.3.4", "1.2.3-", "1.2.3-rc_1", "1.2.3-.rc1"] {
+            assert!(!valid_version(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ikernel_package_rejects_ports_without_gpu() {
+        let dir = std::env::temp_dir().join(format!("oneios-pkg-ikernel-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        let stage = dir.join("stage");
+        fs::create_dir_all(root.join("runtime/ikernel")).unwrap();
+        fs::write(root.join("runtime/ikernel/LICENSE"), b"GNU GENERAL PUBLIC LICENSE\n").unwrap();
+        fs::write(root.join("LICENSE"), b"MIT License\n").unwrap();
+        fs::create_dir_all(stage.join("bin")).unwrap();
+
+        let mut elf = [0u8; 64];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        elf[24] = 1;
+        for bin in ["xnuhost", "ikernel", "ikernel-gpuhost"] {
+            let p = stage.join("bin").join(bin);
+            fs::write(&p, elf).unwrap();
+            mode(&p, 0o755).unwrap();
+        }
+
+        validate_binaries(&stage).unwrap();
+        notices(&root, &stage, "0.0.0-dev", false, false, true).unwrap();
+        assert!(validate_ikernel(&stage, true).unwrap_err().message.contains("libreims_vgpu.so"));
+        validate_ikernel(&stage, false).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ikernel_guest_requires_the_complete_matching_signed_services() {
+        use oneios_testkit::fixture::signed_macho;
+
+        let stage = std::env::temp_dir().join(format!("oneios-pkg-v54-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&stage);
+        let stage = job::temp(stage);
+        let guest = stage.path().join(pack::IKERNEL_GUEST);
+        crate::build_ikernel::write_test_guest(&guest, false);
+        pack::check(stage.path()).unwrap();
+        let rejected = |expected: &str| {
+            let err = pack::check(stage.path()).unwrap_err();
+            assert!(matches!(&err, pack::Stop::Refused(s) if s.contains(expected)), "{err:?}");
+        };
+        let app = guest.join(pack::IKERNEL_APP);
+        let icon = app.join("AppIcon60x60-2x.png");
+        let png = fs::read(&icon).unwrap();
+        fs::remove_file(&icon).unwrap();
+        rejected("AppIcon60x60-2x.png");
+        fs::write(&icon, b"AEA1test").unwrap();
+        rejected("AEA archive");
+        fs::write(&icon, fs::read(app.join("AppIcon60x60-3x.png")).unwrap()).unwrap();
+        rejected("120x120");
+        fs::write(&icon, png).unwrap();
+        let exe = app.join("OneiOS");
+        let saved = fs::read(&exe).unwrap();
+        fs::write(&exe, signed_macho("org.oneios.other", 2, true, b"app").0).unwrap();
+        rejected("signed as 'org.oneios.ControlCenter'");
+        fs::write(&exe, saved).unwrap();
+        fs::write(app.join("Info.plist"), "<plist><dict/></plist>").unwrap();
+        rejected("wrong OneiOS app identity");
+        fs::remove_dir_all(&app).unwrap();
+        pack::check(stage.path()).unwrap(); // Older kits have no companion.
+        let island = guest.join(pack::IKERNEL_ISLAND);
+        fs::write(&island, signed_macho("org.oneios.other", 6, true, b"layout").0).unwrap();
+        rejected("signed as 'org.oneios.UltraIsland'");
+        fs::write(&island, signed_macho("org.oneios.UltraIsland", 8, true, b"layout").0).unwrap();
+        rejected("filetype");
+        fs::remove_file(&island).unwrap();
+        std::os::unix::fs::symlink("missing", &island).unwrap();
+        assert!(
+            matches!(pack::check_ikernel_guest(&guest), Err(pack::Stop::Refused(s)) if s.contains("missing or invalid"))
+        );
+        fs::remove_file(&island).unwrap();
+        pack::check(stage.path()).unwrap(); // Kits from before the Ultra layout helper.
+        let extra = guest.join("usr/libexec/test-only");
+        fs::write(&extra, b"test").unwrap();
+        rejected("unexpected iKernel guest file");
+        fs::remove_file(&extra).unwrap();
+        let gpsd = guest.join("usr/libexec/ikernel-gpsd");
+        let original = fs::read(&gpsd).unwrap();
+        let marker = b"com.apple.gpsd.ikernel";
+        fs::write(&gpsd, signed_macho("com.apple.gpsd", 2, false, marker).0).unwrap();
+        rejected("not signed ad hoc");
+        fs::write(&gpsd, signed_macho("com.apple.gpsd", 2, true, b"other daemon").0).unwrap();
+        rejected("service marker");
+        fs::write(&gpsd, signed_macho("com.apple.gpsd", 6, true, marker).0).unwrap();
+        rejected("filetype");
+        fs::write(&gpsd, signed_macho("com.apple.other", 2, true, marker).0).unwrap();
+        rejected("signed as 'com.apple.gpsd'");
+        let mut arm64 = original.clone();
+        arm64[8..12].fill(0);
+        fs::write(&gpsd, arm64).unwrap();
+        rejected("arm64e");
+        fs::write(&gpsd, original).unwrap();
+        let dns = guest.join("usr/libexec/idroid-dns");
+        fs::write(&dns, signed_macho("idroid-dns", 2, true, b"old DNS listener").0).unwrap();
+        rejected("service marker");
+        fs::remove_file(dns).unwrap();
+        rejected("missing or invalid");
+    }
+
+    #[test]
+    fn ikernel_gpu_stack_stages_and_passes_manifest_and_archive() {
+        let dir = std::env::temp_dir().join(format!("oneios-pkg-ikernel-gpu-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        let ikernel_out = dir.join("ikernel-out");
+        let stage = dir.join("stage");
+        fs::create_dir_all(root.join("runtime/ikernel")).unwrap();
+        fs::write(root.join("runtime/ikernel/LICENSE"), b"GNU GENERAL PUBLIC LICENSE\n").unwrap();
+        fs::write(root.join("LICENSE"), b"MIT License\n").unwrap();
+        fs::create_dir_all(stage.join("bin")).unwrap();
+        fs::create_dir_all(ikernel_out.join("bin")).unwrap();
+        fs::create_dir_all(ikernel_out.join("gpu/lib")).unwrap();
+        fs::create_dir_all(ikernel_out.join("gpu/bin")).unwrap();
+        fs::create_dir_all(ikernel_out.join("gpu/driver")).unwrap();
+        let bundle = ikernel_out.join("guest/System/Library/Extensions/reims-graphics.bundle");
+        fs::create_dir_all(&bundle).unwrap();
+
+        let mut elf = [0u8; 64];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        elf[24] = 1;
+
+        let mut so = [0u8; 64];
+        so[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        so[16..18].copy_from_slice(&3u16.to_le_bytes());
+        so[18..20].copy_from_slice(&183u16.to_le_bytes());
+
+        fs::write(stage.join("bin/xnuhost"), elf).unwrap();
+        mode(&stage.join("bin/xnuhost"), 0o755).unwrap();
+        fs::write(ikernel_out.join("bin/ikernel"), elf).unwrap();
+        fs::write(ikernel_out.join("bin/ikernel-gpuhost"), elf).unwrap();
+        fs::write(ikernel_out.join("gpu/bin/reims-vgpu-compile"), elf).unwrap();
+        fs::write(ikernel_out.join("gpu/lib/libreims_vgpu.so"), so).unwrap();
+        fs::write(ikernel_out.join("gpu/driver/libidroid_vulkan.so"), so).unwrap();
+        for hook in crate::build_ikernel::ADRENOTOOLS_HOOK_LIBS {
+            fs::write(ikernel_out.join("gpu/driver").join(hook), so).unwrap();
+        }
+        fs::write(ikernel_out.join("gpu/driver/libvulkan_freedreno.so"), so).unwrap();
+        fs::write(ikernel_out.join("gpu/driver/LICENSES.txt"), b"Mesa Turnip MIT\n").unwrap();
+        fs::write(
+            bundle.join("reims-graphics"),
+            oneios_testkit::fixture::signed_macho("org.reims.graphics", 8, true, b"bundle").0,
+        )
+        .unwrap();
+        fs::write(bundle.join("Info.plist"), b"<plist/>").unwrap();
+        fs::write(bundle.join("wire-version-3"), b"").unwrap();
+
+        crate::build_ikernel::write_test_guest(&ikernel_out.join("guest"), true);
+        crate::build_ikernel::stage_runtime_from_dir(&root, &ikernel_out, &stage).unwrap();
+        validate_binaries(&stage).unwrap();
+        notices(&root, &stage, "0.0.0-dev", false, false, true).unwrap();
+        validate_ikernel(&stage, true).unwrap();
+        pack::manifest(&stage, "0.0.0-dev", "deadbeef", "0", "1", "0").unwrap();
+
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(stage.join("runtime.json")).unwrap()).unwrap();
+        let files = manifest["files"].as_array().unwrap();
+        let has = |path: &str, want_mode: &str| files.iter().any(|f| f["path"] == path && f["mode"] == want_mode);
+        assert!(has("bin/xnuhost", "0755"));
+        assert!(has("bin/ikernel", "0755"));
+        assert!(has("bin/ikernel-gpuhost", "0755"));
+        assert!(has("bin/reims-vgpu-compile", "0755"));
+        assert!(has("bin/libidroid_vulkan.so", "0755"));
+        for hook in crate::build_ikernel::ADRENOTOOLS_HOOK_LIBS {
+            assert!(has(&format!("bin/{hook}"), "0755"));
+        }
+        assert!(has("lib/guest/reims-graphics.build.json", "0644"));
+        let record: Value =
+            serde_json::from_slice(&fs::read(stage.join("lib/guest/reims-graphics.build.json")).unwrap()).unwrap();
+        assert_eq!(record["bundle"], "reims-graphics.bundle");
+        assert!(has("lib/libreims_vgpu.so", "0755"));
+        assert!(has("lib/libvulkan_freedreno.so", "0755"));
+        assert!(has("lib/guest/reims-graphics.bundle/reims-graphics", "0755"));
+        assert!(has("lib/guest/reims-graphics.bundle/Info.plist", "0644"));
+        assert!(has("lib/guest/reims-graphics.bundle/wire-version-3", "0644"));
+        let required = include_str!("../../../../../scripts/release/ikernel-members.txt");
+        for (name, mode) in pack::ikernel_guest_files().chain(pack::IKERNEL_APP_FILES) {
+            let path = format!("{}/{name}", pack::IKERNEL_GUEST);
+            assert!(path.len() <= 100 && required.lines().any(|member| member == path), "{path}");
+            assert!(has(&path, &format!("{mode:04o}")), "{path}");
+        }
+        assert!(has(&format!("{}/{}", pack::IKERNEL_GUEST, pack::IKERNEL_ISLAND), "0755"));
+        assert!(has("lib/LICENSES.ikernel-gpu.txt", "0644"));
+        assert!(has("LICENSE.ikernel", "0644"));
+        assert!(has("NOTICE", "0644"));
+
+        let notice = fs::read_to_string(stage.join("NOTICE")).unwrap();
+        assert!(notice.contains("BSD-2-Clause-Patent"));
+        assert!(notice.contains("bin/ikernel and bin/ikernel-gpuhost are GPL-3.0-or-later"));
+        assert!(notice.contains("lib/libreims_vgpu.so"));
+        assert!(notice.contains("bin/libidroid_vulkan.so"));
+        assert!(notice.contains("lib/libvulkan_freedreno.so"));
+        assert!(notice.contains("lib/guest/reims-graphics.bundle"));
+        assert!(notice.contains(pack::IKERNEL_GUEST));
+        assert!(notice.contains("userland/ultra-island"));
+        assert!(notice.contains("userland/OneiOSApp/LinuxUIKit"));
+        assert!(notice.contains("lib/LICENSES.ikernel-gpu.txt"));
+        assert!(notice.contains(&format!("/tree/{}/gpu for Reims, Metal2Vulkan", crate::build_ikernel::IDROID_COMMIT)));
+
+        let mut members = vec!["runtime.json".to_owned()];
+        members.extend(walk_files(&stage).unwrap().into_iter().filter(|p| p != "runtime.json"));
+        let list = dir.join("members");
+        fs::write(&list, members.join("\n") + "\n").unwrap();
+        let tar_path = dir.join("out.tar");
+        pack::archive(&stage, &list, "1700000000", &tar_path).unwrap();
+        assert!(tar_path.is_file() && tar_path.metadata().unwrap().len() > 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

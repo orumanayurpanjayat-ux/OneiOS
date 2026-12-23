@@ -1,20 +1,88 @@
 # runtime/bridges/camera: the Galaxy S24 Ultra's cameras for iOS
 
+**Native Photo and Video changes ([Galaxy S26 Ultra #468](https://github.com/akshaynexus/OneiOS/issues/468), host-tested only).**
+The 24C69 report shows a 1440x1080 rear preview followed by a stream flush.
+No fixed-rate rear video start reached the HAL. On SM-S948 the wide camera uses
+a 4:3 HAL preview in Photo and native 16:9 output for fixed-rate 1080p video.
+The V54 profile marks that distinction even when Fig requests 1920x1080 at
+30 fps in both modes. Other profiles still reuse compatible streams.
+
+The guest ISP accepts a valid live format change, closes the old socket and
+reopens with the latest size, frame rate, lens and controls once the old frame
+pump drains. An explicit Stop cancels the restart. This replaces a path that
+reported an unsupported operation and stopped without restarting.
+Stage the updated runtime and V54 profile together. Check for
+`oneios-mode: format restart result=0` in the guest during a live change
+and `mode 5 -> starting role 1 1920x1080@30` in xnuhost for a 1080p30 recording.
+Verify a playable rear movie with sound, then switch back and save a
+full-resolution still. A stream start alone cannot confirm recording.
+
+**Native iKernel, SM-S928B, 24C69, 2026-12-16.** Stock Camera saved JPEGs
+from all five routes. See [the measured lens and output sizes](../../../docs/port-handoff/rear-hal.md).
+The HAL snapshots its latest partial capture results into preview
+`OcFrame.reserved[1]`. Bits 0–7 carry normalized lens position from near
+to infinity, bit 8 marks it valid, bits 9 and 10 indicate AF scan and AE
+search, and bit 11 marks signed milli-EV in bits 16–31 valid. A missing
+distance is distinct from zero diopters. Still frames retain their
+original request tag and bracket bias. The [native link](../../../docs/booter.md#native-camera-stream-changes)
+sends changed values only to a provider that requested feedback.
+
+**Native iKernel, Boot 38.** The S24 Ultra HAL listed five roles and streamed front camera 1.
+No rear request reached the HAL. On 24B156, the rear groups need a readable `Extrinsics`
+property when their streams lack `CameraViewMatrix`. The guest ISP now reports an empty
+dictionary of calibrated port pairs. The V54 profile also supplies `PixelSize` in micrometres
+and `FocalLength` in millimetres. This leaves the physical lens routes and controls intact.
+Host-tested only. See [the Boot 38 evidence, staging and phone checks](../../../docs/port-handoff/boot38-camera.md).
+
+**iKernel on the Galaxy S24 Ultra (2026-12-14).** Boot 24 enumerated five camera roles and
+streamed only the front camera. The [guest provider fix](https://github.com/akshaynexus/OneiOS/commit/553ec9f996a4781549b52d14af4257d17d3e4737)
+uses the V54 rear groups' primary stream properties, converts Fig exposure gain to milli-EV
+and suppresses redundant continuous autofocus. The host queues control replay after a lens
+switch starts the new stream, since stopping the old lens resets focus and exposure. Initial
+camera torch commands also follow the start command so they can use capture metadata.
+These changes are host-tested only. See the [camera validation notes](../../../docs/hardware.md#7-camera-fable-camera-2026-11-11-camera-2026-11-12).
+
+**iKernel flashlight.** Boot 24 logged 75 `torch On` requests through `sysfs-qcom-switch`
+and no visible light. The direct path picked the first writable current and switch nodes.
+Successful writes could not establish which channels drive the rear LED. The same direct path
+reported ON despite a dark LED on the [base Galaxy S25](https://github.com/akshaynexus/OneiOS/issues/308)
+and the [Galaxy Z Fold5](https://github.com/akshaynexus/OneiOS/issues/416).
+On the [Galaxy S26 Ultra](https://github.com/akshaynexus/OneiOS/issues/468), the LED flashed briefly
+even though `sysfs-rear-flash` accepted repeated ON writes and the guest kept the torch on.
+On SM-S928, SM-S931, SM-F946 and SM-S948 (host-tested, not booted) the flashlight prefers the camera server's persistent
+`oneios-camera` process. If that helper cannot list a rear camera, the bridge falls back to
+direct sysfs. The helper enumerates the cameras without starting capture. Role 0 lets it
+select the rear flash and use Samsung's HAL when idle or capture metadata while that
+camera streams. Other models, including S25+ and S25 Ultra, keep direct sysfs first.
+`ONEIOS_TORCH_BACKEND=sysfs` restores direct-first selection and
+`ONEIOS_TORCH_BACKEND=helper` forces the helper. The helper retains its own sysfs fallback.
+
+Stage `bin/xnuhost` and `bin/oneios-camera` together. The helper reports rear strength steps
+in `Cameras.b` and echoes tagged `Torch` requests with their result. The flashlight worker
+waits up to 450 ms for a matching result and queues OFF after a timeout. Consecutive levels
+within one acknowledged step skip the hardware call. Stream changes invalidate that step.
+Untagged capture commands stay asynchronous. Older helpers send zero steps and retain
+the previous unacknowledged behavior.
+
+Host checks from `runtime/` are `cargo test -p onecamera` and
+`cargo test -p xnuhost --lib ikernel_host::`. **Not booted.** On the next phone run, look for
+`torch link: connected (backend camera-helper, max_strength ...)`,
+`hal: camera 0 torch ... (strength ...)` and `hal: camera 0 torch off`. Check visible light,
+brightness steps, steady light after the slider animation stops, OFF, camera use before and after the toggle and the One UI flashlight
+after return. A helper acknowledgement confirms backend acceptance only.
+
 Owner: fable-camera. The whole path: `docs/hardware.md` section 7. Kernel side: `drivers/camera`. iOS user space:
 `userland/camera`.
 
-**State (2026-11-11): built, host-tested; one phone run, which listed the cameras and opened one but got no frame**
-("The first phone run" below: the cause found in the sources, fixed, the fix not yet run on the phone). The HAL back
-end has never run. Facts from sources are marked [F], inference [I], what must be tried [U].
+**First run (2026-11-11).** That build listed the cameras and opened one but got no frame.
+The HAL had yet to run at that point. Facts from sources are marked [F], inference [I], what must be tried [U].
 
 The crate `onecamera` (Rust, in the runtime's workspace; `runtime/RUST.md`): a port of the C camera bridge, one module
-per C file, log lines byte for byte (2026-11-23). The phone runs below were of the C build; **the Rust camera has not
-run on a phone yet**.
+per C file, log lines byte for byte (2026-11-23). The original phone runs below used the C build.
 
 ```sh
 cd runtime
-cargo test -p onecamera     # 27 unit tests, the helper process and the device (tests/camera.rs, 2), the headers
-                            # against a C probe (2) and the NDK's (1); no phone, no Apple files
+cargo test -p onecamera     # unit tests, helper process, device, C and NDK headers
 ./build.sh STAGE            # STAGE/bin/oneios-camera and STAGE/bin/camctl (dynamic), with the rest of the runtime
 cargo build --release --target aarch64-linux-android -p onecamera --bins   # the two alone: target/aarch64-linux-android/release/
 tests/host.sh               # the whole workspace; CI runs it
@@ -33,7 +101,7 @@ tests/host.sh               # the whole workspace; CI runs it
 |---|---|
 | `helper.rs` -> `bin/oneios-camera.rs` -> `oneios-camera` | the helper process: xnuhost is static, Android's camera libraries are shared, so (like `oneios-audio`) a small dynamic executable opens the camera. It holds a camera only between START and STOP |
 | `backend_ndk.rs` | Camera2 NDK (`ACameraManager`, `AImageReader`, YUV_420_888) through cameraserver; starts the process's binder threads (`android.rs`); a logical camera's hidden physical cameras (the telephotos) as physical streams; every callback counted and printed |
-| `backend_hal.rs`, `backend_hal/ffi.rs` | the provider HAL (`android.hardware.camera.provider.ICameraProvider/internal/0`, AIDL) called over binder the way cameraserver calls it: libbinder_ndk's C API (`ffi.rs`), parcels written by hand to the AIDL files (over a `Parcel` trait, host-tested), our own gralloc buffers (`AHardwareBuffer`) |
+| `backend_hal.rs`, `backend_hal/ffi.rs`, `backend_hal/hidl_sensor.rs` | the provider HAL (`android.hardware.camera.provider.ICameraProvider/*`, AIDL) discovered from VINTF manifests (`internal/0` first, then VINTF instances, then `legacy/0`, `default`, `external/0`; `ONEIOS_CAMERA_PROVIDER` overrides; `docs/treble.md`), called over binder the way cameraserver calls it: libbinder_ndk's C API (`ffi.rs`), parcels written by hand to the AIDL files (over a `Parcel` trait, host-tested), our own gralloc buffers (`AHardwareBuffer`), and the pure-Rust HIDL `ISensorManager@1.0/default` stand-in (`hidl_sensor.rs`) over `/dev/hwbinder` |
 | `android.rs` | the platform symbols found with `dlsym` (`platform_symbol`), the binder thread pool (`binder_threads`) |
 | `core.rs` | one stream: the back end's picture converted to NV12 straight into the ring; the test back end (a moving picture) |
 | `ring.rs` | the frame ring: a memfd, 4 places of 1920x1080 NV12, a lock per place so a reader never takes a torn frame |
@@ -47,8 +115,61 @@ A frame: NV12, at most 1920x1080, with the sensor's timestamp, a sequence number
 camera made (a gap = frames nobody read), the camera's role and how it is turned. Selection: camera by role (`wide`,
 `front`, `ultrawide`, `tele3`, `tele5`; assigned from each camera's facing and 35 mm equivalent focal length), picture
 size (the same if the camera has it, else the largest of the same shape below it), frames a second (the camera's fixed
-range at that rate, else the nearest). A role goes first to a camera listed by itself, then to a logical camera, last
-to a physical camera that is only reached through its logical camera.
+range at that rate, else the nearest). A role prefers a usable preview and then a listed ID over a physical
+substream. Front ties prefer the largest still that fits. Remaining ties favor a plain camera over a logical
+group, then follow Android's listing order.
+
+### Native still capture
+
+The V54 provider asks for sensor RAW on open. The native host forwards this
+as `Start.seq = 1` to a matching helper. This applies only to the dedicated
+still stream. Existing readers leave the field zero. The preview stays NV12.
+The HAL tries full-resolution RAW_SENSOR when the camera advertises the
+size and RAW capability and has usable Bayer calibration. It checks buffer
+allocation and CPU access before accepting the stream. An unsupported
+combination takes the existing YUV ladder. `ONEIOS_CAMERA_RAW=0` in the
+xnuhost environment selects the previous processed still path. The S26 Ultra
+and the Galaxy Z Fold5 use that path unless `ONEIOS_CAMERA_RAW=1` is set: on the
+Fold5 the rear camera never finished opening when RAW16 was asked for (#416).
+On any model, when an open that asked for RAW16 times out, later opens in the
+session do not ask for it (`YUV stills from now on in this session`).
+
+Format 2 in the separate native still lane carries 128 bytes of calibration
+and tightly packed 16-bit little-endian sensor samples. The four black levels
+are in sensor order. The header also carries the color filter pattern, white
+level, white balance, color transforms and framing. No host demosaic, scale,
+rotation or JPEG compression is applied to these samples. The
+[guest ISP](../../../docs/userland.md#native-sensor-still-processing) receives
+the original mosaic. Older negotiated NV12 streams stay format 1.
+
+`camctl --backend hal modes` and `camctl --backend ndk modes` report all IDs, including unselected ones.
+The `oneios-camera-modes-v1` rows describe static characteristics. The `oneios-camera-streams-v1` rows
+separate default and maximum-pixel-mode outputs. These can exceed transport limits. This command
+does not open a stream or change the separate `inventory` format used by V54.
+
+The HAL keeps submitting previews while a shutter waits for current AF and AE results.
+Single-shot AUTO and MACRO can retry once within 600 ms. A second failed lock with settled exposure
+releases the shutter. After 850 ms the next available request can shoot even without result metadata.
+With settled exposure and an active single-shot scan or confirmed lens motion,
+the deadline extends to 1700 ms from the original shutter. Manual lens movement
+can delay the shutter without starting an autofocus scan.
+Manual, fixed focus and EDOF never initiate a scan. See `hal: still` for the decision and frame numbers.
+
+Dedicated YUV still templates request HIGH_QUALITY (2) only for supported keys and modes.
+RAW stills leave the Bayer samples intact and request OFF for optional processing when supported.
+The request and result log arrays list aberration, edge, hot pixel, noise reduction, shading,
+tonemap and distortion in that order. Missing values in partial results are unknown. Custom tone curves
+and disabled geometric correction are preserved. Preview settings return on the next frame.
+Set `ONEIOS_CAMERA_STILL_QUALITY=0` in the helper environment to retain the original template.
+
+Android can place the first autofocus and exposure readings in the synchronized result
+queue (FMQ). The helper maps the session's grantors, consumes complete records without
+waiting, and advances the read cursor once per record. It drains physical records in
+parcel order, ignoring readings for other lenses. A missing descriptor or incomplete
+read leaves inline results available. `ONEIOS_CAMERA_RESULT_FMQ=0` keeps the inline-only
+path. The parcel layout follows the Android declarations for
+[CaptureResult](https://android.googlesource.com/platform/hardware/interfaces/+/refs/heads/main/camera/device/aidl/android/hardware/camera/device/CaptureResult.aidl)
+and [PhysicalCameraMetadata](https://android.googlesource.com/platform/hardware/interfaces/+/refs/heads/main/camera/device/aidl/android/hardware/camera/device/PhysicalCameraMetadata.aidl).
 
 ## The first phone run (2026-11-11), the cause and the fix
 
@@ -166,6 +287,21 @@ session's cgroup). It opens no input device, asks for no realtime class or nice 
 and never blocks xnuhost: commands to it are non-blocking sends, a full socket drops a frame note, not a frame.
 SIGKILL is enough for xnuhost; for the HAL see "In a session", point 4.
 
+## Native profile inventory
+
+With iOS stopped, `bin/camctl --backend auto inventory` writes a
+[oneios-camera-v1 record](../../../docs/port-handoff/rear-hal.md#lens-inventory)
+for every assigned lens. The direct `--backend hal inventory` path can reveal physical
+lenses that One UI's NDK enumeration omits. Neither command opens a capture stream,
+claims a provider callback, stops Android services or adjusts the torch. During a live
+session use the matching rows in the current helper's startup log. The helper reports the
+same inventory it uses for role routing.
+
+If a primary back end refuses an open, the helper checks the other back end's own
+role and facing. When available, that route supplies its physical ID, logical parent,
+orientation, preview, frame rate and still size, including after a later switch.
+A missing telephoto cannot silently turn into a wide capture labeled telephoto.
+
 ## On the phone: camctl (root, One UI running)
 
 ```sh
@@ -253,7 +389,7 @@ What can go wrong, and what it means:
 | `ndk: openCamera failed ... status -10013 ERROR_PERMISSION_DENIED`, after 10 s | cameraserver could not ask system_server: expected in a session, not with One UI running |
 | `hal: no service android.hardware.camera.provider.ICameraProvider/internal/0` | another instance name on this build: `adb shell service list \| grep camera.provider` |
 | `hal: open: exception -8, camera status 2` | camera in use (One UI's Camera app, face unlock) |
-| `hal: configureStreams ... status 1` | the HAL refused the stream (size, usage or session parameters): send the `-v` output |
+| `hal: configureStreams ... status 1` or `4` | The HAL refused an advertised stream. The helper tries the largest smaller mode of the same aspect ratio on the same lens once, if one is advertised. If both modes fail, send the `-v` output. |
 | frames start, then `no frame arrived` with the hal back end | the HAL's calls back into camctl are refused: `adb shell su -c dmesg \| grep avc` |
 | `mean luma` near 0, `(black ...)` | the lens is covered, or the stream is not what it says |
 
@@ -276,11 +412,73 @@ system_server (also surfaceflinger, audioserver and netd: the screen goes dark; 
 5. After the return to One UI: the Camera app opens and shows a picture.
 6. The sensor's timestamps: whether `fps by the sensor's time` is right for all five (the time base differs per HAL).
 
+## Native iKernel focus, exposure and flash
+
+**S24 Ultra, 2026-12-14.** Boot 21 opened the wide camera nine times at 1280x720 and
+logged `hal: still 1920x1080 (seq 1, tag=1, bias=0mEV)`. Boot 27 enumerated all five roles
+but requested only mode 7, front camera 1 at 1920x1080. There was no rear open failure
+in that log. The front camera reported continuous AF, a centered AF region and varying
+lens distance, including `af_state=2` and `fd=1.38` at frame 488. Neither log demonstrates
+a rear tap or manual focus. The iDroid reference (`CameraLink.java`, revision `2340844`)
+uses the minimum focus distance to describe autofocus availability and relies on Camera2
+for preview. OneiOS also drives individual requests through the provider HAL.
+
+The host undoes the guest rotation. Both Android backends map the resulting 0–10000
+AF and AE coordinates into the visible preview. For example, the 4000x3000 front
+array contributes rows 375 through 2624 to a 16:9 preview. Camera2 zoom-ratio
+coordinates already follow the zoomed view. Only scaler-based zoom needs another crop.
+Switching from a tap to continuous or manual focus clears any unsent tap trigger.
+Both backends skip unchanged settings while preserving explicit triggers and resets.
+On lenses limited to single-shot autofocus, a continuous request starts a scan on entry
+and when the metering point changes. This cannot provide continuous tracking.
+On continuous-only lenses the helper cancels the tap lock when tracking resumes.
+Fixed-focus cameras skip the scan. The NDK backend rebuilds its repeating request
+when a metering region is cleared and restores the full scaler crop at 1x.
+
+When switching AF off without an explicit position, the HAL holds the most recent
+reported focus distance. For ISO-only or duration-only control it holds the other
+reported value from the transition to manual exposure. An explicit value takes priority.
+In the S24 Ultra log `out/session-logs/wall326/final12.log`, front controls arrived
+before the first inline feedback at frame 21 (4.12 diopters, ISO 3215, 29994 µs).
+When a lock arrives that early, the HAL keeps focus on the preview template and
+exposure on auto until it receives the missing value for each control. It then
+applies the lock once. Explicit positions and complete ISO/time pairs still apply
+immediately. A provider that never returns the required metadata through either path cannot
+complete a pending lock. The NDK path does not snapshot sensor results.
+The backends check AE OFF support and sensor request keys when available and respect
+a zero-only exposure compensation range. The helper ignores older in-flight frames
+when reporting feedback for a new control. Partial results can still carry only some
+of the fields and a feedback line alone cannot confirm sharpness.
+
+`camera.sock` opcode `0x23` and helper control 14 carry the iOS 0-to-1 near-to-far lens position.
+Both backends convert the position using the selected lens's focus range and manual-focus capabilities.
+The earlier `0x17` raw-distance request stays supported for existing guest providers. The generated
+provider returns the explicit manual position or the last measured position for the
+current role. Frames use the measured 8-bit `FocusPosition` when available. With
+neither a reading nor a manual position the attachment is omitted. Install the
+matching provider, xnuhost and camera helper.
+
+On every lens change the native bridge asks the new lens for its largest supported still within
+the shared lane. The guest keeps the original connection's frame dimensions. A 4000x3000 lens
+can therefore switch to a 4080x3060 source without forcing the new sensor to a small preview size.
+The HAL obtains a Camera3 photo template once per configured still stream, reapplies the live
+controls, then restores the preview settings on the next request. Providers missing the template
+use the preview defaults with explicit still capture intent. Single and Auto flash apply only to
+the dedicated photo request. Both preview back ends preserve continuous torch. The NDK fallback
+lacks a dedicated still-flash request. See [rear HAL tests and limits](../../../docs/port-handoff/rear-hal.md).
+
+**Phone-tested on SM-S928B, 24C69.** For another device run the crate tests and Android
+build above. Stage `bin/oneios-camera` with the matching `bin/xnuhost` and guest ISP
+provider. Verify `hal: opening cam 0`, `role 1 streaming` and a saved rear still.
+Tap near and far objects at opposite preview edges on both cameras. Check for
+`AfMode(1)`, `AfTrigger(1)`, then `AfMode(4)` with `trig=0` when returning to continuous
+focus. Compare the images and `hal: ctrl feedback` values for lens position, ISO and
+exposure duration. Check manual focus at 0.5x and 5x and confirm auto exposure resumes.
+
 ## Not done
 
-- Stills at the sensor's full size (the 200 MP sensor's binned 12 MP and up): the transport carries at most
-  1920x1080; a photograph is the preview frame. A second, larger stream needs a larger guest buffer or tiles.
-- Exposure, focus, zoom and flash controls from iOS (the HAL's own auto modes run); the torch.
+- Stills beyond the iKernel HAL's dedicated 4096x3072 limit. The hosted VirtIO transport
+  still carries at most 1920x1080.
 - Two cameras at once (one stream; iOS's dual-camera modes).
 - The microphone for video is the audio bridge's.
 
@@ -301,5 +499,77 @@ are at the top of this file.
   NDK back end's names and its `stopped at:` diagnosis are plain functions, tested too. The binder and camera calls
   themselves have not run on the phone in Rust.
 - Changes from the C, on purpose: the helper sleeps in poll(2) until a message, a stream error (an eventfd) or a
-  signal (the C woke every 200 ms); the ring's seqlock has the reader's acquire fence; `Camera::close` is explicit
-  (the device holds the bridge); the HAL's stream lock is never held across a binder call.
+  signal (the C woke every 200 ms); the ring's seqlock has the reader's acquire fence (including retrying on torn
+  `header.bytes` before reporting `TooBig`) and `has_new_for_role`/`read_for_role` so camera switches discard stale
+  frames from a prior role without consuming a guest buffer; `Camera::close` is explicit (the device holds the bridge);
+  the HAL's stream lock is never held across a binder call or across `AHardwareBuffer_lockPlanes`/NV12 conversion/unlock
+  (with plane stride checks, one-shot drop logging on `AHardwareBuffer_lockPlanes`/plane failure, a `monotonic_ns()`
+  fallback when a result arrives before its shutter notify, and teardown waiting on in-flight copies).
+- **AIDL v2 HAL fixes (2026-12-03, host-tested + Android cross-built, not yet phone-booted):**
+  - `meta.rs`: `ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION` (`0x150002`) enables camera-wide HAL buffer management
+    only for `HIDL_DEVICE_3_5` (`0`), not `SESSION_CONFIGURABLE` (`1`, AIDL v2+), where `HalStream.enableHalBufferManager`
+    from `configureStreams()` decides per stream (previously any presence of tag `0x150002` forced `hal_buffers = true`,
+    sending `bufferId = 0` even when the HAL expected client-managed buffers).
+  - `backend_hal.rs` / `backend_hal/ffi.rs`: `resolve_alloc_format()` falls back to `YCbCr_420_888` (`0x23`) when
+    `HalStream.overrideFormat` is `0`, and `AHardwareBuffer_allocate` retries with `YCbCr_420_888` / `CAMERA_OUTPUT |
+    CPU_READ_OFTEN` if a vendor override format or private usage bit is rejected, logging the exact status/format/usage
+    on failure. In `session-mode=takeover` on S24 Ultra, `takeover-stops=default` already stops `cameraserver` and keeps
+    `sec-camera-provider` (`ICameraProvider/internal/0`) running, so `oneios-camera` uses `HalBackend` directly (`hal: 5
+    cameras` -> `the helper has 3 cameras`).
+- **Torch / Flashlight support (2026-12-03, host-tested + Android cross-built, not yet phone-booted):**
+  - Protocol & transport: `OC_CMD_TORCH = 4` (`proto.rs`, `virtio_camera.rs`), `Kind::Torch = 7` (`msg.rs`, `link.rs`,
+    `helper.rs`), `Core::set_torch` (`core.rs`), and `camctl torch off|1..100` (`camctl.rs`, with `camctl list` showing
+    `flash(1..N)` from `ANDROID_FLASH_INFO_AVAILABLE` / `ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL`).
+  - `backend_hal.rs` / `backend_hal/ffi.rs`: calls AIDL v2 `ICameraDevice::turnOnTorchWithStrengthLevel` (method 7,
+    vtable-verified in S24 Ultra `camx.device-impl.so`) or `setTorchMode` (method 6) when idle (resolving physical
+    sub-cameras to their parent logical camera), patches `ANDROID_FLASH_MODE` (`0x40002`) in capture request settings
+    when the rear camera is streaming, and falls back to Qualcomm `pm8350c-flash-led`
+    (`/sys/class/leds/led:torch_{0..3}/brightness`, `torch-light0`) or `/sys/class/camera/flash/rear_flash`.
+  - Logical multi-camera physical sub-camera discovery (`2026-12-07`, host-tested, not yet phone-booted): `meta.rs`
+    parses `ANDROID_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS` (`0x1a0000`, `CamInfo::physical_ids()`), `backend_hal/ffi.rs`
+    queries `getPhysicalCameraCharacteristics` (method 1) for hidden physical sub-cameras, opens them through their
+    parent logical camera with `write_configuration_for(..., physical_camera_id)`, and routes torch control through the
+    parent logical camera.
+  - Stuck-ON failsafe & cleanup guarantee: `force_sysfs_torch_off()` sweeps `led:torch_{0..3}`, `torch-light0`,
+    `led:switch_{0..1}`, and `rear_flash` whenever AIDL `setTorchMode(off)` fails (in `set_torch(..., 0)` or
+    `HalBackend::drop`), `NdkBackend::drop`, `Core::drop`, `helper.rs` exit, `virtio_camera::reset`, and
+    `runtime/scripts/oneios_return.sh` (`torch_off`) all turn torch OFF so returning to One UI never leaves the
+    flashlight stuck on.
+    Since 2026-12-08 (issue #121) both leave `led:torch_N/brightness` alone where a `led:switch_N` node exists: on a
+    Qualcomm flash driver the switch lights the LED and `torch_N` holds the torch current One UI's camera HAL set (10
+    with the torch off on an SM-S938B), and zeroing it left One UI's flashlight dead until a restart. The switch saves
+    every flash node in `control/base/torch` and the return writes One UI's values back (`torch: ... -> 10 (One UI's
+    value)` in `return.log`); a lit switch node or `rear_flash` is still zeroed, and `torch_N` only on a phone without
+    switch nodes. Host-tested (`force_sysfs_torch_off_at_keeps_torch_current_beside_a_switch`, the return's
+    `torch_off` on a fake sysfs); not booted.
+    Since 2026-12-13 (issue #248, Galaxy S25 "flashlight (some boots)") the sysfs fallback (`set_sysfs_torch`, used by
+    the NDK back end always and by the HAL back end when `setTorchMode` fails or the camera device did not open that
+    boot) writes the torch current to `led:torch_N` **and** `1` to `led:switch_N` where one exists, and tracks the
+    switch, so turning off clears the switch and leaves the current alone. Before, it wrote the current alone and the
+    LED stayed dark on every boot where the HAL path did not answer; a missing HAL device also returned `ENODEV`
+    before the fallback was tried. Proof line on the phone: `torch 1000/1000 via sysfs /sys/class/leds/led:switch_0/brightness`.
+    Host-tested (`set_sysfs_torch_at_lights_the_switch_on_qualcomm_flash_drivers`); not booted.
+- **HIDL sensor stand-in, provider reconnect, and Samsung `rear_flash` fallback (2026-12-20, issue #444, host-tested, not booted):**
+  - `backend_hal/hidl_sensor.rs` + `backend_hal/ffi.rs`: in takeover sessions (`system_server` stopped), Samsung's
+    SM8550/Fold5 vendor camera provider blocks inside `open`/`configureStreams` waiting for the HIDL service
+    `android.frameworks.sensorservice@1.0::ISensorManager/default` on `/dev/hwbinder`. `hidl_sensor::stand_in_if_missing`
+    checks `hwservicemanager::get` + `PING` and registers an empty-sensor `ISensorManager@1.0/default` stand-in with a
+    background binder looper when no live service is running (leaving One UI's live service untouched). The AIDL
+    `ISensorManager/default` stand-in check also verifies liveness via `AIBinder_isAlive` / `AIBinder_ping` so a dead
+    binder left by a recycled helper is replaced.
+  - `backend_hal.rs` + `backend_hal/ffi.rs`: `HalBackend` tracks `STATUS_DEAD_OBJECT` (`-32`), releases all binder
+    handles cleanly in `reset_provider` / `Drop`, and automatically reconnects to the restarted `ICameraProvider` once
+    (re-populating `self.devices`) and retries on `list`, `start`, and `set_torch`. `resolve_torch_off` clears a stale
+    `torch_device_id` when the previous provider died so turning off a sysfs fallback torch no longer returns `EIO`.
+  - `backend_hal.rs`: `set_sysfs_torch_at` prefers Samsung's `/sys/class/camera/flash/rear_flash` when present and
+    writable before falling back to Qualcomm `led:torch_N` + `led:switch_N`, avoiding silent dark writes to
+    `led:switch_0` on Galaxy Z Fold5 / S24 Ultra / S25 while preserving the Qualcomm switch fallback on phones without
+    `rear_flash`.
+  - `camera_link.rs`: `SharedCamera::recycle` serializes helper shutdown and reaping against `acquire` so a concurrent
+    flashlight request cannot spawn a competing `oneios-camera` process while a recycled helper is still exiting.
+
+For iKernel the camera link selects the HAL preview dimensions before
+sending the start request. Fixed-rate wide 1080p on SM-S948 uses the
+requested 16:9 geometry. Telephoto stills keep their 4:3 preview.
+Compare the requested mode and HAL acknowledgement as described in
+[rear video validation](../../../docs/hardware.md#ikernel-rear-video-and-43-capture).

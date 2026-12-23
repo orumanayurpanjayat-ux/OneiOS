@@ -22,4 +22,6 @@ struct Frame { IOService *display; IOMemoryDescriptor *memory; uint64_t stride; 
 extern "C" bool droidvm_virtio_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride, uint32_t width, uint32_t height) {
 // (before anchor 8)
         pending = {service, memory, stride, width, height, droidvm_virtgpu_submitted(), droidvm_virtgpu_holds(), pid};
+// (before anchor 9)
+        if (!pending.memory && !bootDirty) {
 // (the end)

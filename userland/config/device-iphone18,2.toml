@@ -110,7 +110,8 @@ ArtworkDeviceSubType = "2868"
 # its IPSW device tree for v54ap differs from 24A446's in four values only (`xnuloader-inspect adt` of both
 # out/kernel-inputs/*/devicetree.bin: the time stamp and tag, baseband imeisv 0xd -> 0xe, defaults
 # kern.memstat_reaper_mb 0x927 -> 0x99c, and /product has-virtualization gone): none is a value of this file or of the
-# loader's /product. [U] whether everything else this file says holds on 24B156: no 24B156 root has been read here
-# (its OS volume was not fetched) and none has booted.
+# loader's /product. 24C69 (27.3, profiles/ios-27.3-iPhone18,2.toml, 2026-12-20): the same iPhone18,2 / v54ap target
+# (issue #442: make-image refused 24C69 in step tweaks before it was listed here).
 "24A446" = "27.0.1"
 "24B156" = "27.2.1"
+"24C69" = "27.3"

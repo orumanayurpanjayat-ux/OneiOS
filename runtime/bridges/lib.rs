@@ -3,6 +3,8 @@
 
 /// Sound.
 pub mod audio;
+/// Native cellular bridge components.
+pub mod baseband;
 /// The battery.
 pub mod battery;
 /// The backlight and the light sensor.
@@ -14,11 +16,13 @@ pub mod cpu;
 /// The virtio device models on xnuhost's transport.
 pub mod devices;
 /// The treble HAL clients.
-pub mod hal;
+pub use onehal as hal;
 /// The haptic actuator.
 pub mod haptics;
 /// The hardware backends and the host device.
 pub mod hw;
+/// The experimental Android Keystore 2 helper transport.
+pub mod keystore;
 /// The bridges' log (br_log): every bridge's lines, a sink xnuhost sets.
 pub mod log;
 /// The network bridge.

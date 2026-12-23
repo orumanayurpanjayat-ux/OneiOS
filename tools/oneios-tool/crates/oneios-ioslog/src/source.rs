@@ -6,11 +6,11 @@
 //! `LogarchiveProvider` (macos-unifiedlogs `src/filesystem.rs`): `tests/ioslog/compare.sh` checks that by
 //! comparing this tool's CSV with `unifiedlog_iterator`'s, byte for byte.
 
-use oneios_image::apfs::fuse::{self, Backend};
 use anyhow::{anyhow, bail, Context, Result};
 use macos_unifiedlogs::chunks::{ChunkPreamble, ChunkTag, PREAMBLE_SIZE};
 use macos_unifiedlogs::header::{RawHeaderChunk, RAW_HEADER_CHUNK_SIZE};
 use macos_unifiedlogs::traits::{FileProvider, SourceFile};
+use oneios_image::apfs::fuse::{self, Backend};
 use oneios_image::apfs::{ApfsTree, Container, Pick, DT_DIR, DT_REG};
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Read};
@@ -64,7 +64,12 @@ impl Store {
             (Store::Image(tree, problem), Node::Object(oid)) => match tree.list(*oid) {
                 Ok(entries) => {
                     for e in entries {
-                        out.push(Entry { name: e.name, node: Node::Object(e.id), dir: e.kind == DT_DIR, file: e.kind == DT_REG });
+                        out.push(Entry {
+                            name: e.name,
+                            node: Node::Object(e.id),
+                            dir: e.kind == DT_DIR,
+                            file: e.kind == DT_REG,
+                        });
                     }
                 }
                 Err(e) => {
@@ -118,11 +123,8 @@ impl Store {
                 std::fs::File::open(path)?.take(count as u64).read_to_end(&mut data)?;
                 Ok(data)
             }
-            _ => {
-                let mut data = self.read(node)?;
-                data.truncate(count);
-                Ok(data)
-            }
+            (Store::Image(tree, _), Node::Object(oid)) => tree.read_file_head(*oid, count).map_err(other),
+            _ => Err(other("a node of another store")),
         }
     }
 }
@@ -147,6 +149,7 @@ pub struct Source {
     pub timesync: Vec<Item>,
     uuidtext_index: HashMap<Uuid, Node>,
     dsc_index: HashMap<Uuid, Node>,
+    supplemental_dsc: Option<(Uuid, Vec<u8>)>,
     /// The apfs-fuse mount the files are read through (`--apfs fuse`); unmounted when the source is dropped.
     mount: Option<oneios_image::apfs::fuse::Mount>,
 }
@@ -203,7 +206,9 @@ impl Source {
     fn open_mounted(what: &str, volume: Option<&str>) -> Result<Source> {
         let volumes: Vec<usize> = match volume {
             None => (0..8).collect(),
-            Some(v) => vec![v.parse().map_err(|_| anyhow!("--apfs fuse takes a volume's number, not its name (--volume {v})"))?],
+            Some(v) => vec![v
+                .parse()
+                .map_err(|_| anyhow!("--apfs fuse takes a volume's number, not its name (--volume {v})"))?],
         };
         let mut tried = Vec::new();
         for index in volumes {
@@ -214,7 +219,12 @@ impl Source {
                     continue;
                 }
             };
-            match Source::layout(Store::Folder, Node::Path(mount.root()), what, format!("{what} (volume {index}, through apfs-fuse)")) {
+            match Source::layout(
+                Store::Folder,
+                Node::Path(mount.root()),
+                what,
+                format!("{what} (volume {index}, through apfs-fuse)"),
+            ) {
                 Ok(mut source) => {
                     source.mount = Some(mount);
                     return Ok(source);
@@ -255,7 +265,12 @@ impl Source {
             let name = tree.name.clone();
             let label = format!("{what}:");
             let opened = tree.opened().map(|o| o.text(what, index, &name));
-            match Source::layout(Store::Image(Box::new(tree), Default::default()), Node::Object(2), &label, format!("{what} (volume {index}, {name})")) {
+            match Source::layout(
+                Store::Image(Box::new(tree), Default::default()),
+                Node::Object(2),
+                &label,
+                format!("{what} (volume {index}, {name})"),
+            ) {
                 Ok(source) => {
                     if let Some(text) = opened {
                         eprintln!("{text}");
@@ -265,7 +280,14 @@ impl Source {
                 Err(e) => tried.push(format!("volume {index} ({name}): {e}")),
             }
         }
-        Err((anyhow!("{what}: no volume with a unified log{}:\n  {}", volume.map(|v| format!(" (--volume {v})")).unwrap_or_default(), tried.join("\n  ")), !read_one))
+        Err((
+            anyhow!(
+                "{what}: no volume with a unified log{}:\n  {}",
+                volume.map(|v| format!(" (--volume {v})")).unwrap_or_default(),
+                tried.join("\n  ")
+            ),
+            !read_one,
+        ))
     }
 
     /// Find the log folders below `root` and list the files.
@@ -278,7 +300,10 @@ impl Source {
             let mut found = None;
             for prefix in ["db", "private/var/db", "var/db", ""] {
                 if let Some(diag) = store.folder(&root, &format!("{prefix}/diagnostics")) {
-                    let has = store.list(&diag).iter().any(|e| e.name == LIVE_DATA || ARCHIVE_DIRS.contains(&e.name.as_str()));
+                    let has = store
+                        .list(&diag)
+                        .iter()
+                        .any(|e| e.name == LIVE_DATA || ARCHIVE_DIRS.contains(&e.name.as_str()));
                     if has {
                         found = Some((diag, store.folder(&root, &format!("{prefix}/uuidtext")), prefix.to_string()));
                         break;
@@ -360,7 +385,27 @@ impl Source {
         if let Some(problem) = store.problem() {
             bail!("a folder of the log could not be read: {problem}");
         }
-        Ok(Source { store, what, diagnostics, uuidtext, archive, tracev3, timesync, uuidtext_index, dsc_index, mount: None })
+        Ok(Source {
+            store,
+            what,
+            diagnostics,
+            uuidtext,
+            archive,
+            tracev3,
+            timesync,
+            uuidtext_index,
+            dsc_index,
+            supplemental_dsc: None,
+            mount: None,
+        })
+    }
+
+    pub fn attach_dyld(&mut self, main: &Path) -> Result<()> {
+        let (uuid, bytes) = crate::dyld::strings(main)?;
+        if !self.dsc_index.contains_key(&uuid) {
+            self.supplemental_dsc = Some((uuid, bytes));
+        }
+        Ok(())
     }
 
     pub fn string_files(&self) -> (usize, usize) {
@@ -440,7 +485,12 @@ pub struct File<'a> {
 
 impl SourceFile for File<'_> {
     fn read(&self) -> Result<Vec<u8>, Error> {
-        self.store.read(&self.item.node)
+        let bytes = self.store.read(&self.item.node)?;
+        if self.item.label.ends_with(".tracev3") {
+            Ok(super::personas::compatible(bytes))
+        } else {
+            Ok(bytes)
+        }
     }
     fn source_path(&self) -> &str {
         &self.item.label
@@ -469,13 +519,18 @@ impl FileProvider for Source {
     fn read_dsc(&self, uuid: &Uuid) -> Result<Vec<u8>, Error> {
         match self.dsc_index.get(uuid) {
             Some(node) => self.store.read(node),
-            None => Err(Error::from(ErrorKind::NotFound)),
+            None => self
+                .supplemental_dsc
+                .as_ref()
+                .filter(|(id, _)| id == uuid)
+                .map(|(_, bytes)| bytes.clone())
+                .ok_or_else(|| Error::from(ErrorKind::NotFound)),
         }
     }
     fn uuidtext_uuids(&self) -> impl Iterator<Item = Uuid> {
         sorted(&self.uuidtext_index)
     }
     fn dsc_uuids(&self) -> impl Iterator<Item = Uuid> {
-        sorted(&self.dsc_index)
+        sorted(&self.dsc_index).chain(self.supplemental_dsc.iter().map(|(uuid, _)| *uuid))
     }
 }

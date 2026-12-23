@@ -17,6 +17,8 @@ path = "lib.rs"
 [dependencies]
 libc.workspace = true
 xh-core.workspace = true
+onehal.workspace = true
+zeroize = "1.9"
 
 [lints]
 workspace = true
@@ -66,3 +68,6 @@ path = "tools/wifictl.rs"
 [[bin]]
 name = "sensorctl"
 path = "tools/sensorctl.rs"
+
+[build-dependencies]
+cc = "1"

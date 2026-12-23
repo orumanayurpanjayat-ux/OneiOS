@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 21 Dec 2026 15:00:00 +0300
+Subject: [PATCH] Runtime: exercise repeated fetches over a pitched buffer
+
+The pinned render pass already supplies its exact dependency flags and
+sampled access mask (iDroid manifest entry 73). Keep the indexed regression that reads
+both the clear and the previous draw, without a second flags helper.
+---
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index bb5da2e23017f9e918eef399d1906a1346e3aad5..f4d2ce04997982086aeeea713329c0512e1f0379 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -32,7 +32,7 @@ pub(crate) mod on_device {
+     /// The draw counts of the passes, each over a target of its own.
+     const DRAWS: [u32; 2] = [1, 4];
+     // Report 61: one over-buffer sampled target beside two render-only
+-    // textures. Exercise an indexed framebuffer fetch and check every texel
++    // textures. Read the clear, then the first indexed draw, and check every texel
+     // after the GPU has copied the optimal image back to the pitched buffer.
+     #[test]
+     fn indexed_fetch_over_buffer_with_two_render_only_targets() {
+@@ -105,8 +105,10 @@ pub(crate) mod on_device {
+                     offset: 0,
+                     index_type: IndexType::UInt16,
+                 };
+-                enc.draw_indexed_primitives(PrimitiveType::Triangle, 3, index, 1, 0, 0)
+-                    .unwrap();
++                for _ in 0..2 {
++                    enc.draw_indexed_primitives(PrimitiveType::Triangle, 3, index, 1, 0, 0)
++                        .unwrap();
++                }
+                 enc.end_encoding();
+                 run(name, &cmd);
+                 let contents = buffer.contents().unwrap();
+@@ -117,7 +119,7 @@ pub(crate) mod on_device {
+                     .flat_map(|r| &r[..SIDE as usize * 16])
+                     .copied()
+                     .collect();
+-                assert_eq!(texels, counted_texels(1), "{name}");
++                assert_eq!(texels, counted_texels(2), "{name}");
+             }
+             device.release_block(block).unwrap();
+         });

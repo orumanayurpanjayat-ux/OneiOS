@@ -17,8 +17,59 @@ use crate::ramfix::{self, Counters, Ramfix};
 /// The host at its lowest (low_watch): a new look at each 64 MiB further down.
 const LOW_STEP: u64 = 64 << 20;
 
-/// The memfd's held bytes (st_blocks: swapped pages count too).
+/// Conservative initial limits, to be calibrated with matched phone traces. A deep deficit or a stall
+/// bypasses the budget; missing/stale PSI keeps the old reclaim policy rather than suppressing reclaim.
+const TRIM_DEEP_DEFICIT: u64 = 256 << 20;
+
+#[derive(Clone, Copy)]
+struct TrimPsi {
+    some_us: u64,
+    full_us: u64,
+}
+
+fn parse_trim_psi(text: &str) -> Option<TrimPsi> {
+    let total = |kind| {
+        text.lines().find_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            if fields.next()? != kind {
+                return None;
+            }
+            fields.find_map(|f| f.strip_prefix("total="))?.parse::<u64>().ok()
+        })
+    };
+    Some(TrimPsi { some_us: total("some")?, full_us: total("full")? })
+}
+
+fn trim_budget_allowed(
+    before: TrimPsi,
+    now: TrimPsi,
+    seconds: u64,
+    available: u64,
+    reserve: u64,
+    swap_in: u64,
+) -> bool {
+    if !(1..=10).contains(&seconds)
+        || available < reserve.saturating_sub(TRIM_DEEP_DEFICIT)
+        || swap_in >= config::PRESSURE_SWAP_IN
+    {
+        return false;
+    }
+    // More than 1% full or 10% partial memory stalls in the interval: don't pace. Counter resets are
+    // unknown data, not zero stalls. PSI is system memory stall time, not OneiOS guest-refault attribution.
+    let (Some(some), Some(full)) = (now.some_us.checked_sub(before.some_us), now.full_us.checked_sub(before.full_us))
+    else {
+        return false;
+    };
+    some < seconds * 100_000 && full < seconds * 10_000
+}
+
+/// The RAM's held bytes (a memfd's st_blocks: swapped pages count too; a dma-heap RAM is every page of its whole size,
+/// allocated at create and never swapped; st_blocks of its first chunk would be only that chunk).
 fn held(fd: i32) -> Option<u64> {
+    let m = mem::state();
+    if m.heap {
+        return (fd >= 0 && m.size != 0).then_some(m.size);
+    }
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: fstat fills st for a descriptor; its result is checked before st is read.
     (fd >= 0 && unsafe { libc::fstat(fd, st.as_mut_ptr()) } == 0)
@@ -51,8 +102,10 @@ pub struct MemoryWatch {
     pressure: config::Pressure,
     pressure_last: Option<u64>,
     pressure_swap_ins: u64,
-    /// the trim's pressure mode (task.rs, "The trim"): on under the headroom and TRIM_PRESSURE_MARGIN
+    /// the trim's pressure mode (task.rs, "The trim"): on under the headroom (plus TRIM_PRESSURE_MARGIN)
     trim_pressed: bool,
+    trim_budgeted: bool,
+    trim_psi: Option<TrimPsi>,
     /// the host before the prefault (the hold line, held_tick): its memory by user, MemFree, MemAvailable, the THP
     /// counters; and whether the hold line was written
     start: Option<HostLook>,
@@ -102,17 +155,34 @@ impl MemoryWatch {
         if !b.is_empty() {
             logi!("memory: the host at the start (before the guest's RAM is held; MiB): {b}");
         }
+        if config.ram_heap {
+            // The dma-heap's pages are allocated and unreclaimable from the start (config.rs ram-heap): iOS's RAM is
+            // held as the rule asks, and there is nothing to prefault, lock or give back (mlock cannot pin PFNMAP).
+            crate::hostcalls::update_info(|i| i.features |= XH_FEATURE_RAM_FIXED);
+            let m = mem::state();
+            logi!(
+                "memory: the guest's RAM is {} dma-bufs of {} MiB from /dev/dma_heap/system (ram-heap=1): {} MiB allocated, never reclaimed; nothing to prefault or lock, free pages are not given back",
+                m.chunks,
+                mem::RAM_CHUNK >> 20,
+                m.size >> 20
+            );
+            return;
+        }
         if config.ram_ondemand {
             self.on_demand_start(config);
             return;
         }
         if config.ram_giveback {
-            logi!("memory: ram-giveback=1: the guest's RAM is faulted in as it is used and its free pages are given back (0058); not prefaulted, not locked");
+            logi!(
+                "memory: ram-giveback=1: the guest's RAM is faulted in as it is used and its free pages are given back (0058); not prefaulted, not locked"
+            );
             return;
         }
         crate::hostcalls::update_info(|i| i.features |= XH_FEATURE_RAM_FIXED);
         if !config.ram_prefault {
-            logi!("memory: the guest's RAM is held for the session, not prefaulted (ram-prefault=0); free pages are not given back");
+            logi!(
+                "memory: the guest's RAM is held for the session, not prefaulted (ram-prefault=0); free pages are not given back"
+            );
             return;
         }
         let m = mem::state();
@@ -202,11 +272,18 @@ impl MemoryWatch {
     /// (fix-ram-locked, 2026-11-15): while the whole RAM is locked nothing of it can be swapped, so nothing is read at
     /// all; with part of it locked the mincore covers only the rest.
     pub fn swap_watch(&mut self, config: &Config) {
+        let m = mem::state();
+        if m.heap {
+            // The system heap allocated every page at creation; the host cannot swap a dma-buf. mincore reads every
+            // page of a dma-buf's PFNMAP mapping as not resident (measured on the A55, 2026-12-07), so held -
+            // resident would be the whole RAM: the "the host swaps iOS's RAM" line said 2306 MiB one second into the
+            // first GPU boot.
+            return;
+        }
         let now = mono_s();
         if self.swap_last.is_some_and(|last| now - last < 5) {
             return;
         }
-        let m = mem::state();
         if self.all_locked(&m) {
             self.swap_last = None; // the next look (after a valve) starts afresh
             return;
@@ -270,26 +347,54 @@ impl MemoryWatch {
         self.pressure_last = Some(now);
         self.pressure_swap_ins = ins;
         let v = config::proc_values(&config.ram_meminfo, &config::HOST_MEMORY_KEYS);
-        let Some(available) = v[9] else { return };
+        let Some(available) = v[9] else {
+            if self.trim_budgeted {
+                self.trim_budgeted = false;
+                self.trim_psi = None;
+                crate::task::trim_control(self.trim_pressed, false);
+            }
+            return;
+        };
         let reserve = config.ram_session_reserve;
         self.low_watch(config, now, available);
-        // The trim's pressure mode (task.rs, "The trim"): with MemAvailable under the headroom and its margin, every task
-        // idle 2 s is trimmed; off again 128 MiB above that (no flapping at the line).
-        let near = reserve + config::TRIM_PRESSURE_MARGIN;
-        let pressed = available < if self.trim_pressed { near + config::PRESSURE_CALM_MARGIN } else { near };
-        if pressed != self.trim_pressed && config.task_trim {
+        // The trim's pressure mode (task.rs, "The trim"): with MemAvailable under the headroom (plus
+        // TRIM_PRESSURE_MARGIN), tasks idle TASK_TRIM_IDLE_PRESSED s are trimmed; off again PRESSURE_CALM_MARGIN
+        // (128 MiB) above that (no flapping at the line).
+        let pressed = config::trim_pressure_step(self.trim_pressed, available, reserve);
+        let budgeted = if config.task_trim && crate::task::trim_pacing_enabled(config) {
+            // The real phone's /proc/meminfo and /proc/pressure/memory refer to the same host.
+            // Don't combine synthetic or alternate meminfo samples with unrelated host PSI.
+            let psi = if config.ram_meminfo.as_str() == "/proc/meminfo" {
+                std::fs::read_to_string("/proc/pressure/memory").ok().and_then(|s| parse_trim_psi(&s))
+            } else {
+                None
+            };
+            let previous = std::mem::replace(&mut self.trim_psi, psi);
+            previous
+                .zip(psi)
+                .is_some_and(|(before, after)| trim_budget_allowed(before, after, seconds, available, reserve, rate))
+        } else {
+            false
+        };
+        if config.task_trim && (pressed != self.trim_pressed || budgeted != self.trim_budgeted) {
             self.trim_pressed = pressed;
-            crate::task::trim_pressure(pressed);
+            self.trim_budgeted = budgeted;
+            crate::task::trim_control(pressed, budgeted);
             let what = if pressed {
                 format!(
-                    "under the headroom and {} MiB: tasks idle {} s are trimmed",
-                    config::TRIM_PRESSURE_MARGIN >> 20,
+                    "{}: tasks idle {} s are trimmed",
+                    config::trim_pressure_limit_text(Some(reserve)),
                     crate::task::trim_idle_s(config.task_trim_idle, true)
                 )
             } else {
                 format!("tasks idle {} s are trimmed again", config.task_trim_idle)
             };
-            logi!("tasks: trim: host MemAvailable {} MiB: {}", available >> 20, what);
+            logi!(
+                "tasks: trim: host MemAvailable {} MiB: {}, {}",
+                available >> 20,
+                what,
+                if budgeted { "PSI budgeted" } else { "legacy unpaced reclaim" }
+            );
         }
         match self.pressure.step(now, available, rate, seconds, reserve) {
             None => {}
@@ -366,9 +471,9 @@ impl MemoryWatch {
     }
 
     /// Every host-mem-log seconds (or `now`): what the host has left and how much of the guest's RAM it holds (the
-    /// memfd's pages that were touched), what the guest gave back with ram_discard, the guest's RAM the host swapped,
-    /// and the fixed RAM's state. The host's low-memory killer may end xnuhost when the host runs out: then the watcher
-    /// returns to One UI. Read only.
+    /// memfd's pages that were touched, or all of a dma-heap dma-buf), what the guest gave back with ram_discard, the
+    /// guest's RAM the host swapped, and the fixed RAM's state. The host's low-memory killer may end xnuhost when the
+    /// host runs out: then the watcher returns to One UI. Read only.
     pub fn host_memory_tick(&mut self, config: &Config, now: bool) {
         let t = mono_s();
         if config.host_mem_log == 0 && !now {
@@ -418,7 +523,14 @@ impl MemoryWatch {
         let mut c = ramfix::sample();
         c.mlocked = mi[5];
         let from = self.ramfix.map_or(0, |r| r.unlocked_from(c.vm_locked));
-        let in_ram = if m.host.is_null() { 0 } else { resident_from(&m, from) };
+        let in_ram = if m.host.is_null() {
+            0
+        } else if m.heap {
+            // The system heap allocated every page at creation (ram-heap=1); mincore cannot count a dma-buf's mapping.
+            held
+        } else {
+            resident_from(&m, from)
+        };
         // The iOS tasks' share (2026-11-23): the page tables less xnuhost's own, per live task, and the kernel's
         // unreclaimable slab (their VMAs) and stacks (their threads), so a log shows what the trim (task.rs) gives back.
         let tasks = crate::task::live();
@@ -453,6 +565,8 @@ impl MemoryWatch {
             "on demand, each page locked as it comes in, free pages given back (ram-ondemand=1)"
         } else if config.ram_giveback {
             "given back as freed (ram-giveback=1)"
+        } else if config.ram_heap {
+            "held by the system heap (a dma-buf: every page allocated, not prefaultable or lockable)"
         } else if !config.ram_prefault {
             "held, not prefaulted"
         } else if !r.is_some_and(|r| r.done.load(Acquire)) {
@@ -622,8 +736,33 @@ impl MemoryWatch {
     }
 }
 
+/// On a Project Treble standalone host (hw-backend=treble, e.g. the Mi A3), xnuhost is started by Android's `init`
+/// (`oneios_treble` service) and inherits init's `oom_score_adj` of -1000: when the host runs out of memory the kernel
+/// then finds "no killable processes" and panics the phone (`kernel_panic,oom`, Mi A3 2026-12-01 04:36, 243 s after the
+/// start, while the home screen's GPU buffers grew). Raise it to 0 so the OOM killer ends xnuhost instead and the phone
+/// stays up. Raising only (CLAUDE.md: xnuhost never lowers its own score); other hosts are untouched.
+pub fn treble_oom_adj(config: &Config) {
+    let treble = config.hw.backend(onebridges::hw::Bridge::Display, onebridges::hw::Backend::Unset)
+        == onebridges::hw::Backend::Treble;
+    if !treble {
+        return;
+    }
+    let (_, adj) = ramfix::oom_score();
+    match adj {
+        Some(a) if a < 0 => match std::fs::write("/proc/self/oom_score_adj", "0") {
+            Ok(()) => logi!(
+                "memory: oom_score_adj {} inherited from init raised to 0 (hw-backend=treble): out of memory ends xnuhost, not the phone",
+                a
+            ),
+            Err(e) => loge!("memory: oom_score_adj {} inherited from init, raising it to 0 failed: {}", a, e),
+        },
+        _ => {}
+    }
+}
+
 /// The guest's RAM as chosen (config.rs, ram=auto), once at the start.
 pub fn ram_choice_log(config: &Config) {
+    treble_oom_adj(config);
     // What fits beside the session's needs at its peak (config.rs ram_fit, 2026-11-14, the terms of 2026-11-23):
     // MemAvailable at the start, less the headroom, the GPU's allowance, the tasks' page tables and kernel memory, and
     // the share of the guest that holding it costs; and what that leaves the host at the peak with the size chosen.
@@ -718,4 +857,24 @@ pub fn ram_choice_log(config: &Config) {
         if config.ram_fit_on { fits.as_str() } else { "nothing else (ram-fit=0)" },
         bound
     );
+}
+
+#[cfg(test)]
+mod trim_budget_tests {
+    use super::*;
+
+    #[test]
+    fn psi_only_budgets_valid_mild_samples() {
+        let b = parse_trim_psi("some avg10=0.00 total=500\nfull avg10=0.00 total=0\n").unwrap();
+        assert!(parse_trim_psi("some total=700\nfull total=nan").is_none());
+        let a = parse_trim_psi("some total=700\nfull total=500\n").unwrap();
+        let reserve = 2048 << 20;
+        assert!(trim_budget_allowed(b, a, 5, reserve - (64 << 20), reserve, 0));
+        assert!(!trim_budget_allowed(b, a, 5, reserve - (257 << 20), reserve, 0));
+        assert!(!trim_budget_allowed(a, b, 5, reserve, reserve, 0));
+        assert!(!trim_budget_allowed(b, a, 11, reserve, reserve, 0));
+        assert!(!trim_budget_allowed(b, a, 5, reserve, reserve, config::PRESSURE_SWAP_IN));
+        assert!(!trim_budget_allowed(b, TrimPsi { some_us: 80_000, full_us: 50_000 }, 5, reserve, reserve, 0));
+        assert!(!trim_budget_allowed(b, TrimPsi { some_us: 501_000, full_us: 0 }, 5, reserve, reserve, 0));
+    }
 }

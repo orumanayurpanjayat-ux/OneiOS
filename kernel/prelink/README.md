@@ -1,19 +1,20 @@
 # kernel/prelink: `kernel.kc`
 
 Owner: fable-prelink. The hosted XNU (`kernel/build-hosted.sh`) prelinked with the kexts of the iPhone18,2
-iOS 27.0.1 (24A446) kernelcache, as one `MH_FILESET` that xnuhost loads.
+iOS 27.2.1 (24B156) kernelcache by default (24A446's beside it), as one `MH_FILESET` that xnuhost loads.
 
 ```sh
 scripts/bg.sh prelink env REFERENCE=out/kernel/current-hosted/reference.macho kernel/prelink/build.sh
+# BUILD=24A446 for iOS 27.0.1's collection.
 ```
 
 | Input | From |
 |---|---|
 | `out/kernel/current-hosted/xnu.macho` (`KERNEL=FILE` for another) | `kernel/build-hosted.sh` |
-| `out/kernel-inputs/24A446/kernelcache.macho` | `scripts/image/kernel-inputs.sh` (the profile pins its SHA-256) |
+| `out/kernel-inputs/24B156/kernelcache.macho` | `scripts/image/kernel-inputs.sh` (the profile pins its SHA-256) |
 | `REFERENCE=FILE`, optional but worth 4,800 more paired functions (on the Mac: 299 fewer originals on the stub) | `XNU_FILESET_REFERENCE=1 HOSTED_OUT=<you> kernel/build-hosted.sh`: the same source as a RELEASE kernel with LTO and symbols, copied to `out/kernel/current-hosted*/reference.macho` (the tree's `build/xnu/fileset-reference/` has the original). Never booted; it need not be rebuilt for each kernel |
 
-| Output (`out/kernel/24A446/`) | |
+| Output (`out/kernel/24B156/`, `out/kernel/24A446/` for `BUILD=24A446`) | |
 |---|---|
 | `kernel.kc` | the collection, 93 MB. Made from Apple's kexts: **never committed, never released** |
 | `kernel.kc.build.json` | the record: inputs and hashes, roots, each kext left out with its reason, the fileset entries, the rewrites, the AMFI pins, counts |
@@ -102,7 +103,10 @@ Thunderbolt, accessory port), and seven decided by hand (`FORCE_OUT`: `kec.pthre
 clients, the ANE HAL, FairPlayIOKit, and IOAudioCodecs, whose start waits for FairPlayIOKit; since 2026-11-25 also
 the sensor processor AppleSPU and the four kexts that link it, below). The profile's 31 roots are kept whatever their personalities. A left-out kext that a kept one
 links against returns for its code only, without personalities. FairPlayIOKit is out although it is not hardware
-(obfuscated calls through computed tables; reason in `prelink roots`). Today (2026-11-12): 319 in the kernelcache, 130
+(obfuscated calls through computed tables; reason in `prelink roots`). Since 2026-12-03 the opt-in software
+**FairPlayIOKit bridge** (series 0118, `oneios-tool kernel gen fairplay`, default off: `oneios-fairplay=1`) stands
+the service back up in the kernel's own classes (the pattern of the software AppleKeyStore, 0022), so a boot can
+evaluate fairplayd's channel without the obfuscated kext (kernel/patches/oneios-hosted/fairplay/README.md). Today (2026-11-12): 319 in the kernelcache, 130
 roots, 150 in the closure (20 returned dependencies), 169 absent, 135 fileset entries (15 of the closure are codeless
 KPIs). The counts of 2026-11-10 (133, 154, 139) were from before the last three `FORCE_OUT` entries.
 
@@ -595,6 +599,20 @@ How the 24B156 files were made, and how to make them for a next build:
   collection's own prelink report are the same bytes (the slide 0x1f000000000 holds). The phone's way, `oneios-tool
   prelink build` from the fork's `assets/kb-24B156/` alone (`oneios-tool app kb 24B156`), gives the same `kernel.kc`
   byte for byte. Not booted.
+- **2026-12-06 (Boot 15k, S24 Ultra, Camera -> Video):** switching Camera to Video panicked in
+  `IOMultiMemoryDescriptor::initWithDescriptors` (`descriptors[0] == NULL`) called from `com.apple.iokit.IOSurface`.
+  `IOSurface` ran `OSMetaClassBase::safeMetaCast(IOMultiMemoryDescriptor*, IOMemoryDescriptor::metaClass)` against
+  unpaired data target `0xfffffe0007f055d0` (34 callers across 12 kexts), which read unrelated native data and returned
+  `NULL`. Verified in 24B156 `kernelcache.macho` `__DATA_CONST` that `0xfffffe0007f055d0` points to
+  `__ZN18IOMemoryDescriptor10gMetaClassE` (`0xfffffe000b809890`) and `0xfffffe0007ed8038` (10 callers across 5 kexts)
+  points to `__ZN12IOUserClient10gMetaClassE` (`0xfffffe000b80a920`); both added to `reviewed-24B156-v54.json` and
+  `pairs-24B156.json` and removed from `stubs-24B156.json` (reducing unpaired data targets from 10 to 8).
+- **2026-12-07 (Issue #134, 24A446 parity + app `kb` sync):** verified the same two `__DATA_CONST` pointers in 24A446
+  `kernelcache.macho` (`0xfffffe0007ef54d8` -> `0xfffffe000b7b1750` `__ZN18IOMemoryDescriptor10gMetaClassE`,
+  `0xfffffe0007ec7f60` -> `0xfffffe000b7b27e0` `__ZN12IOUserClient10gMetaClassE`), added both to
+  `reviewed-24A446-v54.json` and `pairs-24A446.json` and removed them from `stubs-24A446.json` (unpaired data targets
+  9 -> 7), and refreshed both `app/app-android/app/src/full/assets/kb/` (24A446) and `kb-24B156/` via `oneios-tool app
+  kb` so on-phone prelinking (`Update the kernel`) picks up both pairings.
 
 ## What is not done
 
@@ -611,3 +629,27 @@ How the 24B156 files were made, and how to make them for a next build:
 - `prelink record` fails when `OUT` resolves outside the repository it runs from (a worktree with `out` as a symbolic
   link): `work/kernel.kc` is complete by then.
 - The phone run of the Mac collection: "On the phone (2026-11-12, prelink)" above.
+
+## Another build: iOS 27.3 (24C69), 2026-12-19
+
+24C69's kernelcache (`out/kernel-inputs/24C69/kernelcache.macho`, xnu-13432.62.1) has the same 301 fileset entries.
+Its records were made from 24B156's with the steps above. They are used by both the Gunyah guest's native kernel
+(`oneios-tool build gunyah kernel-seed`) and the hosted session kernel (`oneios-tool build kernel --profile 24C69`,
+`kernel-xnu-12377.121.6-ios-27.3-24C69-ded473287616` with hosted patch `0134-ios273-launch-constraint-data.patch`:
+2712 paired, 86 functions on the stub, 9 data unpaired, 666 good stubs, 0 audit failures; host-audited, not yet phone-booted).
+
+- **Ported** (`prelink port`, 213,618 functions paired by shape): `pairs` (2712), `stubs` (98), `reviewed` (653),
+  `lead/reviewed-lead` (308) and `user/reviewed-user` (4). Three records had no safe place and are left out: one pair
+  (`vnop_default_desc`) and two stubs. The collection's audit says whether a kext still imports them.
+- **Read again from 24C69:** the class records, `IOAESAccelerator`, `IOAcceleratorES`, `IOHIDDevice` and
+  `IONetworking`. Sizes, slot counts and diversities are the same as 24B156's, only the addresses differ.
+- **The display record:** the legacy framebuffer class grew from `0x1de0` to `0x23a0` bytes and its request fields
+  moved. No instruction of 24C69 reads `request.options` directly, so its offset (1156) is **inferred** from its
+  neighbours (the field that follows the masks), not voted from code. Not booted.
+- **New in 27.3:** AMFI reads three more bytes of the launch constraint data: an exec or a spawn, whether the caller is a
+  platform binary, and whether it is launchd or xpcproxy. Apple's kernel fills them in execve, posix_spawn and
+  `mac_proc_check_launch_constraints`; `kernel/native-vm/gunyah/oneios/oneos-gunyah-launch-constraint-data.patch` does
+  the same. `_vnode_getparent_and_name` (Sandbox) is paired by a reviewed record.
+- **The audit of the native collection (2026-12-19):** 2712 paired, 86 functions on the stub, 9 data unpaired, 0
+  failures. The nine imports added to the stub list are the Neural Engine driver's six (no Neural Engine in the guest)
+  and three data words of kexts that are code-only and never start (IOSerialFamily, AppleSEPManager). Not booted.

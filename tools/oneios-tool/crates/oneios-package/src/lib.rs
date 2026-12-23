@@ -11,7 +11,7 @@ use std::path::PathBuf;
 pub enum Command {
     /// Refuse Apple files and anything the OneOS fork's unpacker rejects (exit 3)
     Check { stage: PathBuf },
-    /// Write STAGE/runtime.json (after the same check)
+    /// Write STAGE/runtime.json (after the same check; emits optional "gunyah_runner" when bin/oneios-gunyah is staged)
     Manifest {
         stage: PathBuf,
         version: String,
@@ -29,7 +29,9 @@ pub enum Command {
 pub fn main(command: Command) -> i32 {
     let done = match command {
         Command::Check { stage } => pack::check(&stage).map(|_| ()),
-        Command::Manifest { stage, version, git_commit, git_dirty, min_fork, placeholder } => pack::manifest(&stage, &version, &git_commit, &git_dirty, &min_fork, &placeholder),
+        Command::Manifest { stage, version, git_commit, git_dirty, min_fork, placeholder } => {
+            pack::manifest(&stage, &version, &git_commit, &git_dirty, &min_fork, &placeholder)
+        }
         Command::Archive { stage, members, mtime, out } => pack::archive(&stage, &members, &mtime, &out),
     };
     match done {

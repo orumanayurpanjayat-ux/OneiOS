@@ -1,0 +1,811 @@
+diff --git a/devices/src/virtio/snd/sys/linux.rs b/devices/src/virtio/snd/sys/linux.rs
+index 64be9f5..3001b9c 100644
+--- a/devices/src/virtio/snd/sys/linux.rs
++++ b/devices/src/virtio/snd/sys/linux.rs
+@@ -27,7 +27,10 @@ use libcras::CrasStreamType;
+ use serde::Deserialize;
+ use serde::Serialize;
+ 
++use std::path::PathBuf;
++
+ use crate::virtio::snd::constants::VIRTIO_SND_D_INPUT;
++use crate::virtio::snd::sys::socket_backend::SocketStreamSourceGenerator;
+ use crate::virtio::snd::common_backend::async_funcs::CaptureBufferReader;
+ use crate::virtio::snd::common_backend::async_funcs::PlaybackBufferWriter;
+ use crate::virtio::snd::common_backend::stream_info::StreamInfo;
+@@ -63,6 +66,7 @@ pub enum StreamSourceBackend {
+     AAUDIO,
+     #[cfg(feature = "audio_cras")]
+     CRAS,
++    SOCKET,
+ }
+ 
+ // Implemented to make backend serialization possible, since we deserialize from str.
+@@ -73,6 +77,7 @@ impl From<StreamSourceBackend> for String {
+             StreamSourceBackend::AAUDIO => "aaudio".to_owned(),
+             #[cfg(feature = "audio_cras")]
+             StreamSourceBackend::CRAS => "cras".to_owned(),
++            StreamSourceBackend::SOCKET => "socket".to_owned(),
+         }
+     }
+ }
+@@ -86,6 +91,7 @@ impl TryFrom<&str> for StreamSourceBackend {
+             "aaudio" => Ok(StreamSourceBackend::AAUDIO),
+             #[cfg(feature = "audio_cras")]
+             "cras" => Ok(StreamSourceBackend::CRAS),
++            "socket" => Ok(StreamSourceBackend::SOCKET),
+             _ => Err(ParametersError::InvalidBackend),
+         }
+     }
+@@ -163,6 +169,27 @@ pub(crate) fn create_cras_stream_source_generators(
+     generators
+ }
+ 
++pub(crate) fn create_socket_stream_source_generators(
++    params: &Parameters,
++    snd_data: &SndData,
++) -> Vec<Box<dyn StreamSourceGenerator>> {
++    let mut generators: Vec<Box<dyn StreamSourceGenerator>> =
++        Vec::with_capacity(snd_data.pcm_info_len());
++    let path = PathBuf::from(&params.playback_path);
++    let mut out_idx: usize = 0;
++    for pcm_info in snd_data.pcm_info_iter() {
++        let dir = if pcm_info.direction == VIRTIO_SND_D_INPUT {
++            1 // DIR_CAPTURE
++        } else {
++            let d = if out_idx == 0 { 0 } else { 2 }; // 0=PLAYBACK (Speaker), 2=HAPTIC (CS40L26A)
++            out_idx += 1;
++            d
++        };
++        generators.push(Box::new(SocketStreamSourceGenerator::new(path.clone(), dir)));
++    }
++    generators
++}
++
+ #[allow(unused_variables)]
+ pub(crate) fn create_stream_source_generators(
+     backend: StreamSourceBackend,
+@@ -174,6 +201,7 @@ pub(crate) fn create_stream_source_generators(
+         StreamSourceBackend::AAUDIO => create_aaudio_stream_source_generators(params, snd_data),
+         #[cfg(feature = "audio_cras")]
+         StreamSourceBackend::CRAS => create_cras_stream_source_generators(params, snd_data),
++        StreamSourceBackend::SOCKET => create_socket_stream_source_generators(params, snd_data),
+     }
+ }
+ 
+diff --git a/devices/src/virtio/snd/sys/mod.rs b/devices/src/virtio/snd/sys/mod.rs
+index 704d1fc..3298f08 100644
+--- a/devices/src/virtio/snd/sys/mod.rs
++++ b/devices/src/virtio/snd/sys/mod.rs
+@@ -5,6 +5,7 @@
+ cfg_if::cfg_if! {
+     if #[cfg(any(target_os = "android", target_os = "linux"))] {
+         mod linux;
++        pub(crate) mod socket_backend;
+         use linux as platform;
+     } else if #[cfg(windows)] {
+         pub(crate) mod windows;
+diff --git a/src/crosvm/sys/linux/device_helpers.rs b/src/crosvm/sys/linux/device_helpers.rs
+index a8e67df..ed87f33 100644
+--- a/src/crosvm/sys/linux/device_helpers.rs
++++ b/src/crosvm/sys/linux/device_helpers.rs
+@@ -596,13 +596,13 @@ pub fn create_virtio_snd_device(
+     use virtio::snd::parameters::StreamSourceBackend as Backend;
+ 
+     let policy = match backend {
+-        Backend::NULL | Backend::FILE => "snd_null_device",
++        Backend::NULL
++        | Backend::FILE
++        | Backend::Sys(virtio::snd::sys::StreamSourceBackend::SOCKET) => "snd_null_device",
+         #[cfg(feature = "audio_aaudio")]
+         Backend::Sys(virtio::snd::sys::StreamSourceBackend::AAUDIO) => "snd_aaudio_device",
+         #[cfg(feature = "audio_cras")]
+         Backend::Sys(virtio::snd::sys::StreamSourceBackend::CRAS) => "snd_cras_device",
+-        #[cfg(not(any(feature = "audio_cras", feature = "audio_aaudio")))]
+-        _ => unreachable!(),
+     };
+ 
+     let jail = if let Some(jail_config) = jail_config {
+diff --git a/devices/src/virtio/snd/sys/socket_backend.rs b/devices/src/virtio/snd/sys/socket_backend.rs
+new file mode 100644
+index 0000000..e69eb3e
+--- /dev/null
++++ b/devices/src/virtio/snd/sys/socket_backend.rs
+@@ -0,0 +1,697 @@
++// Copyright 2026 OneOS Project
++// SPDX-License-Identifier: BSD-3-Clause
++//
++// Unix-socket virtio-snd StreamSource backend for HAL-free host audio bridges
++// (e.g. oneos-hw-bridge talking directly to /vendor/lib64/libagm.so).
++
++use std::collections::VecDeque;
++use std::io::Read;
++use std::io::Write;
++use std::os::unix::net::UnixStream;
++use std::path::PathBuf;
++use std::sync::atomic::AtomicBool;
++use std::sync::atomic::Ordering;
++use std::sync::Arc;
++use std::sync::Condvar;
++use std::sync::Mutex;
++use std::thread::JoinHandle;
++use std::time::Duration;
++use std::time::Instant;
++
++use async_trait::async_trait;
++use audio_streams::capture::AsyncCaptureBuffer;
++use audio_streams::capture::AsyncCaptureBufferStream;
++use audio_streams::capture::CaptureBuffer;
++use audio_streams::capture::CaptureBufferStream;
++use audio_streams::AsyncBufferCommit;
++use audio_streams::AsyncPlaybackBuffer;
++use audio_streams::AsyncPlaybackBufferStream;
++use audio_streams::AudioStreamsExecutor;
++use audio_streams::BoxError;
++use audio_streams::BufferCommit;
++use audio_streams::NoopStreamControl;
++use audio_streams::PlaybackBuffer;
++use audio_streams::PlaybackBufferStream;
++use audio_streams::SampleFormat;
++use audio_streams::StreamControl;
++use audio_streams::StreamEffect;
++use audio_streams::StreamSource;
++use audio_streams::StreamSourceGenerator;
++use base::warn;
++
++const HEADER_MAGIC: u32 = 0x4F41_5544; // "OAUD" LE
++const DIR_CAPTURE: u8 = 1;
++const DIR_HAPTIC: u8 = 2;
++const RING_PERIODS: usize = 8;
++const NANOS_PER_SEC: u64 = 1_000_000_000;
++const SILENCE_IDLE_CLOSE: Duration = Duration::from_millis(2000);
++
++fn encode_header(dir: u8, channels: u8, bits: u8, sample_rate: u32, period_bytes: u32) -> [u8; 16] {
++    let mut h = [0u8; 16];
++    h[0..4].copy_from_slice(&HEADER_MAGIC.to_le_bytes());
++    h[4] = dir;
++    h[5] = channels;
++    h[6] = bits;
++    h[7] = 0;
++    h[8..12].copy_from_slice(&sample_rate.to_le_bytes());
++    h[12..16].copy_from_slice(&period_bytes.to_le_bytes());
++    h
++}
++
++pub struct SocketStreamSourceGenerator {
++    socket_path: PathBuf,
++    dir: u8,
++}
++
++impl SocketStreamSourceGenerator {
++    pub fn new(socket_path: PathBuf, dir: u8) -> Self {
++        Self { socket_path, dir }
++    }
++}
++
++impl StreamSourceGenerator for SocketStreamSourceGenerator {
++    fn generate(&self) -> Result<Box<dyn StreamSource>, BoxError> {
++        Ok(Box::new(SocketStreamSource {
++            socket_path: self.socket_path.clone(),
++            dir: self.dir,
++        }))
++    }
++}
++
++struct SocketStreamSource {
++    socket_path: PathBuf,
++    dir: u8,
++}
++
++#[async_trait(?Send)]
++impl StreamSource for SocketStreamSource {
++    fn new_playback_stream(
++        &mut self,
++        _num_channels: usize,
++        _format: SampleFormat,
++        _frame_rate: u32,
++        _buffer_size: usize,
++    ) -> Result<(Box<dyn StreamControl>, Box<dyn PlaybackBufferStream>), BoxError> {
++        Err("socket backend requires async playback stream".into())
++    }
++
++    fn new_async_playback_stream(
++        &mut self,
++        num_channels: usize,
++        format: SampleFormat,
++        frame_rate: u32,
++        buffer_size: usize,
++        _ex: &dyn AudioStreamsExecutor,
++    ) -> Result<(Box<dyn StreamControl>, Box<dyn AsyncPlaybackBufferStream>), BoxError> {
++        let stream = SocketPlaybackStream::new(
++            self.socket_path.clone(),
++            self.dir,
++            num_channels,
++            format,
++            frame_rate,
++            buffer_size,
++        );
++        Ok((Box::new(NoopStreamControl::new()), Box::new(stream)))
++    }
++
++    fn new_capture_stream(
++        &mut self,
++        _num_channels: usize,
++        _format: SampleFormat,
++        _frame_rate: u32,
++        _buffer_size: usize,
++        _effects: &[StreamEffect],
++    ) -> Result<(Box<dyn StreamControl>, Box<dyn CaptureBufferStream>), BoxError> {
++        Err("socket backend requires async capture stream".into())
++    }
++
++    fn new_async_capture_stream(
++        &mut self,
++        num_channels: usize,
++        format: SampleFormat,
++        frame_rate: u32,
++        buffer_size: usize,
++        _effects: &[StreamEffect],
++        _ex: &dyn AudioStreamsExecutor,
++    ) -> Result<(Box<dyn StreamControl>, Box<dyn AsyncCaptureBufferStream>), BoxError> {
++        let stream = SocketCaptureStream::new(
++            self.socket_path.clone(),
++            num_channels,
++            format,
++            frame_rate,
++            buffer_size,
++        );
++        Ok((Box::new(NoopStreamControl::new()), Box::new(stream)))
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Playback (RX)
++// ---------------------------------------------------------------------------
++
++struct PlaybackRingState {
++    data: VecDeque<u8>,
++    capacity: usize,
++    shutdown: bool,
++    idle: bool,
++    connected: bool,
++}
++
++struct PlaybackRing {
++    state: Mutex<PlaybackRingState>,
++    ready: Condvar,
++}
++
++impl PlaybackRing {
++    fn new(capacity: usize) -> Self {
++        Self {
++            state: Mutex::new(PlaybackRingState {
++                data: VecDeque::with_capacity(capacity),
++                capacity,
++                shutdown: false,
++                idle: false,
++                connected: false,
++            }),
++            ready: Condvar::new(),
++        }
++    }
++
++    fn push_nonblocking(&self, bytes: &[u8], frame_size: usize) {
++        let mut st = self.state.lock().unwrap();
++        let avail = st.capacity.saturating_sub(st.data.len());
++        if bytes.len() > avail {
++            let fs = frame_size.max(1);
++            let need = bytes.len() - avail;
++            let aligned = ((need + fs - 1) / fs) * fs;
++            let to_drain = aligned.min(st.data.len());
++            st.data.drain(..to_drain);
++        }
++        st.data.extend(bytes);
++        self.ready.notify_one();
++    }
++
++    fn set_idle(&self, idle: bool) {
++        let mut st = self.state.lock().unwrap();
++        st.idle = idle;
++        if idle {
++            st.data.clear();
++        }
++        self.ready.notify_one();
++    }
++}
++
++struct SocketPlaybackCommit {
++    ring: Arc<PlaybackRing>,
++    buffer_ptr: *const u8,
++    frame_size: usize,
++}
++
++unsafe impl Send for SocketPlaybackCommit {}
++
++impl BufferCommit for SocketPlaybackCommit {
++    fn commit(&mut self, _nwritten: usize) {
++        unimplemented!();
++    }
++}
++
++#[async_trait(?Send)]
++impl AsyncBufferCommit for SocketPlaybackCommit {
++    async fn commit(&mut self, nwritten: usize) {
++        if nwritten == 0 {
++            return;
++        }
++        // SAFETY: buffer_ptr points to SocketPlaybackStream::buffer which outlives this commit.
++        let slice = unsafe { std::slice::from_raw_parts(self.buffer_ptr, nwritten * self.frame_size) };
++        self.ring.push_nonblocking(slice, self.frame_size);
++    }
++}
++
++struct SocketPlaybackStream {
++    buffer: Box<[u8]>,
++    frame_size: usize,
++    frame_rate: u32,
++    start_time: Option<Instant>,
++    next_frame: Instant,
++    total_frames: u64,
++    ring: Arc<PlaybackRing>,
++    commit: SocketPlaybackCommit,
++    worker: Option<JoinHandle<()>>,
++}
++
++impl SocketPlaybackStream {
++    fn new(
++        socket_path: PathBuf,
++        dir: u8,
++        num_channels: usize,
++        format: SampleFormat,
++        frame_rate: u32,
++        buffer_size: usize,
++    ) -> Self {
++        let frame_size = format.sample_bytes() * num_channels;
++        let period_bytes = buffer_size * frame_size;
++        let bits = (format.sample_bytes() * 8) as u8;
++        let buffer = vec![0u8; period_bytes].into_boxed_slice();
++        let buffer_ptr = buffer.as_ptr();
++        let ring = Arc::new(PlaybackRing::new(period_bytes * RING_PERIODS));
++        let worker_ring = ring.clone();
++        let header = encode_header(
++            dir,
++            num_channels as u8,
++            bits,
++            frame_rate,
++            period_bytes as u32,
++        );
++
++        let worker_name = if dir == DIR_HAPTIC {
++            "virtio-snd-sock-hap".to_string()
++        } else {
++            "virtio-snd-sock-tx".to_string()
++        };
++        let worker = std::thread::Builder::new()
++            .name(worker_name)
++            .spawn(move || {
++                playback_worker(socket_path, worker_ring, header, period_bytes);
++            })
++            .ok();
++
++        let commit = SocketPlaybackCommit {
++            ring: ring.clone(),
++            buffer_ptr,
++            frame_size,
++        };
++
++        Self {
++            buffer,
++            frame_size,
++            frame_rate,
++            start_time: None,
++            next_frame: Instant::now(),
++            total_frames: 0,
++            ring,
++            commit,
++            worker,
++        }
++    }
++
++    async fn pace_fallback(
++        &mut self,
++        ex: &dyn AudioStreamsExecutor,
++        frames: usize,
++    ) -> Result<(), BoxError> {
++        let now = Instant::now();
++        let period = if self.frame_rate > 0 {
++            Duration::from_nanos(frames as u64 * NANOS_PER_SEC / u64::from(self.frame_rate))
++        } else {
++            Duration::ZERO
++        };
++        let anchor = match self.start_time {
++            None => {
++                self.total_frames = frames as u64;
++                now
++            }
++            Some(anchor) => {
++                if let Some(wait) = self.next_frame.checked_duration_since(now) {
++                    ex.delay(wait).await?;
++                    self.total_frames += frames as u64;
++                    anchor
++                } else if now.duration_since(self.next_frame) >= period {
++                    self.total_frames = frames as u64;
++                    now
++                } else {
++                    self.total_frames += frames as u64;
++                    anchor
++                }
++            }
++        };
++        self.start_time = Some(anchor);
++        self.next_frame = anchor
++            + Duration::from_nanos(
++                self.total_frames * NANOS_PER_SEC / u64::from(self.frame_rate.max(1)),
++            );
++        Ok(())
++    }
++}
++
++impl Drop for SocketPlaybackStream {
++    fn drop(&mut self) {
++        {
++            let mut st = self.ring.state.lock().unwrap();
++            st.shutdown = true;
++            self.ring.ready.notify_all();
++        }
++        if let Some(handle) = self.worker.take() {
++            let _ = handle.join();
++        }
++    }
++}
++
++fn playback_worker(
++    socket_path: PathBuf,
++    ring: Arc<PlaybackRing>,
++    header: [u8; 16],
++    period_bytes: usize,
++) {
++    let mut sock: Option<UnixStream> = None;
++    let mut chunk = vec![0u8; period_bytes];
++    let mut silence_since: Option<Instant> = None;
++    let mut retry_after = Instant::now();
++
++    loop {
++        let got = {
++            let mut st = ring.state.lock().unwrap();
++            loop {
++                if st.shutdown {
++                    st.connected = false;
++                    return;
++                }
++                if st.idle {
++                    if sock.take().is_some() {
++                        st.connected = false;
++                    }
++                    silence_since = None;
++                    st = ring.ready.wait(st).unwrap();
++                    continue;
++                }
++                if st.data.len() >= period_bytes {
++                    for b in &mut chunk {
++                        *b = st.data.pop_front().unwrap();
++                    }
++                    break Some(period_bytes);
++                }
++                let wait_dur = if sock.is_some() {
++                    Duration::from_millis(400)
++                } else {
++                    Duration::from_millis(500)
++                };
++                let (guard, timeout) = ring.ready.wait_timeout(st, wait_dur).unwrap();
++                st = guard;
++                if timeout.timed_out() && st.data.is_empty() {
++                    if sock.take().is_some() {
++                        st.connected = false;
++                    }
++                    silence_since = None;
++                }
++            }
++        };
++
++        let Some(n) = got else { continue };
++        let all_zero = chunk[..n].iter().all(|&b| b == 0);
++        if all_zero {
++            let since = *silence_since.get_or_insert_with(Instant::now);
++            if sock.is_none() || since.elapsed() >= SILENCE_IDLE_CLOSE {
++                if sock.take().is_some() {
++                    ring.state.lock().unwrap().connected = false;
++                }
++                continue;
++            }
++        } else {
++            silence_since = None;
++        }
++
++        if sock.is_none() {
++            let now = Instant::now();
++            if now < retry_after {
++                continue;
++            }
++            match UnixStream::connect(&socket_path) {
++                Ok(mut s) => {
++                    let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
++                    if s.write_all(&header).is_ok() {
++                        sock = Some(s);
++                        ring.state.lock().unwrap().connected = true;
++                    } else {
++                        retry_after = Instant::now() + Duration::from_millis(250);
++                        continue;
++                    }
++                }
++                Err(e) => {
++                    warn!("virtio-snd socket playback connect({:?}) failed: {}", socket_path, e);
++                    retry_after = Instant::now() + Duration::from_millis(500);
++                    continue;
++                }
++            }
++        }
++
++        if let Some(ref mut s) = sock {
++            if let Err(e) = s.write_all(&chunk[..n]) {
++                warn!("virtio-snd socket playback write failed: {}", e);
++                sock = None;
++                ring.state.lock().unwrap().connected = false;
++                retry_after = Instant::now() + Duration::from_millis(250);
++            }
++        }
++    }
++}
++
++impl PlaybackBufferStream for SocketPlaybackStream {
++    fn next_playback_buffer<'b, 's: 'b>(&'s mut self) -> Result<PlaybackBuffer<'b>, BoxError> {
++        unimplemented!();
++    }
++}
++
++#[async_trait(?Send)]
++impl AsyncPlaybackBufferStream for SocketPlaybackStream {
++    fn set_idle(&mut self, idle: bool) {
++        self.ring.set_idle(idle);
++    }
++
++    async fn next_playback_buffer<'a>(
++        &'a mut self,
++        ex: &dyn AudioStreamsExecutor,
++    ) -> Result<AsyncPlaybackBuffer<'a>, BoxError> {
++        let frames = self.buffer.len() / self.frame_size;
++        self.pace_fallback(ex, frames).await?;
++        Ok(
++            AsyncPlaybackBuffer::new(self.frame_size, self.buffer.as_mut(), &mut self.commit)
++                .map_err(Box::new)?,
++        )
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Capture (TX)
++// ---------------------------------------------------------------------------
++
++struct CaptureRing {
++    data: Mutex<VecDeque<u8>>,
++    capacity: usize,
++    shutdown: AtomicBool,
++    idle: AtomicBool,
++    active_sock: Mutex<Option<UnixStream>>,
++}
++
++struct NoopCaptureCommit;
++
++impl BufferCommit for NoopCaptureCommit {
++    fn commit(&mut self, _nwritten: usize) {}
++}
++
++#[async_trait(?Send)]
++impl AsyncBufferCommit for NoopCaptureCommit {
++    async fn commit(&mut self, _nwritten: usize) {}
++}
++
++struct SocketCaptureStream {
++    buffer: Box<[u8]>,
++    frame_size: usize,
++    frame_rate: u32,
++    start_time: Option<Instant>,
++    next_frame: Instant,
++    total_frames: u64,
++    ring: Arc<CaptureRing>,
++    commit: NoopCaptureCommit,
++    worker: Option<JoinHandle<()>>,
++}
++
++impl SocketCaptureStream {
++    fn new(
++        socket_path: PathBuf,
++        num_channels: usize,
++        format: SampleFormat,
++        frame_rate: u32,
++        buffer_size: usize,
++    ) -> Self {
++        let frame_size = format.sample_bytes() * num_channels;
++        let period_bytes = buffer_size * frame_size;
++        let bits = (format.sample_bytes() * 8) as u8;
++        let buffer = vec![0u8; period_bytes].into_boxed_slice();
++        let ring = Arc::new(CaptureRing {
++            data: Mutex::new(VecDeque::with_capacity(period_bytes * RING_PERIODS)),
++            capacity: period_bytes * RING_PERIODS,
++            shutdown: AtomicBool::new(false),
++            idle: AtomicBool::new(false),
++            active_sock: Mutex::new(None),
++        });
++        let worker_ring = ring.clone();
++        let header = encode_header(
++            DIR_CAPTURE,
++            num_channels as u8,
++            bits,
++            frame_rate,
++            period_bytes as u32,
++        );
++
++        let worker = std::thread::Builder::new()
++            .name("virtio-snd-sock-rx".to_string())
++            .spawn(move || {
++                capture_worker(socket_path, worker_ring, header, period_bytes);
++            })
++            .ok();
++
++        Self {
++            buffer,
++            frame_size,
++            frame_rate,
++            start_time: None,
++            next_frame: Instant::now(),
++            total_frames: 0,
++            ring,
++            commit: NoopCaptureCommit,
++            worker,
++        }
++    }
++
++    async fn pace(
++        &mut self,
++        ex: &dyn AudioStreamsExecutor,
++        frames: usize,
++    ) -> Result<(), BoxError> {
++        let now = Instant::now();
++        let period = if self.frame_rate > 0 {
++            Duration::from_nanos(frames as u64 * NANOS_PER_SEC / u64::from(self.frame_rate))
++        } else {
++            Duration::ZERO
++        };
++        let anchor = match self.start_time {
++            None => {
++                self.total_frames = frames as u64;
++                now
++            }
++            Some(anchor) => {
++                if let Some(wait) = self.next_frame.checked_duration_since(now) {
++                    ex.delay(wait).await?;
++                    self.total_frames += frames as u64;
++                    anchor
++                } else if now.duration_since(self.next_frame) >= period {
++                    self.total_frames = frames as u64;
++                    now
++                } else {
++                    self.total_frames += frames as u64;
++                    anchor
++                }
++            }
++        };
++        self.start_time = Some(anchor);
++        self.next_frame = anchor
++            + Duration::from_nanos(
++                self.total_frames * NANOS_PER_SEC / u64::from(self.frame_rate.max(1)),
++            );
++        Ok(())
++    }
++}
++
++impl Drop for SocketCaptureStream {
++    fn drop(&mut self) {
++        self.ring.shutdown.store(true, Ordering::SeqCst);
++        if let Some(s) = self.ring.active_sock.lock().unwrap().take() {
++            let _ = s.shutdown(std::net::Shutdown::Both);
++        }
++        if let Some(handle) = self.worker.take() {
++            let _ = handle.join();
++        }
++    }
++}
++
++fn capture_worker(
++    socket_path: PathBuf,
++    ring: Arc<CaptureRing>,
++    header: [u8; 16],
++    period_bytes: usize,
++) {
++    let mut chunk = vec![0u8; period_bytes];
++    while !ring.shutdown.load(Ordering::SeqCst) {
++        if ring.idle.load(Ordering::SeqCst) {
++            std::thread::sleep(Duration::from_millis(50));
++            continue;
++        }
++        let mut s = match UnixStream::connect(&socket_path) {
++            Ok(s) => s,
++            Err(_) => {
++                std::thread::sleep(Duration::from_millis(200));
++                continue;
++            }
++        };
++        let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
++        if s.write_all(&header).is_err() {
++            std::thread::sleep(Duration::from_millis(200));
++            continue;
++        }
++        if let Ok(dup) = s.try_clone() {
++            *ring.active_sock.lock().unwrap() = Some(dup);
++        }
++        while !ring.shutdown.load(Ordering::SeqCst) && !ring.idle.load(Ordering::SeqCst) {
++            match s.read_exact(&mut chunk) {
++                Ok(()) => {
++                    let mut q = ring.data.lock().unwrap();
++                    let avail = ring.capacity.saturating_sub(q.len());
++                    if chunk.len() > avail {
++                        let drop_n = ((chunk.len() - avail + period_bytes - 1) / period_bytes) * period_bytes;
++                        let actual = drop_n.min(q.len());
++                        q.drain(..actual);
++                    }
++                    q.extend(&chunk);
++                }
++                Err(ref e)
++                    if e.kind() == std::io::ErrorKind::WouldBlock
++                        || e.kind() == std::io::ErrorKind::TimedOut =>
++                {
++                    continue;
++                }
++                Err(_) => break,
++            }
++        }
++        *ring.active_sock.lock().unwrap() = None;
++    }
++}
++
++impl CaptureBufferStream for SocketCaptureStream {
++    fn next_capture_buffer<'b, 's: 'b>(&'s mut self) -> Result<CaptureBuffer<'b>, BoxError> {
++        unimplemented!();
++    }
++}
++
++#[async_trait(?Send)]
++impl AsyncCaptureBufferStream for SocketCaptureStream {
++    fn set_idle(&mut self, idle: bool) {
++        self.ring.idle.store(idle, Ordering::SeqCst);
++        if idle {
++            if let Some(s) = self.ring.active_sock.lock().unwrap().take() {
++                let _ = s.shutdown(std::net::Shutdown::Both);
++            }
++            self.ring.data.lock().unwrap().clear();
++        }
++    }
++
++    async fn next_capture_buffer<'a>(
++        &'a mut self,
++        ex: &dyn AudioStreamsExecutor,
++    ) -> Result<AsyncCaptureBuffer<'a>, BoxError> {
++        let frames = self.buffer.len() / self.frame_size;
++        self.pace(ex, frames).await?;
++        let need = self.buffer.len();
++        {
++            let mut q = self.ring.data.lock().unwrap();
++            if q.len() >= need {
++                for b in self.buffer.iter_mut() {
++                    *b = q.pop_front().unwrap();
++                }
++            } else {
++                self.buffer.fill(0);
++            }
++        }
++        Ok(
++            AsyncCaptureBuffer::new(self.frame_size, self.buffer.as_mut(), &mut self.commit)
++                .map_err(Box::new)?,
++        )
++    }
++}

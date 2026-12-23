@@ -13,11 +13,14 @@
 //!                     (two udmabufs, by size) and 1100 separate pages (two, by count); commands at the end of each are
 //!                     run by the GPU, so the last udmabuf is bound where it belongs
 //!   gpuctl            all of them, in this order; `routes` only reports there (its failures are not the run's)
-//!   gpuctl amdgpu [NODE]  the Galaxy A56's path (an amdgpu render node, default /dev/dri/renderD128; not in the run of
+//!   gpuctl amdgpu [NODE] [--heap]
+//!                     the Galaxy A56's path (an amdgpu render node, default /dev/dri/renderD128; not in the run of
 //!                     all): xnuhost's start-time self-test (gpu3d_amdgpu/selftest.rs), the fork's raw steps (a udmabuf
 //!                     imported, mapped, a GFX NOP IB run, its fence waited for), then the same through the amdgpu
 //!                     renderer's own calls (capset, context, shmem, GEM_NEW and a blob of 3 udmabufs, BO_VA_OP,
-//!                     CS_SUBMIT, the virtio fence retired); "gpu: self-test: PASS ..." lines, then "ok" or the FAIL line
+//!                     CS_SUBMIT, the virtio fence retired); "gpu: self-test: PASS ..." lines, then "ok" or the FAIL line.
+//!                     --heap: the self-test's RAM is a /dev/dma_heap/system dma-buf instead of a udmabuf of a sealed
+//!                     memfd (ram-heap=1, the Galaxy A55's route B: its sgpu calls dma_buf->ops->get_flags unguarded)
 //! It stands where virtio_gpu.rs stands in xnuhost: the same renderer (gpu3d_kgsl.rs), a memfd of its own as the guest's
 //! RAM. Each step prints what it found; the last line is "ok" or the step that failed and why. Nothing is left behind:
 //! the KGSL contexts and the memory go with the process.
@@ -411,10 +414,305 @@ fn routes_child(_: u64) -> i32 {
     route(kgsl, vbo, 1, "/dev/dma_heap/system", Memory::Heap("/dev/dma_heap/system"));
     route(kgsl, vbo, 2, "/dev/dma_heap/qcom,system", Memory::Heap("/dev/dma_heap/qcom,system"));
     route(kgsl, vbo, 3, "KGSL GPUOBJ_ALLOC + mmap", Memory::Kgsl);
+    svm_routes(kgsl);
+    let svm_alloc = svm_alloc_routes(kgsl);
     if udmabuf {
         0
+    } else if svm_alloc {
+        println!("  routes summary: udmabuf/VBO unavailable, but KGSL SVM (USE_CPU_MAP + CP_MEM_WRITE) PASS");
+        2
     } else {
         1
+    }
+}
+
+/// KGSL_MEMFLAGS_USE_CPU_MAP: a user-memory import or GPUMEM_ALLOC_ID whose GPU address is its CPU mmap address (SVM).
+const K_USE_CPU_MAP: u64 = 1 << 28;
+const K_CACHEMODE_WC: u64 = 1 << 26;
+/// IOCTL_KGSL_GPUMEM_ALLOC_ID (nr 0x34), IOCTL_KGSL_DRAWCTXT_CREATE (0x13), DESTROY (0x14), GPU_COMMAND (0x4a), WAIT (0x07).
+#[repr(C)]
+#[derive(Default)]
+struct KGpumemAllocId {
+    id: u32,
+    flags: u32,
+    size: u64,
+    mmapsize: u64,
+    gpuaddr: u64,
+    pad: [u64; 2],
+}
+#[repr(C)]
+#[derive(Default)]
+struct KDrawCtxtCreate {
+    flags: u32,
+    drawctxt_id: u32,
+}
+#[repr(C)]
+#[derive(Default)]
+struct KDrawCtxtDestroy {
+    drawctxt_id: u32,
+}
+#[repr(C)]
+#[derive(Default)]
+struct KCmdObj {
+    offset: u64,
+    gpuaddr: u64,
+    size: u64,
+    flags: u32,
+    id: u32,
+}
+#[repr(C)]
+#[derive(Default)]
+struct KGpuCmd {
+    flags: u64,
+    cmdlist: u64,
+    cmdsize: u32,
+    numcmds: u32,
+    objlist: u64,
+    objsize: u32,
+    numobjs: u32,
+    synclist: u64,
+    syncsize: u32,
+    numsyncs: u32,
+    context_id: u32,
+    timestamp: u32,
+}
+#[repr(C)]
+#[derive(Default)]
+struct KWaitTs {
+    context_id: u32,
+    timestamp: u32,
+    timeout: u32,
+}
+const K_GPUMEM_ALLOC_ID: u32 = iowr(0x34, std::mem::size_of::<KGpumemAllocId>());
+const K_DRAWCTXT_CREATE: u32 = iowr(0x13, std::mem::size_of::<KDrawCtxtCreate>());
+const K_DRAWCTXT_DESTROY: u32 = iow(0x14, std::mem::size_of::<KDrawCtxtDestroy>());
+const K_GPU_COMMAND: u32 = iowr(0x4a, std::mem::size_of::<KGpuCmd>());
+const K_WAIT_TS: u32 = iow(0x07, std::mem::size_of::<KWaitTs>());
+
+/// Turnip's non-VBO 4.14 KGSL route (`tu_knl_kgsl.cc`): `IOCTL_KGSL_GPUMEM_ALLOC_ID` with `USE_CPU_MAP`, then
+/// `mmap(at = base, MAP_SHARED | MAP_FIXED_NOREPLACE, kgsl, id << 12)` so KGSL assigns `gpuaddr == base`. Also tests
+/// a real Adreno `CP_MEM_WRITE` GPU submit on the first passing address to prove end-to-end hardware execution.
+/// Returns `true` when at least one SVM address passed both `GPU == CPU` mapping and `CP_MEM_WRITE` readback.
+fn svm_alloc_routes(kgsl: BorrowedFd<'_>) -> bool {
+    let mut ran_gpu = false;
+    let mut svm_gpu_ok = false;
+    for base in SVM_BASES {
+        let mut line = format!("  SVM alloc  at 0x{base:<11x}   ");
+        let mut req =
+            KGpumemAllocId { flags: (K_USE_CPU_MAP | K_CACHEMODE_WC) as u32, size: ROUTE_BYTES, ..Default::default() };
+        if let Err(e) = ioctl(kgsl, K_GPUMEM_ALLOC_ID, &mut req) {
+            println!("{line}FAIL GPUMEM_ALLOC_ID(USE_CPU_MAP): {}", why(&e));
+            continue;
+        }
+        let id = req.id;
+        let map_len = (req.mmapsize as usize).max(ROUTE_BYTES as usize);
+        // SAFETY: fixed-address mmap of our own KGSL object id << 12; unmapped before return.
+        let map = unsafe {
+            libc::mmap(
+                base as *mut libc::c_void,
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | MAP_FIXED_NOREPLACE,
+                kgsl.as_raw_fd(),
+                (u64::from(id) << 12) as i64,
+            )
+        };
+        if map == libc::MAP_FAILED {
+            println!("{line}FAIL mmap(id {id}): {}", why(&io::Error::last_os_error()));
+            k_release(kgsl, id);
+            continue;
+        }
+        let got_cpu = map as u64;
+        let mut info = KInfo { id, ..Default::default() };
+        let got_gpu = ioctl(kgsl, K_INFO, &mut info).map(|_| info.gpuaddr).unwrap_or(0);
+        if got_cpu == base && got_gpu == base {
+            line += &format!("PASS GPU=CPU=0x{got_gpu:x} (id {id}, {} KiB)", info.size >> 10);
+            if !ran_gpu {
+                ran_gpu = true;
+                // Submit a real CP_MEM_WRITE writing 0x1357_2468 to base+256 via Adreno CP.
+                let mut ctxt = KDrawCtxtCreate {
+                    flags: 0x0000_0001 | 0x0000_0002 | 0x0000_0010, // SAVE_GMEM | NO_GMEM_ALLOC | PREAMBLE
+                    drawctxt_id: 0,
+                };
+                match ioctl(kgsl, K_DRAWCTXT_CREATE, &mut ctxt) {
+                    Ok(()) => {
+                        let dst = base + 256;
+                        let words: [u32; 5] = [
+                            pkt7(0x10, 0), // CP_NOP
+                            pkt7(0x3d, 3), // CP_MEM_WRITE (3 dwords)
+                            dst as u32,
+                            (dst >> 32) as u32,
+                            0x1357_2468,
+                        ];
+                        // SAFETY: `map` is valid for `map_len >= 1 MiB` read/write.
+                        unsafe {
+                            let p = map as *mut u32;
+                            for (i, &w) in words.iter().enumerate() {
+                                p.add(i).write_volatile(w);
+                            }
+                            (dst as *mut u32).write_volatile(0);
+                        }
+                        let mut cmd_obj = KCmdObj {
+                            offset: 0,
+                            gpuaddr: base,
+                            size: (words.len() * 4) as u64,
+                            flags: 1, // KGSL_CMDLIST_IB
+                            id,
+                        };
+                        let mut gcmd = KGpuCmd {
+                            flags: 0,
+                            cmdlist: &mut cmd_obj as *mut KCmdObj as u64,
+                            cmdsize: std::mem::size_of::<KCmdObj>() as u32,
+                            numcmds: 1,
+                            context_id: ctxt.drawctxt_id,
+                            ..Default::default()
+                        };
+                        match ioctl(kgsl, K_GPU_COMMAND, &mut gcmd) {
+                            Ok(()) => {
+                                let mut w =
+                                    KWaitTs { context_id: ctxt.drawctxt_id, timestamp: gcmd.timestamp, timeout: 2000 };
+                                match ioctl(kgsl, K_WAIT_TS, &mut w) {
+                                    Ok(()) => {
+                                        // SAFETY: `dst` lies inside `map`.
+                                        let readback = unsafe { (dst as *const u32).read_volatile() };
+                                        if readback == 0x1357_2468 {
+                                            svm_gpu_ok = true;
+                                            line += " + GPU CP_MEM_WRITE PASS (0x13572468)";
+                                        } else {
+                                            line += &format!(" + GPU CP_MEM_WRITE MISMATCH (got 0x{readback:x})");
+                                        }
+                                    }
+                                    Err(e) => line += &format!(" + WAIT_TS FAIL: {}", why(&e)),
+                                }
+                            }
+                            Err(e) => line += &format!(" + GPU_COMMAND FAIL: {}", why(&e)),
+                        }
+                        let mut d = KDrawCtxtDestroy { drawctxt_id: ctxt.drawctxt_id };
+                        let _ = ioctl(kgsl, K_DRAWCTXT_DESTROY, &mut d);
+                    }
+                    Err(e) => line += &format!(" + DRAWCTXT_CREATE FAIL: {}", why(&e)),
+                }
+            }
+        } else {
+            line += &format!("cpu=0x{got_cpu:x} gpu=0x{got_gpu:x} (wanted 0x{base:x}, id {id})");
+        }
+        // SAFETY: unmap the allocation created above.
+        unsafe { libc::munmap(map, map_len) };
+        k_release(kgsl, id);
+        println!("{line}");
+    }
+    svm_gpu_ok
+}
+/// MAP_FIXED_NOREPLACE (Linux 4.17; the libc crate has no Android constant): an older kernel takes it as a hint.
+const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
+/// The CPU (and so GPU) addresses tried for an SVM import: low, 32-bit, and 64-bit candidates.
+const SVM_BASES: [u64; 10] = [
+    0x0100_0000,
+    0x4000_0000,
+    0x8000_0000,
+    0x1_0000_0000,
+    0x3_0000_0000,
+    0x7_0000_0000,
+    0x7_4000_0000,
+    0x7_8000_0000,
+    0x7_ff00_0000,
+    0x10_0000_0000,
+];
+
+/// The route of a kernel without VBO and udmabuf (KGSL of Linux 4.14, the Xiaomi Mi A3): memfd pages mapped at a chosen
+/// address, as two separate maps of the memfd out of order (a guest buffer's scattered pages), imported by address
+/// with USE_CPU_MAP: does KGSL give them that address as their GPU address? One line per address tried.
+fn svm_routes(kgsl: BorrowedFd<'_>) {
+    let half = ROUTE_BYTES / 2;
+    let memfd = match xh_core::fd::sealed_memfd(c"gpuctl-svm", 0, ROUTE_BYTES) {
+        Ok(fd) => fd,
+        Err(e) => {
+            println!("  SVM import by address        FAIL memfd: {}", why(&e));
+            return;
+        }
+    };
+    for base in SVM_BASES {
+        let mut line = format!("  SVM import at 0x{base:<11x}   ");
+        // KGSL of 4.14 (kgsl_setup_dmabuf_useraddr) looks the map's file up in this process's fd table and takes a
+        // match for a dma-buf (EINVAL for a memfd); a map of the same pages through a second open of the memfd, closed
+        // at once, is in no fd table, so KGSL pins its pages as user memory.
+        let path = std::ffi::CString::new(format!("/proc/self/fd/{}", memfd.as_raw_fd())).unwrap_or_default();
+        // SAFETY: opens a path; the descriptor is closed below.
+        let view = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        let map_fd = if view >= 0 { view } else { memfd.as_raw_fd() };
+        // the memfd's second half first, then its first half: two maps, as a guest buffer's pages are
+        let maps = [(base, half as i64), (base + half, 0i64)];
+        let mut mapped = 0;
+        for (at, offset) in maps {
+            // SAFETY: a fixed map that never replaces one (MAP_FIXED_NOREPLACE), unmapped below.
+            let got = unsafe {
+                libc::mmap(
+                    at as *mut libc::c_void,
+                    half as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | MAP_FIXED_NOREPLACE,
+                    map_fd,
+                    offset,
+                )
+            };
+            if got as u64 != at {
+                if got != libc::MAP_FAILED {
+                    // SAFETY: the kernel placed it elsewhere (an old kernel without NOREPLACE): undone.
+                    unsafe { libc::munmap(got, half as usize) };
+                }
+                break;
+            }
+            mapped += 1;
+        }
+        if view >= 0 {
+            // SAFETY: the second open made above; its maps keep the pages, and KGSL then finds no descriptor of them.
+            unsafe { libc::close(view) };
+        }
+        'out: {
+            if mapped != 2 {
+                line += &format!("FAIL mmap there: {}", why(&io::Error::last_os_error()));
+                break 'out;
+            }
+            // The flags tried, in this order: the first KGSL takes is the one said.
+            let tries =
+                [(K_USE_CPU_MAP | K_IOCOHERENT, "cpu-map, io-coherent"), (K_USE_CPU_MAP, "cpu-map"), (0, "plain")];
+            let mut errors = Vec::new();
+            let mut taken = None;
+            for (flags, name) in tries {
+                let mut virtaddr: u64 = base;
+                let mut req = KImport {
+                    private: &mut virtaddr as *mut u64 as u64,
+                    priv_len: 8,
+                    flags,
+                    kind: 2, // KGSL_USER_MEM_TYPE_ADDR
+                    ..Default::default()
+                };
+                match ioctl(kgsl, K_IMPORT, &mut req) {
+                    Ok(()) => {
+                        taken = Some((req.id, name));
+                        break;
+                    }
+                    Err(e) => errors.push(format!("{name}: {}", why(&e))),
+                }
+            }
+            let Some((id, name)) = taken else {
+                line += &format!("FAIL GPUOBJ_IMPORT by address ({})", errors.join("; "));
+                break 'out;
+            };
+            let mut info = KInfo { id, ..Default::default() };
+            let got = ioctl(kgsl, K_INFO, &mut info).map(|_| info.gpuaddr).unwrap_or(0);
+            line += &if got == base {
+                format!("PASS GPU address = CPU address ({name}; id {id}, {} KiB)", info.size >> 10)
+            } else {
+                format!("imported ({name}) at GPU address 0x{got:x}, not the CPU's (id {id}, {} KiB)", info.size >> 10)
+            };
+            k_release(kgsl, id);
+        }
+        for (at, _) in maps.iter().take(mapped) {
+            // SAFETY: the maps made above.
+            unsafe { libc::munmap(*at as *mut libc::c_void, half as usize) };
+        }
+        println!("{line}");
     }
 }
 
@@ -492,11 +790,17 @@ fn routes(alone: bool) -> bool {
         );
     } else if fits != 0 {
         println!("routes: the largest VBO still leaves room for imports ({} GiB)", fits >> 30);
+    } else if memory == 2 {
+        println!("routes: no VBO on this kernel; KGSL SVM (USE_CPU_MAP) route works for 3D fallback");
     } else {
         println!("routes: no VBO size leaves room for an import");
     }
     // "FAILED at:" is the run's verdict (the fork reads it): only when this step is the run.
     let verdict = if alone { "FAILED at: routes" } else { "routes: FAIL" };
+    if memory == 2 {
+        println!("routes: PASS via KGSL SVM (USE_CPU_MAP) fallback (udmabuf/VBO unavailable on this kernel)");
+        return false;
+    }
     if memory != 0 {
         println!(
             "{verdict}: a udmabuf of memfd pages does not reach KGSL (see the lines above for the routes that do)"
@@ -567,37 +871,46 @@ impl Req {
     }
 }
 
+/// Validates a shmem response window `[rsp_at, rsp_at + rsp_size)` inside `SHMEM_BYTES`.
+fn rsp_bounds_ok(rsp_at: u32, rsp_size: usize) -> bool {
+    (8..=SHMEM_BYTES).contains(&rsp_at) && rsp_size >= 4 && rsp_size <= (SHMEM_BYTES - rsp_at) as usize
+}
+
 impl Gpu {
     fn shmem_u32(&self, i: usize) -> u32 {
         // SAFETY: the shmem lies in the pool, mapped for the process's life.
         unsafe { (self.shmem.add(i * 4) as *const u32).read_volatile() }
     }
 
-    fn rsp(&self) -> *mut u8 {
-        // SAFETY: rsp_mem_offset lies inside the shmem (checked when the context was opened).
-        unsafe { self.shmem.add(self.shmem_u32(1) as usize) }
-    }
-
     /// One request of the context; when `rsp` is given, its response (the guest says how long it may be, at rsp_off).
     fn ccmd(&mut self, ctx: u32, mut req: Req, rsp: Option<&mut [u8]>) -> Result<(), i32> {
+        let rsp_mem = if let Some(r) = rsp.as_ref() {
+            let rsp_at = self.shmem_u32(1);
+            if !rsp_bounds_ok(rsp_at, r.len()) {
+                return Err(-libc::EIO);
+            }
+            // SAFETY: rsp_bounds_ok checked 8 <= rsp_at <= SHMEM_BYTES and 4 <= r.len() <= SHMEM_BYTES - rsp_at.
+            Some(unsafe { self.shmem.add(rsp_at as usize) })
+        } else {
+            None
+        };
         self.seqno += 1;
         let len = req.0.len() as u32;
         req.0[4..8].copy_from_slice(&len.to_le_bytes());
         req.0[8..12].copy_from_slice(&self.seqno.to_le_bytes());
-        let rsp_mem = self.rsp();
-        if let Some(r) = rsp.as_ref() {
-            // SAFETY: inside the shmem's response area.
+        if let (Some(rsp_mem), Some(r)) = (rsp_mem, rsp.as_ref()) {
+            // SAFETY: rsp_bounds_ok checked r.len() >= 4 and rsp_at + r.len() <= SHMEM_BYTES.
             unsafe { (rsp_mem as *mut u32).write_unaligned(r.len() as u32) };
         }
-        let words: Vec<u32> = req.0.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let words: Vec<u32> = req.0.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
         // SAFETY: the words' bytes.
         let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) };
         self.gpu.submit(ctx, bytes).map_err(|e| -e.0)?;
         if self.shmem_u32(0) != self.seqno {
             return Err(-libc::EIO);
         }
-        if let Some(r) = rsp {
-            // SAFETY: inside the response area, r.len() bytes.
+        if let (Some(rsp_mem), Some(r)) = (rsp_mem, rsp) {
+            // SAFETY: rsp_bounds_ok checked rsp_at + r.len() <= SHMEM_BYTES.
             unsafe { std::ptr::copy_nonoverlapping(rsp_mem, r.as_mut_ptr(), r.len()) };
         }
         Ok(())
@@ -607,7 +920,7 @@ impl Gpu {
         let mut req = Req::new(CCMD_IOCTL_SIMPLE);
         req.u32(nr);
         req.0.extend_from_slice(payload);
-        while req.0.len() % 4 != 0 {
+        while !req.0.len().is_multiple_of(4) {
             req.0.push(0);
         }
         let mut rsp = vec![0u8; 8 + payload.len()];
@@ -637,6 +950,26 @@ fn parity(v: u32) -> u32 {
 
 fn pkt7(opcode: u32, count: u32) -> u32 {
     7 << 28 | count | parity(count) << 15 | (opcode & 0x7f) << 16 | parity(opcode) << 23
+}
+
+fn format_va_size(bytes: u64) -> String {
+    if bytes >= 1 << 30 && bytes.is_multiple_of(1 << 30) {
+        format!("{} GiB", bytes >> 30)
+    } else if bytes >= 1 << 20 {
+        format!("{} MiB", bytes >> 20)
+    } else {
+        format!("{} KiB", bytes >> 10)
+    }
+}
+
+/// Offsets within a context's VA slice for `large()`'s 96 MiB and 1100-page buffers.
+/// Keeps the original 256/512 MiB offsets on >= 1 GiB VBO slices, and packs into 16/128 MiB on smaller SVM slices.
+fn large_offsets(va_size: u64, many_bytes: u64) -> (u64, u64) {
+    if va_size >= (512 << 20) + many_bytes {
+        (256u64 << 20, 512u64 << 20)
+    } else {
+        (16u64 << 20, 128u64 << 20)
+    }
 }
 
 fn open_renderer() -> Result<Gpu, Failed> {
@@ -685,7 +1018,7 @@ fn open_renderer() -> Result<Gpu, Failed> {
     let q = |at: usize| le::u64(&bytes, at);
     let (va_start, va_size, chip_id) = (q(32), q(40), q(64));
     println!(
-        "capset: DRM (6), {} bytes: wire format {}, msm {}.{}, context type {}, chip 0x{:x}, gpu id {}, GPU addresses 0x{:x} + {} GiB, gmem {} KiB, priorities {}",
+        "capset: DRM (6), {} bytes: wire format {}, msm {}.{}, context type {}, chip 0x{:x}, gpu id {}, GPU addresses 0x{:x} + {}, gmem {} KiB, priorities {}",
         size,
         w(0),
         w(1),
@@ -694,7 +1027,7 @@ fn open_renderer() -> Result<Gpu, Failed> {
         chip_id,
         w(12),
         va_start,
-        va_size >> 30,
+        format_va_size(va_size),
         w(13) >> 10,
         w(7)
     );
@@ -705,13 +1038,13 @@ fn open_renderer() -> Result<Gpu, Failed> {
 }
 
 /// A context as a guest opens one: its response buffer from the pool, GET_PARAM answered there, a submit queue. Its
-/// GPU addresses' start and the queue.
-fn context_open(g: &mut Gpu, ctx: u32, shmem_res: u32) -> Result<(u64, u32), Failed> {
+/// GPU addresses' start, slice size, and the queue.
+fn context_open(g: &mut Gpu, ctx: u32, shmem_res: u32) -> Result<(u64, u64, u32), Failed> {
     g.seqno = 0;
     *RETIRED.fence.lock().unwrap() = 0;
     let r = g.gpu.ctx_create(ctx, CAPSET_DRM, b"gpuctl");
     step("the context", r.is_ok(), || {
-        format!("{} (a KGSL context needs /dev/kgsl-3d0 and /dev/dma_heap/system)", r.err().unwrap())
+        format!("{} (a KGSL context needs /dev/kgsl-3d0 with /dev/dma_heap/system or KGSL SVM)", r.err().unwrap())
     })?;
     let r = g.gpu.create_blob(ctx, shmem_res, BLOB_HOST3D, BLOB_FLAG_MAPPABLE, 0, SHMEM_BYTES as u64, &[]);
     step("the response buffer (HOST3D blob 0)", r.is_ok(), || r.err().unwrap().to_string())?;
@@ -738,13 +1071,17 @@ fn context_open(g: &mut Gpu, ctx: u32, shmem_res: u32) -> Result<(u64, u32), Fai
     print!(", chip 0x{:x}", r.unwrap());
     let start = g.get_param(ctx, PARAM_VA_START);
     let size = start.and_then(|_| g.get_param(ctx, PARAM_VA_SIZE));
-    step("GET_PARAM(VA_START, VA_SIZE)", size.is_ok_and(|s| s >= 1 << 30), || format!("{}", size.err().unwrap_or(0)))?;
+    step("GET_PARAM(VA_START, VA_SIZE)", size.is_ok_and(|s| s >= 32 << 20), || match size {
+        Ok(s) => format!("VA_SIZE too small ({s} bytes)"),
+        Err(e) => format!("{e}"),
+    })?;
     let va_start = start.unwrap();
-    println!(", this context's GPU addresses 0x{:x} + {} GiB", va_start, size.unwrap() >> 30);
+    let va_size = size.unwrap();
+    println!(", this context's GPU addresses 0x{:x} + {}", va_start, format_va_size(va_size));
     let mut queue = [0u8; 12]; // flags, prio, id
     let r = g.ioctl_simple(ctx, IOCTL_SUBMITQUEUE_NEW, &mut queue);
     step("SUBMITQUEUE_NEW (a KGSL draw context)", r == Ok(0), || format!("{}", r.unwrap_or_else(|e| e)))?;
-    Ok((va_start, le::u32(&queue, 8)))
+    Ok((va_start, va_size, le::u32(&queue, 8)))
 }
 
 /// A buffer object as a guest makes one: its own pages, announced with GEM_NEW at a GPU address of the context's
@@ -843,11 +1180,16 @@ fn ram_words(g: &Gpu, offset: u64) -> *mut u32 {
 
 fn submit(g: &mut Gpu) -> Result<(), Failed> {
     let (ctx, shmem_res, bo_res, bo_bytes) = (1, 1, 2, 0x4000u32);
-    let (va_start, queue) = context_open(g, ctx, shmem_res)?;
+    let (va_start, _va_size, queue) = context_open(g, ctx, shmem_res)?;
     // 16 KiB at 1 MiB of the "RAM".
     let iova = va_start + (16 << 20);
     guest_buffer(g, ctx, bo_res, 1, iova, bo_bytes as u64, &[Entry::new(RAM_PHYS + (1 << 20), bo_bytes)])?;
-    println!("buffer: 16 KiB of guest pages imported through /dev/udmabuf, bound at GPU address 0x{iova:x}");
+    let via = if std::path::Path::new("/dev/udmabuf").exists() {
+        "imported through /dev/udmabuf, bound"
+    } else {
+        "mapped via KGSL SVM"
+    };
+    println!("buffer: 16 KiB of guest pages {via} at GPU address 0x{iova:x}");
     let words = ram_words(g, 1 << 20);
     run_nops(g, ctx, queue, bo_res, iova, 0, words, 1)?;
     g.gpu.unref(bo_res);
@@ -857,23 +1199,38 @@ fn submit(g: &mut Gpu) -> Result<(), Failed> {
 }
 
 /// Buffers one udmabuf cannot hold (64 MiB, 1024 runs of pages on this phone): several, bound in a row.
+/// Also exercises large and multi-segment buffers on the KGSL SVM fallback within the context's VA slice.
 fn large(g: &mut Gpu) -> Result<(), Failed> {
     const PAGES: u64 = 1100;
     let (ctx, shmem_res, big_res, many_res) = (2, 11, 12, 13);
     let (big_bytes, big_at, many_at, many_bytes) = (96u64 << 20, 16u64 << 20, 120u64 << 20, PAGES * 4096);
+    let has_udmabuf = std::path::Path::new("/dev/udmabuf").exists();
     let (limit, runs) = gpu3d::udmabuf_limits();
-    let (va_start, queue) = context_open(g, ctx, shmem_res)?;
+    let (va_start, va_size, queue) = context_open(g, ctx, shmem_res)?;
+
+    let (big_off, many_off) = large_offsets(va_size, many_bytes);
+    step("large: VA room for 96 MiB + 1100-page buffers", many_off + many_bytes <= va_size, || {
+        format!("context VA slice ({}) too small", format_va_size(va_size))
+    })?;
 
     // 96 MiB in one run of pages: more than one udmabuf's bytes.
-    let big_iova = va_start + (256 << 20);
+    let big_iova = va_start + big_off;
     guest_buffer(g, ctx, big_res, 1, big_iova, big_bytes, &[Entry::new(RAM_PHYS + big_at, big_bytes as u32)])?;
-    println!(
-        "large: {} MiB in 1 run of pages as {} udmabufs of up to {} MiB, bound at GPU address 0x{:x}",
-        big_bytes >> 20,
-        big_bytes.div_ceil(limit),
-        limit >> 20,
-        big_iova
-    );
+    if has_udmabuf {
+        println!(
+            "large: {} MiB in 1 run of pages as {} udmabufs of up to {} MiB, bound at GPU address 0x{:x}",
+            big_bytes >> 20,
+            big_bytes.div_ceil(limit),
+            limit >> 20,
+            big_iova
+        );
+    } else {
+        println!(
+            "large: {} MiB in 1 run of pages mapped via KGSL SVM at GPU address 0x{:x}",
+            big_bytes >> 20,
+            big_iova
+        );
+    }
     // Commands in its first udmabuf, then in its last 64 KiB: the last udmabuf is bound after the others.
     let w = ram_words(g, big_at);
     run_nops(g, ctx, queue, big_res, big_iova, 0, w, 1)?;
@@ -882,16 +1239,25 @@ fn large(g: &mut Gpu) -> Result<(), Failed> {
 
     // 1100 pages, every second page of a range: more than one udmabuf's runs.
     let pages: Vec<Entry> = (0..PAGES).map(|i| Entry::new(RAM_PHYS + many_at + i * 8192, 4096)).collect();
-    let many_iova = va_start + (512 << 20);
+    let many_iova = va_start + many_off;
     guest_buffer(g, ctx, many_res, 2, many_iova, many_bytes, &pages)?;
-    println!(
-        "large: {} KiB in {} separate pages as {} udmabufs of up to {} runs, bound at GPU address 0x{:x}",
-        many_bytes >> 10,
-        PAGES,
-        PAGES.div_ceil(runs as u64),
-        runs,
-        many_iova
-    );
+    if has_udmabuf {
+        println!(
+            "large: {} KiB in {} separate pages as {} udmabufs of up to {} runs, bound at GPU address 0x{:x}",
+            many_bytes >> 10,
+            PAGES,
+            PAGES.div_ceil(runs as u64),
+            runs,
+            many_iova
+        );
+    } else {
+        println!(
+            "large: {} KiB in {} separate pages mapped via KGSL SVM at GPU address 0x{:x}",
+            many_bytes >> 10,
+            PAGES,
+            many_iova
+        );
+    }
     // Commands in its last page: page 1099 of the buffer, the 76th of its second udmabuf.
     let w = ram_words(g, many_at + (PAGES - 1) * 8192);
     run_nops(g, ctx, queue, many_res, many_iova, ((PAGES - 1) * 4096) as u32, w, 3)?;
@@ -902,11 +1268,69 @@ fn large(g: &mut Gpu) -> Result<(), Failed> {
     Ok(())
 }
 
-/// `gpuctl amdgpu [NODE] [-v]`: the amdgpu self-test xnuhost runs at the start; the exit status.
+const KGSL_NODE: &str = "/dev/kgsl-3d0";
+
+/// A whole run on a phone without KGSL (no Adreno GPU), as the OneOS app's GPU check starts it: the amdgpu render
+/// node's self-test (`gpuctl amdgpu`) when there is one, else the one line that says 3D is not available.
+enum NoKgsl {
+    /// Run `gpuctl amdgpu` with these arguments (the render node's driver is the first line).
+    Amdgpu { heap: bool, why: &'static str },
+    /// The last line, and the exit status 1.
+    Line(String),
+}
+
+/// The self-test's RAM on this phone: a dma-heap dma-buf when the host row sets ram-heap=1 (the Galaxy A55, whose sgpu
+/// faults on a udmabuf import: docs/a55.md), a udmabuf when a known row does not (the Galaxy A56, the session's own
+/// path), and a dma-heap dma-buf on a phone no row knows (a heap import cannot hit that fault; a udmabuf could).
+fn heap_for(row: Option<&[&str]>, heap_node: bool) -> (bool, &'static str) {
+    match row {
+        Some(config) if config.contains(&"ram-heap=1") => (true, "the host row sets ram-heap=1"),
+        Some(_) => (false, "the host row keeps the guest RAM in udmabufs"),
+        None if heap_node => (true, "no host row: a dma-heap buffer, which every amdgpu kernel imports"),
+        None => (false, "no host row and no /dev/dma_heap/system"),
+    }
+}
+
+fn no_kgsl(dev: &dyn xnuhost::gpu3d_amdgpu::Dev, row: Option<&[&str]>, heap_node: bool) -> NoKgsl {
+    use xnuhost::gpu3d_amdgpu as amd;
+    match amd::node_check(dev, amd::DEFAULT_NODE) {
+        Ok(_) => {
+            let (heap, why) = heap_for(row, heap_node);
+            NoKgsl::Amdgpu { heap, why }
+        }
+        Err(why) => NoKgsl::Line(format!(
+            "FAILED at: the device nodes: {KGSL_NODE} is missing, so this phone has no Adreno GPU for this run. \
+             No amdgpu render node either ({why}): hardware 3D is not available, and 2D still works"
+        )),
+    }
+}
+
+/// This phone's host row's settings (runtime/bridges/hw/host_device.rs), if a row matches it.
+fn host_row() -> Option<&'static [&'static str]> {
+    let facts = onebridges::hw::host_read("", "").ok()?;
+    onebridges::hw::host_match(&facts).map(|(row, _)| row.config)
+}
+
+/// The arguments of `gpuctl amdgpu` for a whole run on a phone without KGSL: the words after the first one, -v when
+/// the run is verbose, and --heap when the host row asks for it. The OneOS app's GPU check runs gpuctl with no argument
+/// at all, so there may be no words after the first (issue 391: `args[2..]` there ended gpuctl with SIGABRT).
+fn whole_run_amdgpu_args(args: &[String], verbose: bool, heap: bool) -> Vec<String> {
+    let mut rest: Vec<String> = args.get(2..).unwrap_or_default().to_vec();
+    if verbose && !rest.iter().any(|a| a == "-v") {
+        rest.push("-v".to_owned());
+    }
+    if heap {
+        rest.push("--heap".to_owned());
+    }
+    rest
+}
+
+/// `gpuctl amdgpu [NODE] [--heap] [-v]`: the amdgpu self-test xnuhost runs at the start; the exit status.
 fn amdgpu(args: &[String]) -> i32 {
     use xnuhost::gpu3d_amdgpu as amd;
     VERBOSE.store(args.iter().any(|a| a == "-v"), Ordering::Relaxed);
-    let node = args.iter().find(|a| *a != "-v").map_or(amd::DEFAULT_NODE, String::as_str);
+    let heap = args.iter().any(|a| a == "--heap");
+    let node = args.iter().find(|a| *a != "-v" && *a != "--heap").map_or(amd::DEFAULT_NODE, String::as_str);
     let sys: Arc<dyn amd::Dev> = Arc::new(amd::System);
     match amd::node_check(&*sys, node) {
         Ok(driver) => println!("{node}: {driver}"),
@@ -915,7 +1339,11 @@ fn amdgpu(args: &[String]) -> i32 {
             return 1;
         }
     }
-    match amd::selftest::run(sys, node, log_line) {
+    println!(
+        "RAM: {}",
+        if heap { "a dma-buf of /dev/dma_heap/system (ram-heap)" } else { "a udmabuf of a sealed memfd" }
+    );
+    match amd::selftest::run(sys, node, heap, log_line) {
         Ok(()) => {
             println!("ok");
             0
@@ -972,8 +1400,24 @@ fn main() {
     }
     let all = what == "all";
     if !all && !["nodes", "routes", "probe", "submit", "large"].contains(&what) {
-        eprintln!("usage: gpuctl [nodes|routes|probe|submit|large] [-v]\n       gpuctl amdgpu [NODE] [-v]\n       gpuctl addon FILE [BUILD]");
+        eprintln!("usage: gpuctl [nodes|routes|probe|submit|large] [-v]\n       gpuctl amdgpu [NODE] [--heap] [-v]\n       gpuctl addon FILE [BUILD]");
         std::process::exit(2);
+    }
+    // The whole run is KGSL's. Without /dev/kgsl-3d0 every step after `nodes` fails on the same missing node, so the
+    // run tests the GPU the phone has instead: an amdgpu render node's self-test (the Galaxy A55 and A56, Xclipse), with
+    // the RAM the host row's session uses, or one line that says 3D is not available.
+    if all && !std::path::Path::new(KGSL_NODE).exists() {
+        let heap_node = std::path::Path::new("/dev/dma_heap/system").exists();
+        match no_kgsl(&xnuhost::gpu3d_amdgpu::System, host_row(), heap_node) {
+            NoKgsl::Amdgpu { heap, why } => {
+                println!("{KGSL_NODE}: missing (no Adreno GPU); testing the amdgpu render node instead ({why})");
+                std::process::exit(amdgpu(&whole_run_amdgpu_args(&args, VERBOSE.load(Ordering::Relaxed), heap)));
+            }
+            NoKgsl::Line(line) => {
+                println!("{line}");
+                std::process::exit(1);
+            }
+        }
     }
     if all || what == "nodes" {
         let bad = nodes();
@@ -1001,4 +1445,84 @@ fn main() {
         std::process::exit(1);
     }
     println!("ok");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoNode;
+
+    impl xnuhost::gpu3d_amdgpu::Dev for NoNode {
+        fn open(&self, _: &str) -> Result<OwnedFd, gpu3d::Errno> {
+            Err(gpu3d::Errno(libc::ENOENT))
+        }
+        unsafe fn ioctl(&self, _: RawFd, _: u32, _: *mut libc::c_void) -> Result<(), gpu3d::Errno> {
+            unreachable!("nothing opened")
+        }
+    }
+
+    #[test]
+    fn a_phone_without_kgsl_or_amdgpu_gets_one_clear_line() {
+        let NoKgsl::Line(line) = no_kgsl(&NoNode, None, true) else { panic!("no render node: no self-test") };
+        assert!(line.starts_with("FAILED at: the device nodes: /dev/kgsl-3d0 is missing"), "{line}");
+        assert!(line.contains("No amdgpu render node either (/dev/dri/renderD128: "), "{line}");
+        assert!(line.ends_with("hardware 3D is not available, and 2D still works"), "{line}");
+        assert_eq!(line.lines().count(), 1);
+    }
+
+    /// Issue 391: the OneOS app runs `gpuctl` with no argument, so the whole run must not index past argv[0].
+    #[test]
+    fn a_whole_run_with_no_argument_gets_the_amdgpu_arguments() {
+        let words = |w: &[&str]| w.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(whole_run_amdgpu_args(&words(&["gpuctl"]), false, true), words(&["--heap"]));
+        assert_eq!(whole_run_amdgpu_args(&words(&["gpuctl"]), false, false), Vec::<String>::new());
+        assert_eq!(whole_run_amdgpu_args(&[], false, false), Vec::<String>::new());
+        assert_eq!(whole_run_amdgpu_args(&words(&["gpuctl", "-v"]), true, true), words(&["-v", "--heap"]));
+        assert_eq!(whole_run_amdgpu_args(&words(&["gpuctl", "all", "-v"]), true, false), words(&["-v"]));
+    }
+
+    #[test]
+    fn the_self_test_uses_the_ram_of_the_host_rows_session() {
+        let a55 = onebridges::hw::host_find("galaxy-a55").unwrap().config;
+        let a56 = onebridges::hw::host_find("galaxy-a56").unwrap().config;
+        // The A55's sgpu faults on a udmabuf import: never a udmabuf there, with or without the heap node.
+        assert!(heap_for(Some(a55), true).0);
+        assert!(heap_for(Some(a55), false).0);
+        // The A56's session imports udmabufs, so its check does too.
+        assert!(!heap_for(Some(a56), true).0);
+        // A phone no row knows: the heap where there is one.
+        assert!(heap_for(None, true).0);
+        assert!(!heap_for(None, false).0);
+    }
+
+    #[test]
+    fn rsp_bounds_reject_out_of_range() {
+        assert!(rsp_bounds_ok(16, 32));
+        assert!(rsp_bounds_ok(8, (SHMEM_BYTES - 8) as usize));
+        assert!(rsp_bounds_ok(SHMEM_BYTES - 4, 4));
+        assert!(!rsp_bounds_ok(7, 4));
+        assert!(!rsp_bounds_ok(16, 3));
+        assert!(!rsp_bounds_ok(16, (SHMEM_BYTES - 16) as usize + 1));
+        assert!(!rsp_bounds_ok(SHMEM_BYTES, 4));
+        assert!(!rsp_bounds_ok(SHMEM_BYTES + 4, 4));
+        assert!(!rsp_bounds_ok(16, usize::MAX));
+    }
+
+    #[test]
+    fn va_size_formatting_and_large_offsets() {
+        assert_eq!(format_va_size(192 << 30), "192 GiB");
+        assert_eq!(format_va_size(4 << 30), "4 GiB");
+        assert_eq!(format_va_size(256 << 20), "256 MiB");
+        assert_eq!(format_va_size(512 << 10), "512 KiB");
+
+        let many_bytes = 1100 * 4096;
+        // S24 Ultra VBO slices (>= 1 GiB) keep original 256 / 512 MiB offsets.
+        assert_eq!(large_offsets(2 << 30, many_bytes), (256 << 20, 512 << 20));
+        // 256 MiB KGSL SVM slices pack 96 MiB at +16 MiB and 1100 pages at +128 MiB.
+        let (big_off, many_off) = large_offsets(256 << 20, many_bytes);
+        assert_eq!((big_off, many_off), (16 << 20, 128 << 20));
+        assert!(big_off + (96 << 20) <= many_off);
+        assert!(many_off + many_bytes <= 256 << 20);
+    }
 }

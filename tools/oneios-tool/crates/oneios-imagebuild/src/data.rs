@@ -131,7 +131,17 @@ fn item_of(tree: &ApfsTree, rel: String, id: u64, xattrs: &HashMap<String, Vec<S
         let value = tree.xattr(id, name).map_err(reader)?.unwrap_or_default();
         x.push((name.clone(), base64(&value)));
     }
-    Ok(Item { rel, id, kind, mode: (st.mode & 0o7777) as u32, uid: st.uid, gid: st.gid, mtime: int_mtime(st.mtime), size: st.size, x })
+    Ok(Item {
+        rel,
+        id,
+        kind,
+        mode: (st.mode & 0o7777) as u32,
+        uid: st.uid,
+        gid: st.gid,
+        mtime: int_mtime(st.mtime),
+        size: st.size,
+        x,
+    })
 }
 
 /// The sizes of the files below `subdir`, summed, and how many entries there are: the room the seed needs, asked
@@ -172,7 +182,8 @@ pub fn tree_size(image: &str, subdir: &str) -> Result<(u64, u64), Fail> {
 /// file to `meta_path`.
 pub fn copy(image: &str, subdir: &str, dst: &str, meta_path: &str) -> Result<Copied, Fail> {
     let tree = oneios_image::apfs_tools::open(image, None, Pick::Block0).map_err(reader)?;
-    let top_id = tree.find(subdir).map_err(reader)?.ok_or_else(|| format!("{image}: the OS volume has no /{subdir}"))?;
+    let top_id =
+        tree.find(subdir).map_err(reader)?.ok_or_else(|| format!("{image}: the OS volume has no /{subdir}"))?;
     if std::fs::read_dir(dst).is_ok_and(|mut d| d.next().is_some()) {
         return Err(format!("{dst}: not empty"));
     }
@@ -200,12 +211,25 @@ pub fn copy(image: &str, subdir: &str, dst: &str, meta_path: &str) -> Result<Cop
             .map(|i| {
                 let f = &folders[*i];
                 let mut entries = tree.list(f.id).map_err(reader)?;
-                if let Some(e) = entries.iter().find(|e| e.name.contains('/') || e.name == "." || e.name == ".." || e.name.is_empty()) {
+                if let Some(e) = entries
+                    .iter()
+                    .find(|e| e.name.contains('/') || e.name == "." || e.name == ".." || e.name.is_empty())
+                {
                     return Err(format!("{image}: a name in the volume's records is not a file name: {:?}", e.name));
                 }
                 entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
                 entries.dedup_by(|a, b| a.name == b.name);
-                entries.par_iter().map(|e| item_of(&tree, if f.rel.is_empty() { e.name.clone() } else { format!("{}/{}", f.rel, e.name) }, e.id, &xattrs)).collect()
+                entries
+                    .par_iter()
+                    .map(|e| {
+                        item_of(
+                            &tree,
+                            if f.rel.is_empty() { e.name.clone() } else { format!("{}/{}", f.rel, e.name) },
+                            e.id,
+                            &xattrs,
+                        )
+                    })
+                    .collect()
             })
             .collect();
         let mut next = Vec::new();
@@ -239,7 +263,10 @@ pub fn copy(image: &str, subdir: &str, dst: &str, meta_path: &str) -> Result<Cop
     // pool, then the links.
     let join = |rel: &str| format!("{}/{rel}", dst.trim_end_matches('/'));
     for item in items.iter().filter(|i| i.kind == 'd') {
-        std::fs::DirBuilder::new().mode(0o700).create(join(&item.rel)).map_err(|e| format!("{}: {e}", join(&item.rel)))?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(join(&item.rel))
+            .map_err(|e| format!("{}: {e}", join(&item.rel)))?;
     }
     let files: Vec<&Item> = items.iter().filter(|i| i.kind == 'f').collect();
     let total: u64 = files.iter().map(|i| i.size).sum();
@@ -257,7 +284,9 @@ pub fn copy(image: &str, subdir: &str, dst: &str, meta_path: &str) -> Result<Cop
                 job::check().map_err(|stop| stop.to_string())?;
                 let held = budget.take(item.size);
                 let data = tree.read_file(item.id);
-                let result = data.map_err(reader).and_then(|data| write_file(&join(&item.rel), &data, item.mtime).map(|()| data.len() as u64));
+                let result = data
+                    .map_err(reader)
+                    .and_then(|data| write_file(&join(&item.rel), &data, item.mtime).map(|()| data.len() as u64));
                 budget.give(held);
                 progress.add(item.size);
                 progress.item();
@@ -269,16 +298,23 @@ pub fn copy(image: &str, subdir: &str, dst: &str, meta_path: &str) -> Result<Cop
     progress.finish();
     let bytes: u64 = written?.iter().sum();
     for item in items.iter().filter(|i| i.kind == 'l') {
-        let target = tree.xattr(item.id, "com.apple.fs.symlink").map_err(reader)?.ok_or_else(|| format!("{image}: /{subdir}/{}: a link without its target", item.rel))?;
+        let target = tree
+            .xattr(item.id, "com.apple.fs.symlink")
+            .map_err(reader)?
+            .ok_or_else(|| format!("{image}: /{subdir}/{}: a link without its target", item.rel))?;
         let target = &target[..target.iter().position(|b| *b == 0).unwrap_or(target.len())];
-        let target = std::str::from_utf8(target).map_err(|_| format!("{image}: /{subdir}/{}: the link's target is not UTF-8", item.rel))?;
+        let target = std::str::from_utf8(target)
+            .map_err(|_| format!("{image}: /{subdir}/{}: the link's target is not UTF-8", item.rel))?;
         std::os::unix::fs::symlink(target, join(&item.rel)).map_err(|e| format!("{}: {e}", join(&item.rel)))?;
     }
 
     let mut entries: Vec<(String, Value)> = Vec::with_capacity(items.len() + 1);
     entries.push((".".into(), top.value(true)));
     entries.extend(items.iter().map(|item| (item.rel.clone(), item.value(false))));
-    let meta = Value::Dict(vec![("entries".into(), Value::Dict(entries)), ("skipped".into(), Value::List(skipped.iter().map(Value::str).collect()))]);
+    let meta = Value::Dict(vec![
+        ("entries".into(), Value::Dict(entries)),
+        ("skipped".into(), Value::List(skipped.iter().map(Value::str).collect())),
+    ]);
     std::fs::write(meta_path, json::dumps(&meta, None, false)).map_err(|e| format!("{meta_path}: {e}"))?;
     Ok(Copied { entries: items.len(), files: files.len() as u64, bytes, skipped: skipped.len() })
 }

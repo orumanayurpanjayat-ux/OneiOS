@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 22 Dec 2026 07:37:44 +0000
+Subject: [PATCH] Runtime: exchange BGRA10_XR's in-place reads once
+
+6ebf7be exchanges red and blue on every in-place read of a
+single-plane XR colour, as the sampled view does. BGRA10_XR already
+takes that exchange from InPlaceSwizzle::SwapRb, so a read of it
+through an input attachment or a tile image exchanged twice and
+returned red and blue swapped. Keep the colour input arm's exchange
+for BGR10_XR and its sRGB twin only.
+
+Bump SEMANTICS_VERSION for the changed fragment code. The new test
+counts three exchanges for a BGRA10_XR fetch blend before the change
+and two after it.
+---
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ .../metal2vulkan/src/lower/fragment/input.rs  |  7 ++-
+ .../metal2vulkan/src/tests/engine_fragment.rs | 54 +++++++++++++++++++
+ 3 files changed, 61 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 779c2131..ef4d3cb3 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2510;
++pub const SEMANTICS_VERSION: u32 = 2511;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/fragment/input.rs b/crates/metal2vulkan/src/lower/fragment/input.rs
+index 26b6bd0e..185ddf51 100644
+--- a/crates/metal2vulkan/src/lower/fragment/input.rs
++++ b/crates/metal2vulkan/src/lower/fragment/input.rs
+@@ -191,8 +191,13 @@ pub(crate) fn color_texel<'c>(
+             .interface
+             .extended_unorm_colors
+             .get(&color);
++        // `BGRA10_XR` takes its exchange from `swizzle` (`InPlaceSwizzle::SwapRb`) below.
++        // Exchanging it here too swapped red and blue back.
+         let t = if xr.is_some_and(|e| {
+-            crate::metal::format::ExtendedRange::of_codes(e.pixel_format).is_some()
++            matches!(
++                crate::metal::format::ExtendedRange::of_codes(e.pixel_format),
++                Some(crate::metal::format::ExtendedRange::Bgr10 { .. })
++            )
+         }) {
+             fb.vector_shuffle(t, t, &[2, 1, 0, 3])?
+         } else {
+diff --git a/crates/metal2vulkan/src/tests/engine_fragment.rs b/crates/metal2vulkan/src/tests/engine_fragment.rs
+index 7c0b2fef..e837e994 100644
+--- a/crates/metal2vulkan/src/tests/engine_fragment.rs
++++ b/crates/metal2vulkan/src/tests/engine_fragment.rs
+@@ -614,6 +614,60 @@ fn xr_srgb_blend_and_color_input_share_the_fetch_plan() {
+     }
+ }
+ 
++/// An in-place read of a `BGRA10_XR` colour (`exf_fetch_blend` under a blend that reads the
++/// destination, through its input attachment) exchanges red and blue once, through
++/// `InPlaceSwizzle::SwapRb`, where the pushed read takes the exchange from its sampled view. The
++/// colour input arm's exchange for `BGR10_XR` and its sRGB twin exchanged it a second time, so
++/// it read red and blue swapped in place (OneiOS, Galaxy S26 Ultra): three exchanges, not two.
++#[test]
++fn an_in_place_xr_colour_exchanges_red_and_blue_once() {
++    use crate::metal::BlendFactor;
++    let Some(bc) = fixture("exf_fetch_blend") else {
++        return;
++    };
++    // `OpVectorShuffle` (79) of four components 2, 1, 0, 3: red and blue exchanged.
++    let exchanges = |words: &[u32]| {
++        let mut at = 5;
++        let mut n = 0;
++        while at < words.len() {
++            let count = (words[at] >> 16) as usize;
++            if count == 0 {
++                break;
++            }
++            if words[at] & 0xffff == 79 && count == 9 && words[at + 5..at + 9] == [2, 1, 0, 3] {
++                n += 1;
++            }
++            at += count;
++        }
++        n
++    };
++    let dev = tile_image_device();
++    let p = dev.profile();
++    for pf in [PixelFormat::BGRA10XR] {
++        let mut colors = read_colors(pf, true);
++        let c = colors[0].as_mut().unwrap();
++        c.blending_enabled = true;
++        c.destination_rgb_blend_factor = BlendFactor::One;
++        let shuffles = |input: bool| {
++            let mut inputs = fetch_inputs(&colors, p);
++            if input {
++                inputs.input_attachments =
++                    crate::pipeline::color_writes::input_attachments(&colors, false, p);
++            }
++            let a = compile_with(&bc, "exf_fetch_blend", p, &inputs)
++                .unwrap_or_else(|e| panic!("{pf:?} input {input}: {e}"));
++            assert_eq!(a.interface.in_place_colors.contains(&0), input, "{pf:?}");
++            let (_, words) = link_and_validate(&a, p).expect("XR fetch spirv-val");
++            exchanges(&words)
++        };
++        assert_eq!(
++            shuffles(true),
++            shuffles(false) + 1,
++            "{pf:?}: in-place exchanges"
++        );
++    }
++}
++
+ /// A read of an `RGB10A8_2P_XR10` color 0 whose function may use its alpha lane
+ /// (`exf_fetch_blend`'s `float4`, read whole into its blend) is refused at color 0 on every
+ /// committed profile without the attachment feedback loop, as needing it
+-- 
+2.43.0
+

@@ -1,0 +1,8 @@
+diff --git a/kernel/device/patches/xnu-12377/series b/kernel/device/patches/xnu-12377/series
+--- a/kernel/device/patches/xnu-12377/series
++++ b/kernel/device/patches/xnu-12377/series
+@@ -49,3 +49,4 @@
+ oneos-gunyah-display-power-request.patch
+ oneos-gunyah-rotation-pref.patch
+ oneos-gunyah-bluetoothd-env.patch
++oneos-gunyah-launch-constraint-data.patch

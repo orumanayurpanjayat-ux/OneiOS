@@ -3,21 +3,22 @@
 # runtime/bridges/hw/host_device.rs (galaxy-s25, the source of truth: docs/hardware.md). The guest image stays
 # profiles/ios-27.0.1-iPhone18,2.toml.
 #
-# Facts below marked [F] are read from the shipped S931BXXUCDZIF boot/vendor_boot images (firmware 2026-09-20),
-# not from the running phone; the phone probe (tools/probe/s25-probe.sh) settles everything still [U].
+# Facts below marked [F] were read live from a running SM-S931B (pa1q, S931BXXUCDZIF, Android 17 / One UI 9,
+# kernel 6.6.127-android15-8-p33f4ffe-abogkiS931BXXUCDZIF-4k, 2026-12-13) and its shipped boot/vendor_boot images.
 
 [host]
 label = "Galaxy S25"
 model_prefix = "SM-S931"
 codename = "pa1q"
 soc = "SM8750"
-platform = "sun"  # [F] qcom,sun in the vendor_boot DT compatible list; ro.board.platform still to read
+platform = "sun"  # [F] live ro.board.platform=sun
 oneos_profile_id = "s-8750"
 form = "bar"
 
 [firmware]
-# The build this record was checked against.
+# The build this record was verified on.
 build = "S931BXXUCDZIF"
+display_id = "CP2A.260605.016.S931BXXUCDZIF"
 region = "EUX"
 android = "17 (OS17)"
 one_ui = "9"
@@ -25,31 +26,45 @@ kernel = "6.6.127-android15-8-p33f4ffe-abogkiS931BXXUCDZIF-4k"
 kernel_source = "not on Samsung OSRC yet; newest published is S931BXXSBCZG3 (6.6.98)"
 
 [cpu]
-# Snapdragon 8 Elite: 8x Oryon (2 prime + 6 performance, implementer 0x51), no little cores.
-# The CPU bridge's Oryon rule (runtime/bridges/cpu/topology.rs) lends the slowest cores as E vCPUs.
+# [F] Snapdragon 8 Elite: 8x Oryon (6 performance cpu0..5 + 2 prime cpu6..7, implementer 0x51), no little cores.
 nvcpu_default = 8
-note = "Re-read sysfs on device; capacities and frequencies are still [U] until cpu.txt."
+perf_cpus = "0-5"
+perf_capacity = 765
+perf_freqs_khz = "384000 556800 748800 960000 1152000 1363200 1555200 1785600 1996800 2227200 2400000 2745600 2918400 3072000 3321600 3532800"
+prime_cpus = "6-7"
+prime_capacity = 1024
+prime_freqs_khz = "1017600 1209600 1401600 1689600 1958400 2246400 2438400 2649600 2841600 3072000 3283200 3513600 3840000 4089600 4281600 4473600"
+note = "Live-verified on SM-S931B S931BXXUCDZIF; also verified with crosvm --virt-cpufreq-upstream (DroidVMCpufreq) across all 8 cores."
 
 [gpu]
 chip_name = "Adreno 830"
+gpu_model = "Adreno830v2"  # [F] /sys/class/kgsl/kgsl-3d0/gpu_model
 kgsl_device = "/dev/kgsl-3d0"
+freqs_hz = "1200000000 1100000000 1050000000 967000000 900000000 832000000 734000000 660000000 607000000 525000000 443000000 389000000 342000000 222000000 160000000"
+gpu_max_clock_mhz = 1200  # [F] /sys/kernel/gpu/gpu_max_clock (15 pwrlevels 0..14)
 path = "virtio-gpu 3D -> drm2kgsl -> KGSL (same stack as S24 Ultra)"
-status = "unverified_on_sm8750_base"
-note = "S25 Ultra measured chip 0x44050000, gpu_id 6850, 192 GiB GPU VA; the base S25 is [I] the same until gpuctl."
+status = "verified_on_sm8750_base_gunyah"
+note = "Verified live on SM-S931B in native-EL1 Gunyah (metal2vulkan-rt + Turnip + zero-copy SDE KMS at 120 Hz, 2.5-4.5 ms/frame). Note: Samsung sdhms can leave /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel=14 (160 MHz) stuck after system_server stops; clear to 0 alongside cpufreq_max_limit=-1."
 
 [display]
-# [F] the shipped dtbo: PA1_S6E3FAE_AMB616FL03, 1080x2340, modes at 120/80/60/48/30/24/10 Hz (the fork's probe
-# found the same 1080 x 2340 panel: FHD+, 6.2 in, about 416 ppi).
+# [F] live /sys/class/drm/card0-DSI-1/modes (conn=68, crtc=203, PA1_S6E3FAE_AMB616FL03):
+# 1080x2340x120xcmdHS 1080x2340x80xcmdHS 1080x2340x60xcmdHS 1080x2340x48xcmdHS 1080x2340x30xcmdHS 1080x2340x24xcmdHS 1080x2340x10xcmdHS
 native_resolution = "1080x2340"
 refresh_hz = 120
+drm_cmd_mode = "1080x2340x120xcmdHS"
+backlight_node = "/sys/class/backlight/panel0-backlight"
+backlight_max = 12750  # [F] live max_brightness
 fallback = "1080x2340@120"
-oneios_display = "oneios-display + surfaceflinger layer"
-note = "A panel that the display helper or DRM reports still wins over the fallback; the UI scale is 3 (360x780 points)."
+oneios_display = "oneios-display + surfaceflinger layer (or zero-copy SDE KMS via crosvm --kms-display)"
+note = "Mode names end in cmdHS rather than cmd; UI scale is 3 (360x780 points)."
 
 [input]
-# [F] the shipped dtbo; the runtime device names and the touch axes are [U] until the probe (input_*.txt).
-touch = "stm,stm_ts_spi (plus samsung,ss_touch)"
-haptics = "cirrus,cs40l26a"
+# [F] live /sys/class/input/event*/device/name on SM-S931B S931BXXUCDZIF
+touch = "sec_touchscreen (event7; stm,stm_ts_spi + samsung,ss_touch)"
+touchpad = "sec_touchpad (event8)"
+touch_proximity = "sec_touchproximity (event9)"
+haptics = "sec_vibrator_inputff (event6; cirrus,cs40l26a)"
+keys = "gpio-keys (event0), pmic_pwrkey (event4), pmic_resin (event5)"
 thermistors = "sec-ap, sec-cf, sec-lp, sec-pa, sec-wf"
 fuel_gauge = "max77775"
 wireless_charging = "cps4038"
@@ -67,3 +82,17 @@ selinux = true
 [switch]
 stage = "/data/local/tmp/oneios"
 session_abi = 1
+
+[native_vm]
+# The default native target of kernel/build-native-vm.sh (GUNYAH_OVERLAY=1) and the one phone where the app picks the
+# Gunyah engine by default: iOS 27 in native EL1 on Gunyah, from the Galaxy S25 stack by Cris (crisazas/OneOS branch
+# ios; kernel/native-vm/gunyah; runtime/gunyah). Cris booted it on this phone (SM-S931B, pa1q). Every other phone gets
+# Gunyah only as an option, marked not tested. xnuhost's own vm-backend default stays xnuhost.
+vm_backend_default = "gunyah"
+gunyah = "default"
+status = "tested_by_cris_on_sm_s931b"
+gunyah_device = "/dev/gunyah"
+kms_planes = "single"           # 1080x2340 fits one SDE pipe (runtime/scripts/oneios_gunyah.sh, --planes auto)
+simplefb = "1080x2340"          # runtime/scripts/oneios_gunyah.sh panel size for SM-S931*
+guest_resolution = "1179x2556"
+

@@ -14,7 +14,7 @@
 //! commands stay.
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use xh_core::thread::lock;
 
@@ -207,18 +207,18 @@ fn convert(to: &mut [u8], from: &[u8], format: u32, pixels: usize) {
     match format {
         FMT_BGRA | FMT_BGRX => to.copy_from_slice(from),
         FMT_RGBA | FMT_RGBX => {
-            for (t, f) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+            for (t, f) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0) {
                 t.copy_from_slice(&[f[2], f[1], f[0], f[3]]);
             }
         }
         FMT_ARGB | FMT_XRGB => {
-            for (t, f) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+            for (t, f) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0) {
                 t.copy_from_slice(&[f[3], f[2], f[1], f[0]]);
             }
         }
         _ => {
             // ABGR, XBGR
-            for (t, f) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+            for (t, f) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0) {
                 t.copy_from_slice(&[f[1], f[2], f[3], f[0]]);
             }
         }
@@ -266,13 +266,19 @@ pub trait Board: Send + Sync {
     fn frame(&self) -> Option<Frame>;
     /// The rectangle changed (already copied into the frame).
     fn flush(&self, x: u32, y: u32, w: u32, h: u32);
+    /// The DRM back end: `write(view, rect)` copies the frame's rectangle straight into the panel's next buffer (`view`:
+    /// B,G,R,X 8-bit, the frame's size), which is then put on the panel (display.rs scanout_write). Some(whether the
+    /// copy went); None: no such buffer, the caller copies into the frame and calls flush.
+    fn scanout_write(&self, _damage: [u32; 4], _write: &mut dyn FnMut(&Frame, [u32; 4]) -> bool) -> Option<bool> {
+        None
+    }
     /// Whether a helper that copies frames from guest RAM itself is connected and has the RAM.
     fn direct(&self) -> bool;
     /// Hands the helper a frame (display.rs post); false: not posted, the caller copies it.
     #[allow(clippy::too_many_arguments)]
     fn post(
         &self,
-        entries: &[Entry],
+        entries: &BlobEntries,
         offset: u64,
         stride: u32,
         width: u32,
@@ -301,9 +307,13 @@ impl Board for Machine {
     fn direct(&self) -> bool {
         crate::display::direct()
     }
+    fn scanout_write(&self, damage: [u32; 4], write: &mut dyn FnMut(&Frame, [u32; 4]) -> bool) -> Option<bool> {
+        let [x, y, w, h] = damage;
+        crate::display::scanout_write((x, y, w, h), &mut |view, (x, y, w, h)| write(view, [x, y, w, h]))
+    }
     fn post(
         &self,
-        e: &[Entry],
+        e: &BlobEntries,
         offset: u64,
         stride: u32,
         width: u32,
@@ -335,12 +345,18 @@ struct Resource {
     backing: Vec<Entry>,
 }
 
+/// An immutable guest segment table shared by the blob and queued display frames.
+pub(crate) type BlobEntries = Arc<Vec<Entry>>;
+
 /// A blob resource. Guest blobs (GUEST: the display's surfaces; HOST3D_GUEST: a context's BOs) keep the guest's
 /// segments, so a blob can be a scanout; HOST3D blobs (a context's shmem) are the renderer's alone.
 struct Blob {
     mem: u32,
     size: u64,
-    entries: Vec<Entry>,
+    entries: BlobEntries,
+    /// True when created by or attached to a non-fast (slow-lane) context, so RESOURCE_UNREF (ctx=0) must wait behind
+    /// pending slow-lane commands instead of unbinding/freeing the BO out from under a queued SUBMIT_3D.
+    slow_used: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -369,14 +385,757 @@ struct Post {
     seq: u64,
 }
 
-/// The copy of each scanout flush, one log line per 10 s while frames come.
+/// The copy of each scanout flush, one log line per 10 s while frames come: `display: 10 s: flushes N, copy mean X us
+/// max Y us (Z MiB)` (also display.rs's DRM copy thread's, the same line), plus `display-damage:` for guest blob
+/// flushes recorded via [`Self::note_damage`].
 #[derive(Default)]
-struct FlushNote {
+pub(crate) struct FlushNote {
     since: u64,
     n: u64,
     sum: u64,
     max: u64,
     total: u64,
+    full: u64,
+    partial: u64,
+    invalid: u64,
+}
+
+impl FlushNote {
+    /// One copy of `bytes` that took `took` us.
+    pub(crate) fn note(&mut self, took: u64, bytes: u64) {
+        let now = time::monotonic_ns() / 1000;
+        self.record(now, now, took, bytes, None);
+    }
+
+    /// One guest-blob scanout copy over `[start_ns, end_ns]` (CLOCK_MONOTONIC ns), reusing those timestamps instead of
+    /// reading the clock again and recording full/partial/invalid guest damage rectangles.
+    pub(crate) fn note_damage(&mut self, start_ns: u64, end_ns: u64, bytes: u64, valid: bool, full: bool) {
+        if start_ns == 0 || end_ns < start_ns {
+            return;
+        }
+        let start_us = start_ns / 1000;
+        let now = end_ns / 1000;
+        let took = (end_ns - start_ns) / 1000;
+        self.record(start_us, now, took, bytes, Some((valid, full)));
+    }
+
+    fn record(&mut self, start_us: u64, now: u64, took: u64, bytes: u64, damage: Option<(bool, bool)>) {
+        if self.since == 0 {
+            self.since = start_us;
+        }
+        self.n += 1;
+        self.sum += took;
+        self.total += bytes;
+        self.max = self.max.max(took);
+        if let Some((valid, full)) = damage {
+            if !valid {
+                self.invalid += 1;
+            } else if full {
+                self.full += 1;
+            } else {
+                self.partial += 1;
+            }
+        }
+        if now >= self.since && now - self.since >= 10_000_000 {
+            logi!(
+                "display: {} s: flushes {}, copy mean {} us max {} us ({} MiB)",
+                (now - self.since) / 1_000_000,
+                self.n,
+                self.sum / self.n,
+                self.max,
+                self.total >> 20
+            );
+            if damage.is_some() || self.full != 0 || self.partial != 0 || self.invalid != 0 {
+                logi!(
+                    "display-damage: mono_ms={} window_ms={} blob_full={} blob_partial={} blob_invalid_or_empty={}",
+                    now / 1000,
+                    (now - self.since) / 1000,
+                    self.full,
+                    self.partial,
+                    self.invalid
+                );
+            }
+            *self = FlushNote { since: now, ..FlushNote::default() };
+        }
+    }
+}
+
+/// Non-realtime UI utilisation clamp (`uclamp.min = 384`, matching Samsung One UI Hyper `UCLAMP_MIN_BOOST` 350-400 so
+/// copy threads land on fast mid/big cores without pinning them to 3.4 GHz / 95 C; keeping `SCHED_OTHER` and existing
+/// nice/cgroup/namespace). Best-effort: silently ignored on hosts without uclamp (`ENOSYS`/`EINVAL`/`EPERM`).
+fn apply_ui_uclamp() {
+    // SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MIN (0x20)
+    const FLAGS: u64 = 0x08 | 0x10 | 0x20;
+    const UI_UCLAMP_MIN: u32 = 384;
+    while crate::task::sched_setattr_uclamp(0, FLAGS, UI_UCLAMP_MIN, 0) != 0 && xh_core::sys::errno() == libc::EINTR {}
+}
+
+/// Number of horizontal strips for large DRM scanout copies (`xh-drm-copy` + 3 persistent workers `xh-drm-cp1..3`).
+const COPY_STRIPS: usize = 4;
+const COPY_WORKERS: usize = COPY_STRIPS - 1;
+/// Minimum rectangle dimensions to fan out across the 4-strip worker pool; smaller dirty rects stay single-threaded.
+const PARALLEL_MIN_HEIGHT: u32 = 256;
+const PARALLEL_MIN_PIXELS: u64 = 262_144;
+
+/// Copies a horizontal strip `[y0..y1)` (relative to `rect.y`) of a raw-layout scanout (`FMT_BGRX`/`FMT_BGRA` ->
+/// `BGRX8`, or `FMT_RGBA16F` -> `RGBA16F`) from `entries` into `strip_dst` with zero heap allocations.
+///
+/// `strip_dst` starts at destination row `rect.y + y0` (byte offset `(rect.y + y0) * d_stride`) and must cover at
+/// least `(y1 - y0 - 1) * d_stride + (rect.x + rect.w) * bpp` bytes.
+#[allow(clippy::too_many_arguments)]
+fn copy_raw_strip(
+    scan: &Scan,
+    entries: &[Entry],
+    rect: &Rect,
+    y0: u32,
+    y1: u32,
+    d_width: u32,
+    d_stride: u32,
+    bpp: usize,
+    strip_dst: &mut [u8],
+) -> bool {
+    if y0 >= y1 || rect.w == 0 {
+        return true;
+    }
+    let strip_h = y1 - y0;
+    let bpp_u64 = bpp as u64;
+    let Some(row_bytes) = (rect.w as usize).checked_mul(bpp) else {
+        return false;
+    };
+    let row_bytes_u64 = row_bytes as u64;
+
+    // Full-width strip with matching layout and stride: copy all rows in one contiguous pass per guest segment,
+    // including intermediate row padding and omitting the final row's trailing stride padding when `y1 == rect.h`
+    // (which the guest blob may omit; Clysmic590/OneIOS-s25plus e5b1ccdc).
+    if rect.x == 0 && rect.w == d_width && scan.stride == d_stride && (d_stride as u64) >= row_bytes_u64 {
+        let Some(start) = ((rect.y as u64) + (y0 as u64))
+            .checked_mul(scan.stride as u64)
+            .and_then(|v| v.checked_add(scan.offset as u64))
+        else {
+            return false;
+        };
+        let bytes_opt = if y1 < rect.h {
+            (strip_h as u64).checked_mul(scan.stride as u64)
+        } else {
+            (strip_h as u64 - 1).checked_mul(scan.stride as u64).and_then(|v| v.checked_add(row_bytes_u64))
+        };
+        let Some(bytes_u64) = bytes_opt else {
+            return false;
+        };
+        let Ok(bytes) = usize::try_from(bytes_u64) else {
+            return false;
+        };
+        let Some(dst) = strip_dst.get_mut(..bytes) else {
+            return false;
+        };
+        return segments_read(entries, start, dst);
+    }
+
+    // General row-by-row raw path (e.g. scan.stride 5888 != d_stride 5760, or partial rect): seek `entries` once to
+    // the starting segment of row `rect.y + y0`, then walk forward monotonically across rows `y0..y1`.
+    let Some(first_at) = ((rect.y as u64) + (y0 as u64))
+        .checked_mul(scan.stride as u64)
+        .and_then(|v| v.checked_add(scan.offset as u64))
+        .and_then(|v| v.checked_add(rect.x as u64 * bpp_u64))
+    else {
+        return false;
+    };
+    let mut seg = 0usize;
+    let mut seg_start = 0u64;
+    while seg < entries.len() {
+        let Some(seg_end) = seg_start.checked_add(entries[seg].length as u64) else {
+            return false;
+        };
+        if first_at < seg_end {
+            break;
+        }
+        seg_start = seg_end;
+        seg += 1;
+    }
+
+    let d_stride_usize = d_stride as usize;
+    let Some(x_off) = (rect.x as usize).checked_mul(bpp) else {
+        return false;
+    };
+    let scan_stride_u64 = scan.stride as u64;
+
+    for row_idx in 0..strip_h {
+        let Some(mut at) = (row_idx as u64).checked_mul(scan_stride_u64).and_then(|v| first_at.checked_add(v)) else {
+            return false;
+        };
+        let mut left = row_bytes_u64;
+        let Some(mut to) = (row_idx as usize).checked_mul(d_stride_usize).and_then(|v| v.checked_add(x_off)) else {
+            return false;
+        };
+        if to.checked_add(row_bytes).is_none_or(|end| end > strip_dst.len()) {
+            return false;
+        }
+        if at < seg_start {
+            (seg, seg_start) = (0, 0);
+        }
+        while left > 0 {
+            while seg < entries.len() {
+                let Some(seg_end) = seg_start.checked_add(entries[seg].length as u64) else {
+                    return false;
+                };
+                if at < seg_end {
+                    break;
+                }
+                seg_start = seg_end;
+                seg += 1;
+            }
+            if seg >= entries.len() {
+                return false;
+            }
+            let inside = at - seg_start;
+            let n = (entries[seg].length as u64 - inside).min(left);
+            let Some(from) = guest(entries[seg].addr + inside, n) else {
+                return false;
+            };
+            strip_dst[to..to + n as usize].copy_from_slice(from);
+            to += n as usize;
+            at += n;
+            left -= n;
+        }
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+struct StripTask {
+    entries_ptr: *const Entry,
+    entries_len: usize,
+    scan: Scan,
+    rect: Rect,
+    y0: u32,
+    y1: u32,
+    d_width: u32,
+    d_stride: u32,
+    dst_ptr: *mut u8,
+    dst_len: usize,
+}
+
+// SAFETY: `StripTask` is dispatched only while the caller holds `CopyPool::call_lock` and blocks on `done_cv` until
+// all workers finish; `entries_ptr..entries_len` is immutably borrowed for the entire dispatch and each strip holds a
+// strictly disjoint writable slice carved from the caller's `Frame` via `split_at_mut`.
+unsafe impl Send for StripTask {}
+
+#[derive(Clone, Copy)]
+struct HashStripTask {
+    entries_ptr: *const Entry,
+    entries_len: usize,
+    offset: u64,
+    stride: u32,
+    width: u32,
+    height: u32,
+    tile: u32,
+    ty0: u32,
+    ty1: u32,
+    out_ptr: *mut u64,
+    out_len: usize,
+}
+
+// SAFETY: `HashStripTask` is dispatched only while the caller holds `CopyPool::call_lock` and blocks on `done_cv` until
+// all workers finish; `entries_ptr..entries_len` is immutably borrowed for the entire dispatch and each strip holds a
+// strictly disjoint writable tile-row slice carved from the caller's `out` via `split_at_mut`.
+unsafe impl Send for HashStripTask {}
+
+#[derive(Clone, Copy)]
+enum PoolTask {
+    Copy(StripTask),
+    TileHash(HashStripTask),
+}
+
+struct PoolState {
+    gen: u64,
+    tasks: [Option<PoolTask>; COPY_WORKERS],
+    remaining: usize,
+    ok: bool,
+}
+
+struct PoolShared {
+    mu: Mutex<PoolState>,
+    start_cv: Condvar,
+    done_cv: Condvar,
+}
+
+struct CopyPool {
+    /// Serializes pool dispatches (already serialized by `d.drm_write` in production; protects concurrent unit tests).
+    call_lock: Mutex<()>,
+    workers: usize,
+    shared: Arc<PoolShared>,
+}
+
+static COPY_POOL: OnceLock<CopyPool> = OnceLock::new();
+
+/// Drains this CPU core's ARM64 write-combining buffer to the outer-shareable domain so non-coherent DMA consumers
+/// (Qualcomm SDE DPU scanout) see every pixel written into `pgprot_writecombine` KMS dumb buffers before
+/// `DRM_IOCTL_MODE_ATOMIC` flips the framebuffer.
+#[inline]
+pub(crate) fn wc_store_barrier() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: Pure memory barrier with no stack or flag side effects.
+    unsafe {
+        std::arch::asm!("dsb oshst", options(nostack, preserves_flags));
+    }
+}
+
+fn copy_worker_main(shared: Arc<PoolShared>, idx: usize) {
+    apply_ui_uclamp();
+    let mut seen_gen = 0u64;
+    loop {
+        let task = {
+            let mut st = lock(&shared.mu);
+            while st.gen == seen_gen {
+                st = shared.start_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            seen_gen = st.gen;
+            st.tasks[idx].take()
+        };
+        let Some(task) = task else { continue };
+        struct FinishGuard<'a> {
+            shared: &'a PoolShared,
+            ok: bool,
+        }
+        impl Drop for FinishGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = lock(&self.shared.mu);
+                if !self.ok {
+                    st.ok = false;
+                }
+                st.remaining -= 1;
+                if st.remaining == 0 {
+                    self.shared.done_cv.notify_one();
+                }
+            }
+        }
+        let mut guard = FinishGuard { shared: &shared, ok: false };
+        match task {
+            PoolTask::Copy(task) => {
+                // SAFETY: caller holds `call_lock` and blocks on `done_cv` until `remaining == 0`, keeping `entries`
+                // alive and immutably borrowed for the duration of `copy_raw_strip`.
+                let entries = unsafe { std::slice::from_raw_parts(task.entries_ptr, task.entries_len) };
+                // SAFETY: `task.dst_ptr..task.dst_len` is a strictly disjoint writable slice carved via `split_at_mut`
+                // from the caller's exclusively borrowed `Frame`, alive until `remaining` reaches 0.
+                let strip_dst = unsafe { std::slice::from_raw_parts_mut(task.dst_ptr, task.dst_len) };
+                guard.ok = copy_raw_strip(
+                    &task.scan,
+                    entries,
+                    &task.rect,
+                    task.y0,
+                    task.y1,
+                    task.d_width,
+                    task.d_stride,
+                    4,
+                    strip_dst,
+                );
+                // Drain this worker core's write-combining buffer before FinishGuard signals completion to `xh-drm-copy`.
+                wc_store_barrier();
+            }
+            PoolTask::TileHash(task) => {
+                // SAFETY: caller holds `call_lock` and blocks on `done_cv` until `remaining == 0`, keeping `entries`
+                // alive and immutably borrowed for the duration of `blob_tile_hashes_band`.
+                let entries = unsafe { std::slice::from_raw_parts(task.entries_ptr, task.entries_len) };
+                // SAFETY: `task.out_ptr..task.out_len` is a strictly disjoint writable slice of tile-row hashes carved
+                // via `split_at_mut` from the caller's `out`, alive until `remaining` reaches 0.
+                let strip_out = unsafe { std::slice::from_raw_parts_mut(task.out_ptr, task.out_len) };
+                guard.ok = blob_tile_hashes_band(
+                    entries,
+                    task.offset,
+                    task.stride,
+                    (task.width, task.height),
+                    task.tile,
+                    task.ty0,
+                    task.ty1,
+                    strip_out,
+                );
+            }
+        }
+    }
+}
+
+fn copy_pool() -> &'static CopyPool {
+    COPY_POOL.get_or_init(|| {
+        let shared = Arc::new(PoolShared {
+            mu: Mutex::new(PoolState { gen: 0, tasks: [None; COPY_WORKERS], remaining: 0, ok: true }),
+            start_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        });
+        let mut workers = 0usize;
+        for idx in 0..COPY_WORKERS {
+            let name = format!("xh-drm-cp{}", idx + 1);
+            let s = shared.clone();
+            if std::thread::Builder::new().name(name).spawn(move || copy_worker_main(s, idx)).is_ok() {
+                workers += 1;
+            } else {
+                break;
+            }
+        }
+        CopyPool { call_lock: Mutex::new(()), workers, shared }
+    })
+}
+
+/// Initializes the DRM copy thread's non-realtime UI `uclamp.min` hint and spawns the persistent `xh-drm-cp1..3`
+/// worker pool once before the first frame arrives.
+pub(crate) fn drm_copy_init() {
+    apply_ui_uclamp();
+    let _ = copy_pool();
+}
+
+/// Parallel 4-strip copy for a large BGRX8 blob scanout rectangle. Returns `None` when parallel fan-out is not
+/// applicable (no workers spawned or malformed narrow stride), so the caller falls back to single-threaded `rows_into`.
+fn blob_rows_bgrx_parallel(scan: &Scan, entries: &[Entry], rect: &Rect, dst: &Frame) -> Option<bool> {
+    let pool = copy_pool();
+    if pool.workers == 0 || rect.h < (pool.workers + 1) as u32 {
+        return None;
+    }
+    let stride = dst.stride as usize;
+    let row_end_off = (rect.x as usize).checked_add(rect.w as usize)?.checked_mul(4)?;
+    if stride < row_end_off {
+        return None;
+    }
+    if entries.is_empty() {
+        return Some(false);
+    }
+
+    let strips = pool.workers + 1;
+    // Compute strictly disjoint row ranges and byte offsets `[start..end)` for every strip before waking workers.
+    let mut bounds = [(0u32, 0u32, 0usize, 0usize); COPY_STRIPS];
+    let mut prev_end = 0usize;
+    for (i, slot) in bounds.iter_mut().enumerate().take(strips) {
+        let y0 = (rect.h as usize * i / strips) as u32;
+        let y1 = (rect.h as usize * (i + 1) / strips) as u32;
+        debug_assert!(y0 < y1);
+        let start_byte = (rect.y as usize).checked_add(y0 as usize)?.checked_mul(stride)?;
+        let end_byte = if y1 < rect.h {
+            (rect.y as usize).checked_add(y1 as usize)?.checked_mul(stride)?
+        } else {
+            (rect.y as usize).checked_add(y1 as usize - 1)?.checked_mul(stride)?.checked_add(row_end_off)?
+        };
+        assert!(start_byte >= prev_end && end_byte >= start_byte, "DRM copy strips must be strictly disjoint");
+        prev_end = end_byte;
+        *slot = (y0, y1, start_byte, end_byte);
+    }
+
+    // SAFETY: caller owns exclusive write access to `dst` (`d.drm_write` in production, exclusive frame in tests);
+    // `split_at_mut` below partitions `px` into strictly disjoint strip slices before any worker runs.
+    let px = unsafe { dst.bytes_mut() };
+    if prev_end > px.len() {
+        return Some(false);
+    }
+
+    let _call = lock(&pool.call_lock);
+
+    let (y0_0, y1_0, s0, e0) = bounds[0];
+    let (_, after_prefix) = px.split_at_mut(s0);
+    let (strip0_dst, mut rest) = after_prefix.split_at_mut(e0 - s0);
+    let mut cur_off = e0;
+
+    let mut worker_tasks = [None; COPY_WORKERS];
+    for w in 0..pool.workers {
+        let (y0, y1, sb, eb) = bounds[w + 1];
+        let skip = sb - cur_off;
+        let (_, after_skip) = rest.split_at_mut(skip);
+        let (strip_slice, tail) = after_skip.split_at_mut(eb - sb);
+        rest = tail;
+        cur_off = eb;
+        worker_tasks[w] = Some(PoolTask::Copy(StripTask {
+            entries_ptr: entries.as_ptr(),
+            entries_len: entries.len(),
+            scan: *scan,
+            rect: *rect,
+            y0,
+            y1,
+            d_width: dst.width,
+            d_stride: dst.stride,
+            dst_ptr: strip_slice.as_mut_ptr(),
+            dst_len: strip_slice.len(),
+        }));
+    }
+
+    {
+        let mut st = lock(&pool.shared.mu);
+        debug_assert_eq!(st.remaining, 0);
+        st.tasks = worker_tasks;
+        st.remaining = pool.workers;
+        st.ok = true;
+        st.gen = st.gen.wrapping_add(1);
+        pool.shared.start_cv.notify_all();
+    }
+
+    // Strip 0 runs directly on `xh-drm-copy` in parallel with `xh-drm-cp1..3`.
+    let my_ok = copy_raw_strip(scan, entries, rect, y0_0, y1_0, dst.width, dst.stride, 4, strip0_dst);
+    // Drain strip 0's write-combining stores on this core before returning to KMS atomic commit.
+    wc_store_barrier();
+
+    let workers_ok = {
+        let mut st = lock(&pool.shared.mu);
+        while st.remaining > 0 {
+            st = pool.shared.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.ok
+    };
+
+    Some(my_ok && workers_ok)
+}
+
+/// Hashes one horizontal band of tile rows `[ty0..ty1)` into `out_band` (whose length is `(ty1 - ty0) * tiles_x`).
+#[allow(clippy::too_many_arguments)]
+fn blob_tile_hashes_band(
+    entries: &[Entry],
+    offset: u64,
+    stride: u32,
+    (width, height): (u32, u32),
+    tile: u32,
+    ty0: u32,
+    ty1: u32,
+    out_band: &mut [u64],
+) -> bool {
+    let tiles_x = width.div_ceil(tile) as usize;
+    let y0 = ty0.saturating_mul(tile);
+    let y1 = ty1.saturating_mul(tile).min(height);
+    if y0 >= y1 {
+        return true;
+    }
+    let row_bytes = u64::from(width) * 4;
+    // The segment cursor is carried across rows: rows only move forward.
+    let mut seg = 0usize;
+    let mut seg_start = 0u64; // the blob byte at which entries[seg] begins
+    for y in y0..y1 {
+        let row_start = offset + u64::from(y) * u64::from(stride);
+        while seg < entries.len() && row_start >= seg_start + entries[seg].length as u64 {
+            seg_start += entries[seg].length as u64;
+            seg += 1;
+        }
+        if seg >= entries.len() {
+            return false;
+        }
+        let row_end = row_start + row_bytes;
+        let mut at = row_start;
+        let mut x = 0u32;
+        let mut tw = tile.min(width);
+        let mut tile_end = row_start + u64::from(tw) * 4;
+        let (mut sum, mut xr, mut words) = (0u64, 0u64, 0u32);
+        let mut word = [0u8; 8];
+        let mut have = 0usize;
+        // Local to the row, so a segment search does not start over at every row.
+        let (mut si, mut ss) = (seg, seg_start);
+        while at < row_end {
+            while si < entries.len() && at >= ss + entries[si].length as u64 {
+                ss += entries[si].length as u64;
+                si += 1;
+            }
+            if si >= entries.len() {
+                return false;
+            }
+            let inside = at - ss;
+            let take = ((ss + entries[si].length as u64).min(row_end) - at) as usize;
+            let Some(from) = guest(entries[si].addr + inside, take as u64) else { return false };
+            let mut off = 0usize;
+            while off < take {
+                let n = ((tile_end - at) as usize).min(take - off);
+                feed_tile(&from[off..off + n], &mut sum, &mut xr, &mut words, &mut word, &mut have);
+                off += n;
+                at += n as u64;
+                if at == tile_end {
+                    if have > 0 {
+                        word[have..].fill(0);
+                        let v = u64::from_ne_bytes(word);
+                        sum = sum.wrapping_add(v);
+                        xr ^= v.rotate_left(words & 63);
+                        words += 1;
+                    }
+                    let i = (y / tile - ty0) as usize * tiles_x + (x / tile) as usize;
+                    out_band[i] = fold_tile_row(out_band[i], mix_tile(sum, xr, words), y);
+                    x += tw;
+                    if x >= width {
+                        break;
+                    }
+                    tw = tile.min(width - x);
+                    tile_end = row_start + u64::from(x + tw) * 4;
+                    (sum, xr, words, have) = (0, 0, 0, 0);
+                    word = [0u8; 8];
+                }
+            }
+        }
+        seg = si;
+        seg_start = ss;
+    }
+    true
+}
+
+/// Parallel 4-strip tile hashing across [`COPY_POOL`] (`xh-drm-copy` + `xh-drm-cp1..3`). Returns `None` when the
+/// frame is too small for parallel fan-out or no workers are available.
+fn blob_tile_hashes_parallel(
+    entries: &[Entry],
+    offset: u64,
+    stride: u32,
+    (width, height): (u32, u32),
+    tile: u32,
+    out: &mut [u64],
+) -> Option<bool> {
+    let pool = copy_pool();
+    let tiles_x = width.div_ceil(tile) as usize;
+    let tiles_y = height.div_ceil(tile);
+    let strips = pool.workers + 1;
+    if pool.workers == 0 || tiles_y < strips as u32 || u64::from(width) * u64::from(height) < PARALLEL_MIN_PIXELS {
+        return None;
+    }
+    let _call = lock(&pool.call_lock);
+    let mut bounds = [(0u32, 0u32); COPY_STRIPS];
+    for (i, slot) in bounds.iter_mut().enumerate().take(strips) {
+        let ty0 = (tiles_y as usize * i / strips) as u32;
+        let ty1 = (tiles_y as usize * (i + 1) / strips) as u32;
+        debug_assert!(ty0 < ty1);
+        *slot = (ty0, ty1);
+    }
+    let (ty0_0, ty1_0) = bounds[0];
+    let (strip0_out, mut rest) = out.split_at_mut((ty1_0 - ty0_0) as usize * tiles_x);
+    let mut worker_tasks = [None; COPY_WORKERS];
+    for w in 0..pool.workers {
+        let (ty0, ty1) = bounds[w + 1];
+        let len = (ty1 - ty0) as usize * tiles_x;
+        let (band, tail) = rest.split_at_mut(len);
+        rest = tail;
+        worker_tasks[w] = Some(PoolTask::TileHash(HashStripTask {
+            entries_ptr: entries.as_ptr(),
+            entries_len: entries.len(),
+            offset,
+            stride,
+            width,
+            height,
+            tile,
+            ty0,
+            ty1,
+            out_ptr: band.as_mut_ptr(),
+            out_len: band.len(),
+        }));
+    }
+    {
+        let mut st = lock(&pool.shared.mu);
+        debug_assert_eq!(st.remaining, 0);
+        st.tasks = worker_tasks;
+        st.remaining = pool.workers;
+        st.ok = true;
+        st.gen = st.gen.wrapping_add(1);
+        pool.shared.start_cv.notify_all();
+    }
+    let my_ok = blob_tile_hashes_band(entries, offset, stride, (width, height), tile, ty0_0, ty1_0, strip0_out);
+    let workers_ok = {
+        let mut st = lock(&pool.shared.mu);
+        while st.remaining > 0 {
+            st = pool.shared.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.ok
+    };
+    Some(my_ok && workers_ok)
+}
+
+/// Hashes a BGRX blob scanout's tiles: `out` gets one u64 per `tile` x `tile` tile of the `width` x `height` frame
+/// (row-major, `width.div_ceil(tile)` a row), accumulated over the tile's rows as they are read from the guest's
+/// pages. Fans large frames across the 4-thread [`COPY_POOL`] (`xh-drm-copy` + `xh-drm-cp1..3`) so tile hashing never
+/// runs single-threaded on the frame path. The caller zeroes `out` first; the same frame gives the same hashes however
+/// the segments split it (words are assembled relative to the tile's start, across segment boundaries).
+pub(crate) fn blob_tile_hashes(
+    entries: &[Entry],
+    offset: u64,
+    stride: u32,
+    (width, height): (u32, u32),
+    tile: u32,
+    out: &mut [u64],
+) -> bool {
+    if width == 0 || height == 0 || tile == 0 || u64::from(stride) < u64::from(width) * 4 {
+        return false;
+    }
+    let tiles_x = width.div_ceil(tile);
+    let tiles_y = height.div_ceil(tile);
+    let needed = (tiles_x as usize).saturating_mul(tiles_y as usize);
+    if out.len() < needed {
+        return false;
+    }
+    blob_tile_hashes_parallel(entries, offset, stride, (width, height), tile, &mut out[..needed]).unwrap_or(false)
+}
+
+/// Folds one tile row's hash into the tile's. Multiplication by an odd constant (invertible) with the row index mixed
+/// in: 64 identical rows (a solid tile has exactly that many) cannot cancel the way a plain rotate-and-xor does, where
+/// the 64 rotations of one value xor back to zero and every solid tile then hashed to the same number.
+#[inline]
+fn fold_tile_row(acc: u64, row: u64, y: u32) -> u64 {
+    acc.wrapping_mul(0xFF51_AFD7_ED55_8CCD).wrapping_add(row ^ u64::from(y).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+/// The mixed per-row hash of one tile row: the sum of its u64 words, their rotated xor, and the word count.
+#[inline]
+fn mix_tile(sum: u64, xr: u64, words: u32) -> u64 {
+    let mut h = sum ^ xr.rotate_left(31) ^ u64::from(words).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 29;
+    h
+}
+
+/// Feeds one contiguous piece of a tile row into that tile's word accumulators, assembling u64 words from the
+/// tile's start (a byte carry survives the piece, so a segment split does not change the hash).
+#[inline]
+fn feed_tile(from: &[u8], sum: &mut u64, xr: &mut u64, words: &mut u32, word: &mut [u8; 8], have: &mut usize) {
+    let mut off = 0usize;
+    if *have > 0 {
+        let n = (8 - *have).min(from.len());
+        word[*have..*have + n].copy_from_slice(&from[..n]);
+        *have += n;
+        off = n;
+        if *have == 8 {
+            let v = u64::from_ne_bytes(*word);
+            *sum = sum.wrapping_add(v);
+            *xr ^= v.rotate_left(*words & 63);
+            *words += 1;
+            *have = 0;
+        }
+    }
+    let rest = from.len() - off;
+    let whole = rest / 8;
+    for j in 0..whole {
+        let start = off + j * 8;
+        let v = u64::from_ne_bytes(from[start..start + 8].try_into().unwrap_or_default());
+        *sum = sum.wrapping_add(v);
+        *xr ^= v.rotate_left(*words & 63);
+        *words += 1;
+    }
+    let rem = rest - whole * 8;
+    if rem != 0 {
+        let start = off + whole * 8;
+        word[*have..*have + rem].copy_from_slice(&from[start..start + rem]);
+        *have += rem;
+    }
+}
+
+/// A B,G,R,X/A blob scanout's rectangle `r` (x, y, w, h) from the guest's pages (`entries`; rows of `stride` bytes
+/// from byte `offset`; the scanout `width` x `height`) into `dst` (B,G,R,X 8-bit) at the same coordinates, clipped to
+/// both. For display.rs's DRM copy thread: fans out large rectangles across the persistent 4-strip copy pool
+/// (`xh-drm-copy` + `xh-drm-cp1..3`), and stays single-threaded for small dirty rects. False: a segment is not guest
+/// RAM, or the blob is shorter than the rows.
+pub(crate) fn blob_rows_bgrx(
+    entries: &[Entry],
+    offset: u64,
+    stride: u32,
+    (width, height): (u32, u32),
+    r: [u32; 4],
+    dst: &Frame,
+) -> bool {
+    let Ok(offset) = u32::try_from(offset) else { return false };
+    let scan = Scan { width, height, format: FMT_BGRX, stride, offset };
+    let rect = Rect { x: r[0], y: r[1], w: r[2], h: r[3] };
+    let (w, h) = rect.clip(width.min(dst.width), height.min(dst.height));
+    if w == 0 || h == 0 {
+        return true;
+    }
+    let clipped = Rect { x: rect.x, y: rect.y, w, h };
+    if h >= PARALLEL_MIN_HEIGHT && w as u64 * h as u64 >= PARALLEL_MIN_PIXELS {
+        if let Some(ok) = blob_rows_bgrx_parallel(&scan, entries, &clipped, dst) {
+            return ok;
+        }
+    }
+    Gpu::rows_into(&scan, entries, &clipped, dst, BGRX8) == RESP_OK_NODATA
 }
 
 /// What the command lanes share (C: everything `cmd` guards).
@@ -416,23 +1175,133 @@ struct Pending {
     gen: u64,
 }
 
+/// The exact command used to prepare these owned dma-buf FDs, not a second guest-memory read.
+struct PreparedBlob {
+    request: Vec<u8>,
+    chunks: Vec<gpu3d::Chunk>,
+}
+
 struct SlowJob {
     head: u16,
     gen: u64,
     iov: Vec<Viov>,
 }
 
+/// Pending submissions grouped by context and ring. Common fence completion visits only the signalled ring;
+/// context teardown is rarer and preserves the original submission order across that context's rings.
+#[derive(Default)]
+struct PendingFences {
+    contexts: HashMap<u32, ContextFences>,
+}
+
+#[derive(Default)]
+struct ContextFences {
+    next_order: u64,
+    rings: HashMap<u32, Vec<(u64, Pending)>>,
+}
+
+/// One completion is common. Keep it inline; only a completion that retires several commands needs a Vec.
+#[derive(Default)]
+struct RetiredFences {
+    first: Option<Pending>,
+    rest: Vec<Pending>,
+}
+
+impl RetiredFences {
+    fn push(&mut self, p: Pending) {
+        if self.first.is_none() {
+            self.first = Some(p);
+        } else {
+            self.rest.push(p);
+        }
+    }
+
+    fn into_pending(self) -> impl Iterator<Item = Pending> {
+        self.first.into_iter().chain(self.rest)
+    }
+}
+
+impl PendingFences {
+    fn push(&mut self, p: Pending) {
+        let context = self.contexts.entry(p.ctx).or_default();
+        context.rings.entry(p.ring).or_default().push((context.next_order, p));
+        context.next_order = context.next_order.wrapping_add(1);
+    }
+
+    fn take_completed(&mut self, ctx: u32, ring: Option<u32>, fence: u64) -> RetiredFences {
+        let mut done = RetiredFences::default();
+        if let Some(ring_id) = ring {
+            if let Some(queue) = self.contexts.get_mut(&ctx).and_then(|c| c.rings.get_mut(&ring_id)) {
+                // Fence IDs need not arrive in numerical order. Retain preserves submission order and capacity
+                // without rebuilding the queue; empty rings are reused until context teardown or reset.
+                queue.retain(|&(_, p)| {
+                    if p.fence > fence {
+                        true
+                    } else {
+                        done.push(p);
+                        false
+                    }
+                });
+            }
+        } else if let Some(context) = self.contexts.remove(&ctx) {
+            let mut pending: Vec<_> = context.rings.into_values().flatten().collect();
+            pending.sort_unstable_by_key(|(order, _)| *order);
+            for (_, p) in pending {
+                done.push(p);
+            }
+        }
+        done
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.contexts.values().all(|c| c.rings.values().all(Vec::is_empty))
+    }
+
+    fn clear(&mut self) {
+        self.contexts.clear();
+    }
+}
+
 /// The pending fences and the lanes' bookkeeping (C: `pl`).
 #[derive(Default)]
 struct Lanes {
-    fences: Vec<Pending>,
+    fences: PendingFences,
     kicks: u64,
     served: u64,
     reset_requested: bool,
     fast_waiting: u32,
+    /// Active fast-lane wait for a slow-lane resource (`fast_wait_res == 0` falls back to `fast_wait_before`).
+    /// `slow_worker` hands `fast_waiting += 1` back atomically under `lanes` the moment the target resource is
+    /// created (or `slow_done >= fast_wait_before`), preventing `slow_worker` from popping the next unrelated slow
+    /// `create_blob` and grabbing `core` ahead of `worker()`.
+    fast_wait_active: bool,
+    fast_wait_res: u32,
+    fast_wait_before: u64,
     slow: VecDeque<SlowJob>,
     slow_queued: u64,
     slow_done: u64,
+}
+
+impl Lanes {
+    fn is_idle(&self) -> bool {
+        self.served == self.kicks && self.slow_done == self.slow_queued
+    }
+
+    /// Return the fast lane's claim only when its resource exists or its FIFO cutoff is reached.
+    fn finish_slow(&mut self, created_res: Option<u32>) -> bool {
+        self.slow_done += 1;
+        if !self.fast_wait_active
+            || ((self.fast_wait_res == 0 || created_res != Some(self.fast_wait_res))
+                && self.slow_done < self.fast_wait_before)
+        {
+            return false;
+        }
+        self.fast_wait_active = false;
+        self.fast_wait_res = 0;
+        self.fast_waiting += 1;
+        true
+    }
 }
 
 /// The virtio-gpu device.
@@ -441,12 +1310,20 @@ pub struct Gpu {
     height: u32,
     b: Option<Box<dyn Gpu3d>>,
     board: Arc<dyn Board>,
+    prepare_blobs: bool,
+    offload_frames: bool,
+    // Acquired before core by the offload path. Serializes scanout changes, blob retirement, frame I/O and teardown.
+    frame_io: Mutex<()>,
     core: Mutex<Core>,
     lanes: Mutex<Lanes>,
     idle: Condvar,
+    // The slow worker waits for work or a turn; the fast worker waits for one slow dependency.
     slow_cv: Condvar,
+    fast_cv: Condvar,
     /// bumped at every device reset, under the device's lock
     gen: AtomicU64,
+    /// set by [`shutdown`] so fast/slow worker threads stop accepting commands, tear down contexts, and exit cleanly
+    stopping: AtomicBool,
     /// eventfd: the control queue was kicked (written from the trap handler)
     wake: Option<OwnedFd>,
     dev: OnceLock<Weak<Virtio<Gpu>>>,
@@ -521,29 +1398,10 @@ impl Core {
     }
 
     /// The copy of each scanout flush, one log line per 10 s while frames come: `display: 10 s: flushes N, copy mean X
-    /// us max Y us (Z MiB)`. The device's one thread does it, so the guest's next commands (a frame's submissions, its
-    /// blobs) wait behind it.
-    fn flush_note(&mut self, took: u64, bytes: u64) {
-        let now = time::monotonic_ns() / 1000;
-        let f = &mut self.flush_note;
-        if f.since == 0 {
-            f.since = now;
-        }
-        f.n += 1;
-        f.sum += took;
-        f.total += bytes;
-        f.max = f.max.max(took);
-        if now - f.since >= 10_000_000 {
-            logi!(
-                "display: {} s: flushes {}, copy mean {} us max {} us ({} MiB)",
-                (now - f.since) / 1_000_000,
-                f.n,
-                f.sum / f.n,
-                f.max,
-                f.total >> 20
-            );
-            *f = FlushNote { since: now, ..FlushNote::default() };
-        }
+    /// us max Y us (Z MiB)` and `display-damage:` (full/partial/invalid guest damage counts). The device's one thread
+    /// does it, so the guest's next commands (a frame's submissions, its blobs) wait behind it.
+    fn flush_note_damage(&mut self, start_ns: u64, end_ns: u64, bytes: u64, valid: bool, full: bool) {
+        self.flush_note.note_damage(start_ns, end_ns, bytes, valid, full);
     }
 }
 
@@ -601,13 +1459,20 @@ impl Gpu {
     /// backboardd's first frames are black, and the guest is ready (session/ready) at the first that is not
     /// (2026-11-15). Called before the frame is posted to the display helper, so that session/ready is there when the
     /// helper sees the frame. `first_frame` stops the calls once the rule has said yes.
-    fn frame_shown(&self, c: &mut Core, entries: &[Entry], direct: bool) {
+    fn frame_shown_check(&self, entries: &[Entry], direct_scan: Option<&Scan>) -> bool {
         let boot = self.board.boot_framebuffer();
-        if c.first_frame || (!entries.is_empty() && boot != 0 && entries[0].addr == boot) {
-            return;
+        if !entries.is_empty() && boot != 0 && entries[0].addr == boot {
+            return false;
         }
-        let lit = if direct { Gpu::blob_lit(&c.scan, entries) } else { self.board.frame().is_some_and(|d| d.lit()) };
-        if self.board.guest_frame(lit) {
+        let lit = match direct_scan {
+            Some(scan) => Gpu::blob_lit(scan, entries),
+            None => self.board.frame().is_some_and(|d| d.lit()),
+        };
+        self.board.guest_frame(lit)
+    }
+
+    fn frame_shown(&self, c: &mut Core, entries: &[Entry], direct: bool) {
+        if !c.first_frame && self.frame_shown_check(entries, direct.then_some(&c.scan)) {
             c.first_frame = true;
         }
     }
@@ -657,10 +1522,8 @@ impl Gpu {
         if w == 0 || hgt == 0 {
             return RESP_OK_NODATA;
         }
-        let entries = std::mem::take(&mut c.blobs.as_mut().unwrap().get_mut(&id).unwrap().entries);
-        let status = self.flush_blob_rows(c, &d, &entries, id, rect, w, hgt);
-        c.blobs.as_mut().unwrap().get_mut(&id).unwrap().entries = entries;
-        status
+        let entries = c.blob(id).unwrap().entries.clone();
+        self.flush_blob_rows(c, &d, &entries, id, rect, w, hgt)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -674,7 +1537,8 @@ impl Gpu {
         w: u32,
         hgt: u32,
     ) -> u32 {
-        crate::frame_path::flush(time::monotonic_ns() / 1000);
+        let start_ns = time::monotonic_ns();
+        crate::frame_path::flush(start_ns / 1000);
         let clipped = Rect { x: rect.x, y: rect.y, w, h: hgt };
         if self.b.is_some() && (c.scan.format == FMT_BGRX || c.scan.format == FMT_BGRA) && self.board.direct() {
             c.display_seq += 1;
@@ -682,19 +1546,81 @@ impl Gpu {
             self.frame_shown(c, entries, true);
             return RESP_OK_NODATA;
         }
-        // Rows straight from the guest's pages into the display's buffer, the blob's segments walked once for the whole
-        // rectangle: rows lie at rising offsets. (Each row used to be read into a buffer of its own, the segment list
-        // searched from its start for every row: 3120 rows of a 1440x3120 frame over about 1100 segments of 16 KiB
-        // pages.) A half-float scanout is 8 bytes a pixel in the guest; the display's pixels are d.format's.
+        let full = rect.x == 0 && rect.y == 0 && w == d.width && hgt == d.height;
+        let gbpp = format_bpp(c.scan.format) as u64;
+        // The DRM back end: the rows go straight into the panel's next buffer (one copy a frame, not two: until
+        // 2026-11-28 into xnuhost's frame, then from it into the buffer, and the flush waited for the flip before it).
+        // The rectangle copied is the damage plus what that buffer missed; clipped to the scanout.
+        let scan = c.scan;
+        let mut copied = 0u64;
         let mut status = RESP_OK_NODATA;
-        let t0 = time::monotonic_ns() / 1000;
-        let (gbpp, dformat) = (format_bpp(c.scan.format) as u64, self.display_format());
+        let drm = self.board.scanout_write([rect.x, rect.y, w, hgt], &mut |view, [x, y, rw, rh]| {
+            let r = Rect { x, y, w: rw, h: rh };
+            let (rw, rh) = r.clip(scan.width.min(view.width), scan.height.min(view.height));
+            if rw == 0 || rh == 0 {
+                return true;
+            }
+            copied = rw as u64 * rh as u64 * gbpp;
+            status = Gpu::rows_into(&scan, entries, &Rect { x, y, w: rw, h: rh }, view, BGRX8);
+            status == RESP_OK_NODATA
+        });
+        if drm.is_some() {
+            let end_ns = time::monotonic_ns();
+            c.flush_note_damage(start_ns, end_ns, copied, status == RESP_OK_NODATA && w != 0 && hgt != 0, full);
+            if status == RESP_OK_NODATA {
+                self.frame_shown(c, entries, true); // xnuhost's frame was not written: the guest's pages say
+            }
+            return status;
+        }
+        let status = Gpu::rows_into(&c.scan, entries, &clipped, d, self.display_format());
+        let end_ns = time::monotonic_ns();
+        c.flush_note_damage(
+            start_ns,
+            end_ns,
+            w as u64 * hgt as u64 * gbpp,
+            status == RESP_OK_NODATA && w != 0 && hgt != 0,
+            full,
+        );
+        if status == RESP_OK_NODATA {
+            self.frame_shown(c, entries, false); // first: session/ready before the helper is told of the frame
+            self.board.flush(rect.x, rect.y, w, hgt);
+        }
+        status
+    }
+
+    /// The rows of a blob scanout's rectangle `rect` (inside the scanout and `d`) from the guest's pages into `d`, in
+    /// `dformat`, the blob's segments walked once for the whole rectangle: rows lie at rising offsets. (Each row used to
+    /// be read into a buffer of its own, the segment list searched from its start for every row: 3120 rows of a
+    /// 1440x3120 frame over about 1100 segments of 16 KiB pages.) A half-float scanout is 8 bytes a pixel in the guest.
+    fn rows_into(scan: &Scan, entries: &[Entry], rect: &Rect, d: &Frame, dformat: u32) -> u32 {
+        let (w, hgt) = (rect.w, rect.h);
+        if w == 0 || hgt == 0 {
+            return RESP_OK_NODATA;
+        }
+        let gbpp = format_bpp(scan.format) as u64;
         let dbpp = pixels::bpp(dformat) as usize;
-        // SAFETY: the device's lanes (one at a time, under `core`) are the frame's only writer.
+        // SAFETY: the device serializes frame writers with `frame_io` in offload mode and otherwise with `core`. A DRM buffer's view is
+        // written only by the writer display.rs gave it to.
         let px = unsafe { d.bytes_mut() };
+        // The same layout in the guest and in `d` (half floats into half floats, B,G,R,X/A into B,G,R,X): a row is its
+        // bytes, copied segment by segment, a pixel split between two segments too (no carry, no conversion call per
+        // segment; YMGPwcca/OneiOS 8be9ec18). Every other pair goes through convert_to.
+        let raw = (scan.format == FMT_RGBA16F && dformat == RGBA16F)
+            || ((scan.format == FMT_BGRX || scan.format == FMT_BGRA) && dformat == BGRX8);
+        if raw {
+            let Some(start_byte) = (rect.y as usize).checked_mul(d.stride as usize) else {
+                return RESP_ERR_INVALID_PARAMETER;
+            };
+            let Some(strip_dst) = px.get_mut(start_byte..) else {
+                return RESP_ERR_INVALID_PARAMETER;
+            };
+            let ok = copy_raw_strip(scan, entries, rect, 0, hgt, d.width, d.stride, dbpp, strip_dst);
+            wc_store_barrier();
+            return if ok { RESP_OK_NODATA } else { RESP_ERR_INVALID_PARAMETER };
+        }
         let (mut seg, mut seg_start) = (0usize, 0u64); // the blob offset at which entries[seg] begins
-        'rows: for y in 0..hgt {
-            let mut at = c.scan.offset as u64 + (rect.y + y) as u64 * c.scan.stride as u64 + rect.x as u64 * gbpp;
+        for y in 0..hgt {
+            let mut at = scan.offset as u64 + (rect.y + y) as u64 * scan.stride as u64 + rect.x as u64 * gbpp;
             let mut left = w as u64 * gbpp;
             let mut to = (rect.y + y) as usize * d.stride as usize + rect.x as usize * dbpp;
             let mut carry = [0u8; 8]; // a pixel split between two segments
@@ -708,14 +1634,12 @@ impl Gpu {
                     seg += 1;
                 }
                 if seg >= entries.len() {
-                    status = RESP_ERR_INVALID_PARAMETER;
-                    break 'rows;
+                    return RESP_ERR_INVALID_PARAMETER;
                 }
                 let inside = at - seg_start;
                 let n = (entries[seg].length as u64 - inside).min(left);
                 let Some(from) = guest(entries[seg].addr + inside, n).filter(|_| n & 3 == 0) else {
-                    status = RESP_ERR_INVALID_PARAMETER;
-                    break 'rows;
+                    return RESP_ERR_INVALID_PARAMETER;
                 };
                 let mut off = 0usize;
                 if have != 0 {
@@ -723,14 +1647,14 @@ impl Gpu {
                     carry[have..have + off].copy_from_slice(&from[..off]);
                     have += off;
                     if have == gbpp as usize {
-                        convert_to(&mut px[to..], dformat, &carry, c.scan.format, 1);
+                        convert_to(&mut px[to..], dformat, &carry, scan.format, 1);
                         to += dbpp;
                         have = 0;
                     }
                 }
                 let whole = (n as usize - off) / gbpp as usize;
                 let rest = n as usize - off - whole * gbpp as usize;
-                convert_to(&mut px[to..], dformat, &from[off..], c.scan.format, whole);
+                convert_to(&mut px[to..], dformat, &from[off..], scan.format, whole);
                 to += whole * dbpp;
                 if rest != 0 {
                     let from_rest = off + whole * gbpp as usize;
@@ -741,12 +1665,8 @@ impl Gpu {
                 left -= n;
             }
         }
-        c.flush_note(time::monotonic_ns() / 1000 - t0, w as u64 * hgt as u64 * gbpp);
-        if status == RESP_OK_NODATA {
-            self.frame_shown(c, entries, false); // first: session/ready before the helper is told of the frame
-            self.board.flush(rect.x, rect.y, w, hgt);
-        }
-        status
+        wc_store_barrier();
+        RESP_OK_NODATA
     }
 
     // ---- fences ----------------------------------------------------------------------------------------------------
@@ -758,19 +1678,22 @@ impl Gpu {
         }
     }
 
-    /// Takes the pending fences that match off the list and returns their commands. `ring` None: every ring of the
-    /// context.
+    /// Remove matching commands under the lanes lock, then notify the guest without it.
+    /// A missing ring drains the whole context on teardown.
     fn retire(&self, ctx: u32, ring: Option<u32>, fence: u64) {
-        let done: Vec<Pending> = {
-            let mut l = lock(&self.lanes);
-            let (done, kept): (Vec<Pending>, Vec<Pending>) =
-                l.fences.iter().partition(|p| p.ctx == ctx && ring.is_none_or(|r| p.ring == r && p.fence <= fence));
-            l.fences = kept;
-            done
-        };
-        for p in &done {
-            self.push_pending(p);
+        let done = lock(&self.lanes).fences.take_completed(ctx, ring, fence);
+        let Some(first) = done.first else { return };
+        if done.rest.is_empty() {
+            self.push_pending(&first);
+            return;
         }
+
+        // These fences are already complete. Return them in submission order under one device lock,
+        // then notify once. The generation check remains serialized with queue reset.
+        let Some(dev) = self.dev() else { return };
+        let guard = dev.lock();
+        let generation = self.gen.load(Ordering::Acquire);
+        guard.push_batch(0, done.into_pending().filter(|p| p.gen == generation).map(|p| (p.head, p.written)));
     }
 
     fn hold(&self, p: Pending) {
@@ -861,7 +1784,7 @@ impl Gpu {
                     RESP_OK_NODATA
                 }
             }
-            CMD_RESOURCE_CREATE_BLOB => return Some(self.create_blob(c, h, body)),
+            CMD_RESOURCE_CREATE_BLOB => return Some(self.create_blob(c, h, body, None)),
             CMD_RESOURCE_MAP_BLOB => {
                 if left < 16 || resp_max < HDR + 8 {
                     return Some(RESP_ERR_INVALID_PARAMETER);
@@ -891,14 +1814,22 @@ impl Gpu {
                 if left < 4 {
                     return Some(RESP_ERR_INVALID_PARAMETER);
                 }
-                if c.ctx_find(h.ctx).is_none() {
+                let Some(ctx_idx) = c.ctx_find(h.ctx) else {
                     return Some(RESP_ERR_INVALID_CONTEXT_ID);
-                }
+                };
                 if c.blob(a(0)).is_none() {
                     return Some(RESP_ERR_INVALID_RESOURCE_ID);
                 }
+                let slow_ctx = !c.ctx[ctx_idx].fast;
                 match b?.attach(h.ctx, a(0), h.kind == CMD_CTX_ATTACH_RESOURCE) {
-                    Ok(()) => RESP_OK_NODATA,
+                    Ok(()) => {
+                        if slow_ctx {
+                            if let Some(bl) = c.blobs.as_mut().and_then(|t| t.get_mut(&a(0))) {
+                                bl.slow_used = true;
+                            }
+                        }
+                        RESP_OK_NODATA
+                    }
                     Err(_) => RESP_ERR_UNSPEC,
                 }
             }
@@ -973,7 +1904,35 @@ impl Gpu {
         })
     }
 
-    fn create_blob(&self, c: &mut Core, h: &Hdr, body: &[u8]) -> u32 {
+    fn prepare_blob(&self, iov: &[Viov]) -> Option<PreparedBlob> {
+        if !self.prepare_blobs {
+            return None;
+        }
+        let b = self.b.as_deref()?;
+        let len = virtio::readable_len(iov);
+        if !(HDR + 32..=1 << 20).contains(&len) || virtio::writable_len(iov) < HDR {
+            return None;
+        }
+        let mut header = [0; HDR];
+        if virtio::read_chain(iov, 0, &mut header) != HDR || Hdr::decode(&header).kind != CMD_RESOURCE_CREATE_BLOB {
+            return None;
+        }
+        let mut request = vec![0; len];
+        if virtio::read_chain(iov, 0, &mut request) != len {
+            return None;
+        }
+        let entries = preflight_blob_request(&request)?;
+        let start = std::time::Instant::now();
+        let chunks = b.prepare_guest_blob(&entries)?;
+        let elapsed = start.elapsed().as_micros();
+        let n = PREPARED_BLOBS.fetch_add(1, Ordering::Relaxed);
+        if n.is_multiple_of(1024) {
+            logi!("virtio-gpu: prepared blob #{} outside the command lane ({} us)", n + 1, elapsed);
+        }
+        Some(PreparedBlob { request, chunks })
+    }
+
+    fn create_blob(&self, c: &mut Core, h: &Hdr, body: &[u8], prepared: Option<Vec<gpu3d::Chunk>>) -> u32 {
         let b = self.b.as_deref();
         let left = body.len();
         if left < 32 {
@@ -992,7 +1951,7 @@ impl Gpu {
         // first 32, then every 1024th.
         let refuse = |why: std::fmt::Arguments| {
             let k = BLOB_REFUSED.fetch_add(1, Ordering::Relaxed);
-            if k < 32 || k % 1024 == 0 {
+            if k < 32 || k.is_multiple_of(1024) {
                 logi!(
                     "virtio-gpu: blob {} of context {} refused ({} so far): mem {} flags {:#x}, {} bytes, {} entries: {}",
                     res,
@@ -1049,15 +2008,20 @@ impl Gpu {
         // The renderer makes every blob of a context, and a display blob it may be asked to attach to one later.
         let made = match b {
             Some(b) if host || flags & gpu3d::BLOB_FLAG_GUEST_HANDLE != 0 => {
-                b.create_blob(if host { h.ctx } else { 0 }, res, mem, flags, blob_id, size, &entries)
+                if let Some(chunks) = prepared {
+                    b.commit_guest_blob(h.ctx, res, mem, flags, blob_id, size, &entries, chunks)
+                } else {
+                    b.create_blob(if host { h.ctx } else { 0 }, res, mem, flags, blob_id, size, &entries)
+                }
             }
             _ => Ok(()),
         };
         if let (Err(e), true) = (made, host) {
             return if e.0 == libc::ENOMEM { RESP_ERR_OUT_OF_MEMORY } else { RESP_ERR_UNSPEC };
         }
+        let slow_used = host && c.ctx_find(h.ctx).is_some_and(|i| !c.ctx[i].fast);
         if let Some(t) = c.blobs.as_mut() {
-            t.insert(res, Blob { mem, size, entries });
+            t.insert(res, Blob { mem, size, entries: Arc::new(entries), slow_used });
         }
         c.blob_bytes += size;
         c.blobs_made += 1;
@@ -1222,6 +2186,7 @@ impl Gpu {
                         let from = (ry * r.width as usize + rect.x as usize) * bpp;
                         px[to..to + n].copy_from_slice(&r.pixels[from..from + n]);
                     }
+                    wc_store_barrier();
                     let backing = std::mem::take(&mut c.res[i].backing);
                     self.frame_shown(c, &backing, false); // first: session/ready before the helper is told of the frame
                     c.res[i].backing = backing;
@@ -1237,7 +2202,13 @@ impl Gpu {
 
     /// Runs the command of a chain on queue 0 and writes its response. Returns the response's length (0: a chain that
     /// is no command), the command's header and the status. With `core` held (C: `cmd`).
-    fn serve(&self, c: &mut Core, iov: &[Viov]) -> (u32, Hdr, u32) {
+    fn serve(
+        &self,
+        c: &mut Core,
+        iov: &[Viov],
+        prepared: Option<PreparedBlob>,
+        header: Option<&[u8; HDR]>,
+    ) -> (u32, Hdr, u32) {
         // Gather the readable parts (the command), find the writable ones (the response).
         let (req_size, resp_max) = (virtio::readable_len(iov), virtio::writable_len(iov));
         if !(HDR..=1 << 20).contains(&req_size) || resp_max < HDR {
@@ -1245,15 +2216,33 @@ impl Gpu {
         }
         let mut req = std::mem::take(&mut c.req);
         let mut resp = std::mem::take(&mut c.resp);
-        req.clear();
-        req.resize(req_size.div_ceil(4), 0);
-        let req_bytes = &mut words_as_bytes(&mut req)[..req_size];
-        virtio::read_chain(iov, 0, req_bytes);
+        let mut prepared_chunks = None;
+        let prepared_request;
+        let req_bytes: &[u8] = if let Some(PreparedBlob { request, chunks }) = prepared {
+            prepared_request = request;
+            prepared_chunks = Some(chunks);
+            &prepared_request
+        } else {
+            req.clear();
+            req.resize(req_size.div_ceil(4), 0);
+            let bytes = &mut words_as_bytes(&mut req)[..req_size];
+            virtio::read_chain(iov, 0, bytes);
+            if let Some(header) = header {
+                // Lock selection used these bytes. Never dispatch a second, different guest header.
+                bytes[..HDR].copy_from_slice(header);
+            }
+            bytes
+        };
         resp.clear();
         resp.resize(resp_max.max(4096), 0);
         let input = Hdr::decode(req_bytes);
         let mut resp_size = HDR;
-        let status = self.command(c, req_bytes, &mut resp[..resp_max], &mut resp_size);
+        let status = if let Some(chunks) = prepared_chunks {
+            c.blob_note();
+            self.create_blob(c, &input, &req_bytes[HDR..], Some(chunks))
+        } else {
+            self.command(c, req_bytes, &mut resp[..resp_max], &mut resp_size)
+        };
         let out = self.answer(&input, status);
         out.encode(&mut resp);
         let resp_size = resp_size.min(resp_max);
@@ -1293,6 +2282,13 @@ impl Gpu {
         c.scanout_resource = 0;
         c.scan.width = 0;
         let Some(blobs) = c.blobs.as_mut() else { return };
+        // Destroy contexts first so KGSL draw contexts detach and drain any in-flight GPU work before guest blobs are
+        // unbound/freed on a device reset.
+        for ctx in c.ctx.drain(..) {
+            if let Some(b) = self.b.as_deref() {
+                b.ctx_destroy(ctx.id);
+            }
+        }
         if let Some(b) = self.b.as_deref() {
             for id in blobs.keys() {
                 b.unref(*id);
@@ -1300,11 +2296,6 @@ impl Gpu {
         }
         blobs.clear();
         c.blob_bytes = 0;
-        for ctx in c.ctx.drain(..) {
-            if let Some(b) = self.b.as_deref() {
-                b.ctx_destroy(ctx.id);
-            }
-        }
         lock(&self.lanes).fences.clear(); // their chains were the old queue's
     }
 
@@ -1329,11 +2320,187 @@ impl Gpu {
         l.slow_done != l.slow_queued
     }
 
+    /// Complete a validated blob flush with frame_io held, but without core over display or pixel work.
+    fn work_blob_flush(&self, head: u16, iov: &[Viov], gen: u64, input: Hdr, rect: Rect, id: u32) -> Option<u32> {
+        let mut c = lock(&self.core);
+        let blob = c.blob(id)?;
+        let scan = c.scan;
+        let plan = match self.board.frame() {
+            Some(d) if id == c.scanout_resource && scan.width != 0 => {
+                if !rect.ok(scan.width, scan.height) {
+                    Err(RESP_ERR_INVALID_PARAMETER)
+                } else {
+                    let (w, h) = rect.clip(d.width, d.height);
+                    if w == 0 || h == 0 {
+                        Err(RESP_OK_NODATA)
+                    } else {
+                        Ok((d, Rect { w, h, ..rect }, blob.entries.clone(), !c.first_frame))
+                    }
+                }
+            }
+            _ => Err(RESP_OK_NODATA),
+        };
+        let direct = plan.is_ok() && matches!(scan.format, FMT_BGRX | FMT_BGRA) && self.board.direct();
+        let seq = if direct {
+            c.display_seq += 1;
+            c.display_seq
+        } else {
+            0
+        };
+        drop(c);
+
+        let live = || gen == self.gen.load(Ordering::Acquire) && !self.stopping.load(Ordering::Acquire);
+        let p = Pending { head, written: HDR as u32, ctx: 0, ring: 0, fence: seq, gen };
+        let respond = |status| {
+            let Some(dev) = self.dev() else { return false };
+            // Reset owns the same device lock while it replaces the queues. Do not write into a reused response slot.
+            let _queue = dev.lock();
+            if !live() {
+                return false;
+            }
+            let mut bytes = [0; HDR];
+            self.answer(&input, status).encode(&mut bytes);
+            virtio::write_chain(iov, 0, &bytes);
+            true
+        };
+        if !live() {
+            return Some(RESP_ERR_UNSPEC);
+        }
+        let (d, clipped, entries, need_first_frame) = match plan {
+            Ok(plan) => plan,
+            Err(status) => {
+                if respond(status) {
+                    self.finish_frame_copy(input, status, p);
+                }
+                return Some(status);
+            }
+        };
+
+        let start = time::monotonic_ns();
+        crate::frame_path::flush(start / 1000);
+        if direct {
+            if need_first_frame {
+                self.note_shown(&entries, Some(&scan));
+            }
+            if !live() {
+                return Some(RESP_ERR_UNSPEC);
+            }
+            // The helper is allowed to acknowledge inline. Publish the response and fence before calling it.
+            if !respond(RESP_OK_NODATA) {
+                return Some(RESP_ERR_UNSPEC);
+            }
+            self.hold(p);
+            let r = [clipped.x, clipped.y, clipped.w, clipped.h];
+            let done = self.done.get().expect("the device's done");
+            if !live()
+                || !self.board.post(&entries, scan.offset as u64, scan.stride, scan.width, scan.height, r, seq, done)
+            {
+                if live() {
+                    let format = if d.format == 0 { BGRX8 } else { d.format };
+                    // Unlike normal copy, a helper refusal keeps the already-written successful command response.
+                    if Gpu::rows_into(&scan, &entries, &clipped, &d, format) == RESP_OK_NODATA && live() {
+                        self.board.flush(r[0], r[1], r[2], r[3]);
+                    }
+                }
+                self.retire(0, Some(0), seq);
+            }
+            return Some(RESP_OK_NODATA);
+        }
+
+        let gbpp = format_bpp(scan.format) as u64;
+        let mut bytes = 0;
+        let mut status = RESP_OK_NODATA;
+        let drm = self.board.scanout_write([clipped.x, clipped.y, clipped.w, clipped.h], &mut |view, [x, y, w, h]| {
+            let r = Rect { x, y, w, h };
+            let (w, h) = r.clip(scan.width.min(view.width), scan.height.min(view.height));
+            if w == 0 || h == 0 {
+                return true;
+            }
+            bytes = w as u64 * h as u64 * gbpp;
+            status = Gpu::rows_into(&scan, &entries, &Rect { w, h, ..r }, view, BGRX8);
+            status == RESP_OK_NODATA
+        });
+        if drm.is_none() && live() {
+            let format = if d.format == 0 { BGRX8 } else { d.format };
+            bytes = clipped.w as u64 * clipped.h as u64 * gbpp;
+            status = Gpu::rows_into(&scan, &entries, &clipped, &d, format);
+        }
+        let end = time::monotonic_ns();
+        if !live() {
+            return Some(RESP_ERR_UNSPEC);
+        }
+        let full = clipped.x == 0 && clipped.y == 0 && clipped.w == d.width && clipped.h == d.height;
+        lock(&self.core).flush_note_damage(start, end, bytes, status == RESP_OK_NODATA, full);
+        if status == RESP_OK_NODATA {
+            if need_first_frame {
+                self.note_shown(&entries, drm.is_some().then_some(&scan));
+            }
+            if drm.is_none() && live() {
+                self.board.flush(clipped.x, clipped.y, clipped.w, clipped.h);
+            }
+        }
+        if respond(status) {
+            self.finish_frame_copy(input, status, p);
+        }
+        Some(status)
+    }
+
+    fn finish_frame_copy(&self, input: Hdr, status: u32, p: Pending) {
+        // Preserve context fences on copied frames, including when the renderer completes a fence inline.
+        if status < RESP_ERR_UNSPEC && input.flags & (FLAG_FENCE | FLAG_RING_IDX) == (FLAG_FENCE | FLAG_RING_IDX) {
+            let c = lock(&self.core);
+            if c.ctx_find(input.ctx).is_some() {
+                let ring = input.ring as u32;
+                self.hold(Pending { ctx: input.ctx, ring, fence: input.fence, ..p });
+                if self.b.as_deref().unwrap().submit_fence(input.ctx, ring, input.fence).is_err() {
+                    self.retire(input.ctx, Some(ring), input.fence);
+                }
+                return;
+            }
+        }
+        self.push_pending(&p);
+    }
+
+    fn note_shown(&self, entries: &[Entry], direct_scan: Option<&Scan>) {
+        if self.frame_shown_check(entries, direct_scan) {
+            lock(&self.core).first_frame = true;
+        }
+    }
+
     /// Serves a chain and answers it (now, or when its fence retires). With `may_wait`, a command that names a
     /// resource the slow lane may still be making is not answered: None, and the caller runs it again later.
-    fn work(&self, head: u16, iov: &[Viov], gen: u64, may_wait: bool) -> Option<u32> {
+    fn work(&self, head: u16, iov: &[Viov], gen: u64, may_wait: bool, prepared: Option<PreparedBlob>) -> Option<u32> {
+        let mut raw = [0; HDR];
+        let header =
+            (self.offload_frames && prepared.is_none() && virtio::read_chain(iov, 0, &mut raw) == HDR).then_some(&raw);
+        let input = header.map(|raw| Hdr::decode(raw));
+        let _frame_io = input
+            .filter(|h| {
+                matches!(h.kind, CMD_RESOURCE_FLUSH | CMD_SET_SCANOUT | CMD_SET_SCANOUT_BLOB | CMD_RESOURCE_UNREF)
+            })
+            .map(|_| lock(&self.frame_io));
+        if (prepared.is_some() || self.offload_frames)
+            && (gen != self.gen.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire))
+        {
+            return Some(RESP_ERR_UNSPEC);
+        }
+        if let Some(input) = input.filter(|h| h.kind == CMD_RESOURCE_FLUSH) {
+            let mut body = [0; 20];
+            if virtio::readable_len(iov) <= 1 << 20
+                && virtio::writable_len(iov) >= HDR
+                && virtio::read_chain(iov, HDR, &mut body) == body.len()
+            {
+                let id = le::u32(&body, 16);
+                if let Some(status) = self.work_blob_flush(head, iov, gen, input, Rect::decode(&body), id) {
+                    return Some(status);
+                }
+            }
+        }
         let mut c = lock(&self.core);
-        let (written, input, status) = self.serve(&mut c, iov);
+        if prepared.is_some() && (gen != self.gen.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire)) {
+            return Some(RESP_ERR_UNSPEC);
+        }
+        let (written, input, status) = self.serve(&mut c, iov, prepared, header);
         // A command of the fast lane that names a resource the slow lane has not made yet (an app's IOSurface the render
         // server attaches, the unref of an app's blob) waits for the slow lane's commands that came before it, and runs
         // again.
@@ -1354,12 +2521,12 @@ impl Gpu {
             // now.
             (p.ctx, p.ring, p.fence) = (0, 0, post.seq);
             self.hold(p);
-            let entries = std::mem::take(&mut c.blobs.as_mut().unwrap().get_mut(&post.blob).unwrap().entries);
+            let entries = &c.blob(post.blob).unwrap().entries;
             let r = post.rect;
             let done = self.done.get().expect("the device's done");
             let s = c.scan;
             let posted = self.board.post(
-                &entries,
+                entries,
                 s.offset as u64,
                 s.stride,
                 s.width,
@@ -1369,10 +2536,8 @@ impl Gpu {
                 done,
             );
             if !posted {
+                let entries = entries.clone();
                 self.flush_copy(&mut c, &entries, &r);
-            }
-            c.blobs.as_mut().unwrap().get_mut(&post.blob).unwrap().entries = entries;
-            if !posted {
                 self.retire(0, Some(0), post.seq);
             }
             return Some(status);
@@ -1402,19 +2567,41 @@ impl Gpu {
         } else {
             l.fast_waiting -= 1;
             if l.fast_waiting == 0 {
-                self.slow_cv.notify_all();
+                self.slow_cv.notify_one();
             }
         }
     }
 
-    /// Whether a command is the slow lane's: a context's, and not the render server's. Context creation stays in the
-    /// fast lane (it decides the lane of what follows).
-    fn slow_lane(&self, h: &Hdr) -> bool {
-        if h.ctx == 0 || h.kind == CMD_CTX_CREATE {
+    /// Whether a command is the slow lane's: a non-render-server context's command, or a ctx-0 `CMD_RESOURCE_UNREF`
+    /// while slow-lane work is pending for a resource that a slow context created, attached, or may still be creating.
+    /// Routing those unrefs onto the slow lane preserves FIFO order after queued slow `SUBMIT_3D` / `DETACH` without
+    /// stalling the fast lane's own blobs (`backboardd`). Context creation stays in the fast lane (it decides the lane
+    /// of what follows).
+    fn slow_lane(&self, h: &Hdr, chain: &[Viov]) -> bool {
+        if h.kind == CMD_CTX_CREATE {
             return false;
         }
-        let c = lock(&self.core);
-        c.ctx.iter().find(|x| x.id == h.ctx).is_some_and(|x| !x.fast)
+        if h.ctx == 0 {
+            if h.kind != CMD_RESOURCE_UNREF || !self.slow_pending() {
+                return false;
+            }
+            let Some(res_id) = peek_body_u32(chain) else { return false };
+            let c = lock(&self.core);
+            return match c.blob(res_id) {
+                Some(bl) => bl.slow_used,
+                None => c.find(res_id).is_none(), // not a 2D resource: may be a slow CREATE_BLOB still queued
+            };
+        }
+        let mut c = lock(&self.core);
+        let slow = c.ctx.iter().find(|x| x.id == h.ctx).is_some_and(|x| !x.fast);
+        if slow && (h.kind == CMD_CTX_ATTACH_RESOURCE || h.kind == CMD_CTX_DETACH_RESOURCE) {
+            if let Some(res_id) = peek_body_u32(chain) {
+                if let Some(bl) = c.blobs.as_mut().and_then(|t| t.get_mut(&res_id)) {
+                    bl.slow_used = true;
+                }
+            }
+        }
+        slow
     }
 }
 
@@ -1424,35 +2611,140 @@ fn peek_hdr(iov: &[Viov]) -> Option<Hdr> {
     (virtio::read_chain(iov, 0, &mut h) == HDR).then(|| Hdr::decode(&h))
 }
 
+/// First 32-bit word of a command's body (resource_id for UNREF / ATTACH / DETACH), read without taking the chain.
+fn peek_body_u32(iov: &[Viov]) -> Option<u32> {
+    let mut buf = [0u8; HDR + 4];
+    (virtio::read_chain(iov, 0, &mut buf) == HDR + 4).then(|| le::u32(&buf, HDR))
+}
+
+/// Extracts the referenced resource ID from a control-queue command chain when it failed with
+/// `RESP_ERR_INVALID_RESOURCE_ID`, so the fast lane can wake as soon as that specific resource is registered instead
+/// of draining every unrelated slow-lane `create_blob` queued behind it. Returns `None` for create commands or
+/// unrecognized/truncated chains (which fall back to the `slow_done >= before` bound).
+fn missing_resource_id(iov: &[Viov]) -> Option<u32> {
+    let mut buf = [0u8; HDR + 28];
+    let n = virtio::read_chain(iov, 0, &mut buf);
+    if n < HDR {
+        return None;
+    }
+    let h = Hdr::decode(&buf[..HDR]);
+    let body = &buf[HDR..n];
+    let u32_at = |off: usize| (body.len() >= off + 4).then(|| le::u32(body, off));
+    let id = match h.kind {
+        CMD_CTX_ATTACH_RESOURCE
+        | CMD_CTX_DETACH_RESOURCE
+        | CMD_RESOURCE_MAP_BLOB
+        | CMD_RESOURCE_UNMAP_BLOB
+        | CMD_RESOURCE_UNREF
+        | CMD_RESOURCE_ATTACH_BACKING
+        | CMD_RESOURCE_DETACH_BACKING => u32_at(0)?,
+        CMD_RESOURCE_FLUSH => u32_at(16)?,
+        CMD_SET_SCANOUT | CMD_SET_SCANOUT_BLOB => u32_at(20)?,
+        CMD_TRANSFER_TO_HOST_2D => u32_at(24)?,
+        _ => return None,
+    };
+    (id != 0).then_some(id)
+}
+
+/// Extracts the created resource ID from `CMD_RESOURCE_CREATE_BLOB` or `CMD_RESOURCE_CREATE_2D` so `slow_worker` can
+/// hand the `core` baton straight back to a waiting fast-lane command as soon as its target resource is registered.
+fn created_resource_id(iov: &[Viov]) -> Option<u32> {
+    let mut buf = [0u8; HDR + 4];
+    if virtio::read_chain(iov, 0, &mut buf) < HDR + 4 {
+        return None;
+    }
+    let kind = le::u32(&buf, 0);
+    if kind == CMD_RESOURCE_CREATE_BLOB || kind == CMD_RESOURCE_CREATE_2D {
+        let id = le::u32(&buf, HDR);
+        (id != 0).then_some(id)
+    } else {
+        None
+    }
+}
+
+static PREPARED_BLOBS: AtomicU64 = AtomicU64::new(0);
+
+fn preflight_blob_request(request: &[u8]) -> Option<Vec<Entry>> {
+    preflight_blob_request_with(request, |e| xh_core::hooks::ram(e.addr, u64::from(e.length)).is_some())
+}
+
+fn preflight_blob_request_with(request: &[u8], ram_contains: impl Fn(Entry) -> bool) -> Option<Vec<Entry>> {
+    if !(HDR + 32..=1 << 20).contains(&request.len()) || Hdr::decode(request).kind != CMD_RESOURCE_CREATE_BLOB {
+        return None;
+    }
+    let body = &request[HDR..];
+    let (res, mem, n) = (le::u32(body, 0), le::u32(body, 4), le::u32(body, 12));
+    let size = le::u64(body, 24);
+    if res == 0 || mem != gpu3d::BLOB_HOST3D_GUEST || n == 0 || n > BLOB_ENTRIES.load(Ordering::Relaxed) || size == 0 {
+        return None;
+    }
+    let bytes = body.get(32..32 + n as usize * 16)?;
+    let mut entries = Vec::with_capacity(n as usize);
+    let mut total = 0;
+    for bytes in bytes.as_chunks::<16>().0 {
+        let e = Entry::decode(bytes);
+        if e.length == 0 || (e.addr | u64::from(e.length)) & 0xfff != 0 || !ram_contains(e) {
+            return None;
+        }
+        total += u64::from(e.length);
+        entries.push(e);
+    }
+    (total >= size).then_some(entries)
+}
+
 fn slow_worker(dev: Arc<Virtio<Gpu>>) {
     let g = dev.device();
     loop {
         let job = {
             let mut l = lock(&g.lanes);
             loop {
+                if g.stopping.load(Ordering::Acquire) {
+                    return;
+                }
                 if let Some(j) = l.slow.pop_front() {
                     break j;
                 }
                 l = g.slow_cv.wait(l).unwrap_or_else(|e| e.into_inner());
             }
         };
+        if g.stopping.load(Ordering::Acquire) {
+            return;
+        }
         let current = {
             let _d = dev.lock();
             job.gen == g.gen.load(Ordering::Acquire) // a chain from before a reset is the old queue's: dropped
         };
+        let mut created_res = None;
         if current {
+            // The ioctl allocation may block; do it before waiting for the serialized renderer/core.
+            let prepared = g.prepare_blob(&job.iov);
+            let prepared_res = prepared.as_ref().map(|p| le::u32(&p.request, HDR));
             {
                 let mut l = lock(&g.lanes);
                 while l.fast_waiting != 0 {
+                    if g.stopping.load(Ordering::Acquire) {
+                        return;
+                    }
                     l = g.slow_cv.wait(l).unwrap_or_else(|e| e.into_inner()); // the fast lane first
                 }
             }
-            g.work(job.head, &job.iov, job.gen, false);
+            if g.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            let status = g.work(job.head, &job.iov, job.gen, false, prepared);
+            created_res = match prepared_res {
+                Some(id) if status == Some(RESP_OK_NODATA) => Some(id),
+                Some(_) => None,
+                None => created_resource_id(&job.iov),
+            };
         }
         let mut l = lock(&g.lanes);
-        l.slow_done += 1;
-        g.slow_cv.notify_all();
-        g.idle.notify_all();
+        if l.finish_slow(created_res) {
+            g.fast_cv.notify_one();
+        }
+        if l.is_idle() {
+            g.idle.notify_all();
+        }
     }
 }
 
@@ -1461,59 +2753,122 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
     let wake = g.wake.as_ref().expect("the 3D device's eventfd").as_raw_fd();
     let mut iov = vec![Viov::EMPTY; WORKER_IOV];
     loop {
+        if g.stopping.load(Ordering::Acquire) {
+            break;
+        }
         let mut count = [0u8; 8];
         // SAFETY: reads 8 bytes into ours from our eventfd.
         let r = unsafe { libc::read(wake, count.as_mut_ptr().cast(), 8) };
         if r < 0 && xh_core::sys::errno() != libc::EINTR {
             break;
         }
-        let (upto, reset) = {
+        if g.stopping.load(Ordering::Acquire) {
+            break;
+        }
+        let (upto, reset, batch_gen) = {
+            // In offload mode, a reset while display I/O is blocked returns to teardown before popping new work.
+            // Snapshot the reset bit and its generation together (reset() holds the device lock).
+            let _d = g.offload_frames.then(|| dev.lock());
             let mut l = lock(&g.lanes);
             let reset = std::mem::take(&mut l.reset_requested);
-            (l.kicks, reset)
+            (l.kicks, reset, g.gen.load(Ordering::Acquire))
         };
         g.fast_want(true);
         if reset {
+            let _frame_io = g.offload_frames.then(|| lock(&g.frame_io));
             let mut c = lock(&g.core);
             g.teardown(&mut c);
         }
         loop {
+            if g.stopping.load(Ordering::Acquire) {
+                break;
+            }
             let (gen, popped) = {
                 let _d = dev.lock();
-                (g.gen.load(Ordering::Acquire), dev.pop(0, &mut iov))
+                let gen = g.gen.load(Ordering::Acquire);
+                if g.offload_frames && gen != batch_gen {
+                    break;
+                }
+                (gen, dev.pop(0, &mut iov))
             };
             let Some((head, n)) = popped else { break };
             let chain = &iov[..n];
-            if peek_hdr(chain).is_some_and(|h| g.slow_lane(&h)) {
+            if peek_hdr(chain).is_some_and(|h| g.slow_lane(&h, chain)) {
                 let mut l = lock(&g.lanes);
+                let was_empty = l.slow.is_empty();
                 l.slow.push_back(SlowJob { head, gen, iov: chain.to_vec() });
                 l.slow_queued += 1;
-                g.slow_cv.notify_all();
+                if was_empty {
+                    g.slow_cv.notify_one();
+                }
                 continue;
             }
-            let before = lock(&g.lanes).slow_queued; // the slow lane's commands that came before this one
-            if g.work(head, chain, gen, true).is_none() {
-                g.fast_want(false); // the slow lane's turn, up to this command's place
+            if g.work(head, chain, gen, true, None).is_none() {
+                let wanted_res = missing_resource_id(chain);
+                let mut handed_back = false;
                 {
+                    // Strict `core -> lanes` lock order: atomically check if `wanted_res` is already registered before
+                    // yielding `fast_waiting` to `slow_worker`. Read `slow_queued` here, not before every fast command
+                    // (a lock and unlock of `lanes` per command saved: YMGPwcca/OneiOS 8be9ec18).
+                    let c = lock(&g.core);
+                    let already = wanted_res.is_some_and(|id| c.blob(id).is_some() || c.find(id).is_some());
                     let mut l = lock(&g.lanes);
-                    while l.slow_done < before {
-                        l = g.slow_cv.wait(l).unwrap_or_else(|e| e.into_inner());
+                    if already || l.slow_done >= l.slow_queued {
+                        handed_back = true;
+                    } else {
+                        l.fast_wait_active = true;
+                        l.fast_wait_res = wanted_res.unwrap_or(0);
+                        l.fast_wait_before = l.slow_queued;
+                        l.fast_waiting -= 1;
+                        if l.fast_waiting == 0 {
+                            g.slow_cv.notify_one();
+                        }
+                        drop(c); // drop `core` before waiting for the slow dependency
+                        while l.fast_wait_active {
+                            if g.stopping.load(Ordering::Acquire) {
+                                break;
+                            }
+                            l = g.fast_cv.wait(l).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if l.fast_wait_active {
+                            l.fast_wait_active = false;
+                            l.fast_wait_res = 0;
+                        } else {
+                            // `slow_worker` already restored `l.fast_waiting += 1` before dropping `lanes`.
+                            handed_back = true;
+                        }
                     }
                 }
-                g.fast_want(true);
-                g.work(head, chain, gen, false);
+                if !handed_back {
+                    g.fast_want(true);
+                }
+                if g.stopping.load(Ordering::Acquire) {
+                    break;
+                }
+                g.work(head, chain, gen, false, None);
             }
         }
         g.fast_want(false);
         let mut l = lock(&g.lanes);
         l.served = upto;
+        if l.is_idle() {
+            g.idle.notify_all();
+        }
+    }
+    if g.stopping.load(Ordering::Acquire) {
+        let _frame_io = g.offload_frames.then(|| lock(&g.frame_io));
+        let mut c = lock(&g.core);
+        g.teardown(&mut c);
+        drop(c);
+        g.slow_cv.notify_one();
+        g.fast_cv.notify_one();
         g.idle.notify_all();
     }
 }
 
 impl virtio::Device for Gpu {
     fn handle(&self, _dev: &Virtio<Self>, queue: u32, _head: u16, iov: &[Viov]) -> Option<u32> {
-        Some(if queue == 0 { self.serve(&mut lock(&self.core), iov).0 } else { self.serve_cursor(iov) })
+        Some(if queue == 0 { self.serve(&mut lock(&self.core), iov, None, None).0 } else { self.serve_cursor(iov) })
     }
 
     fn config_read(&self, _dev: &Virtio<Self>, offset: u32, _size: u32) -> u32 {
@@ -1538,7 +2893,9 @@ impl virtio::Device for Gpu {
     }
 
     fn kick(&self, _dev: &Virtio<Self>, _queue: u32) {
-        self.wake(false);
+        if !self.stopping.load(Ordering::Acquire) {
+            self.wake(false);
+        }
     }
 }
 
@@ -1551,6 +2908,17 @@ pub fn create(base: u64, spi: u32, width: u32, height: u32) -> Option<GpuDev> {
 /// `b`). With `b` None it is [`create`]'s 2D device.
 pub fn create_3d(base: u64, spi: u32, width: u32, height: u32, b: Option<Box<dyn Gpu3d>>) -> Option<GpuDev> {
     create_with(base, spi, width, height, b, Arc::new(Machine))
+}
+
+/// Opt in to preparing KGSL DMA-BUF resources in the slow worker outside the serialized renderer.
+pub fn create_3d_preparing_blobs(
+    base: u64,
+    spi: u32,
+    width: u32,
+    height: u32,
+    b: Option<Box<dyn Gpu3d>>,
+) -> Option<GpuDev> {
+    create_in_mode(virtio::Registry::global(), base, spi, width, height, b, Arc::new(Machine), true)
 }
 
 /// [`create_3d`] on a given board (a test's).
@@ -1574,6 +2942,47 @@ pub fn create_in(
     height: u32,
     b: Option<Box<dyn Gpu3d>>,
     board: Arc<dyn Board>,
+) -> Option<GpuDev> {
+    create_in_mode(registry, base, spi, width, height, b, board, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_in_mode(
+    registry: &virtio::Registry,
+    base: u64,
+    spi: u32,
+    width: u32,
+    height: u32,
+    b: Option<Box<dyn Gpu3d>>,
+    board: Arc<dyn Board>,
+    prepare_blobs: bool,
+) -> Option<GpuDev> {
+    create_in_modes(registry, base, spi, width, height, b, board, prepare_blobs, false)
+}
+
+/// Offload blob scanout I/O from core with the same guest display format and sync contract.
+pub fn create_3d_offloading_frames(
+    base: u64,
+    spi: u32,
+    width: u32,
+    height: u32,
+    b: Option<Box<dyn Gpu3d>>,
+    prepare_blobs: bool,
+) -> Option<GpuDev> {
+    create_in_modes(virtio::Registry::global(), base, spi, width, height, b, Arc::new(Machine), prepare_blobs, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_in_modes(
+    registry: &virtio::Registry,
+    base: u64,
+    spi: u32,
+    width: u32,
+    height: u32,
+    b: Option<Box<dyn Gpu3d>>,
+    board: Arc<dyn Board>,
+    prepare_blobs: bool,
+    offload_frames: bool,
 ) -> Option<GpuDev> {
     let three_d = b.is_some();
     let wake = if three_d {
@@ -1612,11 +3021,16 @@ pub fn create_in(
         height,
         b,
         board,
+        prepare_blobs,
+        offload_frames: three_d && offload_frames,
+        frame_io: Mutex::new(()),
         core: Mutex::new(core),
         lanes: Mutex::new(Lanes::default()),
         idle: Condvar::new(),
         slow_cv: Condvar::new(),
+        fast_cv: Condvar::new(),
         gen: AtomicU64::new(0),
+        stopping: AtomicBool::new(false),
         wake,
         dev: OnceLock::new(),
         done: OnceLock::new(),
@@ -1655,14 +3069,41 @@ pub fn create_in(
     Some(dev)
 }
 
-/// Test hook: waits until the 3D device's threads have nothing left to do.
+/// Stops the 3D device's fast/slow worker threads, drops renderer power holds immediately, and tears down all open
+/// GPU contexts and blobs (non-blocking if a worker is currently stuck inside a host ioctl: that worker runs the
+/// idempotent `teardown()` as soon as it returns).
+pub fn shutdown(dev: &GpuDev) {
+    let g = dev.device();
+    g.stopping.store(true, Ordering::Release);
+    if let Some(b) = g.b.as_deref() {
+        b.shutdown();
+    }
+    {
+        let mut l = lock(&g.lanes);
+        let dropped = l.slow.len() as u64;
+        l.slow.clear();
+        l.slow_done = l.slow_done.saturating_add(dropped);
+    }
+    g.slow_cv.notify_one();
+    g.fast_cv.notify_one();
+    g.idle.notify_all();
+    g.wake(false);
+    // Do not block shutdown on virtual display I/O. Its worker tears down after returning.
+    if let Ok(_frame_io) = g.frame_io.try_lock() {
+        if let Ok(mut c) = g.core.try_lock() {
+            g.teardown(&mut c);
+        }
+    }
+}
+
+/// Test hook: waits until the 3D device's workers have drained the queues or shutdown begins.
 pub fn idle(dev: &GpuDev) {
     let g = dev.device();
     if g.b.is_none() {
         return;
     }
     let mut l = lock(&g.lanes);
-    while l.served != l.kicks || l.slow_done != l.slow_queued {
+    while !l.is_idle() && !g.stopping.load(Ordering::Acquire) {
         l = g.idle.wait(l).unwrap_or_else(|e| e.into_inner());
     }
 }

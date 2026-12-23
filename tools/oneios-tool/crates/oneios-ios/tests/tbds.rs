@@ -222,7 +222,11 @@ exports:
 "
     );
     let b = std::fs::read_to_string(out.join("usr/lib/libb.1.tbd")).unwrap();
-    assert!(b.starts_with("--- !tapi-tbd\n") && b.contains("    symbols:          [ _b_fn ]\n...\n") && b.matches("--- ").count() == 1);
+    assert!(
+        b.starts_with("--- !tapi-tbd\n")
+            && b.contains("    symbols:          [ _b_fn ]\n...\n")
+            && b.matches("--- ").count() == 1
+    );
     assert_eq!(std::fs::read_link(out.join("usr/lib/libb.tbd")).unwrap(), PathBuf::from("libb.1.tbd"));
     let record = std::fs::read_to_string(out.join("tbd.json")).unwrap();
     assert!(record.contains("\"uuid\": \"5A5A5A5A-5A5A-5A5A-5A5A-5A5A5A5A5A5A\""), "{record}");

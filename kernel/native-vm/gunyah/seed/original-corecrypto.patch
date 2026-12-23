@@ -1,0 +1,18 @@
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -625,11 +625,9 @@
+ 		}
+ 		return;
+ 	}
+-	info.address = (vm_address_t)&_mh_execute_header;
+-	source_corecrypto14_status = corecrypto_kext_start(&info, NULL);
+-	if (source_corecrypto14_status != KERN_SUCCESS) {
+-		panic("source corecrypto initialization failed: %d", source_corecrypto14_status);
+-	}
++	/* The phone supplies the original provider in its locally prelinked boot collection. */
++	(void)info;
++	panic("original corecrypto: com.apple.kec.corecrypto is not in the kernel collection");
+ }
+ /* PE_init_iokit hashes the platform UUID through the crypto KPIs before EARLY_BOOT runs. */
+ STARTUP(SYSCTL, STARTUP_RANK_LAST, source_corecrypto14_bootstrap);

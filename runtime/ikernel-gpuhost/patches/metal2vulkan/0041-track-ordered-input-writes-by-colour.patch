@@ -1,0 +1,305 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 21 Dec 2026 16:22:00 +0300
+Subject: [PATCH] Track ordered input hazards by colour attachment
+
+Ordinary draws in an ordered subpass lack the rasterization-order flag.
+Intersect their Vulkan colour write masks with the later input reads.
+A draw to a foreground layer need not interrupt reads of an unchanged
+backdrop. A skipped barrier must retain writes for a later overlapping
+read. Keep load and restart barriers and conservative multi-plane,
+storage and command-list handling.
+
+Exercise the foreground and backdrop together, counting barriers and
+reading back every pixel after switching the input to the foreground.
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 9c0c7d8b74f9ecc714a2155a6b944a25eec6c17b..bc3704b93098dfa71edfa3345b0992443e8f65e4 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -628,6 +628,9 @@ pub(crate) struct RenderCompiled {
+     stages: Vec<Module>,
+     /// The fixed-function state every `VkPipeline` of the content takes.
+     fixed: Fixed,
++    /// Colour slots the own-inputs pipeline can write, from the final Vulkan
++    /// masks. A second plane need not have its owner's slot, so assume all.
++    pub(crate) color_writes: u8,
+     /// The content's `VkPipeline`s of [`stages`](Self::stages).
+     cells: Cells,
+     /// The graphics pipeline libraries every `VkPipeline` of the content links, its words twin's
+@@ -3073,12 +3076,23 @@ impl RenderCompiled {
+                 return Err(error);
+             }
+         };
++        let mut color_writes = 0;
++        if fixed.planes != 0 || fixed.blends.len() != fixed.colors.len() {
++            color_writes = u8::MAX;
++        } else {
++            for (slot, blend) in fixed.blends.iter().take(u8::BITS as usize).enumerate() {
++                if !blend.color_write_mask.is_empty() {
++                    color_writes |= 1 << slot;
++                }
++            }
++        }
+         Ok(RenderCompiled {
+             core: Arc::clone(core),
+             _constants: constants,
+             pass,
+             stages,
+             fixed,
++            color_writes,
+             cells: Cells::default(),
+             parts: Parts::default(),
+             named,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 88bb1dd61d1e77f4b239ececbf35f015c5388fc7..1d80c85340fa706465ffc1c5e0196cd078456ffb 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -590,6 +590,9 @@ struct InPlace {
+     /// Each slot of the fragment function of `Draws::in_place_textures` whose texture is such a
+     /// colour's, with the colour.
+     slots: Vec<(u32, u32)>,
++    /// Colours selected through the texture slots above. Keep these separate
++    /// from `colors`, which also controls framebuffer-fetch descriptor selection.
++    slot_colors: u8,
+     /// One bit per colour attachment read in place, indexed by the Metal colour slot.
+     colors: u8,
+ }
+@@ -1206,10 +1209,9 @@ pub struct RenderCommandEncoder {
+     /// every begin or `interrupt()` restart) so the load-to-first-read barrier is never skipped
+     /// after an ordinary draw or mid-pass restart.
+     in_place_first_pending: bool,
+-    /// Draws since the pass's last in-pass barrier whose pipeline reads no input attachment, so
+-    /// that it has no rasterization-order flag (`crate::render`): with the feature, it is their
+-    /// writes alone that a later draw's read in place needs the barrier for.
+-    in_place_unflagged: bool,
++    /// Colour slots written since the last input barrier by a pipeline without
++    /// the rasterization-order flag. An unrelated input read leaves them pending.
++    in_place_unflagged: u8,
+     /// Scissor cells an ordinary draw may have written since the last split restart.
+     /// Until the first split, every cell requires a restart.
+     fetch_hazards: u32,
+@@ -1344,7 +1346,7 @@ impl CommandBuffer {
+                     in_place: InPlace::default(),
+                     pixel_owed: false,
+                     in_place_first_pending: true,
+-                    in_place_unflagged: false,
++                    in_place_unflagged: 0,
+                     fetch_hazards: FETCH_RESTART,
+                     fetch_colors: 0,
+                     fetch_tail: false,
+@@ -3414,7 +3416,7 @@ impl RenderCommandEncoder {
+     /// [`Metrics::attachment_in_place_reads`](crate::Metrics::attachment_in_place_reads).
+     ///
+     /// Err: as [`pixel_ordered`](Self::pixel_ordered).
+-    fn in_place_ordered(&mut self) -> Result<(), Error> {
++    fn in_place_ordered(&mut self, colors: u8) -> Result<(), Error> {
+         // Even after an ordinary draw or a restart make the load visible to the first
+         // input read. Rasterization order covers the later input reads in this subpass, except
+         // after draws whose pipeline carries no rasterization-order flag (a fragment function
+@@ -3425,10 +3427,13 @@ impl RenderCommandEncoder {
+         self.pixel_owed = self.in_place_first_pending
+             // Qualcomm's two-subpass path also needs the by-region barrier between reads.
+             || (self.pixel_owed && (!self.core.raster_order || self.core.adreno_two_subpasses))
+-            || (self.in_place_unflagged && self.core.raster_order);
+-        self.pixel_ordered(vk::AccessFlags2::INPUT_ATTACHMENT_READ)?;
++            || (self.core.raster_order && self.in_place_unflagged & colors != 0);
++        if self.pixel_owed {
++            self.pixel_ordered(vk::AccessFlags2::INPUT_ATTACHMENT_READ)?;
++            // This memory barrier orders all prior colour writes in the subpass.
++            self.in_place_unflagged = 0;
++        }
+         self.in_place_first_pending = false;
+-        self.in_place_unflagged = false;
+         self.building().count(Metric::AttachmentInPlaceReads);
+         Ok(())
+     }
+@@ -3629,7 +3634,7 @@ impl RenderCommandEncoder {
+             self.owed,
+             self.pixel_owed,
+             self.in_place_unflagged,
+-        ) = (false, false, false, false);
++        ) = (false, false, false, 0);
+         self.interrupt(false, |building, _| {
+             let command = building.ordered_command()?;
+             building.barrier(command, Reach::Commands, Metric::OtherBarriers);
+@@ -3701,7 +3706,7 @@ impl RenderCommandEncoder {
+             self.owed,
+             self.pixel_owed,
+             self.in_place_unflagged,
+-        ) = (false, false, false, false);
++        ) = (false, false, false, 0);
+         self.interrupt(false, |building, core| {
+             let command = building.ordered_command()?;
+             let memory = [memory_barrier(Reach::Commands)];
+@@ -5190,7 +5195,8 @@ impl RenderCommandEncoder {
+         let strides = draws.strides;
+         let planes = draws.planes;
+         let inputs = draws.inputs && own_inputs;
+-        let in_place_colors = draws.in_place_colors != 0;
++        let in_place_colors = draws.in_place_colors;
++        let color_writes = compiled.color_writes;
+         let building = (self.building.as_deref())
+             .expect("an encoder holds its command buffer's recording until it ends");
+         // An execution's shape and its preprocess region, before anything is recorded.
+@@ -5263,12 +5269,13 @@ impl RenderCommandEncoder {
+         }
+         // The first input-attachment barrier belongs to the subpass, after the load.
+         self.rendering()?;
+-        if self.in_place.reads() || (inputs && in_place_colors) {
++        if self.in_place.reads() || (inputs && in_place_colors != 0) {
+             if self.core.tile_reads(self.pass.samples.as_raw()) {
+                 // A coherent tile-image read is already ordered after earlier colour writes.
+                 self.building().count(Metric::AttachmentInPlaceReads);
+             } else {
+-                self.in_place_ordered()?;
++                let colors = self.in_place.slot_colors | self.in_place.colors | in_place_colors;
++                self.in_place_ordered(if commands { u8::MAX } else { colors })?;
+             }
+         }
+         if inputs {
+@@ -5391,7 +5398,15 @@ impl RenderCommandEncoder {
+         // (`crate::render`) unless every pipeline of an ordered subpass takes it
+         // (`Core::raster_order_all`); a later read of what an unflagged one wrote pays the
+         // in-pass barrier.
+-        self.in_place_unflagged |= own_inputs && !inputs && !self.core.raster_order_all;
++        if own_inputs && !inputs && !self.core.raster_order_all {
++            // An execution can change pipelines and a storage write can alias
++            // an attachment independently of the fixed-function colour mask.
++            self.in_place_unflagged |= if commands || writes_memory {
++                u8::MAX
++            } else {
++                color_writes
++            };
++        }
+         if separate_fetches {
+             self.fetch_colors = fetch_colors;
+         }
+@@ -6153,6 +6168,7 @@ impl RenderCommandEncoder {
+             }
+             if let Some(color) = self.in_place_color(draws, (table, slot, access), texture) {
+                 found.in_place.slots.push((slot, color));
++                found.in_place.slot_colors |= 1 << color;
+                 continue;
+             }
+             // Read from the vertex or the fragment function, never written, of an image a draw may
+@@ -7061,7 +7077,7 @@ impl RenderCommandEncoder {
+         self.pixel_owed = false;
+         self.wrote = false;
+         self.in_place_first_pending = true;
+-        self.in_place_unflagged = false;
++        self.in_place_unflagged = 0;
+         (self.drew_here, self.fetch_hazards, self.fetch_tail) = (false, FETCH_RESTART, false);
+         self.inputs_bound = false;
+         self.dirty = ALL;
+@@ -7150,7 +7166,7 @@ impl RenderCommandEncoder {
+         unsafe { self.pass.begin(&core.device, self.command, true) };
+         self.wrote = false;
+         self.in_place_first_pending = true;
+-        self.in_place_unflagged = false;
++        self.in_place_unflagged = 0;
+         (self.drew_here, self.fetch_hazards, self.fetch_tail) = (false, FETCH_RESTART, false);
+         recorded
+     }
+diff --git a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
+index b4e473af33763273065ebd780536f3c2e4c3719d..f87d4fc93239ac023541937f2b850bdf39d88961 100644
+--- a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
++++ b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
+@@ -27,6 +27,84 @@ mod on_device {
+     /// Every texel at the pass's end: blue read through the texture, plus green.
+     const READ_PLUS_GREEN: [u8; 4] = [0, 255, 255, 255];
+
++    /// Draw into colour 0 between reads of a blue backdrop in colour 1. In an ordered
++    /// subpass only the first backdrop read needs a barrier. The pending writes to
++    /// colour 0 still need one when the last draw reads that attachment instead.
++    #[test]
++    fn ordered_backdrop_reads_keep_the_other_colours_writes_pending() {
++        const ROUNDS: u64 = 8;
++        let Some(library) = examples() else { return };
++        let format = PixelFormat::RGBA8Unorm;
++        let pipeline = |fragment| {
++            let mut d = descriptor(&library, fragment, format);
++            let mut backdrop = ColorAttachmentDescriptor::new(format);
++            backdrop.write_mask = ColorWriteMask::NONE;
++            d.color_attachments[1] = Some(backdrop);
++            d
++        };
++        let plain = pipeline("colored_fragment");
++        let own = pipeline("own_pixel_fragment");
++        each_device(Label::InPlaceReadsBackdrop, |name, _, device| {
++            let core = device.core();
++            if !core.raster_order || !core.render_pass_inputs || core.adreno_two_subpasses {
++                return;
++            }
++            device.grant_indices(IndexClass::Texture, 4096, 2).unwrap();
++            let [color, backdrop] = [4096, 4097].map(|i| readable(&device, format, 1, i));
++            assert!(color.takes_input() && backdrop.takes_input());
++            let plain = state(name, &device, &plain);
++            let reading = state(name, &device, &own);
++            let mut buffers = Buffers::new(&device);
++            let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
++            let positions = buffers.of(&device, &floats(&[whole; 2].concat()));
++            let green = [[0.0, 1.0, 0.0, 0.0]; 3];
++            let colors = buffers.of(&device, &floats(&[green, [[0.0; 4]; 3]].concat().concat()));
++            let queue = device.new_command_queue(4).unwrap();
++            let mut pass = RenderPassDescriptor::default();
++            for (c, target) in pass.color_attachments.iter_mut().zip([&color, &backdrop]) {
++                c.texture = Some(target.clone());
++                c.load_action = LoadAction::Clear;
++                c.store_action = StoreAction::Store;
++            }
++            pass.color_attachments[1].clear_color = crate::ClearColor::new(0.0, 0.0, 1.0, 1.0);
++            let counters = device.counters();
++            let before = counters.metrics();
++            let command = queue.command_buffer().unwrap();
++            let mut enc = command.render_command_encoder(&pass).unwrap();
++            enc.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
++            enc.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
++            enc.set_fragment_texture(Some(&backdrop), 0).unwrap();
++            for _ in 0..ROUNDS {
++                enc.set_render_pipeline_state(&plain).unwrap();
++                enc.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0)
++                    .unwrap();
++                enc.set_render_pipeline_state(&reading).unwrap();
++                enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                    .unwrap();
++            }
++            enc.set_fragment_texture(Some(&color), 0).unwrap();
++            enc.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0)
++                .unwrap();
++            enc.end_encoding();
++            run(name, &command);
++            let after = counters.metrics();
++            assert_eq!(
++                read(&backdrop, 4),
++                [0, 0, 255, 255].repeat((SIDE * SIDE) as usize)
++            );
++            assert_eq!(
++                read(&color, 4),
++                READ_PLUS_GREEN.repeat((SIDE * SIDE) as usize)
++            );
++            let barriers = after.in_pass_barriers - before.in_pass_barriers;
++            let reads = after.attachment_in_place_reads - before.attachment_in_place_reads;
++            println!("{name}: {reads} ordered reads and {barriers} barriers, both colours exact");
++            assert_eq!(after.rendering_interrupts, before.rendering_interrupts);
++            assert_eq!(reads, ROUNDS + 1);
++            assert_eq!(barriers, if core.raster_order_all { 1 } else { 2 });
++        });
++    }
++
+     /// A clear, a read, a plain blue draw, a barrier and another read. Count the
+     /// two reads by path, barriers, copies, new pipelines, waits and interruptions.
+     fn two_reads(
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index e1e181df01562a4225530563402c319ff67d0c5f..4afcec3d9d6d57734ea07660d8ea069afec8ddad 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -660,6 +660,7 @@ labels! {
+     ImportViewDmaBufsTime = "import_view_dma_bufs_time",
+     ImportedAliases = "imported_aliases",
+     InPlaceReads = "in_place_reads",
++    InPlaceReadsBackdrop = "in_place_reads_backdrop",
+     InPlaceReadsBlended = "in_place_reads_blended",
+     InPlaceReadsBeyond = "in_place_reads_beyond",
+     InPlaceViews = "in_place_views",

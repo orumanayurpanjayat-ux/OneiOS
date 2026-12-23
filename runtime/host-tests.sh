@@ -11,6 +11,7 @@
 #                                  the Android xnuhost and test image are the Mac's and are never remade there)
 # The suite, one line each at the end (pass, FAIL or skipped). The runtime is the Rust workspace runtime/Cargo.toml
 # (runtime/RUST.md):
+#   pdn       simulated QMUX handoff and isolated network ownership and rollback tests
 #   workspace cargo test --workspace --locked: every crate's tests (xh-core, the loader, xnuhost with drm2kgsl and its
 #             stand-in KGSL scenarios when external/virglrenderer is there (the memory ones need /dev/udmabuf), the display
 #             helper, the bridges (the binder tests on a binderfs in a user namespace: they say "skipped" when the kernel
@@ -22,6 +23,9 @@
 #             an x86_64 PC, as it is on an arm64 host (the container on a Mac: check only, with the Mac's binaries)
 #   port      scripts/port/test-verify-host.sh: the read-only phone preflight against stand-in phones (S24 Ultra, S25
 #             Ultra, S25, S26 Ultra, A56, and refusals)
+#   thermal-cap runtime/scripts/test-cpu-cap.sh: the real Android-takeover CPU-cap loop against fake sysfs, including
+#             case-level-3 cool-down and the battery-level-3 return request
+#   gunyah-engine runtime/scripts/test-gunyah-engine.sh: engine=gunyah in the switch preflight against a fake phone
 #   metal-amd only with METAL_AMD=1: the Galaxy A56's guest GPU stack. On Linux, userland/metal-amd/host-test.sh (the
 #             guest Mesa: its patches apply to Mesa cecc0e9, Mesa builds for Linux with radeonsi and the amdgpu virtio
 #             context, and the Darwin vdrm backend against a fake of the kernel's user client); then
@@ -88,8 +92,15 @@ summary() {
 }
 
 suite() {
+  # The Mac wrapper already ran this fixture outside its capability-limited root container.
+  if [ "${PREBUILT:-0}:${RETURN_CHORD_ON_HOST:-0}" != 1:1 ]; then
+    part return-chord sh runtime/tests/return-chord.sh
+  fi
+  part pdn sh runtime/tests/pdn.sh
   part workspace sh -c 'cd runtime && cargo test --workspace --locked'
-  part lint sh -c 'cd runtime && cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings'
+  # Both linters run and both report: a format diff must not hide the clippy errors of every crate, and --keep-going
+  # carries clippy past the first crate that fails (a failed base crate still stops its dependents).
+  part lint sh -c 'cd runtime && f=0; c=0; cargo fmt --all --check || f=1; cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings || c=1; [ $f = 0 ] && [ $c = 0 ]'
   if ndk_ok; then part lint-android sh -c 'cd runtime && cargo clippy --workspace --all-targets --locked --target aarch64-linux-android -- -D warnings'; fi
   # PREBUILT=1 (the Mac's container): the Mac built the static xnuhost and the test image with its NDK just before, and
   # the container has no NDK: check-arm64.sh boots those as they are and builds nothing.
@@ -99,12 +110,18 @@ suite() {
     results+=("boot: skipped (the qemu boot runs only with QEMU=1: the phone is the test, CLAUDE.md 2026-11-24)")
   elif [ "${PREBUILT:-0}" = 1 ]; then
     if [ -f "$PREBUILT_XNUHOST" ] && [ -f "$PREBUILT_IMAGE/kernel.kc" ]; then
-      part boot env XNUHOST="$PREBUILT_XNUHOST" IMAGE="$PREBUILT_IMAGE" runtime/xnuhost/check-arm64.sh check
+      # -u QEMU: QEMU=1 is this script's "run the boot part", while check-arm64.sh reads QEMU as the qemu binary;
+      # left in the environment it ran `timeout 60 1` (exit 127). From NoNameBuilder/OneiOS f7867136.
+      part boot env -u QEMU XNUHOST="$PREBUILT_XNUHOST" IMAGE="$PREBUILT_IMAGE" runtime/xnuhost/check-arm64.sh check
     else results+=("boot: FAIL: no $PREBUILT_XNUHOST or $PREBUILT_IMAGE: the Mac builds them before the container"); fi
   elif ndk_ok; then
-    part boot runtime/xnuhost/check-arm64.sh smoke check
+    part boot env -u QEMU runtime/xnuhost/check-arm64.sh smoke check
   else results+=("boot: skipped (no NDK here: the static xnuhost and the test kernel need it)"); fi
   part port sh scripts/port/test-verify-host.sh
+  part net-script sh runtime/bridges/net/test-oneios-net.sh
+  part thermal-cap sh runtime/scripts/test-cpu-cap.sh
+  part gunyah-engine sh runtime/scripts/test-gunyah-engine.sh
+  part display-link-policy "${CXX:-c++}" -std=c++17 -Werror -Wall -Wextra -fsyntax-only userland/metal/tests/display_links_policy.cpp
   # METAL_AMD=1: the A56's guest Mesa and its Metal layer (Mesa builds of several minutes each and about 1.7 GB in
   # out/metal-amd, so not by default; they need external/mesa-droidvm). The guest Mesa test is Linux only.
   if [ "${METAL_AMD:-0}" != 1 ]; then
@@ -183,6 +200,10 @@ if [ ! -f "$KERNEL" ] || [ "${1:-}" = --kernel ]; then
 fi
 ndk_ok || { echo "host-tests: no NDK (NDK=...)" >&2; exit 1; }
 
+# Exercise the fixture as the Mac user; the Linux container only gets CAP_SETFCAP.
+part return-chord sh runtime/tests/return-chord.sh
+case "${results[*]}" in *FAIL*) summary; exit 1 ;; esac
+
 # The Android parts the Linux tests use (check-arm64 boots the static xnuhost; the test kernel and the task stub are
 # bare-metal Rust, objcopied with the NDK's llvm-objcopy): built here, so the container needs no NDK. The container's
 # own cargo builds the host tests into a target dir of its own (a Linux one, never the Mac's).
@@ -196,14 +217,13 @@ part android-build sh -c '
   cargo run --quiet --locked -p xnuloader --bin mkkernel -- "$2/testkernel.elf" "$2/kernel.kc" "$2/os.img"' \
   sh "$PREBUILT_XNUHOST" "$PREBUILT_IMAGE"
 case "${results[*]}" in *FAIL*) summary; exit 1 ;; esac
-results=()
 
 container run --rm --progress none --cap-drop ALL --cap-add SETFCAP --kernel "$KERNEL" --cpus "$JOBS" --memory "$MEMORY" -e JOBS="$JOBS" -e STRICT=1 -e PREBUILT=1 \
-  -e CARGO_TARGET_DIR="$ROOT/runtime/target/host-tests-linux" -v "$ROOT:$ROOT" -w "$ROOT" "$IMAGE" runtime/host-tests.sh --suite
+  -e RETURN_CHORD_ON_HOST=1 -e CARGO_TARGET_DIR="$ROOT/runtime/target/host-tests-linux" -v "$ROOT:$ROOT" -w "$ROOT" "$IMAGE" runtime/host-tests.sh --suite
 inside=$?
 part links runtime/package/elf-check-test.sh
 part package runtime/package/test.sh
-echo "==== host tests (macOS: runtime/package/elf-check-test.sh, runtime/package/test.sh)"
+echo "==== host tests (macOS: return-chord, runtime/package/elf-check-test.sh, runtime/package/test.sh)"
 for r in "${results[@]}"; do echo "  $r"; done
 case "${results[*]}" in *FAIL*) exit 1 ;; esac
 exit $inside

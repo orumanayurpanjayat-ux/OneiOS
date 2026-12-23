@@ -1,0 +1,418 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 15 Dec 2026 21:10:00 +0530
+Subject: [PATCH] Bind immutable tables for the render pipeline lifetime
+
+Upload a vertex or fragment table once per compiled render content.
+Use coherent aligned memory with a zeroed final vector and retain it
+through the last command buffer. Return partial uploads on failure.
+Check the lengths and bare variant before supplying either address.
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index f5f2fbe3ebd303eb30ca1e2e4bf1e412e59f5ee3..c9769c94e648a7dc389da1479161fa40171801a0 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -2426,6 +2426,7 @@ impl Parameters {
+                 }
+                 // A compute content has none of these (`pipeline::interface`).
+                 FieldValue::Word(_)
++                | FieldValue::RenderConstantAddress(_)
+                 | FieldValue::VertexStride(_)
+                 | FieldValue::TessellationFactors
+                 | FieldValue::PatchIndices
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 2a9ad244dd16a870f9af322137588e282354d71f..bb00e2b190a497b541b1c18923b701aa66aac8cf 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1052,6 +1052,8 @@ pub(crate) enum FieldValue {
+     /// A `u64`: the address of the ring's zero range (`Ring::zero`), where a checked load outside
+     /// its buffer reads (the translator's `PushField::ZeroAddress`).
+     ZeroAddress,
++    /// A `u64`: the immutable table owned by this render content for this stage.
++    RenderConstantAddress(u64),
+     /// A `u64`: the `gpuResourceID` of the texture bound at the slot, 0 where none is.
+     TextureId(u32),
+     /// A `u64`: the `gpuResourceID` of the sampler state bound at the slot, 0 where none is.
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 6356ebbdec781f16c122bd1339fabbeeb65e8ee5..9c0c7d8b74f9ecc714a2155a6b944a25eec6c17b 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -103,7 +103,7 @@
+ use crate::cache::{self, Lowerings};
+ use crate::counters::{Counters, FirstUse, Gauge, LibraryPart, Metric, TranslatorCall};
+ use crate::depth_stencil::EVERY_FRAGMENT;
+-use crate::device::{Core, lock};
++use crate::device::{lock, Core};
+ use crate::encoder::BUFFER_SLOTS;
+ use crate::error::{
+     DrawInputCause, Error, Gap, Refusal, RenderPipelineKind, StageGap, WorkGroupLimit,
+@@ -112,27 +112,28 @@ use crate::hazard::Access;
+ use crate::kernel_map::{Aliases, Chroma, KernelKey, Memo};
+ use crate::pass::Pass;
+ use crate::pipeline::{
+-    FieldValue, Numbered, access, created_through_cache, loaded, lower, made_through_cache,
+-    number_samplers, of_the_device, reads_input_attachments, reads_second_planes, slot_usage,
+-    texture_access, translating,
++    access, created_through_cache, loaded, lower, made_through_cache, number_samplers,
++    of_the_device, reads_input_attachments, reads_second_planes, slot_usage, texture_access,
++    translating, FieldValue, Numbered,
+ };
+ use crate::reaper::{Free, Job};
+ use crate::ring::CHUNK;
+ use crate::sampler::constexpr_notes;
+ use crate::times::host_time;
+ use ash::vk;
+-use metal2vulkan::Budget;
+ use metal2vulkan::cache::{Hash256, VariantKey};
+ use metal2vulkan::device::EnabledCaps;
+ use metal2vulkan::metal::{
+     BindingAccess, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureUsage,
+ };
+ use metal2vulkan::pipeline::{
+-    Axis, BufferKind, CombinedSampler, DescriptorSetLayout, GraphicsState, MeshPipelineDescriptor,
+-    NumberedSampler, PrecisionNote, PushField, PushLoc, RenderPipeline, RenderPipelineDescriptor,
+-    RenderPipelineKeys, RuntimeFact, SamplerRef, SlotClass, SlotInterface, SlotRef, SpecKey, Stage,
+-    StageEntries, StageSource, VertexStride, specialize,
++    specialize, Axis, BufferKind, CombinedSampler, DescriptorSetLayout, GraphicsState,
++    MeshPipelineDescriptor, NumberedSampler, PrecisionNote, PushField, PushLoc, RenderPipeline,
++    RenderPipelineDescriptor, RenderPipelineKeys, RuntimeFact, SamplerRef, SlotClass,
++    SlotInterface, SlotRef, SpecKey, Stage, StageEntries, StageSource, VertexStride,
++    RENDER_CONSTANT_MAX, RENDER_CONSTANT_MIN,
+ };
++use metal2vulkan::Budget;
+ use std::ffi::CString;
+ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+@@ -241,7 +242,7 @@ pub(crate) const TABLES: usize = 4;
+ 
+ /// Where a draw's field goes: a byte offset of the push range, or of a function's parameter block
+ /// (its table's), which a draw writes into the parameter ring.
+-#[derive(Clone, Copy)]
++#[derive(Clone, Copy, PartialEq)]
+ pub(crate) enum DrawPlace {
+     Push(u32),
+     Block(usize, u32),
+@@ -531,10 +532,93 @@ const DYNAMIC: [vk::DynamicState; 17] = [
+     vk::DynamicState::BLEND_CONSTANTS,
+ ];
+ 
++/// Byte length and device address, indexed by the vertex and fragment tables. Device addresses
++/// are resolved once per compiled content. Neither the translator nor its cache sees an address.
++type ConstantAddresses = [Option<(u32, u64)>; 2];
++
++/// The writes belong to the content, independent of any one draw. Keep them through retirement
++/// of its last command buffer, returning them also on partial upload or shader creation failure.
++struct RenderConstants {
++    core: Arc<Core>,
++    writes: crate::ring::Writes,
++}
++
++impl Drop for RenderConstants {
++    fn drop(&mut self) {
++        std::mem::take(&mut self.writes).give_back(&self.core);
++    }
++}
++
++impl RenderConstants {
++    /// Exactly one matching field per uploaded stage. A missing table, stale byte count, or
++    /// repeated field must fail before the encoder can hand a device address to a shader.
++    fn take(addresses: &mut ConstantAddresses, at: usize, bytes: u32) -> Result<FieldValue, Error> {
++        match addresses.get_mut(at).and_then(Option::take) {
++            Some((length, address)) if length == bytes => {
++                Ok(FieldValue::RenderConstantAddress(address))
++            }
++            _ => Err(draw_input(DrawInputCause::PushField)),
++        }
++    }
++
++    fn tables(pipeline: &RenderPipeline) -> Result<[Option<&[u8]>; 2], Error> {
++        use metal2vulkan::vk::ShaderStage;
++        let mut tables = [None; 2];
++        for stage in &pipeline.stages {
++            let Some(bytes) = stage.constant_blob.as_deref() else {
++                continue;
++            };
++            let at = match stage.stage {
++                ShaderStage::VERTEX => VERTEX,
++                ShaderStage::FRAGMENT => FRAGMENT,
++                _ => return Err(draw_input(DrawInputCause::Stage)),
++            };
++            if !(RENDER_CONSTANT_MIN..=RENDER_CONSTANT_MAX).contains(&bytes.len())
++                || tables[at].replace(bytes).is_some()
++            {
++                return Err(draw_input(DrawInputCause::PushField));
++            }
++        }
++        Ok(tables)
++    }
++
++    fn upload(
++        core: &Arc<Core>,
++        pipeline: &RenderPipeline,
++        bare: Option<&RenderPipeline>,
++    ) -> Result<(Option<Box<Self>>, ConstantAddresses), Error> {
++        let tables = Self::tables(pipeline)?;
++        // The no-inputs translation shares the original's draw parameters. Matching lengths
++        // alone would let a different table silently reuse the original's address.
++        if let Some(bare) = bare {
++            if Self::tables(bare)? != tables {
++                return Err(draw_input(DrawInputCause::PushField));
++            }
++        }
++        let mut addresses = [None; 2];
++        if tables.iter().all(Option::is_none) {
++            return Ok((None, addresses));
++        }
++        let mut owner = Box::new(Self {
++            core: Arc::clone(core),
++            writes: crate::ring::Writes::default(),
++        });
++        for (slot, table) in addresses.iter_mut().zip(tables) {
++            if let Some(bytes) = table {
++                let placed = owner.writes.write_render_constants(core, bytes)?;
++                *slot = Some((bytes.len() as u32, placed.address));
++            }
++        }
++        Ok((Some(owner), addresses))
++    }
++}
++
+ /// What one render pipeline content compiles to, shared by every state of it and held by the
+ /// device's map of contents until the map forgets it.
+ pub(crate) struct RenderCompiled {
+     core: Arc<Core>,
++    /// Storage behind the immutable addresses in `draws.fields`, shared with both twins.
++    _constants: Option<Box<RenderConstants>>,
+     /// On a device without the attachment feedback loop, the render pass object of the own inputs
+     /// form of the content's attachment formats and samples that its `VkPipeline`s of
+     /// [`cells`](Self::cells) are made against (`crate::render_pass`), held while they live; `None`
+@@ -954,6 +1038,7 @@ impl Bare {
+         core: &Core,
+         bare: &RenderPipeline,
+         own: &Draws,
++        constants: ConstantAddresses,
+         (window, twin): ((bool, u32), bool),
+         content: &Content,
+     ) -> Result<(Vec<Module>, Vec<Module>), Error> {
+@@ -964,12 +1049,29 @@ impl Bare {
+             .enabled()
+             .features
+             .contains(&metal2vulkan::device::VkFeature::NullDescriptor);
+-        let (of_bare, _) = draws(bare, window, content.made_for.0, mesh.is_some(), occupancy)?;
++        let (of_bare, _) = draws(
++            bare,
++            window,
++            content.made_for.0,
++            mesh.is_some(),
++            occupancy,
++            constants,
++        )?;
++        fn addresses(draws: &Draws) -> impl Iterator<Item = (DrawPlace, usize, u64)> + '_ {
++            draws
++                .fields
++                .iter()
++                .filter_map(|&(place, at, value)| match value {
++                    FieldValue::RenderConstantAddress(address) => Some((place, at, address)),
++                    _ => None,
++                })
++        }
+         let agree = !of_bare.inputs
+             && of_bare.buffers == own.buffers
+             && of_bare.textures == own.textures
+             && of_bare.push_len == own.push_len
+             && of_bare.fields.len() == own.fields.len()
++            && addresses(&of_bare).eq(addresses(own))
+             && of_bare.blocks == own.blocks
+             && of_bare.own_pixel == own.own_pixel
+             && of_bare.fetched == own.fetched;
+@@ -1702,6 +1804,7 @@ fn draws(
+     arrays: u8,
+     mesh: bool,
+     occupancy: bool,
++    mut constants: ConstantAddresses,
+ ) -> Result<(Draws, Numbering), Error> {
+     let translated = &pipeline.interface;
+     if !pipeline
+@@ -1982,6 +2085,9 @@ fn draws(
+                     continue;
+                 }
+                 PushField::ZeroAddress => FieldValue::ZeroAddress,
++                PushField::RenderConstantAddress(bytes) => {
++                    RenderConstants::take(&mut constants, at, bytes)?
++                }
+                 PushField::TessellationFactorAddress => FieldValue::TessellationFactors,
+                 PushField::PatchIndexAddress => FieldValue::PatchIndices,
+                 PushField::ControlPointIndexAddress => FieldValue::ControlPointIndices,
+@@ -2050,6 +2156,9 @@ fn draws(
+             _ => return Err(draw_input(DrawInputCause::ArgumentBlockAddress)),
+         }
+     }
++    if constants.iter().any(Option::is_some) {
++        return Err(draw_input(DrawInputCause::PushField));
++    }
+     if push_len > window {
+         return Err(draw_input(DrawInputCause::PushBytes));
+     }
+@@ -2834,12 +2943,14 @@ impl RenderCompiled {
+             .enabled()
+             .features
+             .contains(&metal2vulkan::device::VkFeature::NullDescriptor);
++        let (constants, addresses) = RenderConstants::upload(core, pipeline, bare)?;
+         let (draws, (numbered, constexprs)) = draws(
+             pipeline,
+             window,
+             content.made_for.0,
+             mesh.is_some(),
+             occupancy,
++            addresses,
+         )?;
+         // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
+         // makes such a texture.
+@@ -2931,7 +3042,14 @@ impl RenderCompiled {
+             let (modules, blends) = match (draws.inputs, bare) {
+                 (false, _) => (None, None),
+                 (true, Some(bare)) => (
+-                    Some(Bare::modules(core, bare, &draws, (window, twin), &content)?),
++                    Some(Bare::modules(
++                        core,
++                        bare,
++                        &draws,
++                        addresses,
++                        (window, twin),
++                        &content,
++                    )?),
+                     Some(Fixed::blends(&bare.graphics)),
+                 ),
+                 (true, None) => return Err(draw_input(DrawInputCause::DescriptorSet)),
+@@ -2957,6 +3075,7 @@ impl RenderCompiled {
+         };
+         Ok(RenderCompiled {
+             core: Arc::clone(core),
++            _constants: constants,
+             pass,
+             stages,
+             fixed,
+@@ -3952,6 +4071,24 @@ fn compile_render<T>(
+ mod large_render_tests {
+     use super::*;
+ 
++    #[test]
++    fn render_constants_match_exactly_one_field_per_stage() {
++        let size = RENDER_CONSTANT_MIN as u32;
++        let mut addresses = [Some((size, 0x10000)), Some((size, 0x20000))];
++        assert!(RenderConstants::take(&mut addresses, MESH, size).is_err());
++        assert!(RenderConstants::take(&mut addresses.clone(), FRAGMENT, size + 1).is_err());
++        assert!(matches!(
++            RenderConstants::take(&mut addresses, FRAGMENT, size),
++            Ok(FieldValue::RenderConstantAddress(0x20000))
++        ));
++        assert!(RenderConstants::take(&mut addresses, FRAGMENT, size).is_err());
++        assert!(matches!(
++            RenderConstants::take(&mut addresses, VERTEX, size),
++            Ok(FieldValue::RenderConstantAddress(0x10000))
++        ));
++        assert_eq!(addresses, [None; 2]);
++    }
++
+     fn failure(result: vk::Result) -> Error {
+         Error::Vulkan {
+             call: "vkCreateGraphicsPipelines",
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index d889959aa370e79c9bf7f624a592ed89841e29dd..90fdc08868ab1e8dea7b7863dc71951c7467bb29 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -7825,6 +7825,9 @@ fn fill_push(
+                 bytes[at..at + 8].copy_from_slice(&tables.bounds(slot));
+             }
+             FieldValue::ZeroAddress => bytes[at..at + 8].copy_from_slice(&zero.to_le_bytes()),
++            FieldValue::RenderConstantAddress(address) => {
++                bytes[at..at + 8].copy_from_slice(&address.to_le_bytes());
++            }
+             FieldValue::TextureId(slot) => {
+                 let id = (tables.texture(slot)).map_or(0, |t| {
+                     // An in-place slot's word: bit 31, its colour, and its own element's index,
+diff --git a/crates/metal2vulkan-runtime/src/ring.rs b/crates/metal2vulkan-runtime/src/ring.rs
+index 8eb8bbc1da4c2b2bba7d958890b8a8808eceb278..dcf86f237fb4a892fb0c0fa05bf9e48520757afb 100644
+--- a/crates/metal2vulkan-runtime/src/ring.rs
++++ b/crates/metal2vulkan-runtime/src/ring.rs
+@@ -2,6 +2,8 @@
+ //! the host writes and the GPU reads by address. It holds parameter blocks longer than the push
+ //! range and the bytes of `set_bytes`, which a draw's vertex input also reads through the block's
+ //! buffer.
++//! Immutable render constants use separate writes owned by the compiled pipeline. They stay
++//! reserved across command buffers until the last user retires, even for tables past 64 KiB.
+ //!
+ //! The ring is made of 2 MiB blocks, each split into chunks of 64 KiB, each chunk at a multiple of
+ //! the ring's alignment (at least 16) in the device address space: 32 where Vulkan places the
+@@ -705,7 +707,7 @@ pub(crate) fn copy_unit(core: &Core) -> u64 {
+     limits.robust_storage_buffer_access_size_alignment.max(4)
+ }
+ 
+-/// A command buffer's part of the ring: the chunks it took, the last one being written, and the
++/// A command buffer or render content's part of the ring: the chunks it took, the last one being written, and the
+ /// blocks of its own its writes longer than a chunk took.
+ #[derive(Default)]
+ pub(crate) struct Writes {
+@@ -726,6 +728,19 @@ impl Writes {
+         self.write_at(core, bytes, core.ring.align, (0, 0))
+     }
+ 
++    /// A shader's immutable table. Keep its last vector in the allocation and clear its unused
++    /// bytes, including where a large table takes a block of its own. The ring type is coherent
++    /// even on devices where the consumer's imported pages are not.
++    pub(crate) fn write_render_constants(
++        &mut self,
++        core: &Core,
++        bytes: &[u8],
++    ) -> Result<Placed, Error> {
++        let len = bytes.len() as u64;
++        let tail = len.next_multiple_of(16) - len;
++        self.write_at(core, bytes, core.ring.align, (tail, tail))
++    }
++
+     /// Copies `bytes`, a `set_bytes` copy of a compute encoder, into the ring as [`write`]
+     /// does, with its tail zeroed up to its bound ([`copy_unit`]), within its chunk or its block
+     /// of its own: a view of it, whose range is that bound (`crate::bound`), and a kernel that
+@@ -778,9 +793,8 @@ impl Writes {
+             return self.write_own(core, bytes, align, own);
+         }
+         let (chunk, offset) = self.take(core, len + tail, align)?;
+-        // SAFETY: `offset..offset + len + tail` lies in the chunk, which this command buffer
+-        // alone writes until it retires, and which no pending work reads: its last command
+-        // buffer retired.
++        // SAFETY: `offset..offset + len + tail` lies in the chunk, which this owner alone
++        // writes, and which no pending work reads. Its previous users retired.
+         unsafe {
+             std::ptr::copy_nonoverlapping(
+                 bytes.as_ptr(),
+@@ -825,7 +839,7 @@ impl Writes {
+         tail: u64,
+     ) -> Result<Placed, Error> {
+         // A slice is at most `isize::MAX` bytes, `align` at most 256 and `tail` less than a copy's
+-        // unit ([`copy_unit`]), 4: no overflow.
++        // unit or a table's 16-byte vector: no overflow.
+         let len = bytes.len() as u64 + (align - 1) + tail;
+         if len > core.max_block_len {
+             return Err(Error::Limit(Limit::BlockLen {
+@@ -835,7 +849,7 @@ impl Writes {
+         }
+         let (made, address, host) = make(core, len)?;
+         let skew = address.next_multiple_of(align) - address;
+-        // SAFETY: `skew + bytes.len() + tail` lies in the block, which this command buffer alone
++        // SAFETY: `skew + bytes.len() + tail` lies in the block, which this owner alone
+         // holds and no work reads yet.
+         unsafe {
+             std::ptr::copy_nonoverlapping(bytes.as_ptr(), host.at(skew).as_ptr(), bytes.len());
+diff --git a/crates/metal2vulkan-runtime/src/tests/translator_fields.rs b/crates/metal2vulkan-runtime/src/tests/translator_fields.rs
+index 4be5f22b9f52b5ea9198fe64ff9006481e189b86..d59479fd8309e9ee36401abe048cd6705414422c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/translator_fields.rs
++++ b/crates/metal2vulkan-runtime/src/tests/translator_fields.rs
+@@ -125,6 +125,7 @@ const STAGE_MODULE: &[(&str, Verdict)] = &[
+     ("stage", Applied),
+     ("entry_point", Applied),
+     ("spirv", Applied),
++    ("constant_blob", Applied),
+     ("specialization", Applied),
+     ("required_subgroup_size", Applied),
+     ("stage_flags", Applied),

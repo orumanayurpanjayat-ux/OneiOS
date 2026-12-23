@@ -43,7 +43,10 @@ pub fn accepted(st: Stat) -> Option<String> {
         return Some(format!("owner is uid {}: launchd reads it only when root owns it", st.uid));
     }
     if st.mode & 0o022 != 0 {
-        return Some(format!("mode {:04o}: launchd reads it only when group and others cannot write it", st.mode & 0o7777));
+        return Some(format!(
+            "mode {:04o}: launchd reads it only when group and others cannot write it",
+            st.mode & 0o7777
+        ));
     }
     None
 }
@@ -112,9 +115,15 @@ pub fn check(data: &Path, root: Option<&Path>, ignore_owner: bool) -> (Vec<Strin
         Err(e) => return (lines, vec![format!("{OVERRIDE}: {e}")]),
     };
     match accepted(st) {
-        Some(why) if ignore_owner => lines.push(format!("override: {} jobs disabled; owner and mode not checked here ({why})", disabled.len())),
+        Some(why) if ignore_owner => {
+            lines.push(format!("override: {} jobs disabled; owner and mode not checked here ({why})", disabled.len()))
+        }
         Some(why) => problems.push(format!("{OVERRIDE}: {why}")),
-        None => lines.push(format!("override: {} jobs disabled; root owns it, mode {:04o}: launchd reads it", disabled.len(), st.mode & 0o7777)),
+        None => lines.push(format!(
+            "override: {} jobs disabled; root owns it, mode {:04o}: launchd reads it",
+            disabled.len(),
+            st.mode & 0o7777
+        )),
     }
     if !data.join(MIGRATED).exists() {
         lines.push(format!("{MIGRATED} is not there: launchd looks for the older launchd.db overrides first"));
@@ -123,7 +132,10 @@ pub fn check(data: &Path, root: Option<&Path>, ignore_owner: bool) -> (Vec<Strin
     let log = match std::fs::read(&log_path) {
         Ok(raw) => read_log(&String::from_utf8_lossy(&raw).replace("\r\n", "\n").replace('\r', "\n")),
         Err(e) => {
-            problems.push(format!("{LOG}: {} (launchd writes it once the Data volume is mounted)", os_error(&e, &log_path)));
+            problems.push(format!(
+                "{LOG}: {} (launchd writes it once the Data volume is mounted)",
+                os_error(&e, &log_path)
+            ));
             return (lines, problems);
         }
     };
@@ -154,20 +166,32 @@ pub fn check(data: &Path, root: Option<&Path>, ignore_owner: bool) -> (Vec<Strin
         ));
     }
     let ran_disabled: Vec<&String> = ran.intersection(&disabled).collect();
-    let allowed: Vec<&String> = ran_disabled.iter().copied().filter(|l| forced.contains(*l) || log.forced.contains(*l)).collect();
+    let allowed: Vec<&String> =
+        ran_disabled.iter().copied().filter(|l| forced.contains(*l) || log.forced.contains(*l)).collect();
     let wrong: Vec<&String> = ran_disabled.iter().copied().filter(|l| !allowed.contains(l)).collect();
     if !allowed.is_empty() {
-        lines.push(format!("run although disabled (DisableAllowed = false): {}", allowed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+        lines.push(format!(
+            "run although disabled (DisableAllowed = false): {}",
+            allowed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+        ));
     }
     let refused: Vec<&String> = log.no_such_service.keys().filter(|n| disabled.contains(*n)).collect();
     if !refused.is_empty() {
         lines.push(format!(
             "lookups of disabled jobs that found no service: {}",
-            refused.iter().map(|n| format!("{n} (asked by {})", log.no_such_service[*n])).collect::<Vec<_>>().join(", ")
+            refused
+                .iter()
+                .map(|n| format!("{n} (asked by {})", log.no_such_service[*n]))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     if !wrong.is_empty() {
-        problems.push(format!("{} disabled jobs were started: {}", wrong.len(), wrong.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+        problems.push(format!(
+            "{} disabled jobs were started: {}",
+            wrong.len(),
+            wrong.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+        ));
     } else {
         lines.push("no disabled job was started: the policy is in force".into());
     }

@@ -60,7 +60,7 @@ impl Slot {
         out
     }
 
-    fn changed(&self) -> Rect {
+    pub(super) fn changed(&self) -> Rect {
         Rect::new(self.x, self.y, self.w, self.h)
     }
 }
@@ -233,9 +233,62 @@ pub(crate) struct Walk<'a> {
     start: u64,
 }
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
     fn seg(&self, i: u32) -> Seg {
         Seg::decode(&self.segs[i as usize * Seg::BYTES..][..Seg::BYTES])
+    }
+
+    /// Zero-copy view `&'a [u8]` of `len` bytes starting at `(row, x)` when they lie inside a single segment (or
+    /// physically contiguous segments) of guest RAM; `Ok(None)` when the row crosses a non-contiguous segment
+    /// boundary (caller falls back to [`Self::row_into`]); `Err(EINVAL)` when out of range.
+    pub(crate) fn row_view(&mut self, row: u32, x: u32, len: usize) -> Result<Option<&'a [u8]>> {
+        let invalid = Errno(libc::EINVAL);
+        let want = (row as u64)
+            .checked_mul(self.s.stride as u64)
+            .and_then(|v| v.checked_add(self.s.offset))
+            .and_then(|v| v.checked_add(x as u64 * 4))
+            .ok_or(invalid)?;
+        while self.at < self.s.nsegs {
+            let end = self.start.checked_add(self.seg(self.at).length).ok_or(invalid)?;
+            if want < end {
+                break;
+            }
+            self.start = end;
+            self.at += 1;
+        }
+        if self.at >= self.s.nsegs {
+            return Err(invalid);
+        }
+        let g = self.seg(self.at);
+        let ram_size = self.ram.len() as u64;
+        if g.offset > ram_size || g.length > ram_size - g.offset || want < self.start {
+            return Err(invalid);
+        }
+        let inside = want - self.start;
+        let from = (g.offset + inside) as usize;
+        let mut avail = g.length - inside;
+        if avail >= len as u64 {
+            return Ok(Some(&self.ram[from..from + len]));
+        }
+        // Also allow zero-copy across consecutive segments that are physically contiguous in guest RAM.
+        let mut i = self.at + 1;
+        let mut expected_off = g.offset + g.length;
+        while avail < len as u64 {
+            if i >= self.s.nsegs {
+                return Err(invalid);
+            }
+            let ng = self.seg(i);
+            if ng.offset > ram_size || ng.length > ram_size - ng.offset {
+                return Err(invalid);
+            }
+            if ng.offset != expected_off {
+                return Ok(None);
+            }
+            avail += ng.length;
+            expected_off += ng.length;
+            i += 1;
+        }
+        Ok(Some(&self.ram[from..from + len]))
     }
 
     /// Pixels [x, x + to.len() / 4) of a row into `to`, in order. EINVAL when the row reaches past the segments or a
